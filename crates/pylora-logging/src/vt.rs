@@ -1,0 +1,279 @@
+//! VT100/ANSI line cleaner and lossless session buffers.
+
+/// Parser state for the VT sequence machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+}
+
+/// Stateful cleaner that turns a raw terminal byte stream into clean lines.
+///
+/// Handles `\r` overwrite, `\x08` backspace, `\n`, tabs, UTF-8 text, and CSI
+/// sequences (including `ESC[K` erase-to-end-of-line). All other CSI sequences
+/// (colors, cursor movement, modes) are consumed without emitting bytes.
+#[derive(Debug, Default)]
+pub struct VtCleaner {
+    line: Vec<char>,
+    cursor: usize,
+    state: State,
+    csi_params: String,
+    utf8: Vec<u8>,
+}
+
+impl VtCleaner {
+    /// Create a cleaner positioned at the start of an empty line.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw PTY bytes, appending any completed lines to `clean_lines`.
+    pub fn process(&mut self, bytes: &[u8], clean_lines: &mut Vec<String>) {
+        for &byte in bytes {
+            self.feed(byte, clean_lines);
+        }
+    }
+
+    /// Flush the pending partial line, if any.
+    pub fn finish(&mut self, clean_lines: &mut Vec<String>) {
+        if !self.utf8.is_empty() {
+            self.utf8.clear();
+            self.push_char('\u{fffd}');
+        }
+        if !self.line.is_empty() {
+            clean_lines.push(self.line.iter().collect());
+            self.line.clear();
+        }
+        self.cursor = 0;
+        self.state = State::Ground;
+        self.csi_params.clear();
+    }
+
+    fn feed(&mut self, byte: u8, clean_lines: &mut Vec<String>) {
+        match self.state {
+            State::Ground => self.ground(byte, clean_lines),
+            State::Escape => {
+                if byte == b'[' {
+                    self.csi_params.clear();
+                    self.state = State::Csi;
+                } else {
+                    self.state = State::Ground;
+                }
+            }
+            State::Csi => self.csi(byte),
+        }
+    }
+
+    fn ground(&mut self, byte: u8, clean_lines: &mut Vec<String>) {
+        if !self.utf8.is_empty() {
+            if byte < 0x80 {
+                // An ASCII byte cannot continue a multibyte sequence.
+                self.utf8.clear();
+                self.push_char('\u{fffd}');
+            } else {
+                self.utf8.push(byte);
+                self.complete_utf8();
+                return;
+            }
+        }
+
+        if byte < 0x80 {
+            self.ground_ascii(byte, clean_lines);
+        } else {
+            self.utf8.push(byte);
+            self.complete_utf8();
+        }
+    }
+
+    fn complete_utf8(&mut self) {
+        match std::str::from_utf8(&self.utf8) {
+            Ok(text) => {
+                if let Some(character) = text.chars().next() {
+                    self.utf8.clear();
+                    self.push_char(character);
+                }
+            }
+            Err(error) if error.error_len().is_some() => {
+                self.utf8.clear();
+                self.push_char('\u{fffd}');
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn ground_ascii(&mut self, byte: u8, clean_lines: &mut Vec<String>) {
+        match byte {
+            0x1b => self.state = State::Escape,
+            b'\n' => self.newline(clean_lines),
+            b'\r' => self.cursor = 0,
+            0x08 => self.cursor = self.cursor.saturating_sub(1),
+            b'\t' => {
+                let next_stop = (self.cursor / 8 + 1) * 8;
+                while self.line.len() < next_stop {
+                    self.line.push(' ');
+                }
+                self.cursor = next_stop;
+            }
+            0x00..=0x1f | 0x7f => {}
+            _ => self.push_char(char::from(byte)),
+        }
+    }
+
+    fn csi(&mut self, byte: u8) {
+        match byte {
+            0x20..=0x3f => self.csi_params.push(char::from(byte)),
+            0x40..=0x7e => {
+                self.finish_csi(byte);
+                self.state = State::Ground;
+            }
+            0x1b => {
+                self.csi_params.clear();
+                self.state = State::Escape;
+            }
+            _ => {
+                self.csi_params.clear();
+                self.state = State::Ground;
+            }
+        }
+    }
+
+    fn finish_csi(&mut self, final_byte: u8) {
+        if final_byte == b'K' {
+            let mode = self
+                .csi_params
+                .split(';')
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let cursor = self.cursor.min(self.line.len());
+            match mode {
+                0 => self.line.truncate(cursor),
+                1 => {
+                    self.line.drain(..cursor);
+                    self.cursor = 0;
+                }
+                2 => {
+                    self.line.clear();
+                    self.cursor = 0;
+                }
+                _ => {}
+            }
+        }
+        self.csi_params.clear();
+    }
+
+    fn newline(&mut self, clean_lines: &mut Vec<String>) {
+        clean_lines.push(self.line.iter().collect());
+        self.line.clear();
+        self.cursor = 0;
+    }
+
+    fn push_char(&mut self, character: char) {
+        if self.cursor < self.line.len() {
+            self.line[self.cursor] = character;
+        } else {
+            self.line.push(character);
+        }
+        self.cursor += 1;
+    }
+}
+
+/// Raw stdout bytes plus the clean line transcript rendered from them.
+#[derive(Debug, Default)]
+pub struct SessionLogBuffers {
+    raw: Vec<u8>,
+    clean_lines: Vec<String>,
+    cleaner: VtCleaner,
+}
+
+impl SessionLogBuffers {
+    /// Create empty buffers.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a chunk of raw PTY stdout.
+    pub fn record(&mut self, chunk: &[u8]) {
+        self.raw.extend_from_slice(chunk);
+        self.cleaner.process(chunk, &mut self.clean_lines);
+    }
+
+    /// Verbatim raw stdout bytes, suitable for re-rendering.
+    #[must_use]
+    pub fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    /// Clean, escape-free transcript lines completed so far.
+    #[must_use]
+    pub fn clean_lines(&self) -> &[String] {
+        &self.clean_lines
+    }
+
+    /// Flush the pending partial line into the clean transcript.
+    pub fn finish(&mut self) {
+        self.cleaner.finish(&mut self.clean_lines);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(chunks: &[&[u8]]) -> (Vec<u8>, Vec<String>) {
+        let mut buffers = SessionLogBuffers::new();
+        for chunk in chunks {
+            buffers.record(chunk);
+        }
+        buffers.finish();
+        (buffers.raw().to_vec(), buffers.clean_lines().to_vec())
+    }
+
+    #[test]
+    fn raw_bytes_are_preserved_verbatim() {
+        let input = b"\x1b[31mhello\r\n\x1b[0m\x1b[Kworld\n";
+        let (raw, clean) = render(&[input]);
+        assert_eq!(raw, input);
+        assert_eq!(clean, ["hello", "world"]);
+    }
+
+    #[test]
+    fn carriage_return_progress_overwrites_collapse() {
+        let (raw, clean) = render(&[
+            b"\rDownloading  0%",
+            b"\rDownloading 50%",
+            b"\rDownloading 100%\n",
+        ]);
+        assert_eq!(
+            raw,
+            b"\rDownloading  0%\rDownloading 50%\rDownloading 100%\n"
+        );
+        assert_eq!(clean, ["Downloading 100%"]);
+    }
+
+    #[test]
+    fn backspace_overwrites_previous_character() {
+        let (_, clean) = render(&[b"abc\x08d\n"]);
+        assert_eq!(clean, ["abd"]);
+    }
+
+    #[test]
+    fn ansi_colors_and_erase_line_leave_no_garbage() {
+        let (_, clean) = render(&[
+            b"\x1b[31mred\x1b[0m and \x1b[1;32mgreen\x1b[0m\x1b[K\n",
+            b"100%\r\x1b[KDone\n",
+            b"junk\x1b[2Kfresh\n",
+        ]);
+        assert_eq!(clean, ["red and green", "Done", "fresh"]);
+    }
+
+    #[test]
+    fn utf8_is_preserved_across_chunks() {
+        let (_, clean) = render(&[b"h\xc3", b"\xa9llo\n"]);
+        assert_eq!(clean, ["héllo"]);
+    }
+}

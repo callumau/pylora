@@ -1,0 +1,63 @@
+# cargo-deny configuration — Pylora supply-chain & license policy
+#
+# Enforces AGENTS.md §2 (security invariants) and §3 (supply-chain &
+# minimal-dependency policy):
+#   * no known-vulnerable or yanked crates,
+#   * GPLv3-compatible licenses only,
+#   * no duplicate-heavy or wildcard dependency drift,
+#   * no C-FFI OpenSSL / libgit2 / libssh2 (we use the system git binary and
+#     RustCrypto instead),
+#   * every crate comes from crates.io.
+#
+# Usage:
+#   cargo deny check
+#   cargo deny check advisories bans licenses sources
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+# Yanked releases are never acceptable in a reproducible security build.
+yanked = "deny"
+# Deliberately empty: an advisory allowlist entry must be a reviewed,
+# documented exception, not a convenience.
+ignore = []
+
+[licenses]
+version = 2
+# GPLv3-compatible licenses only. GPL-3.0* is required for derivative
+# distribution; the permissive set covers RustCrypto, serde, gpui-component
+# and other audited transitive dependencies.
+allow = [
+    "GPL-3.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # Never link C-FFI TLS / git / ssh stacks. System `git` and RustCrypto
+    # keep the dependency tree pure-Rust and auditable.
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "libgit2-sys" },
+    { name = "libssh2-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

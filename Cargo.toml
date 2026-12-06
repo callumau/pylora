@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pylora-core",
+    "crates/pylora-vault",
+    "crates/pylora-git",
+    "crates/pylora-secrets",
+    "crates/pylora-launcher",
+    "crates/pylora-logging",
+    "crates/pylora-cli",
+    "crates/pylora-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.cargo]
+# Scaffold-stage dependencies are declared up front by the workspace spec and
+# linked into the CLI before their commands land; remove these allowances once
+# every internal crate is wired up.
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+pylora-core = { path = "crates/pylora-core" }
+pylora-git = { path = "crates/pylora-git" }
+pylora-launcher = { path = "crates/pylora-launcher" }
+pylora-logging = { path = "crates/pylora-logging" }
+pylora-secrets = { path = "crates/pylora-secrets" }
+pylora-vault = { path = "crates/pylora-vault" }
+
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }

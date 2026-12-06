@@ -1,0 +1,12 @@
+[package]
+name = "pylora-secrets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pylora-core.workspace = true
+secrecy.workspace = true
+
+[lints]
+workspace = true

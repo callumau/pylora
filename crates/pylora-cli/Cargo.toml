@@ -1,0 +1,18 @@
+[package]
+name = "pylora-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pylora"
+path = "src/main.rs"
+
+[dependencies]
+pylora-core.workspace = true
+pylora-launcher.workspace = true
+pylora-logging.workspace = true
+pylora-vault.workspace = true
+
+[lints]
+workspace = true
