@@ -1,0 +1,133 @@
+# AGENTS.md — Terminal Manager (Name TBD)
+
+Central architecture, conventions, security invariants, and supply-chain rules for agents and contributors working on this repository. Keep this file updated as design decisions evolve.
+
+---
+
+## 1. Project Vision
+
+A **local-first, ultra-secure, Git-driven remote connection manager and launcher** for **Windows, macOS, and Linux** (inspired by XPipe and MobaXterm's organization, without embedding a terminal emulator).
+
+- **Launcher-first, not a terminal emulator:** Manages connection catalogs, credentials, tunnels/jumps, and profiles, then launches sessions into the user's preferred external terminal emulators (**Ghostty** first, plus Alacritty, Kitty, Foot, WezTerm, Windows Terminal, iTerm2, etc.) and native RDP/VNC clients (FreeRDP, `mstsc`, Windows App, Remmina, TigerVNC, etc.).
+- **Git-driven everywhere with encryption at rest:** Both personal local vaults and shared team vaults (GitHub/GitLab/Gitea) are Git repositories for full version history, auditability, branching, and PR-based reviews. Vaults support **per-file encryption at rest** (with vault password / KDF, optional OS keychain caching) so even infrastructure metadata (hostnames, IPs, ports, topology) is protected on remote Git hosts.
+- **Zero-trust team collaboration with local overlays:** Teams share connection definitions and shared secret references in Git while each user binds personal variables/identities (e.g., personal SSH username, YubiKey/SSH key, personal password manager item) via a local overlay that is never pushed to the shared repo.
+- **High-quality terminal session logging:** Optional PTY-wrapper logging inside the external terminal that produces clean, readable logs via a proper VT100/ANSI state machine (no raw escape/cursor-jump/"space-to-expand" corruption) alongside optional lossless asciicast v2 capture.
+- **Lightweight, minimal-dependency, high performance:** Native Rust binary with minimal external crates, minimal idle memory, and fast startup.
+- **License:** GNU General Public License v3.0 (**GPLv3**).
+
+---
+
+## 2. Non-Negotiable Security Invariants
+
+Every PR and code change MUST uphold these rules:
+
+1. **Zero plaintext secrets in Git:** Passwords, passphrases, private keys, and tokens MUST NEVER be serialized into any Git-tracked vault file. Vault entries store only **secret references** (e.g., `op://...`, `keychain://...`, `ssh-agent://...`, `var://...`).
+2. **Encryption at rest for remote/shared vaults:** When vault encryption is enabled, each vault entity file is encrypted individually with an audited AEAD cipher (`XChaCha20-Poly1305`) using a key derived via `Argon2id` (vault password mode) with associated data (AAD) binding the file's canonical ID/path to prevent file-swap tampering. Per-file encryption preserves conflict-free Git collaboration across teammates editing different hosts.
+3. **No custom password database:** Do not implement a standalone credential vault. Delegate secret storage strictly to external password managers (**1Password** first) and **standard OS keychains** (macOS Keychain, Windows Credential Manager, Linux Secret Service) + **SSH Agent**. OS keychains may optionally cache the unlocked vault encryption key.
+4. **No secrets in process arguments (`argv`):** Never pass passwords or tokens via CLI flags (which leak via `ps` / Process Explorer). Use:
+   - `SSH_ASKPASS` (self-invoking helper mode over a short-lived local IPC/pipe or one-time token) for SSH.
+   - Stdin piping, OS credential APIs, or restricted temp files (`0600` on Unix / user-only ACL on Windows) that are securely wiped and unlinked immediately after client handoff for RDP/VNC.
+5. **Zeroize secrets in memory:** Wrap all in-memory secret values and encryption keys in `secrecy::SecretString` / `zeroize::Zeroizing`. Never implement `Display`, `Debug` (plaintext), or `Serialize` on secret types; never log secrets.
+6. **Shared-vault injection defense:** Treat shared Git vaults as potentially untrusted input. Validate hostnames/ports/flags, never use shell-string interpolation when spawning processes (always use `Command::arg` arrays and `--` option terminators), and require explicit user trust/approval before executing any vault-defined custom command, `ProxyCommand`, or init script.
+7. **Strict local overlay & log isolation:** User-specific variable bindings, local overrides, cached metadata, and terminal session logs MUST live outside shared Git working trees (or strictly gitignored) with `0600` / user-only permissions so personal credentials or session transcripts can never be accidentally committed to a team repo.
+
+---
+
+## 3. Supply-Chain & Minimal-Dependency Policy
+
+Reducing external dependencies is a first-class security goal:
+
+1. **Prefer `std` and OS-native tools:** Do not add convenience crates for tasks easily written in safe `std` Rust.
+2. **System `git` over heavy C/Git libraries:** Invoke the system `git` binary via strict `Command::arg` arrays (`GIT_TERMINAL_PROMPT=0`, explicit `--` separators) rather than pulling in `libgit2`/`libssh2`/`openssl` or massive pure-Rust git dependency trees. This minimizes transitive crates and natively respects users' SSH configs, YubiKeys, GPG commit signing, and corporate proxies.
+3. **Justify every crate:** Every new dependency in `Cargo.toml` must be well-known, actively maintained, GPLv3-compatible, and have a small transitive footprint. Prefer audited crates (e.g., RustCrypto `chacha20poly1305`, `argon2`, `zeroize`, `secrecy`, `serde` + `serde_json`).
+4. **Reproducible & audited builds:** Commit `Cargo.lock` to Git. Enforce `cargo audit` and `cargo deny` (`deny.toml`) to catch advisories, disallowed licenses, and duplicate/unmaintained crates.
+
+---
+
+## 4. Architecture & Workspace Layout
+
+### Headless-First Rule
+All business logic MUST live in UI-agnostic Rust library crates. The GPUI desktop crate is a thin presentation layer. This guarantees cross-platform headless testability, a first-class CLI/helper binary, and clean UI decoupling.
+
+### Planned Cargo Workspace Structure
+```text
+/
+├── AGENTS.md                  # This file (central guide)
+├── Cargo.toml                 # Workspace manifest
+├── Cargo.lock                 # Committed for reproducible builds
+├── .gitignore
+├── .gitattributes             # Enforces LF line endings
+├── crates/
+│   ├── tm-core/               # Domain models, variable/overlay resolution, validation, traits
+│   ├── tm-vault/              # One-entity-per-file JSON vault schema, AEAD encryption at rest
+│   ├── tm-git/                # Safe system-git wrapper (init, commit, diff, history, sync)
+│   ├── tm-secrets/            # SecretProvider trait: 1Password (op), OS Keychain, SSH Agent
+│   ├── tm-launcher/           # Modular ProtocolAdapter, DeviceDiscovery, TerminalAdapter (Ghostty), askpass
+│   ├── tm-logging/            # PTY recording shim & VT100/ANSI state-machine clean log renderer
+│   ├── tm-cli/                # Headless CLI, self-invoked SSH_ASKPASS helper, PTY logger shim
+│   └── tm-gui/                # Decoupled Desktop GUI (GPUI + gpui-component)
+└── docs/
+    └── architecture/          # ADRs (Architecture Decision Records) & specs
+```
+
+### Modular Protocol & Discovery Design
+- **V1 Protocols:** SSH, RDP, VNC (kept focused and rock-solid).
+- **Extensible by design:** Connections, launchers, and device discovery are defined via traits (`ProtocolAdapter`, `TerminalAdapter`, `SecretProvider`, `DeviceDiscovery`) in `tm-core` so future protocols—such as **Serial / UART** (including local and remote serial port discovery), SFTP, Docker, Kubernetes, or Mosh—plug in cleanly without modifying core vault or UI logic.
+
+### Vault Format & Variable Resolution Model
+- **Format:** **Canonical pretty-printed JSON** (2-space indent, sorted keys, LF line endings), **one file per connection/folder** with stable UUIDs. Reuses `serde_json` (zero extra parser crates), validates cleanly against JSON Schema, diffs cleanly when unencrypted, and encrypts cleanly per-file when encryption at rest is enabled.
+- **Layered precedence (highest to lowest):**
+  1. Runtime prompt / one-off launch override
+  2. Local per-connection override (user-local, never pushed to team repo)
+  3. Local folder/tag/vault variable bindings (e.g., `user.prod_ssh_user = "alice"`)
+  4. Shared vault folder/root defaults
+- **Template variables:** Connection fields (e.g., `username`, `identity_file`, `secret_ref`, `jump_host`) support explicit placeholders (`{{ var.name }}`) resolved strictly at launch time.
+
+### Terminal Session Logging Design
+- When logging is enabled, `tm-launcher` invokes the external terminal (e.g., Ghostty) running `tm-cli record ... -- <target command>`, preserving 100% native terminal UX while intercepting the PTY stream cleanly.
+- `tm-logging` processes the PTY stream through a **VT100/ANSI terminal state machine** (handling `\r`, backspace, line-erase, cursor movement, alternate screen buffer, and line reflow) to emit clean, human-readable `.log` transcripts free of raw escape codes and cursor-jump / "space-to-expand" artifacts, with optional lossless asciicast v2 (`.cast`) capture.
+
+---
+
+## 5. Technology Stack (Finalized)
+
+| Layer | Choice | Notes |
+| :--- | :--- | :--- |
+| **Language** | Rust (Edition 2024) | Native speed, memory safety, `zeroize`, single-binary distribution |
+| **Desktop GUI** | GPUI + `gpui-component` | Strictly decoupled thin UI over headless core crates |
+| **Vault Format** | Canonical JSON (1 file/item) | Minimal deps (`serde_json`), clean diffs, schema-validatable |
+| **Vault Encryption** | `XChaCha20-Poly1305` + `Argon2id` | Per-file AEAD with path/ID AAD; optional OS keychain key caching |
+| **Git Engine** | System `git` CLI wrapper | Zero C/Git crate bloat; native SSH/YubiKey/GPG/proxy support |
+| **V1 Secrets** | 1Password (`op`) + OS Keychain + SSH Agent | Trait-based `SecretProvider`; no custom password DB |
+| **V1 Terminal** | Ghostty | Trait-based `TerminalAdapter` for easy expansion |
+| **Memory Safety** | `secrecy`, `zeroize` | Zeroize all sensitive buffers on drop |
+| **License** | GPLv3 | Initial internal use, planned open source |
+
+---
+
+## 6. Cross-Platform Guidelines (Windows / macOS / Linux)
+
+- **No platform assumptions in `tm-core` or `tm-vault`:** Use UTF-8 normalized relative paths inside vaults; map to OS paths only at the boundary.
+- **OS adapters:** Isolate OS-specific terminal/RDP/VNC discovery, PTY handling, keychain access, and file ACLs behind traits (`cfg(target_os = "...")`).
+- **Line endings:** Enforce LF (`\n`) via `.gitattributes` across all platforms.
+
+---
+
+## 7. Development & Verification Commands
+
+Once the Cargo workspace is initialized, every change MUST pass:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+When `cargo-audit` / `cargo-deny` are installed:
+```bash
+cargo deny check
+cargo audit
+```
+
+- Write unit tests for variable resolution, canonical JSON determinism, AEAD encryption/tamper-detection (AAD mismatch), injection validation, VT100 log cleaning, and mock `SecretProvider` / `Launcher` adapters.
+- Document major architectural choices as short ADRs under `docs/architecture/`.
