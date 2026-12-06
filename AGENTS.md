@@ -22,7 +22,11 @@ A **local-first, ultra-secure, Git-driven remote connection manager and launcher
 Every PR and code change MUST uphold these rules:
 
 1. **Zero plaintext secrets in Git:** Passwords, passphrases, private keys, and tokens MUST NEVER be serialized into any Git-tracked vault file. Vault entries store only **secret references** (e.g., `op://...`, `keychain://...`, `ssh-agent://...`, `var://...`).
-2. **Encryption at rest for remote/shared vaults:** When vault encryption is enabled, each vault entity file is encrypted individually with an audited AEAD cipher (`XChaCha20-Poly1305`) using a key derived via `Argon2id` (vault password mode) with associated data (AAD) binding the file's canonical ID/path to prevent file-swap tampering. Per-file encryption preserves conflict-free Git collaboration across teammates editing different hosts.
+2. **Full Post-Quantum (Hybrid NIST Level-5) Encryption at Rest:** When vault encryption is enabled, each vault entity file is encrypted individually with `XChaCha20-Poly1305` (256-bit per-file subkey derived via `HKDF-SHA3-256`, 192-bit random nonce) with associated data (AAD) binding the vault ID, canonical file path, and format version to prevent file-swap or downgrade tampering. Vault master key (VMK) wrapping supports:
+   - **Vault Password mode:** `Argon2id` (memory-hard, ≥64 MiB) wrapping the 256-bit VMK (128-bit post-quantum security against Grover's algorithm).
+   - **Multi-Recipient Team PQC mode:** **Hybrid `ML-KEM-1024` (FIPS 203) + `X25519`** KEM combined via `SHA3-256`/`HKDF-SHA3-256` (AND-composed against "Harvest Now, Decrypt Later" and classical lattice breaks).
+   - **Vault Integrity & Trust Signatures:** **Hybrid `ML-DSA-87` (FIPS 204) + `Ed25519`** dual signatures for vault manifests and trusted command/script approvals.
+   - **SSH Transport PQC Hygiene:** Prefer OpenSSH post-quantum hybrid KEX (`mlkem768x25519-sha256` / `sntrup761x25519-sha512@openssh.com`) where supported, and never silently allow `StrictHostKeyChecking=no`.
 3. **No custom password database:** Do not implement a standalone credential vault. Delegate secret storage strictly to external password managers (**1Password** first) and **standard OS keychains** (macOS Keychain, Windows Credential Manager, Linux Secret Service) + **SSH Agent**. OS keychains may optionally cache the unlocked vault encryption key.
 4. **No secrets in process arguments (`argv`):** Never pass passwords or tokens via CLI flags (which leak via `ps` / Process Explorer). Use:
    - `SSH_ASKPASS` (self-invoking helper mode over a short-lived local IPC/pipe or one-time token) for SSH.
@@ -39,7 +43,7 @@ Reducing external dependencies is a first-class security goal:
 
 1. **Prefer `std` and OS-native tools:** Do not add convenience crates for tasks easily written in safe `std` Rust.
 2. **System `git` over heavy C/Git libraries:** Invoke the system `git` binary via strict `Command::arg` arrays (`GIT_TERMINAL_PROMPT=0`, explicit `--` separators) rather than pulling in `libgit2`/`libssh2`/`openssl` or massive pure-Rust git dependency trees. This minimizes transitive crates and natively respects users' SSH configs, YubiKeys, GPG commit signing, and corporate proxies.
-3. **Justify every crate:** Every new dependency in `Cargo.toml` must be well-known, actively maintained, GPLv3-compatible, and have a small transitive footprint. Prefer audited crates (e.g., RustCrypto `chacha20poly1305`, `argon2`, `zeroize`, `secrecy`, `serde` + `serde_json`).
+3. **Justify every crate:** Every new dependency in `Cargo.toml` must be well-known, actively maintained, GPLv3-compatible, and have a small transitive footprint. Prefer audited pure-Rust RustCrypto crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `argon2`, `sha3`, `hkdf`, `zeroize`, `secrecy`, `serde` + `serde_json`) over C-FFI wrappers.
 4. **Reproducible & audited builds:** Commit `Cargo.lock` to Git. Enforce `cargo audit` and `cargo deny` (`deny.toml`) to catch advisories, disallowed licenses, and duplicate/unmaintained crates.
 
 ---
@@ -96,7 +100,8 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 | **Language** | Rust (Edition 2024) | Native speed, memory safety, `zeroize`, single-binary distribution |
 | **Desktop GUI** | GPUI + `gpui-component` | Strictly decoupled thin UI over headless core crates |
 | **Vault Format** | Canonical JSON (1 file/item) | Minimal deps (`serde_json`), clean diffs, schema-validatable |
-| **Vault Encryption** | `XChaCha20-Poly1305` + `Argon2id` | Per-file AEAD with path/ID AAD; optional OS keychain key caching |
+| **Vault Encryption** | Hybrid PQC (`ML-KEM-1024` + `X25519`, `XChaCha20-Poly1305`, `Argon2id`, `HKDF-SHA3-256`) | NIST Level-5 / CNSA 2.0 hybrid PQC; per-file AEAD with AAD; optional OS keychain key caching |
+| **Vault Signing** | Hybrid PQC (`ML-DSA-87` + `Ed25519`) | Dual signatures for vault manifests & trusted script/command verification |
 | **Git Engine** | System `git` CLI wrapper | Zero C/Git crate bloat; native SSH/YubiKey/GPG/proxy support |
 | **V1 Secrets** | 1Password (`op`) + OS Keychain + SSH Agent | Trait-based `SecretProvider`; no custom password DB |
 | **V1 Terminal** | Ghostty | Trait-based `TerminalAdapter` for easy expansion |
