@@ -1,4 +1,4 @@
-# AGENTS.md — Terminal Manager (Name TBD)
+# AGENTS.md — Pylora
 
 Central architecture, conventions, security invariants, and supply-chain rules for agents and contributors working on this repository. Keep this file updated as design decisions evolve.
 
@@ -13,7 +13,7 @@ A **local-first, ultra-secure, Git-driven remote connection manager and launcher
 - **Zero-trust team collaboration with local overlays:** Teams share connection definitions and shared secret references in Git while each user binds personal variables/identities (e.g., personal SSH username, YubiKey/SSH key, personal password manager item) via a local overlay that is never pushed to the shared repo.
 - **High-quality terminal session logging:** Optional PTY-wrapper logging inside the external terminal that always preserves the **raw PTY stdout stream** (for lossless safety/re-rendering) alongside a clean, readable `.log` produced via a proper VT100/ANSI state machine (no raw escape/cursor-jump/"space-to-expand" corruption) and optional asciicast v2 (`.cast`) capture.
 - **Lightweight, minimal-dependency, high performance:** Native Rust binary with minimal external crates, minimal idle memory, and fast startup.
-- **License:** GNU General Public License v3.0 (**GPLv3**).
+- **License & Visibility:** GNU General Public License v3.0 (**GPLv3**) — kept private/internal initially while preparing for open-source release.
 
 ---
 
@@ -62,21 +62,21 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 ├── .gitignore
 ├── .gitattributes             # Enforces LF line endings
 ├── crates/
-│   ├── tm-core/               # Domain models, variable/overlay resolution, validation, traits
-│   ├── tm-vault/              # One-entity-per-file JSON vault schema, AEAD encryption at rest
-│   ├── tm-git/                # Safe system-git wrapper (init, commit, diff, history, sync)
-│   ├── tm-secrets/            # SecretProvider trait: 1Password (op), OS Keychain, SSH Agent
-│   ├── tm-launcher/           # Modular ProtocolAdapter, DeviceDiscovery, TerminalAdapter (Ghostty), askpass
-│   ├── tm-logging/            # PTY recording shim & VT100/ANSI state-machine clean log renderer
-│   ├── tm-cli/                # Headless CLI, self-invoked SSH_ASKPASS helper, PTY logger shim
-│   └── tm-gui/                # Decoupled Desktop GUI (GPUI + gpui-component)
+│   ├── pylora-core/               # Domain models, variable/overlay resolution, validation, traits
+│   ├── pylora-vault/              # One-entity-per-file JSON vault schema, AEAD encryption at rest
+│   ├── pylora-git/                # Safe system-git wrapper (init, commit, diff, history, sync)
+│   ├── pylora-secrets/            # SecretProvider trait: 1Password (op), OS Keychain, SSH Agent
+│   ├── pylora-launcher/           # Modular ProtocolAdapter, DeviceDiscovery, TerminalAdapter (Ghostty), askpass
+│   ├── pylora-logging/            # PTY recording shim & VT100/ANSI state-machine clean log renderer
+│   ├── pylora-cli/                # Headless CLI, self-invoked SSH_ASKPASS helper, PTY logger shim
+│   └── pylora-gui/                # Decoupled Desktop GUI (GPUI + gpui-component)
 └── docs/
     └── architecture/          # ADRs (Architecture Decision Records) & specs
 ```
 
 ### Modular Protocol & Discovery Design
 - **V1 Protocols:** SSH, RDP, VNC (kept focused and rock-solid).
-- **Extensible by design:** Connections, launchers, and device discovery are defined via traits (`ProtocolAdapter`, `TerminalAdapter`, `SecretProvider`, `DeviceDiscovery`) in `tm-core` so future protocols—such as **Serial / UART** (including local and remote serial port discovery), SFTP, Docker, Kubernetes, or Mosh—plug in cleanly without modifying core vault or UI logic.
+- **Extensible by design:** Connections, launchers, and device discovery are defined via traits (`ProtocolAdapter`, `TerminalAdapter`, `SecretProvider`, `DeviceDiscovery`) in `pylora-core` so future protocols—such as **Serial / UART** (including local and remote serial port discovery), SFTP, Docker, Kubernetes, or Mosh—plug in cleanly without modifying core vault or UI logic.
 
 ### Vault Format & Variable Resolution Model
 - **Format:** **Canonical pretty-printed JSON** (2-space indent, sorted keys, LF line endings), **one file per connection/folder** with stable UUIDs. Reuses `serde_json` (zero extra parser crates), validates cleanly against JSON Schema, diffs cleanly when unencrypted, and encrypts cleanly per-file when encryption at rest is enabled.
@@ -88,8 +88,8 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 - **Template variables:** Connection fields (e.g., `username`, `identity_file`, `secret_ref`, `jump_host`) support explicit placeholders (`{{ var.name }}`) resolved strictly at launch time.
 
 ### Terminal Session Logging Design
-- When logging is enabled, `tm-launcher` invokes the external terminal (e.g., Ghostty) running `tm-cli record ... -- <target command>`, preserving 100% native terminal UX while intercepting the PTY stream cleanly.
-- `tm-logging` writes the **raw PTY stdout byte stream** (`.raw`) unmodified for safety and deterministic re-rendering, and simultaneously processes the stream through a **VT100/ANSI terminal state machine** (handling `\r`, backspace, line-erase, cursor movement, alternate screen buffer, and line reflow) to emit clean, human-readable `.log` transcripts free of raw escape codes and cursor-jump / "space-to-expand" artifacts, with optional lossless asciicast v2 (`.cast`) capture. All log artifacts stay strictly local (`0600`) and outside Git vaults.
+- When logging is enabled, `pylora-launcher` invokes the external terminal (e.g., Ghostty) running `pylora record ... -- <target command>`, preserving 100% native terminal UX while intercepting the PTY stream cleanly.
+- `pylora-logging` writes the **raw PTY stdout byte stream** (`.raw`) unmodified for safety and deterministic re-rendering, and simultaneously processes the stream through a **VT100/ANSI terminal state machine** (handling `\r`, backspace, line-erase, cursor movement, alternate screen buffer, and line reflow) to emit clean, human-readable `.log` transcripts free of raw escape codes and cursor-jump / "space-to-expand" artifacts, with optional lossless asciicast v2 (`.cast`) capture. All log artifacts stay strictly local (`0600`) and outside Git vaults.
 
 ---
 
@@ -112,7 +112,7 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 
 ## 6. Cross-Platform Guidelines (Windows / macOS / Linux)
 
-- **No platform assumptions in `tm-core` or `tm-vault`:** Use UTF-8 normalized relative paths inside vaults; map to OS paths only at the boundary.
+- **No platform assumptions in `pylora-core` or `pylora-vault`:** Use UTF-8 normalized relative paths inside vaults; map to OS paths only at the boundary.
 - **OS adapters:** Isolate OS-specific terminal/RDP/VNC discovery, PTY handling, keychain access, and file ACLs behind traits (`cfg(target_os = "...")`).
 - **Line endings:** Enforce LF (`\n`) via `.gitattributes` across all platforms.
 
