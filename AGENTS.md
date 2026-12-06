@@ -11,7 +11,7 @@ A **local-first, ultra-secure, Git-driven remote connection manager and launcher
 - **Launcher-first, not a terminal emulator:** Manages connection catalogs, credentials, tunnels/jumps, and profiles, then launches sessions into the user's preferred external terminal emulators (**Ghostty** first, plus Alacritty, Kitty, Foot, WezTerm, Windows Terminal, iTerm2, etc.) and native RDP/VNC clients (FreeRDP, `mstsc`, Windows App, Remmina, TigerVNC, etc.).
 - **Git-driven everywhere with encryption at rest:** Both personal local vaults and shared team vaults (GitHub/GitLab/Gitea) are Git repositories for full version history, auditability, branching, and PR-based reviews. Vaults support **per-file encryption at rest** (with vault password / KDF, optional OS keychain caching) so even infrastructure metadata (hostnames, IPs, ports, topology) is protected on remote Git hosts.
 - **Zero-trust team collaboration with local overlays:** Teams share connection definitions and shared secret references in Git while each user binds personal variables/identities (e.g., personal SSH username, YubiKey/SSH key, personal password manager item) via a local overlay that is never pushed to the shared repo.
-- **High-quality terminal session logging:** Optional PTY-wrapper logging inside the external terminal that produces clean, readable logs via a proper VT100/ANSI state machine (no raw escape/cursor-jump/"space-to-expand" corruption) alongside optional lossless asciicast v2 capture.
+- **High-quality terminal session logging:** Optional PTY-wrapper logging inside the external terminal that always preserves the **raw PTY stdout stream** (for lossless safety/re-rendering) alongside a clean, readable `.log` produced via a proper VT100/ANSI state machine (no raw escape/cursor-jump/"space-to-expand" corruption) and optional asciicast v2 (`.cast`) capture.
 - **Lightweight, minimal-dependency, high performance:** Native Rust binary with minimal external crates, minimal idle memory, and fast startup.
 - **License:** GNU General Public License v3.0 (**GPLv3**).
 
@@ -85,7 +85,7 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 
 ### Terminal Session Logging Design
 - When logging is enabled, `tm-launcher` invokes the external terminal (e.g., Ghostty) running `tm-cli record ... -- <target command>`, preserving 100% native terminal UX while intercepting the PTY stream cleanly.
-- `tm-logging` processes the PTY stream through a **VT100/ANSI terminal state machine** (handling `\r`, backspace, line-erase, cursor movement, alternate screen buffer, and line reflow) to emit clean, human-readable `.log` transcripts free of raw escape codes and cursor-jump / "space-to-expand" artifacts, with optional lossless asciicast v2 (`.cast`) capture.
+- `tm-logging` writes the **raw PTY stdout byte stream** (`.raw`) unmodified for safety and deterministic re-rendering, and simultaneously processes the stream through a **VT100/ANSI terminal state machine** (handling `\r`, backspace, line-erase, cursor movement, alternate screen buffer, and line reflow) to emit clean, human-readable `.log` transcripts free of raw escape codes and cursor-jump / "space-to-expand" artifacts, with optional lossless asciicast v2 (`.cast`) capture. All log artifacts stay strictly local (`0600`) and outside Git vaults.
 
 ---
 

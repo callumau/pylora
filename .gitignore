@@ -20,4 +20,5 @@ Desktop.ini
 .env*
 local-vault/
 *.log
+*.raw
 *.cast
