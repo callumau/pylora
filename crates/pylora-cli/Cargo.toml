@@ -12,7 +12,10 @@ path = "src/main.rs"
 pylora-core.workspace = true
 pylora-launcher.workspace = true
 pylora-logging.workspace = true
+pylora-secrets.workspace = true
 pylora-vault.workspace = true
+secrecy.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -464,7 +464,10 @@ dependencies = [
  "pylora-core",
  "pylora-launcher",
  "pylora-logging",
+ "pylora-secrets",
  "pylora-vault",
+ "secrecy",
+ "uuid",
 ]
 
 [[package]]
