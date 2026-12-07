@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod pty;
 pub mod store;
 pub mod vt;
 
@@ -26,7 +27,10 @@ pub enum LoggingError {
     InvalidSessionId(String),
     #[error("session log serialization failed: {0}")]
     Serialize(#[from] serde_json::Error),
+    #[error("pty recording failed: {0}")]
+    Pty(String),
 }
 
+pub use pty::{PtyRecordConfig, PtyRecordOutcome, run_pty_recorded};
 pub use store::{SessionLogPaths, SessionLogStore, SessionLogSummary, SessionLogWriter};
 pub use vt::{SessionLogBuffers, VtCleaner};
