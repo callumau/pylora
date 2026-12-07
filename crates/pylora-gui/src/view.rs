@@ -3,8 +3,12 @@
 //! This module renders [`AppState`] only: filtering, variable resolution,
 //! launch-spec building and lock semantics live in `state`.
 
+use std::cell::OnceCell;
+
 use gpui::prelude::*;
-use gpui::{ClickEvent, Div, FontWeight, Hsla, SharedString, div, px, rgb};
+use gpui::{
+    ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString, div, px, rgb,
+};
 
 use crate::state::{AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, protocol_label};
 use crate::theme;
@@ -12,6 +16,11 @@ use crate::theme;
 /// Root GPUI view for the three-band Pylora window.
 pub struct PyloraApp {
     state: AppState,
+    /// Keyboard focus target for the window root.
+    ///
+    /// `PyloraApp::new()` has no `Context`, so the handle is created on the
+    /// first render, where `cx.focus_handle()` is available.
+    focus_handle: OnceCell<FocusHandle>,
 }
 
 impl PyloraApp {
@@ -22,7 +31,10 @@ impl PyloraApp {
         let mut state = AppState::load_default();
         state.refresh_providers();
         state.load_sessions();
-        Self { state }
+        Self {
+            state,
+            focus_handle: OnceCell::new(),
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -174,73 +186,99 @@ impl PyloraApp {
     }
 
     fn navigator(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut content = div()
-            .id("navigator-scroll")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_4();
-
+        // Top: Vaults — foldable so the folder tree can dominate the sidebar.
         let mut vaults = div()
+            .flex_none()
+            .px_3()
+            .pt_3()
+            .pb_1()
             .flex()
             .flex_col()
             .gap_1()
-            .child(section_title("Vaults"));
-        for (index, vault) in self.state.vaults.iter().enumerate() {
-            let active = vault.active;
-            let color = if active {
-                rgb(theme::GREEN)
-            } else {
-                rgb(theme::MUTED)
-            };
-            vaults = vaults.child(
+            .child(
                 div()
-                    .id(("vault", index))
+                    .id("vaults-header")
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(if active {
-                        rgb(theme::ELEVATED)
-                    } else {
-                        rgb(theme::SURFACE)
-                    })
-                    .text_xs()
-                    .text_color(if active {
-                        rgb(theme::TEXT)
-                    } else {
-                        rgb(theme::MUTED)
-                    })
-                    .child(
-                        div()
-                            .text_color(color)
-                            .child(if active { "●" } else { "○" }),
-                    )
-                    .child(div().flex_1().child(vault.name.clone()))
-                    .child(
-                        div()
-                            .text_color(rgb(theme::MUTED))
-                            .child(vault.branch.clone()),
-                    ),
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(theme::TEXT)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_vaults_section();
+                        cx.notify();
+                    }))
+                    .child(chevron(self.state.vaults_expanded))
+                    .child(section_title(&format!(
+                        "VAULTS ({})",
+                        self.state.vaults.len()
+                    ))),
             );
+        if self.state.vaults_expanded {
+            for (index, vault) in self.state.vaults.iter().enumerate() {
+                let active = vault.active;
+                let color = if active {
+                    rgb(theme::GREEN)
+                } else {
+                    rgb(theme::MUTED)
+                };
+                vaults = vaults.child(
+                    div()
+                        .id(("vault", index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(if active {
+                            rgb(theme::ELEVATED)
+                        } else {
+                            rgb(theme::SURFACE)
+                        })
+                        .text_xs()
+                        .text_color(if active {
+                            rgb(theme::TEXT)
+                        } else {
+                            rgb(theme::MUTED)
+                        })
+                        .child(
+                            div()
+                                .text_color(color)
+                                .child(if active { "●" } else { "○" }),
+                        )
+                        .child(div().flex_1().child(vault.name.clone()))
+                        .child(
+                            div()
+                                .text_color(rgb(theme::MUTED))
+                                .child(vault.branch.clone()),
+                        ),
+                );
+            }
         }
-        content = content.child(vaults);
 
+        // Middle: the hierarchical folder tree, plus the virtual discovered folder.
         let mut folders = div()
+            .id("navigator-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px_3()
+            .py_2()
             .flex()
             .flex_col()
             .gap_1()
-            .child(section_title("Folders"));
-        let all_active = self.state.folder_filter.is_none();
+            .child(section_title("FOLDERS"));
+
+        let all_active = self.state.folder_filter.is_none() && !self.state.show_discovered_folder;
         folders = folders.child(
             div()
                 .id("folder-all")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
                 .px_2()
                 .py_1()
                 .rounded_sm()
@@ -258,19 +296,53 @@ impl PyloraApp {
                 })
                 .hover(|style| style.bg(rgb(theme::ELEVATED)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.set_folder_filter(None);
+                    this.state.select_all_connections();
                     cx.notify();
                 }))
-                .child("All Connections"),
+                .child(div().w(px(10.)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child("All Connections"),
+                )
+                .child(count_badge(self.state.connections.len())),
         );
-        for (index, folder) in self.state.folders.iter().enumerate() {
-            let folder_id = folder.id;
-            let name = folder.name.clone();
-            let active = self.state.folder_filter == Some(folder.id);
+
+        for (index, node) in self.state.folder_tree().into_iter().enumerate() {
+            let folder_id = node.folder.id;
+            let active =
+                self.state.folder_filter == Some(folder_id) && !self.state.show_discovered_folder;
+            let mut chevron_cell = div()
+                .id(("folder-chevron", index))
+                .w(px(10.))
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(theme::MUTED));
+            if node.has_children {
+                chevron_cell = chevron_cell
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(theme::ACCENT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.toggle_folder_expanded(folder_id);
+                        cx.notify();
+                    }))
+                    .child(if node.expanded { "▾" } else { "▸" });
+            }
+
             folders = folders.child(
                 div()
                     .id(("folder", index))
-                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(8.0 + node.depth as f32 * 14.0))
+                    .pr_2()
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
@@ -287,117 +359,146 @@ impl PyloraApp {
                     })
                     .hover(|style| style.bg(rgb(theme::ELEVATED)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.set_folder_filter(Some(folder_id));
+                        this.state.select_folder(folder_id);
                         cx.notify();
                     }))
-                    .child(name),
+                    .child(chevron_cell)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(node.folder.name.clone()),
+                    )
+                    .child(count_badge(node.count)),
             );
         }
-        content = content.child(folders);
 
-        let mut tags = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(section_title_with_hint("Tags", "Ctrl+click"));
-        for (index, (tag, count)) in self.state.tag_counts().into_iter().enumerate() {
-            let filter_tag = tag.clone();
-            let active = self.state.tag_filters.contains(&tag);
-            let label = format!("#{tag}  {count}");
-            tags = tags.child(
-                div()
-                    .id(("tag", index))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if active {
-                        rgb(theme::ELEVATED)
-                    } else {
-                        rgb(theme::SURFACE)
-                    })
-                    .text_color(if active {
-                        rgb(theme::ACCENT)
-                    } else {
-                        rgb(theme::MUTED)
-                    })
-                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        let multi = event.modifiers().control || event.modifiers().platform;
-                        this.state.select_tag(&filter_tag, multi);
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-        content = content.child(tags);
-
-        let mut discovered = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(section_title("Discovered (~/.ssh/config)"));
+        let discovered_active = self.state.show_discovered_folder;
+        folders = folders.child(
+            div()
+                .id("folder-discovered")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .bg(if discovered_active {
+                    rgb(theme::ELEVATED)
+                } else {
+                    rgb(theme::SURFACE)
+                })
+                .text_color(if discovered_active {
+                    rgb(theme::ACCENT)
+                } else {
+                    rgb(theme::MUTED)
+                })
+                .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.select_discovered_folder();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(10.))
+                        .flex_none()
+                        .text_color(rgb(theme::ACCENT))
+                        .child("⌁"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child("Discovered (SSH)"),
+                )
+                .child(count_badge(self.state.discovered.len())),
+        );
         if let Some(error) = &self.state.discovery_error {
-            discovered = discovered.child(
+            folders = folders.child(
                 div()
+                    .px_2()
                     .text_xs()
                     .text_color(rgb(theme::RED))
                     .child(format!("Discovery failed: {error}")),
             );
-        } else if self.state.discovered.is_empty() {
-            discovered = discovered.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED))
-                    .child("No SSH config hosts"),
-            );
+        }
+
+        // Bottom: Tags — collapsed by default so folders dominate the sidebar.
+        let tag_counts = self.state.tag_counts();
+        let mut tags_header = div()
+            .id("tags-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|style| style.text_color(rgb(theme::TEXT)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.toggle_tags_section();
+                cx.notify();
+            }))
+            .child(chevron(self.state.tags_expanded));
+        tags_header = if self.state.tags_expanded {
+            tags_header.child(section_title_with_hint(
+                &format!("TAGS ({})", tag_counts.len()),
+                "Ctrl+click",
+            ))
         } else {
-            for (index, device) in self.state.discovered.iter().enumerate() {
-                let device_id = device.id.clone();
-                let label = device.label.clone();
-                let endpoint = device.endpoint.clone();
-                let active = self.state.selected_discovered.as_deref() == Some(device.id.as_str());
-                discovered = discovered.child(
+            tags_header.child(section_title(&format!("TAGS ({})", tag_counts.len())))
+        };
+
+        let mut tags = div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(tags_header);
+        if self.state.tags_expanded {
+            for (index, (tag, count)) in tag_counts.into_iter().enumerate() {
+                let filter_tag = tag.clone();
+                let active = self.state.tag_filters.contains(&tag);
+                let label = format!("#{tag}  {count}");
+                tags = tags.child(
                     div()
-                        .id(("discovered", index))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
+                        .id(("tag", index))
                         .px_2()
                         .py_1()
                         .rounded_sm()
                         .cursor_pointer()
+                        .text_xs()
                         .bg(if active {
                             rgb(theme::ELEVATED)
                         } else {
                             rgb(theme::SURFACE)
                         })
+                        .text_color(if active {
+                            rgb(theme::ACCENT)
+                        } else {
+                            rgb(theme::MUTED)
+                        })
                         .hover(|style| style.bg(rgb(theme::ELEVATED)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.select_discovered(&device_id);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            let multi = event.modifiers().control || event.modifiers().platform;
+                            this.state.select_tag(&filter_tag, multi);
                             cx.notify();
                         }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if active {
-                                    rgb(theme::ACCENT)
-                                } else {
-                                    rgb(theme::TEXT)
-                                })
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .child(endpoint),
-                        ),
+                        .child(label),
                 );
             }
         }
-        content = content.child(discovered);
 
         div()
             .w(px(240.))
@@ -408,12 +509,13 @@ impl PyloraApp {
             .bg(rgb(theme::SURFACE))
             .border_r_1()
             .border_color(rgb(theme::BORDER))
-            .child(content)
+            .child(vaults)
+            .child(folders)
+            .child(tags)
     }
 
     fn table(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let visible = self.state.visible_connections();
-        let shown = visible.len();
+        let discovered_mode = self.state.show_discovered_folder;
         let mut list = div()
             .id("connection-list")
             .flex_1()
@@ -421,13 +523,45 @@ impl PyloraApp {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        if visible.is_empty() {
-            list = list.child(empty_state("No connections match these filters."));
+
+        if discovered_mode {
+            if self.state.discovered.is_empty() {
+                let text = match &self.state.discovery_error {
+                    Some(error) => format!("Discovery failed: {error}"),
+                    None => "No hosts found in ~/.ssh/config.".to_owned(),
+                };
+                list = list.child(empty_state(&text));
+            } else {
+                for (index, device) in self.state.discovered.iter().enumerate() {
+                    list = list.child(self.discovered_row(index, device, cx));
+                }
+            }
         } else {
-            for (index, conn) in visible.into_iter().enumerate() {
-                list = list.child(self.table_row(index, conn, cx));
+            let visible = self.state.visible_connections();
+            if visible.is_empty() {
+                list = list.child(empty_state("No connections match these filters."));
+            } else {
+                for (index, conn) in visible.into_iter().enumerate() {
+                    list = list.child(self.table_row(index, conn, cx));
+                }
             }
         }
+
+        let (counts, filters) = if discovered_mode {
+            (
+                format!("{} discovered host(s)", self.state.discovered.len()),
+                "source ~/.ssh/config · Enter launches the highlighted host".to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "{} of {} connections",
+                    self.state.visible_connections().len(),
+                    self.state.connections.len()
+                ),
+                self.filter_summary(),
+            )
+        };
 
         div()
             .flex()
@@ -435,7 +569,11 @@ impl PyloraApp {
             .flex_1()
             .min_w(px(0.))
             .bg(rgb(theme::CANVAS))
-            .child(self.table_header())
+            .child(if discovered_mode {
+                self.discovered_table_header()
+            } else {
+                self.table_header()
+            })
             .child(
                 div()
                     .flex()
@@ -449,15 +587,154 @@ impl PyloraApp {
                     .border_color(rgb(theme::BORDER))
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child(format!(
-                        "{shown} of {} connections",
-                        self.state.connections.len()
-                    ))
-                    .child(self.filter_summary()),
+                    .child(counts)
+                    .child(filters),
             )
             .child(list)
     }
 
+    fn discovered_table_header(&self) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .h(px(32.))
+            .px_3()
+            .flex_none()
+            .bg(rgb(theme::SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::MUTED))
+            .child(div().flex_1().min_w(px(140.)).child("Name"))
+            .child(div().w(px(64.)).child("Proto"))
+            .child(div().w(px(190.)).child("Endpoint"))
+            .child(div().w(px(72.)).child("Import"))
+            .child(div().w(px(72.)).child("Launch"))
+    }
+
+    fn discovered_row(
+        &self,
+        index: usize,
+        device: &pylora_core::DiscoveredDevice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.state.selected_discovered.as_deref() == Some(device.id.as_str());
+        let label = protocol_label(&device.protocol).to_owned();
+        let color = protocol_color(&label);
+        let locked = self.state.locked;
+        let row_id = device.id.clone();
+
+        div()
+            .id(("discovered-row", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(if selected {
+                rgb(theme::ELEVATED)
+            } else {
+                rgb(theme::CANVAS)
+            })
+            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.select_discovered(&row_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if selected {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::TEXT)
+                    })
+                    .child(device.label.clone()),
+            )
+            .child(
+                div()
+                    .w(px(64.))
+                    .child(badge(label, color, rgb(theme::ELEVATED).into())),
+            )
+            .child(
+                div()
+                    .w(px(190.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(device.endpoint.clone()),
+            )
+            .child(
+                div()
+                    .id(("import-discovered-row", index))
+                    .w(px(72.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_color(rgb(theme::ACCENT))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.import_discovered(index);
+                        cx.notify();
+                    }))
+                    .child("Import"),
+            )
+            .child(
+                div()
+                    .id(("launch-discovered-row", index))
+                    .w(px(72.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(if locked {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::ACCENT)
+                    })
+                    .text_color(if locked {
+                        rgb(theme::MUTED)
+                    } else {
+                        rgb(theme::CANVAS)
+                    })
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.launch_discovered(index);
+                        cx.notify();
+                    }))
+                    .child(if locked { "Locked" } else { "Launch" }),
+            )
+    }
     fn table_header(&self) -> Div {
         div()
             .flex()
@@ -1180,7 +1457,12 @@ impl Default for PyloraApp {
 }
 
 impl Render for PyloraApp {
-    fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus_handle = self.focus_handle.get_or_init(|| cx.focus_handle()).clone();
+        if !focus_handle.is_focused(window) {
+            focus_handle.focus(window);
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1188,6 +1470,24 @@ impl Render for PyloraApp {
             .bg(rgb(theme::CANVAS))
             .text_color(rgb(theme::TEXT))
             .text_sm()
+            .track_focus(&focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                // Leave chords to future shortcuts; plain keys drive the table.
+                if keystroke.modifiers.control
+                    || keystroke.modifiers.alt
+                    || keystroke.modifiers.platform
+                {
+                    return;
+                }
+                match keystroke.key.as_str() {
+                    "down" | "j" => this.state.select_next(),
+                    "up" | "k" => this.state.select_prev(),
+                    "enter" => this.state.launch_selected(),
+                    _ => return,
+                }
+                cx.notify();
+            }))
             .child(self.header(cx))
             .child(
                 div()
@@ -1219,6 +1519,24 @@ fn protocol_color(label: &str) -> Hsla {
         "VNC" => rgb(theme::GREEN).into(),
         _ => rgb(theme::MUTED).into(),
     }
+}
+
+fn chevron(expanded: bool) -> Div {
+    div()
+        .w(px(10.))
+        .flex_none()
+        .text_xs()
+        .text_color(rgb(theme::MUTED))
+        .child(if expanded { "▾" } else { "▸" })
+}
+
+fn count_badge(count: usize) -> Div {
+    div()
+        .flex_none()
+        .text_xs()
+        .text_color(rgb(theme::MUTED))
+        .opacity(0.8)
+        .child(count.to_string())
 }
 
 fn section_title(text: &str) -> Div {

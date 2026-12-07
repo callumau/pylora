@@ -149,6 +149,19 @@ pub struct OverlayBinding {
     pub provenance: String,
 }
 
+/// One row of the navigator's hierarchical folder tree.
+///
+/// `Eq` is unavailable here because the shared [`FolderEntry`] model only
+/// derives `PartialEq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderTreeNode {
+    pub folder: FolderEntry,
+    pub depth: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+    pub count: usize,
+}
+
 /// Display label for a protocol badge or column.
 #[must_use]
 pub fn protocol_label(protocol: &ProtocolKind) -> &str {
@@ -173,6 +186,14 @@ pub struct AppState {
     pub protocol_filter: ProtocolFilter,
     pub folder_filter: Option<Uuid>,
     pub tag_filters: BTreeSet<String>,
+    /// Folders whose subtrees are folded shut in the navigator.
+    pub collapsed_folders: BTreeSet<Uuid>,
+    /// True while the virtual `Discovered (SSH)` folder is selected.
+    pub show_discovered_folder: bool,
+    /// Whether the navigator's vaults section is unfolded.
+    pub vaults_expanded: bool,
+    /// Whether the navigator's tag chips are unfolded.
+    pub tags_expanded: bool,
     pub selected: Option<Uuid>,
     pub selected_discovered: Option<String>,
     pub inspector_tab: InspectorTab,
@@ -320,6 +341,10 @@ impl AppState {
             protocol_filter: ProtocolFilter::All,
             folder_filter: None,
             tag_filters: BTreeSet::new(),
+            collapsed_folders: BTreeSet::new(),
+            show_discovered_folder: false,
+            vaults_expanded: true,
+            tags_expanded: false,
             selected: None,
             selected_discovered: None,
             inspector_tab: InspectorTab::Details,
@@ -371,6 +396,10 @@ impl AppState {
             protocol_filter: ProtocolFilter::All,
             folder_filter: None,
             tag_filters: BTreeSet::new(),
+            collapsed_folders: BTreeSet::new(),
+            show_discovered_folder: false,
+            vaults_expanded: true,
+            tags_expanded: false,
             selected,
             selected_discovered: None,
             inspector_tab: InspectorTab::Details,
@@ -415,21 +444,127 @@ impl AppState {
     /// Connections matching every active filter, in catalog order.
     #[must_use]
     pub fn visible_connections(&self) -> Vec<&ConnectionEntry> {
+        let folder_scope = self.folder_filter.map(|root| self.folder_subtree(root));
         self.connections
             .iter()
-            .filter(|conn| self.matches_filters(conn))
+            .filter(|conn| self.matches_filters(conn, folder_scope.as_ref()))
             .collect()
     }
 
-    fn matches_filters(&self, conn: &ConnectionEntry) -> bool {
-        let folder_matches = self
-            .folder_filter
-            .is_none_or(|folder_id| self.folder_chain(conn).contains(&folder_id));
+    fn matches_filters(
+        &self,
+        conn: &ConnectionEntry,
+        folder_scope: Option<&BTreeSet<Uuid>>,
+    ) -> bool {
+        let folder_matches = folder_scope.is_none_or(|scope| {
+            conn.folder_id
+                .is_some_and(|folder_id| scope.contains(&folder_id))
+        });
         let tag_matches = self
             .tag_filters
             .iter()
             .all(|tag| conn.tags.iter().any(|candidate| candidate == tag));
         self.protocol_filter.matches(&conn.protocol) && folder_matches && tag_matches
+    }
+
+    /// `root` plus every folder nested beneath it, guarding against cycles.
+    fn folder_subtree(&self, root: Uuid) -> BTreeSet<Uuid> {
+        let mut scope = BTreeSet::from([root]);
+        let mut pending = vec![root];
+        while let Some(current) = pending.pop() {
+            for folder in &self.folders {
+                if folder.parent_id == Some(current) && scope.insert(folder.id) {
+                    pending.push(folder.id);
+                }
+            }
+        }
+        scope
+    }
+
+    /// Flattened folder tree for the navigator, hiding collapsed subtrees.
+    ///
+    /// Roots are folders without a parent (or whose parent is missing), walked
+    /// depth-first with sibling folders sorted by name. `count` is recursive:
+    /// connections in the folder plus every descendant folder.
+    #[must_use]
+    pub fn folder_tree(&self) -> Vec<FolderTreeNode> {
+        let index: BTreeMap<Uuid, &FolderEntry> = self
+            .folders
+            .iter()
+            .map(|folder| (folder.id, folder))
+            .collect();
+        let mut children: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+        let mut roots = Vec::new();
+        for folder in &self.folders {
+            match folder
+                .parent_id
+                .filter(|parent| *parent != folder.id && index.contains_key(parent))
+            {
+                Some(parent) => children.entry(parent).or_default().push(folder.id),
+                None => roots.push(folder.id),
+            }
+        }
+
+        let by_name = |ids: &mut Vec<Uuid>| {
+            ids.sort_by_key(|id| index.get(id).map(|folder| folder.name.to_lowercase()));
+        };
+        by_name(&mut roots);
+        for ids in children.values_mut() {
+            by_name(ids);
+        }
+
+        let mut nodes = Vec::new();
+        let mut visited = BTreeSet::new();
+        for root in roots {
+            self.push_folder_branch(root, 0, &children, &index, &mut visited, &mut nodes);
+        }
+        nodes
+    }
+
+    /// Depth-first walk of one folder branch; returns its recursive count.
+    fn push_folder_branch(
+        &self,
+        id: Uuid,
+        depth: usize,
+        children: &BTreeMap<Uuid, Vec<Uuid>>,
+        index: &BTreeMap<Uuid, &FolderEntry>,
+        visited: &mut BTreeSet<Uuid>,
+        nodes: &mut Vec<FolderTreeNode>,
+    ) -> usize {
+        let Some(folder) = index.get(&id) else {
+            return 0;
+        };
+        if !visited.insert(id) {
+            return 0;
+        }
+
+        let child_ids = children.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let direct = self
+            .connections
+            .iter()
+            .filter(|conn| conn.folder_id == Some(id))
+            .count();
+        let expanded = !self.collapsed_folders.contains(&id);
+        let position = nodes.len();
+        nodes.push(FolderTreeNode {
+            folder: FolderEntry::clone(folder),
+            depth,
+            has_children: !child_ids.is_empty(),
+            expanded,
+            count: direct,
+        });
+
+        let mut total = direct;
+        if expanded {
+            for child in child_ids {
+                total +=
+                    self.push_folder_branch(*child, depth + 1, children, index, visited, nodes);
+            }
+        }
+        if let Some(node) = nodes.get_mut(position) {
+            node.count = total;
+        }
+        total
     }
 
     /// Switch the protocol filter pill.
@@ -440,6 +575,119 @@ impl AppState {
     /// Filter to one folder (or `None` for all connections).
     pub fn set_folder_filter(&mut self, folder_id: Option<Uuid>) {
         self.folder_filter = folder_id;
+    }
+
+    /// Fold or unfold one folder's subtree in the navigator.
+    pub fn toggle_folder_expanded(&mut self, id: Uuid) {
+        if !self.collapsed_folders.remove(&id) {
+            self.collapsed_folders.insert(id);
+        }
+    }
+
+    /// Show every vault connection (leaving the discovered folder, if open).
+    pub fn select_all_connections(&mut self) {
+        self.set_folder_filter(None);
+        self.show_discovered_folder = false;
+        self.sync_selection();
+    }
+
+    /// Filter the table to one folder and everything nested below it.
+    pub fn select_folder(&mut self, id: Uuid) {
+        self.set_folder_filter(Some(id));
+        self.show_discovered_folder = false;
+        self.sync_selection();
+    }
+
+    /// Switch the table to the virtual `Discovered (SSH)` folder.
+    pub fn select_discovered_folder(&mut self) {
+        self.show_discovered_folder = true;
+        self.set_folder_filter(None);
+        self.selected = None;
+        self.selected_discovered = self.discovered.first().map(|device| device.id.clone());
+        self.status = if let Some(error) = &self.discovery_error {
+            StatusMessage::warning(format!("Discovery failed: {error}"))
+        } else if self.discovered.is_empty() {
+            StatusMessage::idle("No hosts found in ~/.ssh/config")
+        } else {
+            StatusMessage::idle(format!(
+                "{} discovered host(s) in ~/.ssh/config — Import or Launch from the table",
+                self.discovered.len()
+            ))
+        };
+    }
+
+    /// Fold the tag chips open or shut (collapsed by default).
+    pub fn toggle_tags_section(&mut self) {
+        self.tags_expanded = !self.tags_expanded;
+    }
+
+    /// Fold the vault list open or shut (unfolded by default).
+    pub fn toggle_vaults_section(&mut self) {
+        self.vaults_expanded = !self.vaults_expanded;
+    }
+
+    /// Move the table selection one row down (`j` / `Down`).
+    pub fn select_next(&mut self) {
+        self.step_selection(true);
+    }
+
+    /// Move the table selection one row up (`k` / `Up`).
+    pub fn select_prev(&mut self) {
+        self.step_selection(false);
+    }
+
+    fn step_selection(&mut self, forward: bool) {
+        if self.show_discovered_folder {
+            if self.discovered.is_empty() {
+                self.status = StatusMessage::idle("No hosts found in ~/.ssh/config");
+                return;
+            }
+            let next = match self.selected_discovered_index() {
+                Some(index) if forward => (index + 1).min(self.discovered.len() - 1),
+                Some(index) => index.saturating_sub(1),
+                None => 0,
+            };
+            let id = self.discovered[next].id.clone();
+            self.select_discovered(&id);
+            return;
+        }
+
+        let ids = self
+            .visible_connections()
+            .iter()
+            .map(|conn| conn.id)
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            self.selected = None;
+            self.status = StatusMessage::idle("No connections match these filters");
+            return;
+        }
+        let next = match self
+            .selected
+            .and_then(|selected| ids.iter().position(|id| *id == selected))
+        {
+            Some(index) if forward => (index + 1).min(ids.len() - 1),
+            Some(index) => index.saturating_sub(1),
+            None => 0,
+        };
+        self.select_connection(ids[next]);
+    }
+
+    /// Keep the current selection when it is still visible, else pick the first row.
+    fn sync_selection(&mut self) {
+        let visible = self.visible_connections();
+        let next = self
+            .selected
+            .filter(|id| visible.iter().any(|conn| conn.id == *id))
+            .or_else(|| visible.first().map(|conn| conn.id));
+        self.selected = next;
+        self.selected_discovered = None;
+    }
+
+    fn selected_discovered_index(&self) -> Option<usize> {
+        self.selected_discovered
+            .as_deref()
+            .and_then(|id| self.discovered.iter().position(|device| device.id == id))
     }
 
     /// Click a tag chip: a normal click selects only that tag (a second click
@@ -503,6 +751,9 @@ impl AppState {
             Ok(_) => {
                 self.selected = Some(connection.id);
                 self.selected_discovered = None;
+                // Fall back to the vault table so the new row is visible.
+                self.show_discovered_folder = false;
+                self.set_folder_filter(None);
                 self.inspector_tab = InspectorTab::Details;
                 self.status = StatusMessage::success(format!(
                     "Imported '{}' into the vault and committed it to Git",
@@ -893,6 +1144,69 @@ impl AppState {
         }
     }
 
+    /// Launch one discovered host straight from the table, without importing it.
+    pub fn launch_discovered(&mut self, index: usize) {
+        if self.locked {
+            self.status = StatusMessage::error(
+                "Launch blocked: vault is locked — unlock it before launching a host",
+            );
+            return;
+        }
+
+        let Some(device) = self.discovered.get(index).cloned() else {
+            self.status = StatusMessage::error("Launch failed: no discovered host at that index");
+            return;
+        };
+        if !matches!(device.protocol, ProtocolKind::Ssh) {
+            let label = protocol_label(&device.protocol).to_owned();
+            self.status = StatusMessage::error(format!(
+                "Launch failed: discovered '{label}' hosts are not launchable yet"
+            ));
+            return;
+        }
+
+        let (username, host, port) = split_endpoint(&device.endpoint);
+        let connection = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: device.label.clone(),
+            folder_id: None,
+            protocol: device.protocol,
+            host,
+            port,
+            username,
+            secret_ref: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        };
+
+        let launched = SshProtocolAdapter
+            .build_launch_spec(&connection, &self.variable_layers(&connection))
+            .and_then(|inner| launch_in_terminal(&inner, Some(&connection.name), None));
+        self.status = match launched {
+            Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", connection.name)),
+            Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
+        };
+    }
+
+    /// `Enter` in the table: launch the selected vault connection or discovered host.
+    pub fn launch_selected(&mut self) {
+        if self.show_discovered_folder {
+            match self.selected_discovered_index() {
+                Some(index) => self.launch_discovered(index),
+                None => self.status = StatusMessage::error("Launch failed: no host selected"),
+            }
+            return;
+        }
+
+        match self.selected {
+            Some(connection_id) => self.launch(connection_id),
+            None => {
+                self.status = StatusMessage::error("Launch failed: no vault connection selected");
+            }
+        }
+    }
+
     /// Effective local bindings for a connection, deduplicated by key.
     ///
     /// Later layers win, so each row shows the value and provenance that would
@@ -1026,6 +1340,9 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
     let production = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0010);
     let staging = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0011);
     let lab = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0012);
+    let bastions = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0013);
+    let databases = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0014);
+    let switches = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0015);
     let bastion = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0101);
     let database = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0102);
 
@@ -1035,6 +1352,18 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             name: "Production".to_owned(),
             parent_id: None,
             defaults: BTreeMap::from([("user".to_owned(), "deploy".to_owned())]),
+        },
+        FolderEntry {
+            id: bastions,
+            name: "Bastions".to_owned(),
+            parent_id: Some(production),
+            defaults: BTreeMap::new(),
+        },
+        FolderEntry {
+            id: databases,
+            name: "Databases".to_owned(),
+            parent_id: Some(production),
+            defaults: BTreeMap::new(),
         },
         FolderEntry {
             id: staging,
@@ -1048,13 +1377,19 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             parent_id: None,
             defaults: BTreeMap::new(),
         },
+        FolderEntry {
+            id: switches,
+            name: "Switches".to_owned(),
+            parent_id: Some(lab),
+            defaults: BTreeMap::new(),
+        },
     ];
 
     let connections = vec![
         ConnectionEntry {
             id: bastion,
             name: "prod-bastion-1".to_owned(),
-            folder_id: Some(production),
+            folder_id: Some(bastions),
             protocol: ProtocolKind::Ssh,
             host: "bastion1.acme.internal".to_owned(),
             port: Some(22),
@@ -1069,7 +1404,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
         ConnectionEntry {
             id: database,
             name: "prod-db-primary".to_owned(),
-            folder_id: Some(production),
+            folder_id: Some(databases),
             protocol: ProtocolKind::Ssh,
             host: "db1.prod.acme.internal".to_owned(),
             port: Some(22),
@@ -1123,7 +1458,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
         ConnectionEntry {
             id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0106),
             name: "lab-serial-01".to_owned(),
-            folder_id: Some(lab),
+            folder_id: Some(switches),
             protocol: ProtocolKind::Ssh,
             host: "10.0.9.14".to_owned(),
             port: Some(22),
@@ -1307,6 +1642,34 @@ mod tests {
             .iter()
             .map(|conn| conn.name.as_str())
             .collect()
+    }
+
+    fn folder_id(state: &AppState, name: &str) -> Uuid {
+        state
+            .folders
+            .iter()
+            .find(|folder| folder.name == name)
+            .expect("folder")
+            .id
+    }
+
+    fn discovered_devices() -> Vec<DiscoveredDevice> {
+        vec![
+            DiscoveredDevice {
+                id: "ssh-config:edge".to_owned(),
+                label: "edge-router".to_owned(),
+                protocol: ProtocolKind::Ssh,
+                endpoint: "netops@edge.example.com:2222".to_owned(),
+                source: "ssh-config".to_owned(),
+            },
+            DiscoveredDevice {
+                id: "ssh-config:core".to_owned(),
+                label: "core-switch".to_owned(),
+                protocol: ProtocolKind::Ssh,
+                endpoint: "core.example.com".to_owned(),
+                source: "ssh-config".to_owned(),
+            },
+        ]
     }
 
     /// Minimal RAII temporary directory (no extra crates).
@@ -1699,7 +2062,7 @@ mod tests {
         assert!(!state.locked);
         assert_eq!(state.active_vault.name, "default");
         assert_eq!(state.connections.len(), 6);
-        assert_eq!(state.folders.len(), 3);
+        assert_eq!(state.folders.len(), 6);
         assert!(vault_root.join("vault.json").is_file());
         assert!(vault_root.join(".git").is_dir());
         assert_eq!(state.git_history.len(), 1);
@@ -1825,5 +2188,233 @@ mod tests {
                 .iter()
                 .any(|conn| conn.name == "staging-web")
         );
+    }
+
+    #[test]
+    fn folder_tree_builds_nested_nodes_and_honours_collapse() {
+        let mut state = state();
+        let tree = state.folder_tree();
+        let outline = tree
+            .iter()
+            .map(|node| (node.folder.name.as_str(), node.depth))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outline,
+            [
+                ("Lab", 0),
+                ("Switches", 1),
+                ("Production", 0),
+                ("Bastions", 1),
+                ("Databases", 1),
+                ("Staging", 0),
+            ]
+        );
+
+        let production = tree
+            .iter()
+            .find(|node| node.folder.name == "Production")
+            .expect("production node");
+        assert!(production.has_children);
+        assert!(production.expanded);
+        assert_eq!(production.count, 3, "Production plus its two subfolders");
+
+        let lab = tree
+            .iter()
+            .find(|node| node.folder.name == "Lab")
+            .expect("lab node");
+        assert_eq!(lab.count, 1, "recursive count reaches Switches");
+        assert!(
+            tree.iter().any(|node| node.folder.name == "Switches"
+                && node.depth == 1
+                && !node.has_children)
+        );
+        assert!(
+            tree.iter()
+                .any(|node| node.folder.name == "Staging" && !node.has_children && node.count == 2)
+        );
+
+        // Collapsing a parent hides its whole subtree.
+        let production = folder_id(&state, "Production");
+        state.toggle_folder_expanded(production);
+        let collapsed = state.folder_tree();
+        assert_eq!(collapsed.len(), 4);
+        assert!(
+            collapsed
+                .iter()
+                .all(|node| node.folder.name != "Bastions" && node.folder.name != "Databases")
+        );
+        assert!(
+            !collapsed
+                .iter()
+                .find(|node| node.folder.name == "Production")
+                .expect("collapsed production")
+                .expanded
+        );
+
+        // Expanding restores the full tree.
+        state.toggle_folder_expanded(production);
+        assert_eq!(state.folder_tree().len(), 6);
+    }
+
+    #[test]
+    fn selecting_parent_folder_includes_descendant_connections() {
+        let mut state = state();
+        let production = folder_id(&state, "Production");
+        state.select_folder(production);
+        assert_eq!(
+            names(&state),
+            ["prod-bastion-1", "prod-db-primary", "prod-win-jump"]
+        );
+
+        let bastions = folder_id(&state, "Bastions");
+        state.select_folder(bastions);
+        assert_eq!(names(&state), ["prod-bastion-1"]);
+
+        // Folder scope composes with the protocol filter.
+        state.select_folder(production);
+        state.set_protocol_filter(ProtocolFilter::Ssh);
+        assert_eq!(names(&state), ["prod-bastion-1", "prod-db-primary"]);
+    }
+
+    #[test]
+    fn select_discovered_folder_switches_mode_and_back() {
+        let mut state = state();
+        state.discovered = discovered_devices();
+        state.select_folder(folder_id(&state, "Lab"));
+
+        state.select_discovered_folder();
+        assert!(state.show_discovered_folder);
+        assert_eq!(state.folder_filter, None);
+        assert_eq!(state.selected, None);
+        assert_eq!(
+            state.selected_discovered.as_deref(),
+            Some("ssh-config:edge")
+        );
+        assert_eq!(state.status.tone, Tone::Idle);
+
+        state.select_next();
+        assert_eq!(
+            state.selected_discovered.as_deref(),
+            Some("ssh-config:core")
+        );
+        state.select_prev();
+        assert_eq!(
+            state.selected_discovered.as_deref(),
+            Some("ssh-config:edge")
+        );
+
+        // A failed discovery surfaces as a warning in the status bar.
+        state.discovery_error = Some("permission denied".to_owned());
+        state.select_discovered_folder();
+        assert_eq!(state.status.tone, Tone::Warning);
+        state.discovery_error = None;
+
+        state.select_all_connections();
+        assert!(!state.show_discovered_folder);
+        assert_eq!(state.folder_filter, None);
+        assert_eq!(
+            state.selected,
+            state.connections.first().map(|conn| conn.id)
+        );
+        assert_eq!(state.selected_discovered, None);
+
+        // Selecting a real folder leaves the virtual folder too.
+        state.select_discovered_folder();
+        state.select_folder(folder_id(&state, "Staging"));
+        assert!(!state.show_discovered_folder);
+        assert_eq!(state.selected_discovered, None);
+        assert_eq!(names(&state), ["staging-web", "staging-grafana"]);
+    }
+
+    #[test]
+    fn toggle_tags_section_starts_collapsed() {
+        let mut state = state();
+        assert!(!state.tags_expanded);
+        assert!(state.vaults_expanded);
+
+        state.toggle_tags_section();
+        assert!(state.tags_expanded);
+        state.toggle_tags_section();
+        assert!(!state.tags_expanded);
+
+        state.toggle_vaults_section();
+        assert!(!state.vaults_expanded);
+        state.toggle_vaults_section();
+        assert!(state.vaults_expanded);
+    }
+
+    #[test]
+    fn select_next_and_prev_navigate_visible_rows() {
+        let mut state = state();
+        assert_eq!(
+            state.selected,
+            Some(connection(&state, "prod-bastion-1").id)
+        );
+
+        state.select_next();
+        assert_eq!(
+            state.selected,
+            Some(connection(&state, "prod-db-primary").id)
+        );
+        state.select_next();
+        assert_eq!(state.selected, Some(connection(&state, "prod-win-jump").id));
+        state.select_prev();
+        assert_eq!(
+            state.selected,
+            Some(connection(&state, "prod-db-primary").id)
+        );
+
+        // Clamped at both ends instead of wrapping or panicking.
+        state.select_prev();
+        state.select_prev();
+        assert_eq!(
+            state.selected,
+            Some(connection(&state, "prod-bastion-1").id)
+        );
+        for _ in 0..10 {
+            state.select_next();
+        }
+        assert_eq!(state.selected, Some(connection(&state, "lab-serial-01").id));
+
+        // A selection outside the current filter starts at the first row.
+        state.select_folder(folder_id(&state, "Staging"));
+        state.selected = None;
+        state.select_next();
+        assert_eq!(state.selected, Some(connection(&state, "staging-web").id));
+
+        // Empty result sets never panic.
+        state.tag_filters.insert("missing-tag".to_owned());
+        state.selected = None;
+        assert!(state.visible_connections().is_empty());
+        state.select_next();
+        state.select_prev();
+        assert_eq!(state.selected, None);
+        assert_eq!(state.status.text, "No connections match these filters");
+    }
+
+    #[test]
+    fn launch_selected_targets_the_highlighted_row() {
+        let mut state = state();
+        state.selected = None;
+        state.launch_selected();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(state.status.text.contains("no vault connection selected"));
+
+        state.discovered = discovered_devices();
+        state.select_discovered_folder();
+        state.launch_discovered(9);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(
+            state
+                .status
+                .text
+                .contains("no discovered host at that index")
+        );
+
+        // A locked vault refuses launches from either table.
+        state.toggle_lock();
+        state.launch_discovered(0);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(state.status.text.contains("locked"));
     }
 }
