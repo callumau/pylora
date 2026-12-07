@@ -1,19 +1,30 @@
-//! Pylora desktop GUI stub.
+//! Pylora desktop GUI.
 //!
-//! The GPUI + `gpui-component` presentation layer is a later milestone. All
-//! domain logic lives in the headless crates; this binary stays a thin,
-//! replaceable window over `pylora-core`.
+//! A thin GPUI presentation layer over the headless Pylora crates. All domain
+//! logic lives in `pylora-core`, `pylora-vault`, `pylora-secrets`,
+//! `pylora-launcher` and `pylora-logging`; `state` adapts them into a view
+//! model and `view` renders it.
 
-use pylora_core::ProtocolKind;
+#![deny(unsafe_code)]
+
+mod state;
+mod theme;
+mod view;
+
+use gpui::{App, AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
 
 fn main() {
-    println!(
-        "pylora-gui {} (presentation stub)",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!(
-        "Planned V1 protocol adapters: {:?}",
-        [ProtocolKind::Ssh, ProtocolKind::Rdp, ProtocolKind::Vnc]
-    );
-    println!("Desktop milestone: GPUI + gpui-component over the headless core crates.");
+    Application::new().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.), px(640.))),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| view::PyloraApp::new()),
+        )
+        .expect("failed to open the Pylora window");
+        cx.activate(true);
+    });
 }

@@ -1,0 +1,1099 @@
+//! GPUI presentation for the Pylora desktop shell.
+//!
+//! This module renders [`AppState`] only: filtering, variable resolution,
+//! launch-spec building and lock semantics live in `state`.
+
+use gpui::prelude::*;
+use gpui::{Div, FontWeight, Hsla, SharedString, div, px, rgb};
+
+use crate::state::{AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, protocol_label};
+use crate::theme;
+
+/// Root GPUI view for the three-band Pylora window.
+pub struct PyloraApp {
+    state: AppState,
+}
+
+impl PyloraApp {
+    /// Seed the demo vault, probe secret providers, and load local sessions.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut state = AppState::demo();
+        state.refresh_providers();
+        state.load_sessions();
+        Self { state }
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(44.))
+            .px_3()
+            .flex_none()
+            .bg(rgb(theme::SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::CANVAS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_sm()
+                            .child("Pylora"),
+                    )
+                    .child(self.protocol_pills(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(self.vault_pill())
+                    .child(self.lock_pill(cx))
+                    .child(self.provider_pill(
+                        self.state.onepassword_label(),
+                        self.state.onepassword_tone(),
+                    ))
+                    .child(
+                        self.provider_pill(
+                            self.state.ssh_agent_label(),
+                            self.state.ssh_agent_tone(),
+                        ),
+                    ),
+            )
+    }
+
+    fn protocol_pills(&self, cx: &mut Context<Self>) -> Div {
+        let mut pills = div().flex().flex_row().items_center().gap_1();
+        for (index, filter) in ProtocolFilter::ALL.iter().enumerate() {
+            let filter = *filter;
+            let active = self.state.protocol_filter == filter;
+            pills = pills.child(
+                div()
+                    .id(("protocol-filter", index))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if active {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .text_color(if active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::BORDER)
+                    })
+                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_protocol_filter(filter);
+                        cx.notify();
+                    }))
+                    .child(filter.label()),
+            );
+        }
+        pills
+    }
+
+    fn vault_pill(&self) -> Div {
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .bg(rgb(theme::ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .text_xs()
+            .text_color(rgb(theme::TEXT))
+            .child(format!(
+                "Vault: {} · {}",
+                self.state.active_vault.name, self.state.active_vault.branch
+            ))
+    }
+
+    fn lock_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.state.locked;
+        let color = if locked {
+            rgb(theme::AMBER)
+        } else {
+            rgb(theme::GREEN)
+        };
+        div()
+            .id("pqc-lock")
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(theme::ELEVATED))
+            .border_1()
+            .border_color(color)
+            .text_xs()
+            .text_color(color)
+            .hover(|style| style.opacity(0.85))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.toggle_lock();
+                cx.notify();
+            }))
+            .child(self.state.vault_lock_label())
+    }
+
+    fn provider_pill(&self, label: String, tone: Tone) -> Div {
+        let color = tone_color(tone);
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .bg(rgb(theme::ELEVATED))
+            .border_1()
+            .border_color(color)
+            .text_xs()
+            .text_color(color)
+            .child(label)
+    }
+
+    fn navigator(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut content = div()
+            .id("navigator-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_4();
+
+        let mut vaults = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title("Vaults"));
+        for (index, vault) in self.state.vaults.iter().enumerate() {
+            let active = vault.active;
+            let color = if active {
+                rgb(theme::GREEN)
+            } else {
+                rgb(theme::MUTED)
+            };
+            vaults = vaults.child(
+                div()
+                    .id(("vault", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(if active {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .text_xs()
+                    .text_color(if active {
+                        rgb(theme::TEXT)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .child(
+                        div()
+                            .text_color(color)
+                            .child(if active { "●" } else { "○" }),
+                    )
+                    .child(div().flex_1().child(vault.name.clone()))
+                    .child(
+                        div()
+                            .text_color(rgb(theme::MUTED))
+                            .child(vault.branch.clone()),
+                    ),
+            );
+        }
+        content = content.child(vaults);
+
+        let mut folders = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title("Folders"));
+        let all_active = self.state.folder_filter.is_none();
+        folders = folders.child(
+            div()
+                .id("folder-all")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .bg(if all_active {
+                    rgb(theme::ELEVATED)
+                } else {
+                    rgb(theme::SURFACE)
+                })
+                .text_color(if all_active {
+                    rgb(theme::TEXT)
+                } else {
+                    rgb(theme::MUTED)
+                })
+                .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.set_folder_filter(None);
+                    cx.notify();
+                }))
+                .child("All Connections"),
+        );
+        for (index, folder) in self.state.folders.iter().enumerate() {
+            let folder_id = folder.id;
+            let name = folder.name.clone();
+            let active = self.state.folder_filter == Some(folder.id);
+            folders = folders.child(
+                div()
+                    .id(("folder", index))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if active {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .text_color(if active {
+                        rgb(theme::TEXT)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_folder_filter(Some(folder_id));
+                        cx.notify();
+                    }))
+                    .child(name),
+            );
+        }
+        content = content.child(folders);
+
+        let mut tags = div().flex().flex_col().gap_1().child(section_title("Tags"));
+        for (index, (tag, count)) in self.state.tag_counts().into_iter().enumerate() {
+            let filter_tag = tag.clone();
+            let active = self.state.tag_filters.contains(&tag);
+            let label = format!("#{tag}  {count}");
+            tags = tags.child(
+                div()
+                    .id(("tag", index))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if active {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .text_color(if active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_tag_filter(&filter_tag);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        content = content.child(tags);
+
+        let mut discovered = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title("Discovered (~/.ssh/config)"));
+        if let Some(error) = &self.state.discovery_error {
+            discovered = discovered.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::RED))
+                    .child(format!("Discovery failed: {error}")),
+            );
+        } else if self.state.discovered.is_empty() {
+            discovered = discovered.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child("No SSH config hosts"),
+            );
+        } else {
+            for (index, device) in self.state.discovered.iter().enumerate() {
+                let device_id = device.id.clone();
+                let label = device.label.clone();
+                let endpoint = device.endpoint.clone();
+                let active = self.state.selected_discovered.as_deref() == Some(device.id.as_str());
+                discovered = discovered.child(
+                    div()
+                        .id(("discovered", index))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if active {
+                            rgb(theme::ELEVATED)
+                        } else {
+                            rgb(theme::SURFACE)
+                        })
+                        .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.select_discovered(&device_id);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if active {
+                                    rgb(theme::ACCENT)
+                                } else {
+                                    rgb(theme::TEXT)
+                                })
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(endpoint),
+                        ),
+                );
+            }
+        }
+        content = content.child(discovered);
+
+        div()
+            .w(px(240.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::SURFACE))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(content)
+    }
+
+    fn table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = self.state.visible_connections();
+        let shown = visible.len();
+        let mut list = div()
+            .id("connection-list")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        if visible.is_empty() {
+            list = list.child(empty_state("No connections match these filters."));
+        } else {
+            for (index, conn) in visible.into_iter().enumerate() {
+                list = list.child(self.table_row(index, conn, cx));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .bg(rgb(theme::CANVAS))
+            .child(self.table_header())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(px(26.))
+                    .px_3()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!(
+                        "{shown} of {} connections",
+                        self.state.connections.len()
+                    ))
+                    .child(self.filter_summary()),
+            )
+            .child(list)
+    }
+
+    fn table_header(&self) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .h(px(32.))
+            .px_3()
+            .flex_none()
+            .bg(rgb(theme::SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::MUTED))
+            .child(div().flex_1().min_w(px(140.)).child("Name"))
+            .child(div().w(px(64.)).child("Protocol"))
+            .child(div().w(px(190.)).child("Host"))
+            .child(div().w(px(76.)).child("Override"))
+            .child(div().w(px(150.)).child("Tags"))
+            .child(div().w(px(72.)).child("Action"))
+    }
+
+    fn table_row(
+        &self,
+        index: usize,
+        conn: &pylora_core::ConnectionEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.state.selected == Some(conn.id);
+        let overridden = self.state.has_local_override(conn);
+        let label = protocol_label(&conn.protocol).to_owned();
+        let color = protocol_color(&label);
+        let host = self.state.display_host(conn);
+        let port = self.state.effective_port(conn);
+        let locked = self.state.locked;
+        let row_id = conn.id;
+        let launch_id = conn.id;
+
+        let mut tags = div()
+            .w(px(150.))
+            .flex()
+            .flex_row()
+            .gap_1()
+            .overflow_hidden();
+        for tag in &conn.tags {
+            tags = tags.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("#{tag}")),
+            );
+        }
+
+        div()
+            .id(("row", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(if selected {
+                rgb(theme::ELEVATED)
+            } else {
+                rgb(theme::CANVAS)
+            })
+            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.select_connection(row_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(theme::TEXT))
+                    .child(conn.name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(64.))
+                    .child(badge(label, color, rgb(theme::ELEVATED).into())),
+            )
+            .child(
+                div()
+                    .w(px(190.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("{host}:{port}")),
+            )
+            .child(
+                div()
+                    .w(px(76.))
+                    .text_xs()
+                    .text_color(if overridden {
+                        rgb(theme::GREEN)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .child(if overridden { "● local" } else { "—" }),
+            )
+            .child(tags)
+            .child(
+                div()
+                    .id(("launch", index))
+                    .w(px(72.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(if locked {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::ACCENT)
+                    })
+                    .text_color(if locked {
+                        rgb(theme::MUTED)
+                    } else {
+                        rgb(theme::CANVAS)
+                    })
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.launch(launch_id);
+                        cx.notify();
+                    }))
+                    .child(if locked { "Locked" } else { "Launch" }),
+            )
+    }
+
+    fn filter_summary(&self) -> String {
+        let mut parts = vec![format!("protocol {}", self.state.protocol_filter.label())];
+        if let Some(folder_id) = self.state.folder_filter {
+            parts.push(format!(
+                "folder {}",
+                self.state.folder_name(folder_id).unwrap_or("?")
+            ));
+        }
+        if !self.state.tag_filters.is_empty() {
+            let tags = self
+                .state
+                .tag_filters
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            parts.push(format!("tags {tags}"));
+        }
+        parts.join(" · ")
+    }
+
+    fn inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut content = div()
+            .id("inspector-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3();
+
+        match self.state.inspector_tab {
+            InspectorTab::Details => {
+                if let Some(conn) = self.state.selected_connection() {
+                    content = content.child(self.details(conn, cx));
+                } else if let Some(device) = self.state.selected_discovered_device() {
+                    content = content.child(self.discovered_details(device));
+                } else {
+                    content = content.child(empty_state("Select a connection to inspect."));
+                }
+            }
+            InspectorTab::LocalOverlay => {
+                if let Some(conn) = self.state.selected_connection() {
+                    content = content.child(self.overlay_content(conn));
+                } else {
+                    content = content.child(empty_state(
+                        "Select a connection to inspect its local overlay.",
+                    ));
+                }
+            }
+            InspectorTab::Logs => {
+                content = content.child(self.logs_content());
+            }
+        }
+
+        div()
+            .w(px(340.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::SURFACE))
+            .border_l_1()
+            .border_color(rgb(theme::BORDER))
+            .child(self.inspector_tabs(cx))
+            .child(content)
+    }
+
+    fn inspector_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let mut tabs = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h(px(36.))
+            .px_2()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER));
+        for (index, tab) in InspectorTab::ALL.iter().enumerate() {
+            let tab = *tab;
+            let active = self.state.inspector_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("inspector-tab", index))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if active {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .text_color(if active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_inspector_tab(tab);
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+        tabs
+    }
+
+    fn details(&self, conn: &pylora_core::ConnectionEntry, cx: &mut Context<Self>) -> Div {
+        let secret = conn
+            .secret_ref
+            .as_ref()
+            .map(pylora_core::SecretRef::as_uri)
+            .unwrap_or_else(|| "—".to_owned());
+        let folder = conn
+            .folder_id
+            .and_then(|folder_id| self.state.folder_name(folder_id))
+            .unwrap_or("—")
+            .to_owned();
+
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .child(conn.name.clone()),
+            )
+            .child(field_row(
+                "Protocol",
+                protocol_label(&conn.protocol).to_owned(),
+            ))
+            .child(field_row("Host", self.state.display_host(conn)))
+            .child(field_row(
+                "Port",
+                self.state.effective_port(conn).to_string(),
+            ))
+            .child(field_row(
+                "User template",
+                conn.username.clone().unwrap_or_else(|| "—".to_owned()),
+            ))
+            .child(field_row(
+                "Resolved user",
+                self.state
+                    .display_username(conn)
+                    .unwrap_or_else(|| "—".to_owned()),
+            ))
+            .child(field_row("Secret", secret))
+            .child(field_row("Folder", folder))
+            .child(field_row("Tags", conn.tags.join(", ")))
+            .child(field_row(
+                "Override",
+                if self.state.has_local_override(conn) {
+                    "local overlay binding"
+                } else {
+                    "none"
+                },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mt_2()
+                    .child(section_title("LaunchSpec argv preview"))
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded_sm()
+                            .bg(rgb(theme::ELEVATED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .text_xs()
+                            .text_color(rgb(theme::ACCENT))
+                            .child(self.state.launch_command_preview(conn)),
+                    ),
+            );
+
+        if self.state.locked {
+            details = details.child(
+                div()
+                    .id("unlock-inspector")
+                    .mt_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::AMBER))
+                    .text_xs()
+                    .text_color(rgb(theme::AMBER))
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_lock();
+                        cx.notify();
+                    }))
+                    .child("Unlock vault to reveal host, user and argv"),
+            );
+        }
+
+        details
+    }
+
+    fn discovered_details(&self, device: &pylora_core::DiscoveredDevice) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .child(device.label.clone()),
+            )
+            .child(field_row(
+                "Protocol",
+                protocol_label(&device.protocol).to_owned(),
+            ))
+            .child(field_row("Endpoint", device.endpoint.clone()))
+            .child(field_row("Source", device.source.clone()))
+            .child(
+                div()
+                    .mt_2()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_color(rgb(theme::MUTED))
+                    .child("Discovered from ~/.ssh/config — not yet in the vault."),
+            )
+    }
+
+    fn overlay_content(&self, conn: &pylora_core::ConnectionEntry) -> Div {
+        let mut content = div().flex().flex_col().gap_2().child(banner(
+            "Local only — 0600 outside Git vault",
+            rgb(theme::AMBER).into(),
+        ));
+        let bindings = self.state.local_bindings(conn);
+        if bindings.is_empty() {
+            return content.child(empty_state("No local bindings for this connection."));
+        }
+        content = content.child(section_title(&format!("Active bindings · {}", conn.name)));
+        for binding in bindings {
+            content = content.child(binding_row(&binding));
+        }
+        content
+    }
+
+    fn logs_content(&self) -> Div {
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(banner("0600 · outside Git vault", rgb(theme::GREEN).into()));
+
+        if let Some(error) = &self.state.sessions_error {
+            return content.child(banner(
+                &format!("Log store unavailable: {error}"),
+                rgb(theme::RED).into(),
+            ));
+        }
+        if self.state.sessions.is_empty() {
+            return content.child(empty_state("No recorded sessions yet"));
+        }
+
+        content = content.child(section_title("Recorded sessions"));
+        for (index, session) in self.state.sessions.iter().enumerate() {
+            let path = session
+                .clean_path
+                .as_ref()
+                .unwrap_or(&session.raw_path)
+                .display()
+                .to_string();
+            content = content.child(
+                div()
+                    .id(("session", index))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .child(session.session_id.clone())
+                            .child(format!("{} B raw", session.raw_bytes)),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(path)),
+            );
+        }
+        content
+    }
+
+    fn status_bar(&self) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(28.))
+            .px_3()
+            .flex_none()
+            .bg(rgb(theme::SURFACE))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(tone_color(self.state.status.tone))
+                    .child(self.state.status.text.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!(
+                        "{} connections · {} discovered",
+                        self.state.connections.len(),
+                        self.state.discovered.len()
+                    ))
+                    .child("GPUI · Hybrid PQC"),
+            )
+    }
+}
+
+impl Default for PyloraApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Render for PyloraApp {
+    fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme::CANVAS))
+            .text_color(rgb(theme::TEXT))
+            .text_sm()
+            .child(self.header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(self.navigator(cx))
+                    .child(self.table(cx))
+                    .child(self.inspector(cx)),
+            )
+            .child(self.status_bar())
+    }
+}
+
+fn tone_color(tone: Tone) -> Hsla {
+    match tone {
+        Tone::Idle => rgb(theme::MUTED).into(),
+        Tone::Success => rgb(theme::GREEN).into(),
+        Tone::Warning => rgb(theme::AMBER).into(),
+        Tone::Error => rgb(theme::RED).into(),
+    }
+}
+
+fn protocol_color(label: &str) -> Hsla {
+    match label {
+        "SSH" => rgb(theme::ACCENT).into(),
+        "RDP" => rgb(theme::AMBER).into(),
+        "VNC" => rgb(theme::GREEN).into(),
+        _ => rgb(theme::MUTED).into(),
+    }
+}
+
+fn section_title(text: &str) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::MUTED))
+        .child(text.to_owned())
+}
+
+fn field_row(label: &str, value: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(
+            div()
+                .w(px(92.))
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_xs()
+                .text_color(rgb(theme::TEXT))
+                .child(value.into()),
+        )
+}
+
+fn badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .child(label.into())
+}
+
+fn banner(text: &str, color: Hsla) -> Div {
+    div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(theme::ELEVATED))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .text_xs()
+        .text_color(color)
+        .child(text.to_owned())
+}
+
+fn empty_state(text: &str) -> Div {
+    div()
+        .w_full()
+        .p_3()
+        .rounded_sm()
+        .text_xs()
+        .text_color(rgb(theme::MUTED))
+        .child(text.to_owned())
+}
+
+fn binding_row(binding: &OverlayBinding) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(theme::ELEVATED))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .text_color(rgb(theme::TEXT))
+                        .child(format!("{} = \"{}\"", binding.key, binding.value)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme::MUTED))
+                        .child(binding.provenance.clone()),
+                ),
+        )
+}
