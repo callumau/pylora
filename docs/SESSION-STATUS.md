@@ -40,24 +40,30 @@ created: 2026-12-06
 - **Milestone 2 — Git Engine & Local Overlay (`pylora-git`, `pylora-vault`):**
   - **2a — Safe system Git engine:** argv-only `GitInvocation` builder + runner for `init`, `status`, `add`, `commit`, `log`, `diff`, `fetch`, `pull --ff-only`, `push`, and local config, with validated refs/remotes, `GIT_TERMINAL_PROMPT=0`, `--` separators, and defence-in-depth `.gitignore` entries.
   - **2b — Local `0600` overlay persistence:** `LocalOverlay` (vault/folder/tag vars + per-connection overrides) flattened into `pylora_core::VariableLayers`, persisted by `OverlayStore` under the platform config dir (`0700` dirs, `0600` canonical-JSON file, atomic rename) and rejected when it resolves inside the shared vault working tree ([ADR-0003](./architecture/0003-variable-overlay-and-team-sync.md)).
+- **Milestone 3 — Secrets, External Launchers & CLI (`pylora-secrets`, `pylora-launcher`, `pylora-cli`):**
+  - `OnePasswordProvider` (`op read`), `KeychainProvider` (OS-native CLI), `SshAgentProvider` (`ssh-add -L`), `ProviderStatus`, and `CompositeSecretProvider`.
+  - `RdpProtocolAdapter` (FreeRDP), `VncProtocolAdapter` (TigerVNC), `SshConfigDiscovery` (`~/.ssh/config`), Unix `0600` one-shot `AskpassServer`/`fetch_askpass_secret`, and `spawn_launch_spec`.
+  - `pylora-cli` commands wired: `pylora askpass`, `pylora discover`, `pylora status`, `pylora record`.
+- **Milestone 4 — Session Log Writer & Store (`pylora-logging`):**
+  - OSC sequence stripping in `VtCleaner`, `SessionLogStore` (`0700`/`0600` outside-vault enforcement), and `SessionLogWriter` streaming verbatim `.raw` + live VT100-cleaned `.log` + optional asciicast v2 `.cast`.
+- **Milestone 5 — Initial GPUI Desktop App (`pylora-gui`):**
+  - Launchable dark 3-pane **GPUI (`0.2.2`)** desktop app (`cargo run -p pylora-gui`): top command bar with protocol filters, PQC lock/unlock pill, live 1Password & SSH Agent status pills; left navigator with vaults, folders, tags, and live `~/.ssh/config` discovery; center connection table with working Ghostty/RDP/VNC launch; right tabbed inspector (Details + argv preview, Local Overlay provenance, Session Logs); and bottom status bar.
 - **Verified green:**
   - `cargo fmt --all -- --check` (pass)
   - `cargo clippy --workspace --all-targets -- -D warnings` (pass, 0 warnings)
-  - `cargo test --workspace` (87 passed, 0 failed)
+  - `cargo test --workspace` (149 passed, 0 failed)
+  - `cargo build -p pylora-gui` (pass)
 
 ---
 
 ## 2. Next Session Priorities
 
-1. **Optional — Refine UI Layout via Excalidraw MCP:**
-   - User can edit/redraw the layout on `http://127.0.0.1:3000` (or reload [pylora-ui-layout.png](./design/pylora-ui-layout.png) in Excalidraw) and ask the next session to read the canvas (`excalidraw` MCP `query_elements` / `get_canvas_screenshot`) and update [[ui-layout]].
-2. **Milestone 3 — Secrets & External Launchers (`pylora-secrets`, `pylora-launcher`, `pylora-cli`):**
-   - Implement `1Password` (`op` CLI), OS Keychain, and SSH Agent providers.
-   - Implement self-invoking `pylora askpass` helper over local IPC, Ghostty launcher, and FreeRDP/TigerVNC adapters.
-3. **Milestone 4 — PTY Recording Shim (`pylora-logging`, `pylora-cli`):**
-   - Implement `pylora record -- <cmd>` PTY wrapper writing unmodified `.raw` stdout + live VT100-cleaned `.log` (+ optional `.cast`).
-4. **Milestone 5 — GPUI Desktop App (`pylora-gui`):**
-   - Wire `gpui` + `gpui-component` matching the finalized Excalidraw UI layout.
+1. **Dedicated UI Polish & Design Session (`pylora-gui`):**
+   - Refine visual hierarchy, typography, keyboard navigation (`Ctrl+K` command palette, `j`/`k`/`Enter`), resizable panes, and real on-disk encrypted vault open/create/unlock/edit flows.
+2. **Real Vault Persistence & Git Sync Wiring in GUI/CLI:**
+   - Connect `pylora-gui` to live on-disk Git-backed PQC vaults (`pylora-vault` + `pylora-git`) instead of the initial demo seed catalog.
+3. **Full Interactive PTY Shim (`pylora record`):**
+   - Upgrade `pylora record` to a true interactive PTY proxy (`portable-pty` or POSIX PTY) for full TUI/ncurses/interactive SSH fidelity.
 
 ---
 
