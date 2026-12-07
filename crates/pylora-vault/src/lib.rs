@@ -7,6 +7,9 @@
 pub mod aad;
 pub mod canonical;
 pub mod crypto;
+pub mod overlay_store;
+
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -43,9 +46,14 @@ pub enum VaultError {
     SigningFailed,
     #[error("base64 decoding failed: {0}")]
     Base64(#[from] base64::DecodeError),
+    #[error("filesystem error: {0}")]
+    Io(String),
+    #[error("local overlay root is inside the vault working tree: {}", .0.display())]
+    OverlayInsideVault(PathBuf),
     #[error("system random number generator failed: {0}")]
     Random(#[from] getrandom::Error),
 }
 
 pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
+pub use overlay_store::{LocalOverlay, OverlayStore};
