@@ -6,9 +6,8 @@ license.workspace = true
 
 [dependencies]
 pylora-core.workspace = true
+secrecy.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-uuid.workspace = true

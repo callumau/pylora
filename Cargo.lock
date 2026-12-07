@@ -498,6 +498,7 @@ name = "pylora-launcher"
 version = "0.1.0"
 dependencies = [
  "pylora-core",
+ "secrecy",
  "uuid",
 ]
 

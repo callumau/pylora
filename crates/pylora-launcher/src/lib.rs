@@ -3,14 +3,30 @@
 //! Launch specs are argv arrays ([`LaunchSpec`]), never shell strings, so a
 //! shared-vault host or username can never be re-interpreted as shell syntax.
 //! SSH transport prefers post-quantum hybrid key exchange where the local
-//! OpenSSH supports it.
+//! OpenSSH supports it, RDP/VNC clients are invoked with validated endpoints and
+//! an option terminator, and passwords are never placed in `argv`.
+
+mod discovery;
+mod rdp;
+mod vnc;
+
+#[cfg(unix)]
+mod askpass;
 
 use std::collections::BTreeMap;
+use std::process::{Child, Command};
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, TerminalAdapter,
     VariableLayers, resolve_template, validate_hostname, validate_username,
 };
+
+pub use discovery::{SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, parse_ssh_config};
+pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
+pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
+
+#[cfg(unix)]
+pub use askpass::{AskpassServer, AskpassToken, fetch_askpass_secret};
 
 /// Preferred SSH key-exchange algorithms, most post-quantum first.
 pub const SSH_KEX_ALGORITHMS: &str =
@@ -94,6 +110,25 @@ impl TerminalAdapter for GhosttyAdapter {
             env: inner.env.clone(),
         })
     }
+}
+
+/// Spawn a [`LaunchSpec`] directly — no shell, no string concatenation.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Adapter`] for an empty program or a spawn failure.
+pub fn spawn_launch_spec(spec: &LaunchSpec) -> Result<Child, CoreError> {
+    if spec.program.is_empty() {
+        return Err(CoreError::Adapter(
+            "launch spec has no program to spawn".to_owned(),
+        ));
+    }
+
+    Command::new(&spec.program)
+        .args(&spec.args)
+        .envs(&spec.env)
+        .spawn()
+        .map_err(|error| CoreError::Adapter(format!("failed to spawn '{}': {error}", spec.program)))
 }
 
 #[cfg(test)]
@@ -219,5 +254,33 @@ mod tests {
             untitled.args,
             ["-e", "ssh", "--", "alice@example.com"].map(str::to_owned)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawns_argv_directly_without_a_shell() {
+        let spec = LaunchSpec {
+            program: "true".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let mut child = spawn_launch_spec(&spec).expect("spawn");
+        assert!(child.wait().expect("wait").success());
+
+        let empty = LaunchSpec::default();
+        assert!(matches!(
+            spawn_launch_spec(&empty),
+            Err(CoreError::Adapter(message)) if message.contains("no program")
+        ));
+
+        let missing = LaunchSpec {
+            program: "pylora-does-not-exist".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        assert!(matches!(
+            spawn_launch_spec(&missing),
+            Err(CoreError::Adapter(_))
+        ));
     }
 }

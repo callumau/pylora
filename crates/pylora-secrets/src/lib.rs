@@ -4,12 +4,46 @@
 //! [`pylora_core::SecretRef`] URIs to zeroizing [`SecretString`] handles from
 //! 1Password, an OS keychain, or the SSH agent. Plaintext is never logged,
 //! formatted, or serialized.
+//!
+//! Every provider spawns its backing CLI through `Command` argv arrays with
+//! stdin detached; no shell is involved, and secret values only ever travel
+//! through pipes, never through `argv` or the environment.
+
+mod composite;
+mod keychain;
+mod onepassword;
+mod ssh_agent;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
+use secrecy::zeroize::Zeroizing;
+
+pub use composite::CompositeSecretProvider;
+pub use keychain::KeychainProvider;
+pub use onepassword::OnePasswordProvider;
+pub use ssh_agent::SshAgentProvider;
+
+/// Health of an external secret-provider backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderStatus {
+    /// The backend is reachable and unlocked.
+    Connected {
+        /// Human-readable detail safe to show in the UI (never a secret).
+        detail: String,
+    },
+    /// The backend exists but needs the user to unlock or sign in first.
+    Locked,
+    /// The provider's CLI binary is not installed.
+    CliMissing {
+        /// Binary name that was looked up on `PATH`.
+        binary: String,
+    },
+    /// The backend is installed but unusable right now.
+    Unavailable(String),
+}
 
 /// In-memory provider for tests and headless wiring.
 ///
@@ -55,52 +89,24 @@ impl SecretProvider for MemoryMockProvider {
     }
 }
 
-/// Stub for the 1Password `op` CLI provider (V1).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OnePasswordProvider;
-
-impl SecretProvider for OnePasswordProvider {
-    fn scheme(&self) -> &'static str {
-        "op"
+/// Wrap CLI stdout in a [`SecretString`], stripping the trailing line break.
+///
+/// The intermediate buffer is zeroized on drop, invalid UTF-8 is reported
+/// without echoing any of the captured bytes, and an empty value is an error
+/// rather than a silent empty password.
+pub(crate) fn secret_from_stdout(stdout: Vec<u8>) -> Result<SecretString, CoreError> {
+    let mut payload =
+        Zeroizing::new(String::from_utf8(stdout).map_err(|_| {
+            CoreError::Adapter("secret provider returned non-UTF-8 output".to_owned())
+        })?);
+    let trimmed = payload.trim_end_matches(['\r', '\n']).len();
+    payload.truncate(trimmed);
+    if payload.is_empty() {
+        return Err(CoreError::Adapter(
+            "secret provider returned an empty value".to_owned(),
+        ));
     }
-
-    fn resolve(&self, _secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
-        Err(CoreError::Adapter(
-            "1Password provider is not wired up yet".to_owned(),
-        ))
-    }
-}
-
-/// Stub for the OS keychain provider (V1).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KeychainProvider;
-
-impl SecretProvider for KeychainProvider {
-    fn scheme(&self) -> &'static str {
-        "keychain"
-    }
-
-    fn resolve(&self, _secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
-        Err(CoreError::Adapter(
-            "OS keychain provider is not wired up yet".to_owned(),
-        ))
-    }
-}
-
-/// Stub for the SSH agent provider (V1).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SshAgentProvider;
-
-impl SecretProvider for SshAgentProvider {
-    fn scheme(&self) -> &'static str {
-        "ssh-agent"
-    }
-
-    fn resolve(&self, _secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
-        Err(CoreError::Adapter(
-            "SSH agent provider is not wired up yet".to_owned(),
-        ))
-    }
+    Ok(SecretString::from(payload.as_str()))
 }
 
 #[cfg(test)]
@@ -135,10 +141,24 @@ mod tests {
     }
 
     #[test]
-    fn stubs_advertise_their_scheme() {
-        assert_eq!(OnePasswordProvider.scheme(), "op");
-        assert_eq!(KeychainProvider.scheme(), "keychain");
-        assert_eq!(SshAgentProvider.scheme(), "ssh-agent");
+    fn providers_advertise_their_scheme() {
+        assert_eq!(OnePasswordProvider::default().scheme(), "op");
+        assert_eq!(KeychainProvider::default().scheme(), "keychain");
+        assert_eq!(SshAgentProvider::default().scheme(), "ssh-agent");
+        assert_eq!(CompositeSecretProvider::new().scheme(), "composite");
         assert_eq!(MemoryMockProvider::new().scheme(), "memory");
+    }
+
+    #[test]
+    fn trims_one_trailing_line_break_from_stdout() {
+        let resolved = secret_from_stdout(b"hunter2\n".to_vec()).expect("secret");
+        assert_eq!(resolved.expose_secret(), "hunter2");
+        assert!(!format!("{resolved:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn rejects_empty_or_non_utf8_stdout() {
+        assert!(secret_from_stdout(Vec::new()).is_err());
+        assert!(secret_from_stdout(vec![0xff, 0xfe]).is_err());
     }
 }

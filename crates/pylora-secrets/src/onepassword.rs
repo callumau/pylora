@@ -1,0 +1,278 @@
+//! 1Password provider backed by the `op` CLI.
+//!
+//! `op` is invoked as `<bin> read --no-newline -- <op://...>` so an
+//! option-injection attempt inside a reference cannot turn into an `op` flag.
+//! The secret comes back over the stdout pipe in a zeroizing
+//! [`SecretString`]; `argv`, env, `Debug` and error messages never carry it.
+
+use std::io::ErrorKind;
+use std::process::{Command, Stdio};
+
+use pylora_core::{CoreError, SecretProvider, SecretRef};
+use secrecy::SecretString;
+
+use crate::{ProviderStatus, secret_from_stdout};
+
+const DEFAULT_BINARY: &str = "op";
+
+/// Substrings in `op`'s stderr that mean "installed but not signed in".
+const LOCKED_HINTS: [&str; 4] = ["signed in", "no accounts", "session expired", "locked"];
+
+/// 1Password CLI (`op`) secret provider.
+#[derive(Debug, Clone)]
+pub struct OnePasswordProvider {
+    binary: String,
+}
+
+impl Default for OnePasswordProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OnePasswordProvider {
+    /// Use the `op` binary found on `PATH`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            binary: DEFAULT_BINARY.to_owned(),
+        }
+    }
+
+    /// Use a specific `op` binary path (tests, or a non-`PATH` install).
+    #[must_use]
+    pub fn with_binary(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+        }
+    }
+
+    /// Binary this provider invokes.
+    #[must_use]
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    /// Probe the CLI: missing binary, signed out, or connected.
+    ///
+    /// Runs `<bin> account list --format=json` with stdin detached. A zero exit
+    /// status means at least one account is usable; a non-zero status is
+    /// reported as [`ProviderStatus::Locked`] when `op` says it needs a sign-in
+    /// and as [`ProviderStatus::Unavailable`] otherwise.
+    #[must_use]
+    pub fn status(&self) -> ProviderStatus {
+        let output = match Command::new(&self.binary)
+            .args(["account", "list", "--format=json"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return ProviderStatus::CliMissing {
+                    binary: self.binary.clone(),
+                };
+            }
+            Err(error) => {
+                return ProviderStatus::Unavailable(format!(
+                    "failed to run '{}': {error}",
+                    self.binary
+                ));
+            }
+        };
+
+        if output.status.success() {
+            return ProviderStatus::Connected {
+                detail: format!("'{}' account list succeeded", self.binary),
+            };
+        }
+
+        let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if LOCKED_HINTS.iter().any(|hint| message.contains(hint)) {
+            ProviderStatus::Locked
+        } else {
+            ProviderStatus::Unavailable(format!(
+                "'{}' account list exited with {}",
+                self.binary, output.status
+            ))
+        }
+    }
+}
+
+impl SecretProvider for OnePasswordProvider {
+    fn scheme(&self) -> &'static str {
+        "op"
+    }
+
+    fn resolve(&self, secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
+        if !matches!(secret_ref, SecretRef::OnePassword(_)) {
+            return Err(CoreError::Adapter(format!(
+                "1Password provider cannot resolve '{}' references (expected 'op://...')",
+                secret_ref.scheme()
+            )));
+        }
+        let reference = secret_ref.as_uri();
+
+        let output = Command::new(&self.binary)
+            .args(["read", "--no-newline", "--", reference.as_str()])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })?;
+
+        // `op` reports a missing item/session on stderr; only the exit status
+        // and reference are echoed, never the CLI output.
+        if !output.status.success() {
+            return Err(CoreError::SecretNotFound { reference });
+        }
+
+        secret_from_stdout(output.stdout)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use secrecy::ExposeSecret;
+
+    use super::*;
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Minimal RAII temporary directory (no extra crates).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "pylora-op-{label}-{}-{nanos}-{}",
+                std::process::id(),
+                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Write an executable mock `op` script into `dir`.
+    fn mock_op(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write mock script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod mock script");
+        path
+    }
+
+    fn as_str(path: &Path) -> &str {
+        path.to_str().expect("utf-8 temp path")
+    }
+
+    #[test]
+    fn missing_binary_reports_cli_missing() {
+        let provider = OnePasswordProvider::with_binary("pylora-op-does-not-exist");
+        assert_eq!(
+            provider.status(),
+            ProviderStatus::CliMissing {
+                binary: "pylora-op-does-not-exist".to_owned()
+            }
+        );
+        assert_eq!(provider.binary(), "pylora-op-does-not-exist");
+    }
+
+    #[test]
+    fn signed_out_cli_reports_locked_and_generic_failure_unavailable() {
+        let temp = TempDir::new("status");
+        let locked = mock_op(
+            temp.path(),
+            "op-locked",
+            "echo 'You are not currently signed in' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            OnePasswordProvider::with_binary(as_str(&locked)).status(),
+            ProviderStatus::Locked
+        );
+
+        let broken = mock_op(temp.path(), "op-broken", "echo 'boom' >&2\nexit 3\n");
+        assert!(matches!(
+            OnePasswordProvider::with_binary(as_str(&broken)).status(),
+            ProviderStatus::Unavailable(_)
+        ));
+
+        let ok = mock_op(temp.path(), "op-ok", "echo '[]'\nexit 0\n");
+        assert!(matches!(
+            OnePasswordProvider::with_binary(as_str(&ok)).status(),
+            ProviderStatus::Connected { .. }
+        ));
+    }
+
+    #[test]
+    fn resolves_secret_from_stdout_with_exact_argv() {
+        let temp = TempDir::new("resolve");
+        let args_file = temp.path().join("argv.txt");
+        let script = mock_op(
+            temp.path(),
+            "op-read",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' 'hunter2'\n",
+                args_file.display()
+            ),
+        );
+        let provider = OnePasswordProvider::with_binary(as_str(&script));
+        let reference = SecretRef::parse("op://vault/item/password").expect("parse ref");
+
+        let resolved = provider.resolve(&reference).expect("resolve");
+        assert_eq!(resolved.expose_secret(), "hunter2");
+        assert!(!format!("{resolved:?}").contains("hunter2"));
+        assert!(!format!("{provider:?}").contains("hunter2"));
+
+        let argv = fs::read_to_string(&args_file).expect("read argv");
+        assert_eq!(argv, "read\n--no-newline\n--\nop://vault/item/password\n");
+    }
+
+    #[test]
+    fn fenced_failure_reports_secret_not_found_without_leaking_output() {
+        let temp = TempDir::new("fail");
+        let script = mock_op(
+            temp.path(),
+            "op-fail",
+            "echo 'not a valid reference: hunter2' >&2\nexit 1\n",
+        );
+        let provider = OnePasswordProvider::with_binary(as_str(&script));
+        let reference = SecretRef::parse("op://vault/item").expect("parse ref");
+
+        let error = provider.resolve(&reference).expect_err("must fail");
+        let rendered = error.to_string();
+        assert!(matches!(error, CoreError::SecretNotFound { .. }));
+        assert!(!rendered.contains("hunter2"));
+    }
+
+    #[test]
+    fn rejects_non_op_references() {
+        let reference = SecretRef::parse("keychain://team/ssh").expect("parse ref");
+        let error = OnePasswordProvider::default()
+            .resolve(&reference)
+            .expect_err("wrong scheme");
+        assert!(matches!(error, CoreError::Adapter(message) if message.contains("keychain")));
+    }
+}

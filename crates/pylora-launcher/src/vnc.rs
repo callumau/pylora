@@ -1,0 +1,156 @@
+//! TigerVNC-compatible (`vncviewer`) protocol adapter.
+//!
+//! The endpoint is validated and passed after a `--` option terminator so a
+//! hostile host can never be read as a viewer flag. The VNC password is
+//! prompted for or handed over through a `0600` file, never through `argv`.
+
+use pylora_core::{
+    ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, VariableLayers,
+    resolve_template, validate_hostname,
+};
+
+/// Port used by VNC when the connection does not override it.
+pub const DEFAULT_VNC_PORT: u16 = 5900;
+
+/// Default TigerVNC viewer binary name.
+const DEFAULT_BINARY: &str = "vncviewer";
+
+/// TigerVNC adapter: validates the resolved target, then builds the viewer argv.
+#[derive(Debug, Clone)]
+pub struct VncProtocolAdapter {
+    binary: String,
+}
+
+impl Default for VncProtocolAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VncProtocolAdapter {
+    /// Use `vncviewer` from `PATH`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            binary: DEFAULT_BINARY.to_owned(),
+        }
+    }
+
+    /// Use a specific VNC viewer binary (alternate client, tests).
+    #[must_use]
+    pub fn with_binary(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+        }
+    }
+
+    /// Binary this adapter launches.
+    #[must_use]
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+}
+
+impl ProtocolAdapter for VncProtocolAdapter {
+    fn protocol(&self) -> ProtocolKind {
+        ProtocolKind::Vnc
+    }
+
+    fn build_launch_spec(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+    ) -> Result<LaunchSpec, CoreError> {
+        let host = resolve_template(&conn.host, layers)?;
+        validate_hostname(&host)?;
+
+        let port = conn.port.unwrap_or(DEFAULT_VNC_PORT);
+
+        Ok(LaunchSpec {
+            program: self.binary.clone(),
+            args: vec!["--".to_owned(), format!("{host}:{port}")],
+            env: std::collections::BTreeMap::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use pylora_core::ValidationError;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn connection(host: &str, port: Option<u16>) -> ConnectionEntry {
+        ConnectionEntry {
+            id: Uuid::nil(),
+            name: "vnc-test".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Vnc,
+            host: host.to_owned(),
+            port,
+            username: None,
+            secret_ref: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn builds_vncviewer_argv_with_option_terminator() {
+        let spec = VncProtocolAdapter::default()
+            .build_launch_spec(&connection("example.com", None), &VariableLayers::default())
+            .expect("launch spec");
+
+        assert_eq!(spec.program, "vncviewer");
+        assert_eq!(spec.args, ["--", "example.com:5900"].map(str::to_owned));
+        assert!(spec.env.is_empty());
+        assert_eq!(VncProtocolAdapter::default().protocol(), ProtocolKind::Vnc);
+    }
+
+    #[test]
+    fn honours_explicit_port_and_template_host() {
+        let layers = VariableLayers {
+            shared_defaults: BTreeMap::from([("host".to_owned(), "10.0.0.5".to_owned())]),
+            ..VariableLayers::default()
+        };
+        let spec = VncProtocolAdapter::with_binary("/opt/vnc/bin/vncviewer")
+            .build_launch_spec(&connection("{{ host }}", Some(5907)), &layers)
+            .expect("launch spec");
+
+        assert_eq!(spec.program, "/opt/vnc/bin/vncviewer");
+        assert_eq!(spec.args, ["--", "10.0.0.5:5907"].map(str::to_owned));
+        assert_eq!(DEFAULT_VNC_PORT, 5900);
+    }
+
+    #[test]
+    fn rejects_option_injection_in_host() {
+        let error = VncProtocolAdapter::default()
+            .build_launch_spec(
+                &connection("-passwd=evil", None),
+                &VariableLayers::default(),
+            )
+            .expect_err("host must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(ValidationError::LeadingDash { field: "host" })
+        ));
+
+        let error = VncProtocolAdapter::default()
+            .build_launch_spec(
+                &connection("example.com;rm -rf /", None),
+                &VariableLayers::default(),
+            )
+            .expect_err("metacharacters must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(
+                ValidationError::ShellMetacharacter { field: "host", .. }
+                    | ValidationError::Whitespace { field: "host" }
+            )
+        ));
+    }
+}
