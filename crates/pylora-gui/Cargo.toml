@@ -5,7 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# gpui 0.2.2 pulls in zed-async-tar -> xattr 0.2.3, which reads libc::ENOATTR on
+# Linux. Cargo.lock therefore pins libc 0.2.189 and mio 1.2.4; libc >= 0.2.190 removed
+# that deprecated Linux alias. Drop the pins once gpui's tree upgrades past xattr 0.2.
+gpui = "0.2.2"
 pylora-core.workspace = true
+pylora-git.workspace = true
+pylora-launcher.workspace = true
+pylora-logging.workspace = true
+pylora-secrets.workspace = true
+pylora-vault.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
