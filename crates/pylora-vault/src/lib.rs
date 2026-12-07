@@ -8,6 +8,7 @@ pub mod aad;
 pub mod canonical;
 pub mod crypto;
 pub mod overlay_store;
+pub mod repo;
 
 use std::path::PathBuf;
 
@@ -52,8 +53,13 @@ pub enum VaultError {
     OverlayInsideVault(PathBuf),
     #[error("system random number generator failed: {0}")]
     Random(#[from] getrandom::Error),
+    #[error("vault is locked: unlock it before reading or writing encrypted entities")]
+    VaultLocked,
+    #[error("vault keyring is missing or has no matching wrap block")]
+    MissingKeyring,
 }
 
 pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
 pub use overlay_store::{LocalOverlay, OverlayStore};
+pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};
