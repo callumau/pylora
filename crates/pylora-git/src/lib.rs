@@ -1,19 +1,36 @@
-//! Safe invocation builder for the **system** `git` binary.
+//! Safe invocation builder and runner for the **system** `git` binary.
 //!
 //! Pylora never links a Git library and never builds a shell string. Callers
 //! receive an argv vector ([`GitInvocation`]) to spawn directly, with
 //! `GIT_TERMINAL_PROMPT=0` injected so a missing credential fails instead of
 //! blocking on a prompt, and `--` separators before every pathspec list so a
 //! filename can never be mistaken for an option.
+//!
+//! Every value that reaches `argv` is validated first: refs and remotes may not
+//! start with `-` (option injection such as `--upload-pack=…`), contain
+//! whitespace, control characters, NUL bytes or `..` traversal, and config keys
+//! may not be blank or option-shaped.
+
+#![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
+mod runner;
+
+pub use runner::{CommitSummary, GitOutput, GitRepo, StatusEntry};
+
 const GIT_PROGRAM: &str = "git";
 const PATHSPEC_SEPARATOR: &str = "--";
+const NO_PAGER: &str = "--no-pager";
 
-/// Failure while building a safe Git invocation.
+/// Machine-readable `git log` record: hash, author, ISO-8601 date, subject,
+/// separated by the ASCII unit separator (`\x1f`).
+const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%aI%x1f%s";
+
+/// Failure while building or running a safe Git invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GitError {
     #[error("at least one path is required for `git add`")]
@@ -22,6 +39,24 @@ pub enum GitError {
     EmptyPath,
     #[error("commit message must not be empty")]
     EmptyCommitMessage,
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("invalid Git ref name: {0}")]
+    InvalidRefName(String),
+    #[error("repository path does not exist: {}", .0.display())]
+    RepoPathMissing(PathBuf),
+    #[error("filesystem error: {0}")]
+    Io(String),
+    #[error("failed to spawn `git`: {0}")]
+    SpawnFailed(String),
+    #[error("`git {}` failed with exit code {exit_code:?}: {stderr}", args.join(" "))]
+    CommandFailed {
+        args: Vec<String>,
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    #[error("could not parse `git` output: {0}")]
+    ParseError(String),
 }
 
 /// A shell-free `git` command: program, argv array, and environment.
@@ -86,14 +121,15 @@ impl GitInvocation {
     ///
     /// # Errors
     ///
-    /// Returns [`GitError::NoPaths`] for an empty list and
-    /// [`GitError::EmptyPath`] for an empty path entry.
+    /// Returns [`GitError::NoPaths`] for an empty list,
+    /// [`GitError::EmptyPath`] for an empty path entry, and
+    /// [`GitError::InvalidArgument`] for a path containing NUL.
     pub fn add_paths(&self, paths: &[String]) -> Result<Self, GitError> {
         if paths.is_empty() {
             return Err(GitError::NoPaths);
         }
-        if paths.iter().any(String::is_empty) {
-            return Err(GitError::EmptyPath);
+        for path in paths {
+            validate_path(path)?;
         }
 
         let mut args = vec!["add".to_owned(), PATHSPEC_SEPARATOR.to_owned()];
@@ -119,15 +155,182 @@ impl GitInvocation {
         ]))
     }
 
+    /// `git init [--initial-branch <branch>]`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `initial_branch` is not a
+    /// safe ref name.
+    pub fn init(&self, initial_branch: Option<&str>) -> Result<Self, GitError> {
+        let mut args = vec!["init".to_owned()];
+        if let Some(branch) = initial_branch {
+            validate_ref_name(branch)?;
+            args.push("--initial-branch".to_owned());
+            args.push(branch.to_owned());
+        }
+        Ok(self.clone().with_args(args))
+    }
+
+    /// `git --no-pager diff [--cached] [-- <paths>]`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::EmptyPath`] for an empty path entry and
+    /// [`GitError::InvalidArgument`] for a path containing NUL.
+    pub fn diff(&self, cached: bool, paths: &[String]) -> Result<Self, GitError> {
+        for path in paths {
+            validate_path(path)?;
+        }
+
+        let mut args = vec![NO_PAGER.to_owned(), "diff".to_owned()];
+        if cached {
+            args.push("--cached".to_owned());
+        }
+        if !paths.is_empty() {
+            args.push(PATHSPEC_SEPARATOR.to_owned());
+            args.extend(paths.iter().cloned());
+        }
+        Ok(self.clone().with_args(args))
+    }
+
+    /// `git --no-pager log --max-count=<n> --format=<fields> --`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] when `max_count` is zero.
+    pub fn log(&self, max_count: usize) -> Result<Self, GitError> {
+        if max_count == 0 {
+            return Err(GitError::InvalidArgument(
+                "max_count must be at least 1".to_owned(),
+            ));
+        }
+
+        Ok(self.clone().with_args([
+            NO_PAGER.to_owned(),
+            "log".to_owned(),
+            format!("--max-count={max_count}"),
+            LOG_FORMAT.to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+        ]))
+    }
+
+    /// `git fetch -- <remote>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `remote` is unsafe.
+    pub fn fetch(&self, remote: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        Ok(self.clone().with_args([
+            "fetch".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+        ]))
+    }
+
+    /// `git pull --ff-only -- <remote> <branch>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `remote` or `branch` is unsafe.
+    pub fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        validate_ref_name(branch)?;
+        Ok(self.clone().with_args([
+            "pull".to_owned(),
+            "--ff-only".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+            branch.to_owned(),
+        ]))
+    }
+
+    /// `git push -- <remote> <branch>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `remote` or `branch` is unsafe.
+    pub fn push(&self, remote: &str, branch: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        validate_ref_name(branch)?;
+        Ok(self.clone().with_args([
+            "push".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+            branch.to_owned(),
+        ]))
+    }
+
+    /// `git config --local -- <key> <value>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] when `key` is blank, option-shaped,
+    /// or contains whitespace or control characters.
+    pub fn config_local(&self, key: &str, value: &str) -> Result<Self, GitError> {
+        validate_config_key(key)?;
+        Ok(self.clone().with_args([
+            "config".to_owned(),
+            "--local".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            key.to_owned(),
+            value.to_owned(),
+        ]))
+    }
+
     fn with_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
         self.args.extend(args);
         self
     }
 }
 
+/// Reject a remote or branch name that could be re-read as an option or that
+/// traverses out of the repository.
+fn validate_ref_name(name: &str) -> Result<(), GitError> {
+    let unsafe_name = name.is_empty()
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.contains('\0')
+        || name
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace());
+    if unsafe_name {
+        return Err(GitError::InvalidRefName(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Reject an unusable pathspec entry.
+fn validate_path(path: &str) -> Result<(), GitError> {
+    if path.is_empty() {
+        return Err(GitError::EmptyPath);
+    }
+    if path.contains('\0') {
+        return Err(GitError::InvalidArgument(path.to_owned()));
+    }
+    Ok(())
+}
+
+/// Reject a config key that could be re-read as an option.
+fn validate_config_key(key: &str) -> Result<(), GitError> {
+    let unsafe_key = key.is_empty()
+        || key.starts_with('-')
+        || key
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace());
+    if unsafe_key {
+        return Err(GitError::InvalidArgument(key.to_owned()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(invocation: &GitInvocation) -> Vec<&str> {
+        invocation.args().iter().map(String::as_str).collect()
+    }
 
     #[test]
     fn always_disables_terminal_prompts() {
@@ -171,6 +374,10 @@ mod tests {
             GitInvocation::new().add_paths(&[String::new()]),
             Err(GitError::EmptyPath)
         );
+        assert_eq!(
+            GitInvocation::new().add_paths(&["a\0b".to_owned()]),
+            Err(GitError::InvalidArgument("a\0b".to_owned()))
+        );
     }
 
     #[test]
@@ -188,5 +395,193 @@ mod tests {
             GitInvocation::new().commit("  "),
             Err(GitError::EmptyCommitMessage)
         );
+    }
+
+    #[test]
+    fn init_supports_explicit_or_default_branch() {
+        assert_eq!(
+            args(&GitInvocation::new().init(Some("main")).expect("init")),
+            ["init", "--initial-branch", "main"]
+        );
+        assert_eq!(
+            args(&GitInvocation::new().init(None).expect("init")),
+            ["init"]
+        );
+    }
+
+    #[test]
+    fn init_rejects_unsafe_branch_names() {
+        for branch in [
+            "",
+            "-b",
+            "--bare",
+            "main..evil",
+            "ma in",
+            "main\tevil",
+            "main\nevil",
+            "main\0evil",
+        ] {
+            assert_eq!(
+                GitInvocation::new().init(Some(branch)),
+                Err(GitError::InvalidRefName(branch.to_owned())),
+                "branch {branch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_separates_paths_and_optionally_uses_index() {
+        assert_eq!(
+            args(&GitInvocation::new().diff(false, &[]).expect("diff")),
+            ["--no-pager", "diff"]
+        );
+        assert_eq!(
+            args(&GitInvocation::new().diff(true, &[]).expect("diff")),
+            ["--no-pager", "diff", "--cached"]
+        );
+        let paths = vec!["vault/a.json".to_owned()];
+        assert_eq!(
+            args(&GitInvocation::new().diff(true, &paths).expect("diff")),
+            ["--no-pager", "diff", "--cached", "--", "vault/a.json"]
+        );
+    }
+
+    #[test]
+    fn diff_rejects_empty_and_nul_paths() {
+        assert_eq!(
+            GitInvocation::new().diff(false, &[String::new()]),
+            Err(GitError::EmptyPath)
+        );
+        assert_eq!(
+            GitInvocation::new().diff(false, &["a\0b".to_owned()]),
+            Err(GitError::InvalidArgument("a\0b".to_owned()))
+        );
+    }
+
+    #[test]
+    fn log_is_machine_readable_and_requires_a_limit() {
+        assert_eq!(
+            args(&GitInvocation::new().log(25).expect("log")),
+            [
+                "--no-pager",
+                "log",
+                "--max-count=25",
+                "--format=%H%x1f%an%x1f%aI%x1f%s",
+                "--",
+            ]
+        );
+        assert_eq!(
+            GitInvocation::new().log(0),
+            Err(GitError::InvalidArgument(
+                "max_count must be at least 1".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn fetch_separates_the_remote() {
+        assert_eq!(
+            args(&GitInvocation::new().fetch("origin").expect("fetch")),
+            ["fetch", "--", "origin"]
+        );
+    }
+
+    #[test]
+    fn pull_is_ff_only_and_separates_arguments() {
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .pull_ff_only("origin", "main")
+                    .expect("pull")
+            ),
+            ["pull", "--ff-only", "--", "origin", "main"]
+        );
+    }
+
+    #[test]
+    fn push_separates_remote_and_branch() {
+        assert_eq!(
+            args(&GitInvocation::new().push("origin", "main").expect("push")),
+            ["push", "--", "origin", "main"]
+        );
+    }
+
+    #[test]
+    fn config_local_separates_key_and_value() {
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .config_local("user.name", "Alice")
+                    .expect("config")
+            ),
+            ["config", "--local", "--", "user.name", "Alice"]
+        );
+    }
+
+    #[test]
+    fn rejects_option_injection_in_remotes_and_branches() {
+        let invocation = GitInvocation::new();
+        for remote in [
+            "--upload-pack=evil",
+            "-u",
+            "-",
+            "origin\n",
+            "ori gin",
+            "a\0b",
+            "..",
+        ] {
+            assert_eq!(
+                invocation.fetch(remote),
+                Err(GitError::InvalidRefName(remote.to_owned())),
+                "remote {remote:?}"
+            );
+            assert_eq!(
+                invocation.pull_ff_only(remote, "main"),
+                Err(GitError::InvalidRefName(remote.to_owned())),
+                "remote {remote:?}"
+            );
+            assert_eq!(
+                invocation.push(remote, "main"),
+                Err(GitError::InvalidRefName(remote.to_owned())),
+                "remote {remote:?}"
+            );
+        }
+        for branch in [
+            "--upload-pack=evil",
+            "-u",
+            "main..evil",
+            "main\tevil",
+            "main\0evil",
+            "..",
+        ] {
+            assert_eq!(
+                invocation.pull_ff_only("origin", branch),
+                Err(GitError::InvalidRefName(branch.to_owned())),
+                "branch {branch:?}"
+            );
+            assert_eq!(
+                invocation.push("origin", branch),
+                Err(GitError::InvalidRefName(branch.to_owned())),
+                "branch {branch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_option_injection_in_config_keys() {
+        for key in [
+            "",
+            "-u",
+            "--global",
+            "user name",
+            "user\tname",
+            "user\0name",
+        ] {
+            assert_eq!(
+                GitInvocation::new().config_local(key, "x"),
+                Err(GitError::InvalidArgument(key.to_owned())),
+                "key {key:?}"
+            );
+        }
     }
 }

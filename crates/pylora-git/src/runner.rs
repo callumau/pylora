@@ -1,0 +1,550 @@
+//! Runner for the system `git` binary and parsers for its machine-readable
+//! output.
+//!
+//! The runner spawns `git` with the argv built by [`GitInvocation`], never
+//! through a shell, and translates a non-zero exit into
+//! [`GitError::CommandFailed`] so callers can surface `stderr` verbatim.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::{GitError, GitInvocation};
+
+/// Defence-in-depth `.gitignore` entries for a vault working tree.
+///
+/// Local overlays, logs and raw captures must never be committable, even if a
+/// future overlay writer is pointed at a tracked directory by mistake.
+const VAULT_GITIGNORE_ENTRIES: [&str; 5] =
+    ["*.local.json", "overlays/", "logs/", "*.raw", "*.cast"];
+
+const GITIGNORE_FILE: &str = ".gitignore";
+
+/// Field separator emitted by `git log --format` (`%x1f`).
+const LOG_FIELD_SEPARATOR: char = '\u{1f}';
+
+/// Captured output of one successful `git` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
+
+/// One `git status --porcelain=v1` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub index_status: char,
+    pub worktree_status: char,
+    pub path: String,
+}
+
+/// One `git log` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub hash: String,
+    pub author: String,
+    pub timestamp: String,
+    pub subject: String,
+}
+
+/// A Git working tree driven through the system `git` binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRepo {
+    root: PathBuf,
+}
+
+impl GitRepo {
+    /// Attach to an existing working tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::RepoPathMissing`] when `root` is not a directory.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, GitError> {
+        let root = root.into();
+        if !root.is_dir() {
+            return Err(GitError::RepoPathMissing(root));
+        }
+        Ok(Self { root })
+    }
+
+    /// Create `root` if needed and initialise a repository inside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Io`] when the directory cannot be created,
+    /// [`GitError::InvalidRefName`] for an unsafe `initial_branch`, and
+    /// [`GitError::CommandFailed`] when `git init` fails.
+    pub fn init(root: impl Into<PathBuf>, initial_branch: Option<&str>) -> Result<Self, GitError> {
+        let root = root.into();
+        if !root.is_dir() {
+            fs::create_dir_all(&root)
+                .map_err(|error| GitError::Io(format!("{}: {error}", root.display())))?;
+        }
+
+        let repo = Self::open(root)?;
+        repo.run(&GitInvocation::new().init(initial_branch)?)?;
+        Ok(repo)
+    }
+
+    /// Repository working-tree root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Spawn `git` with the invocation's argv and captured output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::SpawnFailed`] when the process cannot start and
+    /// [`GitError::CommandFailed`] when it exits non-zero.
+    pub fn run(&self, invocation: &GitInvocation) -> Result<GitOutput, GitError> {
+        let output = Command::new(invocation.program())
+            .current_dir(&self.root)
+            .args(invocation.args())
+            .envs(invocation.env())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| GitError::SpawnFailed(format!("{}: {error}", invocation.program())))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+        if !output.status.success() {
+            return Err(GitError::CommandFailed {
+                args: invocation.args().to_vec(),
+                exit_code: output.status.code(),
+                stderr,
+            });
+        }
+
+        Ok(GitOutput {
+            stdout,
+            stderr,
+            exit_code: output.status.code().unwrap_or(0),
+        })
+    }
+
+    /// Parse `git status --porcelain=v1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::ParseError`] for a malformed status record.
+    pub fn status(&self) -> Result<Vec<StatusEntry>, GitError> {
+        let output = self.run(&GitInvocation::new().status())?;
+        parse_status(&output.stdout)
+    }
+
+    /// Stage `paths`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invocation validation and [`GitError::CommandFailed`].
+    pub fn add(&self, paths: &[String]) -> Result<(), GitError> {
+        self.run(&GitInvocation::new().add_paths(paths)?)?;
+        Ok(())
+    }
+
+    /// Commit the index with `message`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::EmptyCommitMessage`] for a blank message and
+    /// [`GitError::CommandFailed`] when the commit fails.
+    pub fn commit(&self, message: &str) -> Result<GitOutput, GitError> {
+        self.run(&GitInvocation::new().commit(message)?)
+    }
+
+    /// Read up to `max_count` commits, newest first.
+    ///
+    /// An unborn branch (no commits yet) yields an empty history rather than an
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] when `max_count` is zero,
+    /// [`GitError::CommandFailed`] for real failures, and
+    /// [`GitError::ParseError`] for a malformed log record.
+    pub fn log(&self, max_count: usize) -> Result<Vec<CommitSummary>, GitError> {
+        let invocation = GitInvocation::new().log(max_count)?;
+        let output = match self.run(&invocation) {
+            Ok(output) => output,
+            Err(error) if is_unborn_branch(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        parse_log(&output.stdout)
+    }
+
+    /// Diff the working tree (or the index when `cached`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates invocation validation and [`GitError::CommandFailed`].
+    pub fn diff(&self, cached: bool, paths: &[String]) -> Result<String, GitError> {
+        let output = self.run(&GitInvocation::new().diff(cached, paths)?)?;
+        Ok(output.stdout)
+    }
+
+    /// Fetch `remote` without merging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for an unsafe remote and
+    /// [`GitError::CommandFailed`] when the fetch fails.
+    pub fn fetch(&self, remote: &str) -> Result<GitOutput, GitError> {
+        self.run(&GitInvocation::new().fetch(remote)?)
+    }
+
+    /// Fast-forward-only pull of `branch` from `remote`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for unsafe arguments and
+    /// [`GitError::CommandFailed`] when a rebase/merge would be required.
+    pub fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<GitOutput, GitError> {
+        self.run(&GitInvocation::new().pull_ff_only(remote, branch)?)
+    }
+
+    /// Push `branch` to `remote`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for unsafe arguments and
+    /// [`GitError::CommandFailed`] when the push is rejected.
+    pub fn push(&self, remote: &str, branch: &str) -> Result<GitOutput, GitError> {
+        self.run(&GitInvocation::new().push(remote, branch)?)
+    }
+
+    /// Write repository-local configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] for an unsafe key and
+    /// [`GitError::CommandFailed`] when `git config` fails.
+    pub fn config_local(&self, key: &str, value: &str) -> Result<(), GitError> {
+        self.run(&GitInvocation::new().config_local(key, value)?)?;
+        Ok(())
+    }
+
+    /// Idempotently add Pylora's local-artifact entries to `.gitignore`.
+    ///
+    /// Existing lines are preserved and the file always ends with a newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Io`] when the file cannot be read or written.
+    pub fn ensure_vault_gitignore(&self) -> Result<(), GitError> {
+        let path = self.root.join(GITIGNORE_FILE);
+        let existing = match fs::read_to_string(&path) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(GitError::Io(format!("{}: {error}", path.display()))),
+        };
+
+        let mut contents = existing.clone().unwrap_or_default();
+        if !contents.is_empty() && !contents.ends_with('\n') {
+            contents.push('\n');
+        }
+        for entry in VAULT_GITIGNORE_ENTRIES {
+            if !contents.lines().any(|line| line.trim() == entry) {
+                contents.push_str(entry);
+                contents.push('\n');
+            }
+        }
+
+        if existing.as_deref() != Some(contents.as_str()) {
+            fs::write(&path, contents)
+                .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?;
+        }
+        Ok(())
+    }
+}
+
+/// Parse porcelain v1 records (`XY path`, renames as `XY old -> new`).
+fn parse_status(stdout: &str) -> Result<Vec<StatusEntry>, GitError> {
+    let mut entries = Vec::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        let mut characters = line.chars();
+        let malformed = || GitError::ParseError(format!("malformed status record: {line}"));
+        let index_status = characters.next().ok_or_else(malformed)?;
+        let worktree_status = characters.next().ok_or_else(malformed)?;
+        let rest = characters.as_str();
+        let path = rest.strip_prefix(' ').ok_or_else(malformed)?;
+        let path = match (index_status, path.rsplit_once(" -> ")) {
+            ('R' | 'C', Some((_, renamed))) => renamed,
+            _ => path,
+        };
+        entries.push(StatusEntry {
+            index_status,
+            worktree_status,
+            path: path.to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Parse `%x1f`-delimited `git log` records.
+fn parse_log(stdout: &str) -> Result<Vec<CommitSummary>, GitError> {
+    stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(parse_commit)
+        .collect()
+}
+
+fn parse_commit(line: &str) -> Result<CommitSummary, GitError> {
+    let fields: Vec<&str> = line.splitn(4, LOG_FIELD_SEPARATOR).collect();
+    let [hash, author, timestamp, subject] = fields.as_slice() else {
+        return Err(GitError::ParseError(format!(
+            "malformed log record: {line}"
+        )));
+    };
+    Ok(CommitSummary {
+        hash: (*hash).to_owned(),
+        author: (*author).to_owned(),
+        timestamp: (*timestamp).to_owned(),
+        subject: (*subject).to_owned(),
+    })
+}
+
+/// `git log` on a repository without any commit yet.
+fn is_unborn_branch(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::CommandFailed { stderr, .. } if stderr.contains("does not have any commits yet")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Minimal RAII temporary directory (no extra crates).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "pylora-git-{label}-{}-{nanos}-{}",
+                std::process::id(),
+                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Test-only scaffolding (bare remote creation, `remote add`) that is
+    /// deliberately outside the crate's public invocation API.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// A repository with a deterministic, machine-local identity.
+    fn init_repo(root: &Path) -> GitRepo {
+        let repo = GitRepo::init(root, Some("main")).expect("init repo");
+        repo.config_local("user.name", "Pylora Test")
+            .expect("user.name");
+        repo.config_local("user.email", "pylora@example.com")
+            .expect("user.email");
+        repo.config_local("commit.gpgsign", "false")
+            .expect("commit.gpgsign");
+        repo
+    }
+
+    #[test]
+    fn open_rejects_missing_directory() {
+        let temp = TempDir::new("missing");
+        let missing = temp.path().join("nope");
+        assert_eq!(
+            GitRepo::open(&missing),
+            Err(GitError::RepoPathMissing(missing))
+        );
+    }
+
+    #[test]
+    fn init_creates_the_working_tree() {
+        let temp = TempDir::new("init");
+        let root = temp.path().join("vault");
+        let repo = GitRepo::init(&root, Some("main")).expect("init");
+        assert_eq!(repo.root(), root.as_path());
+        assert!(root.join(".git").is_dir());
+        assert_eq!(
+            GitRepo::init(temp.path().join("bad"), Some("-b")),
+            Err(GitError::InvalidRefName("-b".to_owned()))
+        );
+    }
+
+    #[test]
+    fn ensure_vault_gitignore_creates_and_is_idempotent() {
+        let temp = TempDir::new("gitignore");
+        let repo = init_repo(&temp.path().join("vault"));
+        let gitignore = repo.root().join(GITIGNORE_FILE);
+
+        repo.ensure_vault_gitignore().expect("first write");
+        let first = fs::read_to_string(&gitignore).expect("read");
+        for entry in VAULT_GITIGNORE_ENTRIES {
+            assert!(first.lines().any(|line| line == entry), "missing {entry}");
+        }
+        assert!(first.ends_with('\n'));
+
+        repo.ensure_vault_gitignore().expect("second write");
+        assert_eq!(fs::read_to_string(&gitignore).expect("read"), first);
+    }
+
+    #[test]
+    fn ensure_vault_gitignore_preserves_existing_lines() {
+        let temp = TempDir::new("gitignore-preserve");
+        let repo = init_repo(&temp.path().join("vault"));
+        let gitignore = repo.root().join(GITIGNORE_FILE);
+        fs::write(&gitignore, "build/\n# keep me").expect("seed");
+
+        repo.ensure_vault_gitignore().expect("ensure");
+        let contents = fs::read_to_string(&gitignore).expect("read");
+        assert!(contents.starts_with("build/\n# keep me\n"));
+        assert!(contents.ends_with('\n'));
+        for entry in VAULT_GITIGNORE_ENTRIES {
+            assert_eq!(
+                contents.lines().filter(|line| *line == entry).count(),
+                1,
+                "entry {entry} should appear exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn status_add_commit_log_and_diff_round_trip() {
+        let temp = TempDir::new("flow");
+        let repo = init_repo(&temp.path().join("vault"));
+        let connection = repo.root().join("connection.json");
+
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        fs::write(&connection, "{\"id\":1}\n").expect("write");
+        assert_eq!(
+            repo.status().expect("status"),
+            vec![StatusEntry {
+                index_status: '?',
+                worktree_status: '?',
+                path: "connection.json".to_owned(),
+            }]
+        );
+
+        repo.add(&["connection.json".to_owned()]).expect("add");
+        assert_eq!(
+            repo.status().expect("status"),
+            vec![StatusEntry {
+                index_status: 'A',
+                worktree_status: ' ',
+                path: "connection.json".to_owned(),
+            }]
+        );
+        assert!(
+            repo.diff(true, &[])
+                .expect("staged diff")
+                .contains("+{\"id\":1}")
+        );
+
+        let commit = repo.commit("vault: add connection").expect("commit");
+        assert_eq!(commit.exit_code, 0);
+        assert!(repo.status().expect("status").is_empty());
+
+        let history = repo.log(10).expect("log");
+        assert_eq!(history.len(), 1);
+        let latest = &history[0];
+        assert!(
+            !latest.hash.is_empty() && latest.hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "hash {:?}",
+            latest.hash
+        );
+        assert_eq!(latest.author, "Pylora Test");
+        assert!(
+            latest.timestamp.contains('T'),
+            "timestamp {:?}",
+            latest.timestamp
+        );
+        assert_eq!(latest.subject, "vault: add connection");
+
+        fs::write(&connection, "{\"id\":2}\n").expect("rewrite");
+        let unstaged = repo.diff(false, &[]).expect("unstaged diff");
+        assert!(unstaged.contains("-{\"id\":1}"));
+        assert!(unstaged.contains("+{\"id\":2}"));
+
+        repo.add(&["connection.json".to_owned()]).expect("add");
+        let staged = repo.diff(true, &[]).expect("staged diff");
+        assert!(staged.contains("-{\"id\":1}"));
+        assert!(staged.contains("+{\"id\":2}"));
+        assert!(repo.diff(false, &[]).expect("unstaged diff").is_empty());
+        assert_eq!(
+            repo.log(0),
+            Err(GitError::InvalidArgument(
+                "max_count must be at least 1".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn log_on_unborn_branch_is_empty() {
+        let temp = TempDir::new("unborn");
+        let repo = GitRepo::init(temp.path().join("vault"), Some("main")).expect("init");
+        assert_eq!(repo.log(5).expect("log"), Vec::new());
+    }
+
+    #[test]
+    fn push_fetch_and_ff_only_pull_through_a_bare_remote() {
+        let temp = TempDir::new("remote");
+        let bare = temp.path().join("origin.git");
+        fs::create_dir_all(&bare).expect("bare dir");
+        git(&bare, &["init", "--bare", "--initial-branch", "main", "."]);
+        let bare_url = bare.to_str().expect("utf-8 temp path");
+
+        let source = init_repo(&temp.path().join("source"));
+        fs::write(source.root().join("vault.json"), "{}\n").expect("write");
+        source.add(&["vault.json".to_owned()]).expect("add");
+        source.commit("vault: initial").expect("commit");
+        git(source.root(), &["remote", "add", "origin", bare_url]);
+        let pushed = source.push("origin", "main").expect("push");
+        assert_eq!(pushed.exit_code, 0);
+
+        let clone = init_repo(&temp.path().join("clone"));
+        git(clone.root(), &["remote", "add", "origin", bare_url]);
+        clone.fetch("origin").expect("fetch");
+        let pulled = clone.pull_ff_only("origin", "main").expect("pull");
+        assert_eq!(pulled.exit_code, 0);
+        assert_eq!(
+            fs::read_to_string(clone.root().join("vault.json")).expect("read"),
+            "{}\n"
+        );
+        assert_eq!(clone.log(5).expect("log").len(), 1);
+    }
+}
