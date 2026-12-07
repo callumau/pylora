@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use pylora_core::{
     ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FolderEntry, LaunchSpec,
@@ -15,12 +16,15 @@ use pylora_core::{
 use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, VncProtocolAdapter, launch_in_terminal, spawn_launch_spec,
+    SshProtocolAdapter, TerminalKind, VncProtocolAdapter, detect_available_terminals,
+    launch_in_terminal, spawn_launch_spec,
 };
-use pylora_logging::{SessionLogStore, SessionLogSummary};
+use pylora_logging::{LogFolderLayout, SessionLogStore, SessionLogSummary};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use uuid::Uuid;
+
+use crate::settings::AppSettings;
 
 /// Vault files staged for the very first commit of a freshly created vault.
 const SEED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
@@ -213,6 +217,16 @@ pub struct AppState {
     pub git_history: Vec<CommitSummary>,
     /// Working-tree status records from the vault repository.
     pub git_status: Vec<StatusEntry>,
+    /// Persisted desktop preferences (terminal choice, log layout).
+    pub settings: AppSettings,
+    /// Where `settings` is written, when a config directory is resolvable.
+    pub settings_path: Option<PathBuf>,
+    /// Whether the center pane shows the Settings view.
+    pub show_settings: bool,
+    /// Terminal emulators detected in `PATH` at startup.
+    pub available_terminals: Vec<TerminalKind>,
+    /// Resolved `<log root>/<vault id>` directory shown in the UI.
+    pub log_dir_display: String,
 }
 
 impl AppState {
@@ -329,6 +343,8 @@ impl AppState {
             branch: "main".to_owned(),
             active: true,
         };
+        let (settings, settings_path) = load_settings();
+        let log_dir_display = log_dir_display(active_vault.id);
 
         Ok(Self {
             vaults: vec![active_vault.clone()],
@@ -363,6 +379,11 @@ impl AppState {
             overlay_store: Some(overlay_store.clone()),
             git_history: git.log(20).unwrap_or_default(),
             git_status: git.status().unwrap_or_default(),
+            settings,
+            settings_path,
+            show_settings: false,
+            available_terminals: detect_available_terminals(),
+            log_dir_display,
         })
     }
 
@@ -376,6 +397,8 @@ impl AppState {
             active: true,
         };
         let selected = connections.first().map(|connection| connection.id);
+        let (settings, settings_path) = load_settings();
+        let log_dir_display = log_dir_display(active_vault.id);
 
         Self {
             vaults: vec![
@@ -416,6 +439,11 @@ impl AppState {
             overlay_store: None,
             git_history: Vec::new(),
             git_status: Vec::new(),
+            settings,
+            settings_path,
+            show_settings: false,
+            available_terminals: detect_available_terminals(),
+            log_dir_display,
         }
     }
 
@@ -624,6 +652,103 @@ impl AppState {
     /// Fold the vault list open or shut (unfolded by default).
     pub fn toggle_vaults_section(&mut self) {
         self.vaults_expanded = !self.vaults_expanded;
+    }
+
+    /// Show or hide the Settings view in the center pane.
+    pub fn toggle_settings(&mut self) {
+        self.show_settings = !self.show_settings;
+    }
+
+    /// Persist the session-log subfolder layout and report it.
+    pub fn set_log_layout(&mut self, layout: LogFolderLayout) {
+        self.settings.logging.layout = layout;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => {
+                StatusMessage::success(format!("Session log layout: {}", log_layout_label(layout)))
+            }
+        };
+    }
+
+    /// Toggle asciicast v2 (`.cast`) capture and persist it.
+    pub fn toggle_log_cast(&mut self) {
+        self.settings.logging.enable_cast = !self.settings.logging.enable_cast;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(if self.settings.logging.enable_cast {
+                "Asciicast v2 (.cast) capture enabled"
+            } else {
+                "Asciicast v2 (.cast) capture disabled"
+            }),
+        };
+    }
+
+    /// Choose the terminal emulator (`None` restores auto-detection).
+    pub fn set_preferred_terminal(&mut self, terminal: Option<String>) {
+        let label = terminal.as_deref().map_or_else(
+            || "Auto-detect".to_owned(),
+            |name| {
+                TerminalKind::from_name(name)
+                    .map_or_else(|| name.to_owned(), |kind| kind.display_name().to_owned())
+            },
+        );
+        self.settings.preferred_terminal = terminal;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(format!("Preferred terminal: {label}")),
+        };
+    }
+
+    /// Open this vault's log directory in the OS file manager (non-blocking).
+    ///
+    /// The directory is created owner-only (`0700`) and, unless it already sits
+    /// outside the vault working tree, refused: logs are never written inside a
+    /// Git vault.
+    pub fn open_logs_folder(&mut self) {
+        let store = match SessionLogStore::default_xdg() {
+            Ok(store) => store,
+            Err(error) => {
+                self.status =
+                    StatusMessage::error(format!("Cannot resolve log directory: {error}"));
+                return;
+            }
+        };
+        if !self.vault_root.as_os_str().is_empty()
+            && let Err(error) = store.assert_outside_vault(&self.vault_root)
+        {
+            self.status = StatusMessage::error(format!("Refusing to open log directory: {error}"));
+            return;
+        }
+
+        let dir = store.base_dir().join(self.active_vault.id.to_string());
+        if let Err(error) = create_private_dir(&dir) {
+            self.status = StatusMessage::error(format!("Cannot create {}: {error}", dir.display()));
+            return;
+        }
+        self.log_dir_display = dir.display().to_string();
+
+        match Command::new(FILE_MANAGER)
+            .arg(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_child) => {
+                self.status = StatusMessage::success(format!("Opened {}", dir.display()));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!(
+                    "Cannot open {} with {FILE_MANAGER}: {error}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+
+    /// Persist `settings` when a settings file is configured; report the error.
+    fn persist_settings(&self) -> Option<String> {
+        let path = self.settings_path.as_ref()?;
+        self.settings.save_to_path(path).err()
     }
 
     /// Move the table selection one row down (`j` / `Down`).
@@ -1116,9 +1241,10 @@ impl AppState {
         };
 
         if matches!(conn.protocol, ProtocolKind::Ssh) {
+            let preferred = self.preferred_terminal();
             let launched = SshProtocolAdapter
                 .build_launch_spec(&conn, &self.variable_layers(&conn))
-                .and_then(|inner| launch_in_terminal(&inner, Some(&conn.name), None));
+                .and_then(|inner| launch_in_terminal(&inner, Some(&conn.name), preferred));
             self.status = match launched {
                 Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", conn.name)),
                 Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
@@ -1180,13 +1306,23 @@ impl AppState {
             extra: BTreeMap::new(),
         };
 
+        let preferred = self.preferred_terminal();
         let launched = SshProtocolAdapter
             .build_launch_spec(&connection, &self.variable_layers(&connection))
-            .and_then(|inner| launch_in_terminal(&inner, Some(&connection.name), None));
+            .and_then(|inner| launch_in_terminal(&inner, Some(&connection.name), preferred));
         self.status = match launched {
             Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", connection.name)),
             Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
         };
+    }
+
+    /// Terminal emulator chosen in Settings, or `None` to auto-detect.
+    #[must_use]
+    pub fn preferred_terminal(&self) -> Option<TerminalKind> {
+        self.settings
+            .preferred_terminal
+            .as_deref()
+            .and_then(TerminalKind::from_name)
     }
 
     /// `Enter` in the table: launch the selected vault connection or discovered host.
@@ -1499,6 +1635,69 @@ fn discover_ssh_hosts() -> (Vec<DiscoveredDevice>, Option<String>) {
         Ok(devices) => (devices, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     }
+}
+
+/// Human-readable label for a log folder layout.
+#[must_use]
+pub fn log_layout_label(layout: LogFolderLayout) -> &'static str {
+    match layout {
+        LogFolderLayout::YearMonth => "Year / Month (YYYY/MM)",
+        LogFolderLayout::Flat => "Flat",
+    }
+}
+
+/// Load persisted preferences and the path they are written back to.
+fn load_settings() -> (AppSettings, Option<PathBuf>) {
+    let path = AppSettings::default_path();
+    let settings = path.as_deref().map_or_else(AppSettings::default, |path| {
+        AppSettings::load_from_path(path).unwrap_or_default()
+    });
+    (settings, path)
+}
+
+/// Resolved `<log root>/<vault id>` directory shown in the Settings and Logs UI.
+fn log_dir_display(vault_id: Uuid) -> String {
+    SessionLogStore::default_xdg().map_or_else(
+        |error| format!("unavailable: {error}"),
+        |store| {
+            store
+                .base_dir()
+                .join(vault_id.to_string())
+                .display()
+                .to_string()
+        },
+    )
+}
+
+/// File manager launched by [`AppState::open_logs_folder`].
+#[cfg(target_os = "linux")]
+const FILE_MANAGER: &str = "xdg-open";
+/// File manager launched by [`AppState::open_logs_folder`].
+#[cfg(target_os = "macos")]
+const FILE_MANAGER: &str = "open";
+/// File manager launched by [`AppState::open_logs_folder`].
+#[cfg(target_os = "windows")]
+const FILE_MANAGER: &str = "explorer.exe";
+/// File manager launched by [`AppState::open_logs_folder`].
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const FILE_MANAGER: &str = "xdg-open";
+
+/// Create `path` owner-only (`0700`) so session logs stay private.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Create `path`, relying on the platform default ACLs (no Unix modes).
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
 }
 
 /// Split a discovered `[user@]host[:port]` endpoint.
@@ -2341,6 +2540,59 @@ mod tests {
         assert!(!state.vaults_expanded);
         state.toggle_vaults_section();
         assert!(state.vaults_expanded);
+    }
+
+    #[test]
+    fn settings_actions_persist_to_the_settings_file() {
+        let temp = TempDir::new("settings");
+        let path = temp.join("settings.json");
+        let mut state = state();
+        state.settings_path = Some(path.clone());
+
+        state.toggle_settings();
+        assert!(state.show_settings);
+        state.toggle_settings();
+        assert!(!state.show_settings);
+
+        state.set_log_layout(LogFolderLayout::Flat);
+        assert_eq!(state.settings.logging.layout, LogFolderLayout::Flat);
+        assert_eq!(state.status.tone, Tone::Success);
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .layout,
+            LogFolderLayout::Flat
+        );
+
+        assert!(!state.settings.logging.enable_cast);
+        state.toggle_log_cast();
+        assert!(state.settings.logging.enable_cast);
+        assert!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .enable_cast
+        );
+
+        state.set_preferred_terminal(Some("ghostty".to_owned()));
+        assert_eq!(state.preferred_terminal(), Some(TerminalKind::Ghostty));
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .preferred_terminal
+                .as_deref(),
+            Some("ghostty")
+        );
+
+        state.set_preferred_terminal(None);
+        assert_eq!(state.preferred_terminal(), None);
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .preferred_terminal,
+            None
+        );
     }
 
     #[test]

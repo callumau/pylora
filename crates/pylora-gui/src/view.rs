@@ -7,11 +7,15 @@ use std::cell::OnceCell;
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString, div, px, rgb,
+    ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString, Stateful, div, px,
+    rgb,
 };
 
-use crate::state::{AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, protocol_label};
+use crate::state::{
+    AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, log_layout_label, protocol_label,
+};
 use crate::theme;
+use pylora_logging::LogFolderLayout;
 
 /// Root GPUI view for the three-band Pylora window.
 pub struct PyloraApp {
@@ -75,6 +79,7 @@ impl PyloraApp {
                     .items_center()
                     .gap_2()
                     .child(self.vault_pill())
+                    .child(self.settings_button(cx))
                     .child(self.lock_pill(cx))
                     .child(self.provider_pill(
                         self.state.onepassword_label(),
@@ -514,7 +519,7 @@ impl PyloraApp {
             .child(tags)
     }
 
-    fn table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn table(&self, cx: &mut Context<Self>) -> Div {
         let discovered_mode = self.state.show_discovered_folder;
         let mut list = div()
             .id("connection-list")
@@ -905,6 +910,250 @@ impl PyloraApp {
         parts.join(" · ")
     }
 
+    fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.state.show_settings;
+        div()
+            .id("settings-button")
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .bg(if active {
+                rgb(theme::ELEVATED)
+            } else {
+                rgb(theme::SURFACE)
+            })
+            .text_color(if active {
+                rgb(theme::ACCENT)
+            } else {
+                rgb(theme::MUTED)
+            })
+            .border_1()
+            .border_color(if active {
+                rgb(theme::ACCENT)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.toggle_settings();
+                cx.notify();
+            }))
+            .child("Settings")
+    }
+
+    fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("settings-scroll")
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .bg(rgb(theme::CANVAS))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("Settings"),
+                            )
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                                "Preferences stay outside every Git vault — 0700 dir · 0600 file.",
+                            )),
+                    )
+                    .child(
+                        settings_pill(("close-settings", 0), "Close", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.state.toggle_settings();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(self.terminal_settings_card(cx))
+            .child(self.logging_settings_card(cx))
+    }
+
+    fn terminal_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let preferred = self.state.settings.preferred_terminal.clone();
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                settings_pill(("terminal-choice", 0), "Auto-detect", preferred.is_none()).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.state.set_preferred_terminal(None);
+                        cx.notify();
+                    }),
+                ),
+            );
+        for (index, kind) in self.state.available_terminals.iter().enumerate() {
+            let kind = *kind;
+            let active = preferred.as_deref() == Some(kind.binary());
+            pills = pills.child(
+                settings_pill(("terminal-choice", index + 1), kind.display_name(), active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .set_preferred_terminal(Some(kind.binary().to_owned()));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut card =
+            settings_card("Terminal Emulator")
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                "SSH sessions open in the chosen terminal; RDP and VNC keep their native clients.",
+            ));
+        card = card.child(pills);
+        if self.state.available_terminals.is_empty() {
+            card = card.child(empty_state("No supported terminal emulator found in PATH."));
+        }
+        card
+    }
+
+    fn logging_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let layout = self.state.settings.logging.layout;
+        let cast = self.state.settings.logging.enable_cast;
+        let green = rgb(theme::GREEN).into();
+        let elevated = rgb(theme::ELEVATED).into();
+
+        settings_card("Session Logging")
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Storage directory"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(self.state.log_dir_display.clone()),
+                            )
+                            .child(
+                                settings_pill(("open-logs-settings", 0), "Open Folder", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.open_logs_folder();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Subfolder layout"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                settings_pill(
+                                    ("log-layout", 0),
+                                    log_layout_label(LogFolderLayout::YearMonth),
+                                    layout == LogFolderLayout::YearMonth,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.set_log_layout(LogFolderLayout::YearMonth);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                settings_pill(
+                                    ("log-layout", 1),
+                                    log_layout_label(LogFolderLayout::Flat),
+                                    layout == LogFolderLayout::Flat,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.set_log_layout(LogFolderLayout::Flat);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Artifacts"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(badge("Raw (.raw) — always on", green, elevated))
+                            .child(badge("Clean VT100 (.log) — always on", green, elevated))
+                            .child(
+                                settings_pill(
+                                    ("log-cast", 0),
+                                    if cast {
+                                        "Asciicast v2 (.cast): On"
+                                    } else {
+                                        "Asciicast v2 (.cast): Off"
+                                    },
+                                    cast,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.toggle_log_cast();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child("0700 dirs · 0600 files · strictly outside Git vaults"),
+            )
+    }
+
     fn inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut content = div()
             .id("inspector-scroll")
@@ -942,7 +1191,7 @@ impl PyloraApp {
                 }
             }
             InspectorTab::Logs => {
-                content = content.child(self.logs_content());
+                content = content.child(self.logs_content(cx));
             }
             InspectorTab::Git => {
                 content = content.child(self.git_content());
@@ -1357,12 +1606,50 @@ impl PyloraApp {
         content
     }
 
-    fn logs_content(&self) -> Div {
+    fn logs_content(&self, cx: &mut Context<Self>) -> Div {
+        let layout = self.state.settings.logging.layout;
+        let layout_label = if layout == LogFolderLayout::YearMonth {
+            "YYYY/MM"
+        } else {
+            "Flat"
+        };
+
         let mut content = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(banner("0600 · outside Git vault", rgb(theme::GREEN).into()));
+            .child(banner("0600 · outside Git vault", rgb(theme::GREEN).into()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(rgb(theme::TEXT))
+                            .child(format!("Log directory: {}", self.state.log_dir_display)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!("Layout: {layout_label}")),
+                    )
+                    .child(div().flex().flex_row().justify_end().child(
+                        settings_pill(("open-logs", 0), "Open Logs Folder", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.open_logs_folder();
+                                cx.notify();
+                            }),
+                        ),
+                    )),
+            );
 
         if let Some(error) = &self.state.sessions_error {
             return content.child(banner(
@@ -1496,7 +1783,11 @@ impl Render for PyloraApp {
                     .flex_1()
                     .min_h(px(0.))
                     .child(self.navigator(cx))
-                    .child(self.table(cx))
+                    .child(if self.state.show_settings {
+                        self.settings_view(cx).into_any_element()
+                    } else {
+                        self.table(cx).into_any_element()
+                    })
                     .child(self.inspector(cx)),
             )
             .child(self.status_bar())
@@ -1610,6 +1901,53 @@ fn banner(text: &str, color: Hsla) -> Div {
         .text_xs()
         .text_color(color)
         .child(text.to_owned())
+}
+
+fn settings_card(title: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded_sm()
+        .bg(rgb(theme::SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::TEXT))
+                .child(title.to_owned()),
+        )
+}
+
+fn settings_pill(id: (&'static str, usize), label: &str, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .bg(if active {
+            rgb(theme::ELEVATED)
+        } else {
+            rgb(theme::CANVAS)
+        })
+        .text_color(if active {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::MUTED)
+        })
+        .border_1()
+        .border_color(if active {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::BORDER)
+        })
+        .hover(|style| style.bg(rgb(theme::ELEVATED)))
+        .child(label.to_owned())
 }
 
 fn empty_state(text: &str) -> Div {

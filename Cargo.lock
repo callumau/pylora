@@ -4310,6 +4310,8 @@ dependencies = [
  "pylora-logging",
  "pylora-secrets",
  "pylora-vault",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
