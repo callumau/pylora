@@ -23,8 +23,12 @@ use uuid::Uuid;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 
-const SOCKET_FILE: &str = "askpass.sock";
-const DIR_PREFIX: &str = "pylora-askpass";
+// Kept deliberately short: macOS `std::env::temp_dir()` is already ~49 bytes
+// (`/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/`) and a Unix socket path
+// must fit in `sun_path` (104 bytes on macOS), so the suffix below stays tiny
+// (`pa-0123456789ab/s`, 17 bytes).
+const SOCKET_FILE: &str = "s";
+const DIR_PREFIX: &str = "pa";
 const TOKEN_ENV: &str = "PYLORA_ASKPASS_TOKEN";
 const SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
 const ASKPASS_REQUIRE_ENV: &str = "SSH_ASKPASS_REQUIRE";
@@ -86,11 +90,11 @@ impl AskpassServer {
     /// created, or when the socket permissions cannot be restricted.
     pub fn new(secret: SecretString) -> Result<Self, CoreError> {
         let token = AskpassToken::new();
-        let dir = std::env::temp_dir().join(format!(
-            "{DIR_PREFIX}-{}-{}",
-            std::process::id(),
-            token.as_str()
-        ));
+        // Only a 48-bit slice of the token names the directory; the full token
+        // stays in `token` for authentication, so shortening the path costs no
+        // meaningful entropy (the socket itself is already `0600` in a `0700`
+        // directory).
+        let dir = std::env::temp_dir().join(format!("{DIR_PREFIX}-{}", &token.as_str()[..12]));
         create_private_dir(&dir)?;
 
         let socket_path = dir.join(SOCKET_FILE);
@@ -294,6 +298,28 @@ mod tests {
         assert!(token.as_str().chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(token, AskpassToken::new());
         assert_eq!(format!("{token:?}"), "AskpassToken([REDACTED])");
+    }
+
+    #[test]
+    fn socket_path_fits_the_unix_sun_len_limit() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let path = server.socket_path();
+        // macOS `SUN_LEN` is 104 bytes; keep a healthy margin so long temp dirs
+        // (e.g. `/var/folders/.../T/`) still fit. The generated suffix itself is
+        // only `pa-<12 hex>/s` = 17 bytes.
+        assert!(
+            path.as_os_str().len() < 100,
+            "askpass socket path too long: {}",
+            path.display()
+        );
+        let suffix = path
+            .strip_prefix(std::env::temp_dir())
+            .expect("socket under temp dir");
+        assert!(
+            suffix.as_os_str().len() <= 20,
+            "suffix: {}",
+            suffix.display()
+        );
     }
 
     #[test]

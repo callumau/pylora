@@ -71,6 +71,9 @@ impl GitRepo {
 
     /// Create `root` if needed and initialise a repository inside it.
     ///
+    /// Git is then pinned to `core.autocrlf=false` so canonical LF-only vault
+    /// JSON is never checked out as CRLF on Windows.
+    ///
     /// # Errors
     ///
     /// Returns [`GitError::Io`] when the directory cannot be created,
@@ -85,6 +88,8 @@ impl GitRepo {
 
         let repo = Self::open(root)?;
         repo.run(&GitInvocation::new().init(initial_branch)?)?;
+        // Vault JSON is canonical LF; never let Git rewrite it to CRLF.
+        repo.config_local("core.autocrlf", "false")?;
         Ok(repo)
     }
 
