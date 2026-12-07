@@ -7,6 +7,11 @@ enum State {
     Ground,
     Escape,
     Csi,
+    /// Operating System Command string (`ESC ]`), e.g. window titles and
+    /// hyperlinks, terminated by BEL or `ESC \`.
+    Osc,
+    /// `ESC` seen inside an OSC string; only `\` completes the string.
+    OscEscape,
 }
 
 /// Stateful cleaner that turns a raw terminal byte stream into clean lines.
@@ -59,12 +64,35 @@ impl VtCleaner {
                 if byte == b'[' {
                     self.csi_params.clear();
                     self.state = State::Csi;
+                } else if byte == b']' {
+                    self.state = State::Osc;
                 } else {
                     self.state = State::Ground;
                 }
             }
             State::Csi => self.csi(byte),
+            State::Osc => self.osc(byte),
+            State::OscEscape => self.osc_escape(byte),
         }
+    }
+
+    /// Consume an OSC payload byte, ignoring it until BEL or `ESC \\`.
+    fn osc(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.state = State::Ground,
+            0x1b => self.state = State::OscEscape,
+            _ => {}
+        }
+    }
+
+    /// Consume the byte following an `ESC` inside an OSC string.
+    fn osc_escape(&mut self, byte: u8) {
+        self.state = match byte {
+            b'\\' => State::Ground,
+            b'[' => State::Csi,
+            b']' => State::Osc,
+            _ => State::Ground,
+        };
     }
 
     fn ground(&mut self, byte: u8, clean_lines: &mut Vec<String>) {
@@ -269,6 +297,20 @@ mod tests {
             b"junk\x1b[2Kfresh\n",
         ]);
         assert_eq!(clean, ["red and green", "Done", "fresh"]);
+    }
+
+    #[test]
+    fn osc_sequences_are_stripped() {
+        let (_, clean) = render(&[b"\x1b]0;user@host\x07hello\n", b"\x1b]2;title\x1b\\world\n"]);
+        assert_eq!(clean, ["hello", "world"]);
+    }
+
+    #[test]
+    fn osc_title_and_hyperlink_bytes_never_reach_the_log() {
+        let (_, clean) = render(&[
+            b"\x1b]0;root@server: ~\x07open \x1b]8;;https://example.com\x07link\x1b]8;;\x07 done\n",
+        ]);
+        assert_eq!(clean, ["open link done"]);
     }
 
     #[test]
