@@ -6,15 +6,27 @@
 //! contains escape codes or the "space-to-expand" artifacts left by naive
 //! newline-only scrubbers.
 
+#![deny(unsafe_code)]
+
+pub mod store;
 pub mod vt;
+
+use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Failure surfaced by the logging pipeline (reserved for file-sink wiring).
+/// Failure surfaced by the logging pipeline.
 #[derive(Debug, Error)]
 pub enum LoggingError {
     #[error("failed to write session log: {0}")]
     Io(#[from] std::io::Error),
+    #[error("session logs must not be written inside the vault working tree: {}", .0.display())]
+    LogInsideVault(PathBuf),
+    #[error("invalid session id: {0}")]
+    InvalidSessionId(String),
+    #[error("session log serialization failed: {0}")]
+    Serialize(#[from] serde_json::Error),
 }
 
+pub use store::{SessionLogPaths, SessionLogStore, SessionLogSummary, SessionLogWriter};
 pub use vt::{SessionLogBuffers, VtCleaner};
