@@ -6,11 +6,11 @@
 //! directory and refuses any location inside a Git vault working tree.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{LoggingError, VtCleaner};
@@ -18,6 +18,88 @@ use crate::{LoggingError, VtCleaner};
 const RAW_EXTENSION: &str = "raw";
 const CLEAN_EXTENSION: &str = "log";
 const CAST_EXTENSION: &str = "cast";
+/// Per-sink write buffer size for the streaming session writer.
+const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
+/// Seconds in one UTC day, used by [`utc_year_month`].
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+
+/// Directory shape used for a vault's session logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogFolderLayout {
+    /// `<base>/<vault-id>/<YYYY>/<MM>/<session>.{raw,log,cast}`.
+    #[default]
+    YearMonth,
+    /// `<base>/<vault-id>/<session>.{raw,log,cast}`.
+    Flat,
+}
+
+/// User-facing session log preferences.
+///
+/// Deserialized from the app config; [`Default`] stores the raw stream and the
+/// clean transcript while leaving asciicast capture off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSettings {
+    /// Explicit log root, overriding the platform state directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_dir: Option<PathBuf>,
+    /// Directory layout under the log root.
+    #[serde(default)]
+    pub layout: LogFolderLayout,
+    /// Keep the lossless `.raw` byte stream.
+    #[serde(default = "default_true")]
+    pub store_raw: bool,
+    /// Keep the escape-free `.log` transcript.
+    #[serde(default = "default_true")]
+    pub store_clean: bool,
+    /// Also write an asciicast v2 `.cast` capture.
+    #[serde(default)]
+    pub enable_cast: bool,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            custom_dir: None,
+            layout: LogFolderLayout::default(),
+            store_raw: true,
+            store_clean: true,
+            enable_cast: false,
+        }
+    }
+}
+
+/// Serde default for the artifact switches, which are on unless disabled.
+const fn default_true() -> bool {
+    true
+}
+
+/// Split `unix_secs` into its UTC `(year, month)`.
+///
+/// Pure civil-date arithmetic (Howard Hinnant's `civil_from_days`) so the
+/// logging crate needs no date library.
+#[must_use]
+pub fn utc_year_month(unix_secs: u64) -> (u32, u8) {
+    let days = (unix_secs / SECONDS_PER_DAY) as i64;
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year as u32, month as u8)
+}
 
 /// Files written for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +197,12 @@ impl SessionLogStore {
         )))
     }
 
+    /// Root directory holding every vault's session logs.
+    #[must_use]
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
     /// Reject a log root that sits inside `vault_root`.
     ///
     /// Both sides are canonicalised so symlinks and `..` segments cannot hide a
@@ -152,6 +240,39 @@ impl SessionLogStore {
         cols: u16,
         rows: u16,
     ) -> Result<SessionLogWriter, LoggingError> {
+        self.create_session_with_layout(
+            vault_root,
+            vault_id,
+            session_id,
+            LogFolderLayout::Flat,
+            enable_cast,
+            cols,
+            rows,
+        )
+    }
+
+    /// Create the session artifacts under `layout`.
+    ///
+    /// [`LogFolderLayout::YearMonth`] adds the current UTC `<YYYY>/<MM>`
+    /// subdirectories under the vault's log directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::InvalidSessionId`] for a session id that could
+    /// escape the log directory, [`LoggingError::LogInsideVault`] when the log
+    /// root is inside `vault_root`, and [`LoggingError::Io`] or
+    /// [`LoggingError::Serialize`] on filesystem or header failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_layout(
+        &self,
+        vault_root: &Path,
+        vault_id: Uuid,
+        session_id: &str,
+        layout: LogFolderLayout,
+        enable_cast: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SessionLogWriter, LoggingError> {
         validate_session_id(session_id)?;
         self.assert_outside_vault(vault_root)?;
 
@@ -159,15 +280,29 @@ impl SessionLogStore {
         let vault_dir = self.base_dir.join(vault_id.to_string());
         create_private_dir(&vault_dir)?;
 
-        let raw_path = vault_dir.join(format!("{session_id}.{RAW_EXTENSION}"));
-        let clean_path = vault_dir.join(format!("{session_id}.{CLEAN_EXTENSION}"));
+        let session_dir = match layout {
+            LogFolderLayout::Flat => vault_dir,
+            LogFolderLayout::YearMonth => {
+                let (year, month) = utc_year_month(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs()),
+                );
+                let month_dir = vault_dir.join(year.to_string()).join(format!("{month:02}"));
+                create_private_dir(&month_dir)?;
+                month_dir
+            }
+        };
+
+        let raw_path = session_dir.join(format!("{session_id}.{RAW_EXTENSION}"));
+        let clean_path = session_dir.join(format!("{session_id}.{CLEAN_EXTENSION}"));
         let raw = open_private(&raw_path)?;
         let clean = open_private(&clean_path)?;
 
         let mut cast = None;
         let mut cast_path = None;
         if enable_cast {
-            let path = vault_dir.join(format!("{session_id}.{CAST_EXTENSION}"));
+            let path = session_dir.join(format!("{session_id}.{CAST_EXTENSION}"));
             let mut file = open_private(&path)?;
             let header = CastHeader {
                 version: 2,
@@ -178,7 +313,7 @@ impl SessionLogStore {
                     .map_or(0, |elapsed| elapsed.as_secs()),
             };
             writeln!(file, "{}", serde_json::to_string(&header)?)?;
-            cast = Some(file);
+            cast = Some(BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, file));
             cast_path = Some(path);
         }
 
@@ -186,9 +321,10 @@ impl SessionLogStore {
             raw_path,
             clean_path,
             cast_path,
-            raw,
-            clean,
+            raw: BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, raw),
+            clean: BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, clean),
             cast,
+            line_buf: Vec::new(),
             cleaner: VtCleaner::new(),
             started: Instant::now(),
         })
@@ -201,38 +337,8 @@ impl SessionLogStore {
     /// Returns [`LoggingError::Io`] when the log directory cannot be read.
     pub fn list_sessions(&self, vault_id: Uuid) -> Result<Vec<SessionLogSummary>, LoggingError> {
         let vault_dir = self.base_dir.join(vault_id.to_string());
-        let entries = match fs::read_dir(&vault_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(LoggingError::Io(error)),
-        };
-
         let mut sessions = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != RAW_EXTENSION)
-            {
-                continue;
-            }
-            let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-
-            let clean_path = path.with_extension(CLEAN_EXTENSION);
-            let clean_bytes = file_len(&clean_path)?;
-            let cast_path = path.with_extension(CAST_EXTENSION);
-            sessions.push(SessionLogSummary {
-                session_id: session_id.to_owned(),
-                raw_path: path.clone(),
-                clean_path: clean_bytes.map(|_| clean_path),
-                cast_path: file_len(&cast_path)?.map(|_| cast_path),
-                raw_bytes: fs::metadata(&path)?.len(),
-                clean_bytes,
-            });
-        }
-
+        collect_sessions(&vault_dir, 0, &mut sessions)?;
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
     }
@@ -244,9 +350,11 @@ pub struct SessionLogWriter {
     raw_path: PathBuf,
     clean_path: PathBuf,
     cast_path: Option<PathBuf>,
-    raw: File,
-    clean: File,
-    cast: Option<File>,
+    raw: BufWriter<File>,
+    clean: BufWriter<File>,
+    cast: Option<BufWriter<File>>,
+    /// Reused per-chunk line scratch space so huge dumps stay O(1) in memory.
+    line_buf: Vec<String>,
     cleaner: VtCleaner,
     started: Instant,
 }
@@ -261,9 +369,8 @@ impl SessionLogWriter {
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
         self.raw.write_all(bytes)?;
 
-        let mut lines = Vec::new();
-        self.cleaner.process(bytes, &mut lines);
-        self.write_clean_lines(&lines)?;
+        self.cleaner.process(bytes, &mut self.line_buf);
+        self.write_clean_lines()?;
 
         if let Some(cast) = self.cast.as_mut() {
             let event = serde_json::to_string(&String::from_utf8_lossy(bytes))?;
@@ -279,9 +386,8 @@ impl SessionLogWriter {
     ///
     /// Returns [`LoggingError::Io`] when a sink cannot be flushed.
     pub fn finish(mut self) -> Result<SessionLogPaths, LoggingError> {
-        let mut lines = Vec::new();
-        self.cleaner.finish(&mut lines);
-        self.write_clean_lines(&lines)?;
+        self.cleaner.finish(&mut self.line_buf);
+        self.write_clean_lines()?;
 
         self.raw.flush()?;
         self.clean.flush()?;
@@ -296,11 +402,15 @@ impl SessionLogWriter {
         })
     }
 
-    fn write_clean_lines(&mut self, lines: &[String]) -> Result<(), LoggingError> {
-        for line in lines {
-            writeln!(self.clean, "{line}")?;
-        }
-        Ok(())
+    /// Emit the buffered clean lines, then clear the scratch buffer in place.
+    fn write_clean_lines(&mut self) -> Result<(), LoggingError> {
+        let mut lines = std::mem::take(&mut self.line_buf);
+        let result = lines
+            .iter()
+            .try_for_each(|line| writeln!(self.clean, "{line}").map_err(LoggingError::from));
+        lines.clear();
+        self.line_buf = lines;
+        result
     }
 }
 
@@ -324,6 +434,52 @@ fn validate_session_id(session_id: &str) -> Result<(), LoggingError> {
     } else {
         Err(LoggingError::InvalidSessionId(session_id.to_owned()))
     }
+}
+
+/// Recursively collect `.raw` artifacts under `dir` down to `depth` 3, which
+/// covers both the flat and `<YYYY>/<MM>` layouts.
+fn collect_sessions(
+    dir: &Path,
+    depth: usize,
+    sessions: &mut Vec<SessionLogSummary>,
+) -> Result<(), LoggingError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(LoggingError::Io(error)),
+    };
+
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            if depth < 3 {
+                collect_sessions(&path, depth + 1, sessions)?;
+            }
+            continue;
+        }
+        if path
+            .extension()
+            .is_none_or(|extension| extension != RAW_EXTENSION)
+        {
+            continue;
+        }
+        let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+
+        let clean_path = path.with_extension(CLEAN_EXTENSION);
+        let clean_bytes = file_len(&clean_path)?;
+        let cast_path = path.with_extension(CAST_EXTENSION);
+        sessions.push(SessionLogSummary {
+            session_id: session_id.to_owned(),
+            raw_path: path.clone(),
+            clean_path: clean_bytes.map(|_| clean_path),
+            cast_path: file_len(&cast_path)?.map(|_| cast_path),
+            raw_bytes: fs::metadata(&path)?.len(),
+            clean_bytes,
+        });
+    }
+    Ok(())
 }
 
 /// Size of `path` in bytes, or `None` when it does not exist.
@@ -452,6 +608,122 @@ mod tests {
             SessionLogStore::new(temp.path().join("logs")),
             temp.path().join("shared-vault"),
         )
+    }
+
+    #[test]
+    fn utc_year_month_matches_known_civil_dates() {
+        assert_eq!(utc_year_month(0), (1970, 1));
+        assert_eq!(utc_year_month(1_709_164_800), (2024, 2));
+        assert_eq!(utc_year_month(1_709_164_800 + 86_400), (2024, 3));
+        assert_eq!(utc_year_month(1_796_601_600), (2026, 12));
+        assert_eq!(utc_year_month(946_684_799), (1999, 12));
+        assert_eq!(utc_year_month(946_684_800), (2000, 1));
+    }
+
+    #[test]
+    fn log_settings_defaults_round_trip_through_json() {
+        let defaults = LogSettings::default();
+        assert_eq!(defaults.custom_dir, None);
+        assert_eq!(defaults.layout, LogFolderLayout::YearMonth);
+        assert!(defaults.store_raw);
+        assert!(defaults.store_clean);
+        assert!(!defaults.enable_cast);
+        assert_eq!(
+            serde_json::from_str::<LogSettings>("{}").expect("defaults from empty object"),
+            defaults
+        );
+
+        let custom = LogSettings {
+            custom_dir: Some(PathBuf::from("/var/log/pylora")),
+            layout: LogFolderLayout::Flat,
+            store_raw: false,
+            store_clean: false,
+            enable_cast: true,
+        };
+        let json = serde_json::to_string(&custom).expect("serialize settings");
+        assert!(json.contains("\"layout\":\"flat\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<LogSettings>(&json).expect("round trip"),
+            custom
+        );
+
+        let without_dir = LogSettings {
+            custom_dir: None,
+            ..custom
+        };
+        assert!(
+            !serde_json::to_string(&without_dir)
+                .expect("serialize settings")
+                .contains("custom_dir")
+        );
+    }
+
+    #[test]
+    fn year_month_layout_nests_sessions_and_lists_both_layouts() {
+        let temp = TempDir::new("yearmonth");
+        let (store, vault_root) = store_and_vault(&temp);
+        let vault_dir = store.base_dir().join(vault_id().to_string());
+
+        let mut nested = store
+            .create_session_with_layout(
+                &vault_root,
+                vault_id(),
+                "nested",
+                LogFolderLayout::YearMonth,
+                false,
+                120,
+                40,
+            )
+            .expect("create year-month session");
+        nested.write_chunk(b"nested\n").expect("write");
+        let nested_paths = nested.finish().expect("finish");
+
+        let month_dir = nested_paths.raw_path.parent().expect("month dir");
+        let year_dir = month_dir.parent().expect("year dir");
+        assert_eq!(year_dir.parent().expect("vault dir"), vault_dir);
+        let year = year_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("year component");
+        let month = month_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("month component");
+        assert_eq!(year.len(), 4);
+        assert!(year.bytes().all(|byte| byte.is_ascii_digit()));
+        assert_eq!(month.len(), 2);
+        assert!((1..=12).contains(&month.parse::<u8>().expect("month number")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = fs::metadata(month_dir)
+                .expect("month metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let mut flat = store
+            .create_session(&vault_root, vault_id(), "flat", false, 80, 24)
+            .expect("create flat session");
+        flat.write_chunk(b"flat\n").expect("write");
+        let flat_paths = flat.finish().expect("finish");
+        assert_eq!(flat_paths.raw_path.parent().expect("flat dir"), vault_dir);
+
+        let summaries = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|summary| summary.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["nested", "flat"]
+        );
+        assert_eq!(summaries[0].raw_path, nested_paths.raw_path);
+        assert_eq!(summaries[0].raw_bytes, 7);
+        assert_eq!(summaries[0].clean_bytes, Some(7));
     }
 
     #[test]

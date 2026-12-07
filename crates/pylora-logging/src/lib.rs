@@ -32,5 +32,8 @@ pub enum LoggingError {
 }
 
 pub use pty::{PtyRecordConfig, PtyRecordOutcome, run_pty_recorded};
-pub use store::{SessionLogPaths, SessionLogStore, SessionLogSummary, SessionLogWriter};
+pub use store::{
+    LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore, SessionLogSummary,
+    SessionLogWriter,
+};
 pub use vt::{SessionLogBuffers, VtCleaner};
