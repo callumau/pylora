@@ -812,6 +812,12 @@ impl PyloraApp {
         }
 
         if matches!(conn.protocol, pylora_core::ProtocolKind::Ssh) {
+            let is_probing = self.state.probing_connection_id == Some(conn.id);
+            let probe_color = if is_probing {
+                rgb(theme::AMBER)
+            } else {
+                rgb(theme::ACCENT)
+            };
             details = details.child(
                 div()
                     .id("probe-ssh")
@@ -822,15 +828,36 @@ impl PyloraApp {
                     .cursor_pointer()
                     .bg(rgb(theme::ELEVATED))
                     .border_1()
-                    .border_color(rgb(theme::ACCENT))
+                    .border_color(probe_color)
                     .text_xs()
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(probe_color)
                     .hover(|style| style.opacity(0.85))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.probe_selected_ssh();
+                        let Some((conn_id, host, port)) = this.state.begin_ssh_probe() else {
+                            cx.notify();
+                            return;
+                        };
+                        // Repaint "Probing…" and the status bar before the probe runs.
                         cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let result =
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        pylora_launcher::probe_ssh_algorithms(&host, port)
+                                    })
+                                    .await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.state.finish_ssh_probe(conn_id, result);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }))
-                    .child("Probe SSH Ciphers"),
+                    .child(if is_probing {
+                        "Probing…"
+                    } else {
+                        "Probe SSH Ciphers"
+                    }),
             );
         }
 

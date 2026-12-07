@@ -13,7 +13,7 @@
 //! must pass [`validate_ssh_algorithm_list`] before they reach `argv`, because
 //! vault-provided overrides are untrusted input.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 use pylora_core::{CoreError, ValidationError, validate_hostname};
@@ -32,7 +32,10 @@ pub enum SshSecurityTier {
     Compat,
     /// DH Group14-SHA1 with AES-CTR/CBC and `ssh-rsa`.
     Legacy,
-    /// DH Group1-SHA1 with AES128-CBC/3DES-CBC and `ssh-rsa`/`ssh-dss`.
+    /// DH Group1-SHA1 with AES128-CBC/3DES-CBC and `ssh-rsa`.
+    ///
+    /// `ssh-dss` is deliberately absent: OpenSSH 9.8+ removed DSA and aborts
+    /// with `Bad key types` before it ever connects.
     AncientLegacy,
 }
 
@@ -99,22 +102,22 @@ static SECURITY_PROFILES: [SshCryptoProfile; 5] = [
     },
     SshCryptoProfile {
         tier: SshSecurityTier::Legacy,
-        kex_algorithms: "diffie-hellman-group14-sha1",
-        ciphers: "aes256-ctr,aes128-ctr,aes128-cbc",
-        host_key_algorithms: Some("ssh-rsa"),
-        pubkey_accepted_algorithms: Some("ssh-rsa"),
+        kex_algorithms: "diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1",
+        ciphers: "aes256-ctr,aes192-ctr,aes128-ctr,aes256-cbc,aes128-cbc",
+        host_key_algorithms: Some("rsa-sha2-512,rsa-sha2-256,ssh-rsa"),
+        pubkey_accepted_algorithms: Some("rsa-sha2-512,rsa-sha2-256,ssh-rsa"),
         warning: Some(
             "LEGACY profile selected: SHA-1 key exchange and ssh-rsa host keys are cryptographically weak and should be upgraded.",
         ),
     },
     SshCryptoProfile {
         tier: SshSecurityTier::AncientLegacy,
-        kex_algorithms: "diffie-hellman-group1-sha1",
-        ciphers: "aes128-cbc,3des-cbc",
-        host_key_algorithms: Some("ssh-rsa,ssh-dss"),
-        pubkey_accepted_algorithms: Some("ssh-rsa,ssh-dss"),
+        kex_algorithms: "diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
+        ciphers: "aes256-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc",
+        host_key_algorithms: Some("ssh-rsa"),
+        pubkey_accepted_algorithms: Some("ssh-rsa"),
         warning: Some(
-            "ANCIENT LEGACY profile selected: Group1-SHA1 key exchange, CBC ciphers, and ssh-rsa/ssh-dss keys are insecure; use only for isolated out-of-band gear.",
+            "ANCIENT LEGACY profile selected: Group1-SHA1 key exchange, CBC ciphers, and ssh-rsa keys are insecure; use only for isolated out-of-band gear.",
         ),
     },
 ];
@@ -191,11 +194,19 @@ pub fn validate_ssh_algorithm_list(field: &'static str, value: &str) -> Result<(
 /// means the host is unreachable.
 #[must_use]
 pub fn classify_ssh_probe_stderr(stderr: &str) -> HandshakeOutcome {
-    const MISMATCH_MARKERS: [&str; 4] = [
+    const MISMATCH_MARKERS: [&str; 10] = [
         "no matching key exchange method found",
         "no matching cipher found",
         "no matching host key type found",
         "unable to negotiate",
+        // Local OpenSSH rejected the tier's list before connecting; that is an
+        // algorithm problem, never an unreachable host.
+        "bad key types",
+        "bad kex",
+        "bad cipher",
+        "unsupported",
+        "unknown cipher",
+        "unknown key",
     ];
     const NEGOTIATED_MARKERS: [&str; 4] = [
         "permission denied",
@@ -220,11 +231,58 @@ pub fn classify_ssh_probe_stderr(stderr: &str) -> HandshakeOutcome {
     HandshakeOutcome::Unreachable
 }
 
+/// List the algorithms this local `ssh` client supports for `kind`
+/// (`kex`, `cipher`, `key`, `key-sig`, ...), or `None` when `ssh -Q` is
+/// unavailable so callers fall back to the full profile list.
+fn query_local_ssh_algorithms(kind: &str) -> Option<BTreeSet<String>> {
+    let output = Command::new("ssh")
+        .arg("-F")
+        .arg("/dev/null")
+        .arg("-Q")
+        .arg(kind)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let algorithms = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    (!algorithms.is_empty()).then_some(algorithms)
+}
+
+/// Keep only `wanted` algorithms the local client supports, preserving order.
+///
+/// Returns `None` when nothing survives, so the caller can skip the tier.
+#[must_use]
+pub fn filter_supported_algorithms(wanted: &str, supported: &BTreeSet<String>) -> Option<String> {
+    let kept = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|algorithm| supported.contains(*algorithm))
+        .collect::<Vec<_>>();
+    (!kept.is_empty()).then(|| kept.join(","))
+}
+
+/// Filter against the local capability set, or pass the list through unchanged
+/// when the capability query was not available on this platform.
+fn local_list(wanted: &str, supported: Option<&BTreeSet<String>>) -> Option<String> {
+    match supported {
+        Some(supported) => filter_supported_algorithms(wanted, supported),
+        None => Some(wanted.to_owned()),
+    }
+}
+
 /// Probe `host` for the strongest compatible SSH algorithm profile.
 ///
-/// Tries each rung from post-quantum down. A rung that negotiates wins; an
-/// unreachable host aborts the walk immediately; all-rungs-rejected means the
-/// peer offers nothing this ladder supports.
+/// Tries each rung from post-quantum down, bounded by the algorithms this local
+/// `ssh` supports (`ssh -Q`). A rung that negotiates wins; an unreachable host
+/// aborts the walk immediately; all-rungs-rejected means the peer offers
+/// nothing this ladder supports.
 ///
 /// # Errors
 ///
@@ -235,12 +293,42 @@ pub fn probe_ssh_algorithms(host: &str, port: Option<u16>) -> Result<SshProbeRes
     validate_hostname(host)?;
     let port = port.unwrap_or(DEFAULT_SSH_PORT);
 
+    let kex_supported = query_local_ssh_algorithms("kex");
+    let ciphers_supported = query_local_ssh_algorithms("cipher");
+    // `HostKeyAlgorithms` / `PubkeyAcceptedAlgorithms` take signature names,
+    // which `ssh -Q key-sig` reports (`ssh -Q key` omits `rsa-sha2-*`), so use
+    // both sets.
+    let keys_supported = match (
+        query_local_ssh_algorithms("key"),
+        query_local_ssh_algorithms("key-sig"),
+    ) {
+        (Some(mut keys), Some(signature_algorithms)) => {
+            keys.extend(signature_algorithms);
+            Some(keys)
+        }
+        (keys, signature_algorithms) => keys.or(signature_algorithms),
+    };
+
+    let mut last_stderr = String::new();
+
     for profile in security_profiles() {
-        let kex = profile.kex_algorithms;
-        let ciphers = profile.ciphers;
+        let Some(kex) = local_list(profile.kex_algorithms, kex_supported.as_ref()) else {
+            continue;
+        };
+        let Some(ciphers) = local_list(profile.ciphers, ciphers_supported.as_ref()) else {
+            continue;
+        };
+        let host_key = profile
+            .host_key_algorithms
+            .and_then(|wanted| local_list(wanted, keys_supported.as_ref()));
+        let pubkey = profile
+            .pubkey_accepted_algorithms
+            .and_then(|wanted| local_list(wanted, keys_supported.as_ref()));
 
         let mut command = Command::new("ssh");
         command
+            .arg("-F")
+            .arg("/dev/null")
             .arg("-o")
             .arg("BatchMode=yes")
             .arg("-o")
@@ -252,12 +340,12 @@ pub fn probe_ssh_algorithms(host: &str, port: Option<u16>) -> Result<SshProbeRes
             .arg("-o")
             .arg(format!("Ciphers={ciphers}"));
 
-        if let Some(host_key) = profile.host_key_algorithms {
+        if let Some(host_key) = host_key {
             command
                 .arg("-o")
                 .arg(format!("HostKeyAlgorithms={host_key}"));
         }
-        if let Some(pubkey) = profile.pubkey_accepted_algorithms {
+        if let Some(pubkey) = pubkey {
             command
                 .arg("-o")
                 .arg(format!("PubkeyAcceptedAlgorithms={pubkey}"));
@@ -274,6 +362,9 @@ pub fn probe_ssh_algorithms(host: &str, port: Option<u16>) -> Result<SshProbeRes
             CoreError::Adapter(format!("failed to run ssh probe for '{host}': {error}"))
         })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(line) = stderr.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+            last_stderr = line.to_owned();
+        }
 
         match classify_ssh_probe_stderr(&stderr) {
             HandshakeOutcome::Negotiated => {
@@ -294,9 +385,11 @@ pub fn probe_ssh_algorithms(host: &str, port: Option<u16>) -> Result<SshProbeRes
         }
     }
 
-    Err(CoreError::Adapter(
-        "no compatible SSH algorithm profile found".to_owned(),
-    ))
+    Err(CoreError::Adapter(if last_stderr.is_empty() {
+        "no compatible SSH algorithm profile found".to_owned()
+    } else {
+        format!("no compatible SSH algorithm profile found: {last_stderr}")
+    }))
 }
 
 /// Persist a probed profile as validated `conn.extra` launch overrides.
@@ -376,12 +469,61 @@ mod tests {
             "Unable to negotiate with 192.168.1.8 port 22: no matching key exchange method found. Their offer: diffie-hellman-group1-sha1",
             "no matching cipher found",
             "no matching host key type found",
+            "Bad key types 'ssh-rsa,ssh-dss'.",
+            "Bad kex 'diffie-hellman-group1-sha1'.",
+            "Bad cipher 'arcfour'.",
+            "Unsupported option KexAlgorithms",
+            "Unknown cipher type 'nope-cbc'",
+            "Unknown key type 'nope-rsa'",
         ] {
             assert_eq!(
                 classify_ssh_probe_stderr(stderr),
                 HandshakeOutcome::AlgorithmMismatch,
                 "stderr {stderr:?}"
             );
+        }
+    }
+
+    #[test]
+    fn filters_against_local_capabilities_in_order() {
+        let supported = BTreeSet::from([
+            "aes256-ctr".to_owned(),
+            "aes128-cbc".to_owned(),
+            "3des-cbc".to_owned(),
+        ]);
+
+        assert_eq!(
+            filter_supported_algorithms("aes256-ctr,arcfour,aes128-cbc", &supported).as_deref(),
+            Some("aes256-ctr,aes128-cbc")
+        );
+        assert_eq!(
+            filter_supported_algorithms("3des-cbc", &supported).as_deref(),
+            Some("3des-cbc")
+        );
+        assert_eq!(
+            filter_supported_algorithms("arcfour,nope-cbc", &supported),
+            None
+        );
+    }
+
+    #[test]
+    fn profiles_never_offer_removed_dsa_algorithms() {
+        for profile in security_profiles() {
+            for list in [
+                Some(profile.kex_algorithms),
+                Some(profile.ciphers),
+                profile.host_key_algorithms,
+                profile.pubkey_accepted_algorithms,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(
+                    !list.contains("ssh-dss"),
+                    "{:?} must not offer ssh-dss: {list}",
+                    profile.tier
+                );
+            }
         }
     }
 
@@ -455,21 +597,21 @@ mod tests {
 
         assert_eq!(
             extra.get("ssh_kex").map(String::as_str),
-            Some("diffie-hellman-group1-sha1")
+            Some("diffie-hellman-group14-sha1,diffie-hellman-group1-sha1")
         );
         assert_eq!(
             extra.get("ssh_ciphers").map(String::as_str),
-            Some("aes128-cbc,3des-cbc")
+            Some("aes256-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc")
         );
         assert_eq!(
             extra.get("ssh_host_key_algorithms").map(String::as_str),
-            Some("ssh-rsa,ssh-dss")
+            Some("ssh-rsa")
         );
         assert_eq!(
             extra
                 .get("ssh_pubkey_accepted_algorithms")
                 .map(String::as_str),
-            Some("ssh-rsa,ssh-dss")
+            Some("ssh-rsa")
         );
         assert_eq!(
             extra.get("ssh_security_tier").map(String::as_str),

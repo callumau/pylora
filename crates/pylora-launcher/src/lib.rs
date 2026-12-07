@@ -15,7 +15,8 @@ mod vnc;
 mod askpass;
 
 use std::collections::BTreeMap;
-use std::process::{Child, Command};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, TerminalAdapter,
@@ -141,6 +142,126 @@ impl TerminalAdapter for GhosttyAdapter {
             args,
             env: inner.env.clone(),
         })
+    }
+}
+
+impl GhosttyAdapter {
+    /// Open `inner` in a new tab of the already running Ghostty instance.
+    ///
+    /// # Errors
+    ///
+    /// Reserved for future argv validation; never fails today.
+    pub fn wrap_new_tab(
+        &self,
+        inner: &LaunchSpec,
+        title: Option<&str>,
+    ) -> Result<LaunchSpec, CoreError> {
+        let mut args = vec!["+new-tab".to_owned()];
+        if let Some(title) = title {
+            args.push(format!("--title={title}"));
+        }
+        args.push("-e".to_owned());
+        args.push(inner.program.clone());
+        args.extend(inner.args.iter().cloned());
+
+        Ok(LaunchSpec {
+            program: "ghostty".to_owned(),
+            args,
+            env: inner.env.clone(),
+        })
+    }
+
+    /// Launch `inner` in a new Ghostty window that stays open after the child
+    /// exits, reusing the user's single-instance Ghostty server.
+    ///
+    /// # Errors
+    ///
+    /// Reserved for future argv validation; never fails today.
+    pub fn wrap_single_instance(
+        &self,
+        inner: &LaunchSpec,
+        title: Option<&str>,
+    ) -> Result<LaunchSpec, CoreError> {
+        let mut args = vec![
+            "--gtk-single-instance=true".to_owned(),
+            "--wait-after-command=true".to_owned(),
+        ];
+        if let Some(title) = title {
+            args.push(format!("--title={title}"));
+        }
+        args.push("-e".to_owned());
+        args.push(inner.program.clone());
+        args.extend(inner.args.iter().cloned());
+
+        Ok(LaunchSpec {
+            program: "ghostty".to_owned(),
+            args,
+            env: inner.env.clone(),
+        })
+    }
+}
+
+/// Wrap `inner` in `pylora exec --hold-on-error` so a failing command leaves its
+/// output on screen until the user presses Enter.
+pub fn wrap_with_hold_on_error(inner: &LaunchSpec, pylora_bin: &Path) -> LaunchSpec {
+    let mut args = vec![
+        "exec".to_owned(),
+        "--hold-on-error".to_owned(),
+        "--".to_owned(),
+        inner.program.clone(),
+    ];
+    args.extend(inner.args.iter().cloned());
+
+    LaunchSpec {
+        program: pylora_bin.display().to_string(),
+        args,
+        env: inner.env.clone(),
+    }
+}
+
+/// Open `inner` in a Ghostty tab, reusing a running instance when possible.
+///
+/// A sibling `pylora` CLI binary wraps the command in `exec --hold-on-error`, so
+/// a failed SSH login stays visible for copying. A fast `+new-tab` call to an
+/// existing single-instance Ghostty is tried first; otherwise a fresh window is
+/// spawned.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Adapter`] when neither launch path can be started.
+pub fn launch_in_ghostty_tab(inner: &LaunchSpec, title: Option<&str>) -> Result<String, CoreError> {
+    let pylora_bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("pylora")))
+        .filter(|path| path.is_file());
+    let effective = match pylora_bin {
+        Some(bin) => wrap_with_hold_on_error(inner, &bin),
+        None => inner.clone(),
+    };
+
+    let tab = GhosttyAdapter.wrap_new_tab(&effective, title)?;
+    if let Ok(status) = Command::new(&tab.program)
+        .args(&tab.args)
+        .envs(&tab.env)
+        .status()
+        && status.success()
+    {
+        focus_ghostty_window();
+        return Ok("Opened new tab in Ghostty".to_owned());
+    }
+
+    spawn_launch_spec(&GhosttyAdapter.wrap_single_instance(&effective, title)?)?;
+    Ok("Launched Ghostty window".to_owned())
+}
+
+/// Best-effort Hyprland focus for the Ghostty window; ignored when absent.
+fn focus_ghostty_window() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", "focuswindow", "class:com.mitchellh.ghostty"])
+            .stdin(Stdio::null())
+            .status();
     }
 }
 
@@ -276,10 +397,10 @@ mod tests {
             .expect("launch spec");
         assert_eq!(spec.program, "ssh");
         for option in [
-            "KexAlgorithms=diffie-hellman-group1-sha1",
-            "Ciphers=aes128-cbc,3des-cbc",
-            "HostKeyAlgorithms=ssh-rsa,ssh-dss",
-            "PubkeyAcceptedAlgorithms=ssh-rsa,ssh-dss",
+            "KexAlgorithms=diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
+            "Ciphers=aes256-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc",
+            "HostKeyAlgorithms=ssh-rsa",
+            "PubkeyAcceptedAlgorithms=ssh-rsa",
         ] {
             assert!(
                 spec.args
@@ -330,6 +451,104 @@ mod tests {
             untitled.args,
             ["-e", "ssh", "--", "alice@example.com"].map(str::to_owned)
         );
+    }
+
+    fn inner_spec() -> LaunchSpec {
+        LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec!["--".to_owned(), "alice@example.com".to_owned()],
+            env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn wraps_inner_command_in_a_ghostty_tab() {
+        let inner = inner_spec();
+
+        let tab = GhosttyAdapter
+            .wrap_new_tab(&inner, Some("prod"))
+            .expect("tab spec");
+        assert_eq!(tab.program, "ghostty");
+        assert_eq!(
+            tab.args,
+            [
+                "+new-tab",
+                "--title=prod",
+                "-e",
+                "ssh",
+                "--",
+                "alice@example.com"
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(tab.env, inner.env);
+
+        let untitled = GhosttyAdapter.wrap_new_tab(&inner, None).expect("tab spec");
+        assert_eq!(
+            untitled.args,
+            ["+new-tab", "-e", "ssh", "--", "alice@example.com"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn wraps_inner_command_as_a_waiting_single_instance_window() {
+        let inner = inner_spec();
+
+        let window = GhosttyAdapter
+            .wrap_single_instance(&inner, Some("prod"))
+            .expect("window spec");
+        assert_eq!(window.program, "ghostty");
+        assert_eq!(
+            window.args,
+            [
+                "--gtk-single-instance=true",
+                "--wait-after-command=true",
+                "--title=prod",
+                "-e",
+                "ssh",
+                "--",
+                "alice@example.com",
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(window.env, inner.env);
+
+        let untitled = GhosttyAdapter
+            .wrap_single_instance(&inner, None)
+            .expect("window spec");
+        assert_eq!(
+            untitled.args,
+            [
+                "--gtk-single-instance=true",
+                "--wait-after-command=true",
+                "-e",
+                "ssh",
+                "--",
+                "alice@example.com",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn wraps_inner_command_in_pylora_exec_hold_on_error() {
+        let inner = inner_spec();
+        let wrapped = wrap_with_hold_on_error(&inner, Path::new("/opt/pylora/bin/pylora"));
+
+        assert_eq!(wrapped.program, "/opt/pylora/bin/pylora");
+        assert_eq!(
+            wrapped.args,
+            [
+                "exec",
+                "--hold-on-error",
+                "--",
+                "ssh",
+                "--",
+                "alice@example.com",
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(wrapped.env, inner.env);
     }
 
     #[cfg(unix)]

@@ -15,7 +15,7 @@ use pylora_core::{
 use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, VncProtocolAdapter, probe_ssh_algorithms, spawn_launch_spec,
+    SshProtocolAdapter, VncProtocolAdapter, launch_in_ghostty_tab, spawn_launch_spec,
 };
 use pylora_logging::{SessionLogStore, SessionLogSummary};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
@@ -178,6 +178,8 @@ pub struct AppState {
     pub inspector_tab: InspectorTab,
     pub locked: bool,
     pub status: StatusMessage,
+    /// Connection whose SSH cipher probe is running off-thread, if any.
+    pub probing_connection_id: Option<Uuid>,
     pub onepassword: ProviderStatus,
     pub ssh_agent: ProviderStatus,
     pub sessions: Vec<SessionLogSummary>,
@@ -327,6 +329,7 @@ impl AppState {
             } else {
                 StatusMessage::idle(note)
             },
+            probing_connection_id: None,
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
@@ -375,6 +378,7 @@ impl AppState {
             status: StatusMessage::idle(
                 "Ready — pick a connection and launch it into Ghostty / FreeRDP / TigerVNC",
             ),
+            probing_connection_id: None,
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
@@ -511,54 +515,88 @@ impl AppState {
         }
     }
 
-    /// Probe the selected SSH connection's negotiated algorithms and persist the
-    /// winning profile into `conn.extra`, committing the change to Git.
-    pub fn probe_selected_ssh(&mut self) {
-        let Some(connection) = self.selected_connection().cloned() else {
-            self.status = StatusMessage::error("Probe failed: no vault connection selected");
-            return;
-        };
-        if !matches!(connection.protocol, ProtocolKind::Ssh) {
-            self.status = StatusMessage::error("Probe failed: selected connection is not SSH");
-            return;
-        }
+    /// Start a non-blocking SSH cipher probe for the selected connection.
+    ///
+    /// Returns the connection id, resolved host and port so the view can run
+    /// [`pylora_launcher::probe_ssh_algorithms`] off-thread and hand the result
+    /// back to [`Self::finish_ssh_probe`].
+    pub fn begin_ssh_probe(&mut self) -> Option<(Uuid, String, Option<u16>)> {
         if self.locked {
             self.status =
                 StatusMessage::error("Probe blocked: vault is locked — unlock it before probing");
-            return;
+            return None;
+        }
+        if self.probing_connection_id.is_some() {
+            self.status = StatusMessage::idle("SSH probe already running…");
+            return None;
         }
 
-        let host = resolve_template(&connection.host, &self.variable_layers(&connection))
-            .unwrap_or_else(|_| connection.host.clone());
-        let result = match probe_ssh_algorithms(&host, connection.port) {
-            Ok(result) => result,
+        let Some(connection) = self.selected_connection().cloned() else {
+            self.status = StatusMessage::error("Probe failed: no vault connection selected");
+            return None;
+        };
+        if !matches!(connection.protocol, ProtocolKind::Ssh) {
+            self.status = StatusMessage::error("Probe failed: selected connection is not SSH");
+            return None;
+        }
+
+        let host = match resolve_template(&connection.host, &self.variable_layers(&connection)) {
+            Ok(host) => host,
             Err(error) => {
-                self.status = StatusMessage::error(format!("Probe failed: {error}"));
+                self.status =
+                    StatusMessage::error(format!("Probe failed: cannot resolve host: {error}"));
+                return None;
+            }
+        };
+
+        self.probing_connection_id = Some(connection.id);
+        self.status = StatusMessage::idle(format!("Probing SSH ciphers for {host}…"));
+        Some((connection.id, host, connection.port))
+    }
+
+    /// Apply a completed SSH probe, persist the winning profile, and commit it.
+    pub fn finish_ssh_probe(
+        &mut self,
+        connection_id: Uuid,
+        result: Result<pylora_launcher::SshProbeResult, CoreError>,
+    ) {
+        self.probing_connection_id = None;
+
+        let probe_result = match result {
+            Ok(probe_result) => probe_result,
+            Err(error) => {
+                self.status = StatusMessage::error(format!("SSH probe failed: {error}"));
                 return;
             }
         };
 
-        let mut updated = connection;
-        pylora_launcher::ssh_probe::apply_profile_to_extra(&mut updated.extra, &result.profile);
-        let message = format!("vault: probe ssh ciphers for {}", updated.name);
-        match self.persist_connection(&updated, &message) {
-            Ok(_) => {
-                self.selected = Some(updated.id);
-                let tier = result.profile.tier.as_str();
-                self.status = match result.profile.warning {
-                    Some(warning) => StatusMessage::warning(format!(
-                        "SSH probe {host}: {tier} — downgraded: {warning}"
-                    )),
-                    None => StatusMessage::success(format!(
-                        "SSH probe {host}: {tier} — profile saved to '{}'",
-                        updated.name
-                    )),
-                };
-            }
-            Err(error) => {
-                self.status = StatusMessage::error(format!("Probe failed: {error}"));
-            }
+        let Some(mut connection) = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+        else {
+            self.status = StatusMessage::error("SSH probe failed: connection not found");
+            return;
+        };
+
+        pylora_launcher::ssh_probe::apply_profile_to_extra(
+            &mut connection.extra,
+            &probe_result.profile,
+        );
+        let message = format!("vault: probe ssh ciphers for {}", connection.name);
+        if let Err(error) = self.persist_connection(&connection, &message) {
+            self.status = StatusMessage::error(format!("SSH probe failed: {error}"));
+            return;
         }
+
+        let tier = probe_result.profile.tier.as_str();
+        self.status = match probe_result.warnings.first() {
+            Some(warning) => {
+                StatusMessage::warning(format!("Probed {}: {tier} — {warning}", probe_result.host))
+            }
+            None => StatusMessage::success(format!("Probed {}: {tier} (saved)", probe_result.host)),
+        };
     }
 
     /// Delete the selected connection from the vault and commit the removal.
@@ -802,7 +840,11 @@ impl AppState {
         }
     }
 
-    /// Build the spec and spawn it, updating the status bar with the command.
+    /// Build the spec and spawn it, updating the status bar with the outcome.
+    ///
+    /// SSH goes through [`launch_in_ghostty_tab`], which opens a new tab in a
+    /// running Ghostty window and wraps the command in `pylora exec
+    /// --hold-on-error` so a failed login stays on screen for copying.
     pub fn launch(&mut self, connection_id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error(
@@ -820,6 +862,17 @@ impl AppState {
             self.status = StatusMessage::error("Launch failed: connection not found");
             return;
         };
+
+        if matches!(conn.protocol, ProtocolKind::Ssh) {
+            let launched = SshProtocolAdapter
+                .build_launch_spec(&conn, &self.variable_layers(&conn))
+                .and_then(|inner| launch_in_ghostty_tab(&inner, Some(&conn.name)));
+            self.status = match launched {
+                Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", conn.name)),
+                Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
+            };
+            return;
+        }
 
         match self.build_launch_spec(&conn) {
             Ok(spec) => {
@@ -1232,6 +1285,8 @@ fn display_arg(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_launcher::ssh_probe::security_profiles;
+    use pylora_launcher::{SshProbeResult, SshSecurityTier};
 
     fn state() -> AppState {
         AppState::build(Vec::new(), None)
@@ -1490,6 +1545,145 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             ["lab"]
+        );
+    }
+
+    #[test]
+    fn begin_ssh_probe_marks_connection_and_blocks_duplicates() {
+        let mut state = state();
+        let bastion = connection(&state, "prod-bastion-1").id;
+        state.select_connection(bastion);
+
+        let started = state.begin_ssh_probe().expect("probe start");
+        assert_eq!(
+            started,
+            (bastion, "bastion1.acme.internal".to_owned(), Some(22))
+        );
+        assert_eq!(state.probing_connection_id, Some(bastion));
+        assert_eq!(state.status.tone, Tone::Idle);
+        assert_eq!(
+            state.status.text,
+            "Probing SSH ciphers for bastion1.acme.internal…"
+        );
+
+        // A second probe is refused while the first one is in flight.
+        assert!(state.begin_ssh_probe().is_none());
+        assert_eq!(state.status.text, "SSH probe already running…");
+        assert_eq!(state.probing_connection_id, Some(bastion));
+
+        // A locked vault never starts a probe.
+        state.probing_connection_id = None;
+        state.toggle_lock();
+        assert!(state.begin_ssh_probe().is_none());
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(state.status.text.contains("locked"));
+        assert_eq!(state.probing_connection_id, None);
+    }
+
+    #[test]
+    fn finish_ssh_probe_persists_tier_and_commits() {
+        let temp = TempDir::new("probe");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(temp.join("vault"), store);
+        let bastion = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .clone();
+        state.select_connection(bastion.id);
+        assert!(state.begin_ssh_probe().is_some());
+        let history_before = state.git_history.len();
+
+        // Modern tier: no downgrade warning, so the probe reports success.
+        let modern = security_profiles()[1].clone();
+        assert_eq!(modern.tier, SshSecurityTier::Modern);
+        state.finish_ssh_probe(
+            bastion.id,
+            Ok(SshProbeResult {
+                host: "bastion1.acme.internal".to_owned(),
+                port: 22,
+                profile: modern,
+                warnings: Vec::new(),
+            }),
+        );
+
+        assert_eq!(state.probing_connection_id, None);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(
+            state.status.text,
+            "Probed bastion1.acme.internal: Modern (saved)"
+        );
+        let saved = state
+            .connections
+            .iter()
+            .find(|conn| conn.id == bastion.id)
+            .expect("saved connection");
+        assert_eq!(
+            saved
+                .extra
+                .get("ssh_security_tier")
+                .and_then(|value| value.as_str()),
+            Some("Modern")
+        );
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: probe ssh ciphers for prod-bastion-1"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+
+        // Ancient legacy tier: the downgrade warning dominates the status bar.
+        let ancient = security_profiles()[4].clone();
+        assert_eq!(ancient.tier, SshSecurityTier::AncientLegacy);
+        assert!(state.begin_ssh_probe().is_some());
+        state.finish_ssh_probe(
+            bastion.id,
+            Ok(SshProbeResult {
+                host: "bastion1.acme.internal".to_owned(),
+                port: 22,
+                profile: ancient.clone(),
+                warnings: vec![ancient.warning.expect("legacy warning").to_owned()],
+            }),
+        );
+
+        assert_eq!(state.probing_connection_id, None);
+        assert_eq!(state.status.tone, Tone::Warning, "{}", state.status.text);
+        assert!(
+            state
+                .status
+                .text
+                .starts_with("Probed bastion1.acme.internal: AncientLegacy — ")
+        );
+        let downgraded = state
+            .connections
+            .iter()
+            .find(|conn| conn.id == bastion.id)
+            .expect("downgraded connection");
+        assert_eq!(
+            downgraded
+                .extra
+                .get("ssh_security_tier")
+                .and_then(|value| value.as_str()),
+            Some("AncientLegacy")
+        );
+        assert_eq!(state.git_history.len(), history_before + 2);
+    }
+
+    #[test]
+    fn finish_ssh_probe_error_clears_probe_state() {
+        let mut state = state();
+        let bastion = connection(&state, "prod-bastion-1").id;
+        state.select_connection(bastion);
+        assert!(state.begin_ssh_probe().is_some());
+
+        state.finish_ssh_probe(bastion, Err(CoreError::Adapter("ssh missing".to_owned())));
+
+        assert_eq!(state.probing_connection_id, None);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(
+            state.status.text,
+            "SSH probe failed: adapter error: ssh missing"
         );
     }
 

@@ -36,6 +36,9 @@ Usage:
   pylora status                     Probe the external secret providers
   pylora record --vault-root <path> --vault-id <uuid> --session-id <id> [--cast] -- <cmd> [args...]
                                     Record a command's output into session logs
+  pylora exec [--hold-on-error] -- <cmd> [args...]
+                                    Run a command in this TTY, optionally keeping the
+                                    tab open on failure so its output can be copied
   pylora --help                     Show this help";
 
 #[cfg(unix)]
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
         Some("discover") => run_discover(),
         Some("status") => run_status(),
         Some("record") => run_record(args),
+        Some("exec") => run_exec(args),
         Some("-h" | "--help") | None => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -252,6 +256,86 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
         cast,
         command,
     })
+}
+
+/// Parsed `pylora exec` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecArgs {
+    hold_on_error: bool,
+    command: Vec<String>,
+}
+
+/// `pylora exec`: run the command in this TTY, inheriting stdio.
+fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_exec_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("pylora exec: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let program = &parsed.command[0];
+    // Inherited stdio, no shell and no pipes: the child owns the real TTY.
+    let status = match Command::new(program).args(&parsed.command[1..]).status() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("pylora exec: failed to spawn '{program}': {error}");
+            if parsed.hold_on_error {
+                hold_on_error(-1);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !status.success() && parsed.hold_on_error {
+        hold_on_error(status.code().unwrap_or(-1));
+    }
+    exit_code(status)
+}
+
+/// Parse `exec` flags and the `--` command, never reordering or guessing.
+///
+/// # Errors
+///
+/// Returns a short message for an unknown option, a stray argument, or an empty
+/// command.
+fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, String> {
+    let mut hold_on_error = false;
+    let mut command = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--hold-on-error" => hold_on_error = true,
+            "--" => {
+                command.extend(args);
+                break;
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' (did you forget the '--' separator?)"
+                ));
+            }
+        }
+    }
+
+    if command.is_empty() {
+        return Err("missing command after '--'".to_owned());
+    }
+
+    Ok(ExecArgs {
+        hold_on_error,
+        command,
+    })
+}
+
+/// Keep the terminal tab open after a failure until the user acknowledges it.
+fn hold_on_error(code: i32) {
+    eprintln!("\n[pylora] Command exited with status {code}. Press Enter to close...");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
 }
 
 /// Value following a flag, or an error naming the flag (never its value).
@@ -447,6 +531,46 @@ mod tests {
         assert_eq!(error, "unknown option '--turbo'");
 
         let error = parse_record_args(args(&["stray", "--", "true"])).expect_err("stray");
+        assert!(error.contains("unexpected argument 'stray'"), "{error}");
+    }
+
+    #[test]
+    fn parses_exec_flags_and_command() {
+        let parsed = parse_exec_args(args(&[
+            "--hold-on-error",
+            "--",
+            "ssh",
+            "--",
+            "-p",
+            "2222",
+            "alice@example.com",
+        ]))
+        .expect("parse");
+
+        assert!(parsed.hold_on_error);
+        // Everything after the first `--` belongs to the child, verbatim.
+        assert_eq!(
+            parsed.command,
+            ["ssh", "--", "-p", "2222", "alice@example.com"].map(str::to_owned)
+        );
+
+        let plain = parse_exec_args(args(&["--", "true"])).expect("parse");
+        assert!(!plain.hold_on_error);
+        assert_eq!(plain.command, ["true".to_owned()]);
+    }
+
+    #[test]
+    fn rejects_bad_exec_invocations() {
+        let error = parse_exec_args(args(&[])).expect_err("empty");
+        assert_eq!(error, "missing command after '--'");
+
+        let error = parse_exec_args(args(&["--hold-on-error"])).expect_err("dangling flag");
+        assert_eq!(error, "missing command after '--'");
+
+        let error = parse_exec_args(args(&["--turbo", "--", "true"])).expect_err("unknown");
+        assert_eq!(error, "unknown option '--turbo'");
+
+        let error = parse_exec_args(args(&["stray", "--", "true"])).expect_err("stray");
         assert!(error.contains("unexpected argument 'stray'"), "{error}");
     }
 
