@@ -1,15 +1,16 @@
-//! Git-backed vault storage: canonical JSON serialization and authenticated
-//! data (AAD) binding for encrypted files.
+//! Git-backed vault storage: canonical JSON serialization, authenticated data
+//! (AAD) binding, and hybrid post-quantum encryption for vault files.
 //!
-//! This crate owns the on-disk vault format. Encryption itself lives in the
-//! PQC milestone; every function here is deterministic and headless-testable.
+//! This crate owns the on-disk vault format and the VMK key hierarchy. Every
+//! operation is headless-testable and secrets stay in zeroizing wrappers.
 
 pub mod aad;
 pub mod canonical;
+pub mod crypto;
 
 use thiserror::Error;
 
-/// Failure while serializing a vault entity or building its AAD.
+/// Failure from vault serialization, path validation, or cryptography.
 #[derive(Debug, Error)]
 pub enum VaultError {
     #[error("vault entity serialization failed: {0}")]
@@ -24,6 +25,26 @@ pub enum VaultError {
     NullByteInPath,
     #[error("vault path must not contain '..' traversal segments")]
     PathTraversal,
+    #[error("vault file authentication failed")]
+    AuthenticationFailed,
+    #[error("invalid encrypted envelope: {0}")]
+    InvalidEnvelope(&'static str),
+    #[error("invalid cryptographic key material: {0}")]
+    InvalidKeyMaterial(&'static str),
+    #[error("insecure cryptographic parameters: {0}")]
+    InsecureParameters(&'static str),
+    #[error("signature verification failed")]
+    SignatureVerificationFailed,
+    #[error("key derivation failed")]
+    KeyDerivation,
+    #[error("encryption failed")]
+    EncryptionFailed,
+    #[error("signing failed")]
+    SigningFailed,
+    #[error("base64 decoding failed: {0}")]
+    Base64(#[from] base64::DecodeError),
+    #[error("system random number generator failed: {0}")]
+    Random(#[from] getrandom::Error),
 }
 
 pub use aad::build_file_aad;

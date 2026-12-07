@@ -1,0 +1,344 @@
+//! Multi-recipient team mode: hybrid `ML-KEM-1024` + `X25519` VMK wrapping.
+//!
+//! Each recipient publishes an ML-KEM-1024 encapsulation key and an X25519
+//! public key. The sender encapsulates to both, AND-combines the two 32-byte
+//! shared secrets through HKDF-SHA3-256, and seals the VMK under the resulting
+//! wrapping key. Breaking only the lattice half or only the classical half
+//! yields no key material, so a future quantum break of X25519 alone cannot
+//! recover the VMK.
+
+use getrandom::{SysRng, rand_core::UnwrapErr};
+use hkdf::SimpleHkdf;
+use ml_kem::{
+    Ciphertext, Decapsulate, Encapsulate, Key, KeyExport, MlKem1024, Seed,
+    ml_kem_1024::{DecapsulationKey, EncapsulationKey},
+};
+use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_256};
+use uuid::Uuid;
+use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::VaultError;
+use crate::crypto::aead::{decode_nonce, open_bytes, seal_bytes};
+use crate::crypto::types::VaultMasterKey;
+use crate::crypto::{b64_decode, b64_encode, random_array};
+
+const KEM_CONTEXT_PREFIX: &str = "pylora-vmk-kem-v1";
+
+/// Public recipient material for hybrid VMK wrapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridKemPublicKey {
+    /// Stable recipient identity bound into the wrap transcript.
+    pub recipient_id: String,
+    /// Base64 of the ML-KEM-1024 encapsulation key.
+    pub ml_kem_1024_ek_b64: String,
+    /// Base64 of the recipient's static X25519 public key.
+    pub x25519_pk_b64: String,
+}
+
+/// Secret recipient keypair for hybrid VMK unwrapping.
+///
+/// Intentionally implements neither `Debug`, `Display`, nor `Serialize`.
+pub struct HybridKemKeypair {
+    recipient_id: String,
+    ml_kem_decapsulation_key: DecapsulationKey,
+    x25519_static_secret: StaticSecret,
+}
+
+impl HybridKemKeypair {
+    /// Generate a fresh ML-KEM-1024 and X25519 keypair from the OS CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Random`] when the system CSPRNG fails.
+    pub fn generate(recipient_id: impl Into<String>) -> Result<Self, VaultError> {
+        let ml_kem_seed = Zeroizing::new(Seed::from(random_array::<64>()?));
+        let ml_kem_decapsulation_key = DecapsulationKey::from_seed(*ml_kem_seed);
+        let x25519_static_secret = StaticSecret::from(random_array::<32>()?);
+
+        Ok(Self {
+            recipient_id: recipient_id.into(),
+            ml_kem_decapsulation_key,
+            x25519_static_secret,
+        })
+    }
+
+    /// Borrow the stable recipient identity.
+    #[must_use]
+    pub fn recipient_id(&self) -> &str {
+        &self.recipient_id
+    }
+
+    /// Export the public half for distribution to senders.
+    #[must_use]
+    pub fn public_key(&self) -> HybridKemPublicKey {
+        let ml_kem_ek = self.ml_kem_decapsulation_key.encapsulation_key();
+        let x25519_pk = PublicKey::from(&self.x25519_static_secret);
+
+        HybridKemPublicKey {
+            recipient_id: self.recipient_id.clone(),
+            ml_kem_1024_ek_b64: b64_encode(ml_kem_ek.to_bytes().as_ref()),
+            x25519_pk_b64: b64_encode(&x25519_pk.to_bytes()),
+        }
+    }
+}
+
+/// Public form of a VMK wrapped to one team recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridWrappedVmk {
+    /// Recipient this wrap block belongs to.
+    pub recipient_id: String,
+    /// Base64 of the ML-KEM-1024 ciphertext.
+    pub ml_kem_ct_b64: String,
+    /// Base64 of the sender's ephemeral X25519 public key.
+    pub x25519_ephemeral_pk_b64: String,
+    /// Base64 of the 192-bit XChaCha20-Poly1305 nonce.
+    pub nonce_b64: String,
+    /// Base64 of the wrapped VMK ciphertext and tag.
+    pub ciphertext_b64: String,
+}
+
+/// Wrap `vmk` for one team recipient with hybrid ML-KEM-1024 + X25519.
+///
+/// # Errors
+///
+/// Returns a [`VaultError`] when the recipient key is malformed, the CSPRNG
+/// fails, the X25519 result is non-contributory, key derivation fails, or
+/// encryption fails.
+pub fn wrap_vmk_for_recipient(
+    vmk: &VaultMasterKey,
+    recipient: &HybridKemPublicKey,
+    vault_id: Uuid,
+) -> Result<HybridWrappedVmk, VaultError> {
+    let ml_kem_ek = decode_ml_kem_encapsulation_key(&recipient.ml_kem_1024_ek_b64)?;
+    let recipient_x25519_pk = PublicKey::from(decode_32(
+        &recipient.x25519_pk_b64,
+        "X25519 recipient public key",
+    )?);
+
+    let (ml_kem_ct, ml_kem_shared) = ml_kem_ek.encapsulate_with_rng(&mut UnwrapErr(SysRng));
+    let ml_kem_shared = Zeroizing::new(ml_kem_shared);
+    let ephemeral_secret = EphemeralSecret::random_from_rng(&mut UnwrapErr(SysRng));
+    let ephemeral_pk = PublicKey::from(&ephemeral_secret);
+    let x25519_shared = ephemeral_secret.diffie_hellman(&recipient_x25519_pk);
+
+    let wrapping_key = combine_shared_secrets(
+        ml_kem_shared.as_ref(),
+        &x25519_shared,
+        ml_kem_ct.as_ref(),
+        ephemeral_pk.as_bytes(),
+        recipient_x25519_pk.as_bytes(),
+        vault_id,
+        &recipient.recipient_id,
+    )?;
+    let nonce = random_array::<24>()?;
+    let aad = kem_context(vault_id, &recipient.recipient_id);
+    let ciphertext = seal_bytes(&wrapping_key, &nonce, aad.as_bytes(), vmk.as_bytes())?;
+
+    Ok(HybridWrappedVmk {
+        recipient_id: recipient.recipient_id.clone(),
+        ml_kem_ct_b64: b64_encode(ml_kem_ct.as_ref()),
+        x25519_ephemeral_pk_b64: b64_encode(ephemeral_pk.as_bytes()),
+        nonce_b64: b64_encode(&nonce),
+        ciphertext_b64: b64_encode(&ciphertext),
+    })
+}
+
+/// Unwrap the VMK from one hybrid wrap block.
+///
+/// A wrong keypair, wrong vault ID, or any tampering with either KEM half
+/// fails as [`VaultError::AuthenticationFailed`].
+///
+/// # Errors
+///
+/// Returns a [`VaultError`] when the wrap block is malformed or does not
+/// authenticate under the supplied keypair and vault ID.
+pub fn unwrap_vmk_for_recipient(
+    wrapped: &HybridWrappedVmk,
+    keypair: &HybridKemKeypair,
+    vault_id: Uuid,
+) -> Result<VaultMasterKey, VaultError> {
+    if wrapped.recipient_id != keypair.recipient_id {
+        return Err(VaultError::AuthenticationFailed);
+    }
+
+    let ml_kem_ct_bytes = b64_decode(&wrapped.ml_kem_ct_b64)?;
+    let ml_kem_ct = Ciphertext::<MlKem1024>::try_from(ml_kem_ct_bytes.as_slice())
+        .map_err(|_| VaultError::InvalidEnvelope("ML-KEM-1024 ciphertext must be fixed size"))?;
+    let ephemeral_pk = PublicKey::from(decode_32(
+        &wrapped.x25519_ephemeral_pk_b64,
+        "X25519 ephemeral public key",
+    )?);
+
+    let ml_kem_shared = Zeroizing::new(keypair.ml_kem_decapsulation_key.decapsulate(&ml_kem_ct));
+    let x25519_shared = keypair.x25519_static_secret.diffie_hellman(&ephemeral_pk);
+    let recipient_x25519_pk = PublicKey::from(&keypair.x25519_static_secret);
+
+    let wrapping_key = combine_shared_secrets(
+        ml_kem_shared.as_ref(),
+        &x25519_shared,
+        ml_kem_ct.as_ref(),
+        ephemeral_pk.as_bytes(),
+        recipient_x25519_pk.as_bytes(),
+        vault_id,
+        &wrapped.recipient_id,
+    )?;
+    let nonce = decode_nonce(&wrapped.nonce_b64)?;
+    let ciphertext = b64_decode(&wrapped.ciphertext_b64)?;
+    let aad = kem_context(vault_id, &wrapped.recipient_id);
+    let plaintext = Zeroizing::new(open_bytes(
+        &wrapping_key,
+        &nonce,
+        aad.as_bytes(),
+        &ciphertext,
+    )?);
+    let mut vmk_bytes: [u8; 32] = plaintext
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::InvalidKeyMaterial("vault master key must be 32 bytes"))?;
+    let vmk = VaultMasterKey::from_bytes(vmk_bytes);
+    vmk_bytes.zeroize();
+
+    Ok(vmk)
+}
+
+/// AND-compose the ML-KEM and X25519 shared secrets into a wrapping key.
+fn combine_shared_secrets(
+    ml_kem_shared: &[u8],
+    x25519_shared: &x25519_dalek::SharedSecret,
+    ml_kem_ct: &[u8],
+    x25519_ephemeral_pk: &[u8; 32],
+    x25519_recipient_pk: &[u8; 32],
+    vault_id: Uuid,
+    recipient_id: &str,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if ml_kem_shared.len() != 32 {
+        return Err(VaultError::InvalidKeyMaterial(
+            "ML-KEM-1024 shared secret must be 32 bytes",
+        ));
+    }
+    if !x25519_shared.was_contributory() || x25519_shared.as_bytes().iter().all(|byte| *byte == 0) {
+        return Err(VaultError::InvalidKeyMaterial(
+            "X25519 shared secret is non-contributory",
+        ));
+    }
+
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(ml_kem_shared);
+    ikm[32..].copy_from_slice(x25519_shared.as_bytes());
+
+    let mut hasher = Sha3_256::new();
+    hasher.update(ml_kem_ct);
+    hasher.update(x25519_ephemeral_pk);
+    hasher.update(x25519_recipient_pk);
+    let salt = hasher.finalize();
+
+    let mut wrapping_key = Zeroizing::new([0u8; 32]);
+    SimpleHkdf::<Sha3_256>::new(Some(&salt), &*ikm)
+        .expand(
+            kem_context(vault_id, recipient_id).as_bytes(),
+            &mut *wrapping_key,
+        )
+        .map_err(|_| VaultError::KeyDerivation)?;
+    Ok(wrapping_key)
+}
+
+fn decode_ml_kem_encapsulation_key(encoded: &str) -> Result<EncapsulationKey, VaultError> {
+    let bytes = b64_decode(encoded)?;
+    let key = Key::<EncapsulationKey>::try_from(bytes.as_slice()).map_err(|_| {
+        VaultError::InvalidKeyMaterial("ML-KEM-1024 encapsulation key must be fixed size")
+    })?;
+    EncapsulationKey::new(&key)
+        .map_err(|_| VaultError::InvalidKeyMaterial("invalid ML-KEM-1024 encapsulation key"))
+}
+
+fn decode_32(encoded: &str, field: &'static str) -> Result<[u8; 32], VaultError> {
+    b64_decode(encoded)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::InvalidKeyMaterial(field))
+}
+
+fn kem_context(vault_id: Uuid, recipient_id: &str) -> String {
+    format!("{KEM_CONTEXT_PREFIX}\0{vault_id}\0{recipient_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VAULT_ID: Uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+
+    fn flip_base64(encoded: &str, index: usize) -> String {
+        let mut bytes = b64_decode(encoded).expect("decode");
+        bytes[index] ^= 0x01;
+        b64_encode(&bytes)
+    }
+
+    #[test]
+    fn round_trips_the_vmk() {
+        let vmk = VaultMasterKey::from_bytes([0x77; 32]);
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let wrapped = wrap_vmk_for_recipient(&vmk, &keypair.public_key(), VAULT_ID).expect("wrap");
+        let unwrapped = unwrap_vmk_for_recipient(&wrapped, &keypair, VAULT_ID).expect("unwrap");
+        assert_eq!(unwrapped.as_bytes(), vmk.as_bytes());
+    }
+
+    #[test]
+    fn rejects_wrong_recipient_keypair() {
+        let vmk = VaultMasterKey::from_bytes([0x88; 32]);
+        let alice = HybridKemKeypair::generate("alice").expect("alice");
+        let bob = HybridKemKeypair::generate("bob").expect("bob");
+        let wrapped = wrap_vmk_for_recipient(&vmk, &alice.public_key(), VAULT_ID).expect("wrap");
+        assert!(matches!(
+            unwrap_vmk_for_recipient(&wrapped, &bob, VAULT_ID),
+            Err(VaultError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn rejects_corrupted_ml_kem_ciphertext() {
+        let vmk = VaultMasterKey::from_bytes([0x99; 32]);
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let wrapped = wrap_vmk_for_recipient(&vmk, &keypair.public_key(), VAULT_ID).expect("wrap");
+        let mut forged = wrapped.clone();
+        forged.ml_kem_ct_b64 = flip_base64(&wrapped.ml_kem_ct_b64, 0);
+        assert!(unwrap_vmk_for_recipient(&forged, &keypair, VAULT_ID).is_err());
+    }
+
+    #[test]
+    fn rejects_corrupted_x25519_ephemeral_public_key() {
+        let vmk = VaultMasterKey::from_bytes([0xaa; 32]);
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let wrapped = wrap_vmk_for_recipient(&vmk, &keypair.public_key(), VAULT_ID).expect("wrap");
+        let mut forged = wrapped.clone();
+        forged.x25519_ephemeral_pk_b64 = flip_base64(&wrapped.x25519_ephemeral_pk_b64, 0);
+        assert!(unwrap_vmk_for_recipient(&forged, &keypair, VAULT_ID).is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_vault_id() {
+        let vmk = VaultMasterKey::from_bytes([0xbb; 32]);
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let wrapped = wrap_vmk_for_recipient(&vmk, &keypair.public_key(), VAULT_ID).expect("wrap");
+        assert!(matches!(
+            unwrap_vmk_for_recipient(&wrapped, &keypair, Uuid::from_u128(1)),
+            Err(VaultError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_recipient_public_material() {
+        let vmk = VaultMasterKey::from_bytes([0xcc; 32]);
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let mut public_key = keypair.public_key();
+
+        public_key.x25519_pk_b64 = b64_encode(&[0u8; 31]);
+        assert!(wrap_vmk_for_recipient(&vmk, &public_key, VAULT_ID).is_err());
+
+        let mut public_key = keypair.public_key();
+        public_key.ml_kem_1024_ek_b64 = b64_encode(&[0u8; 16]);
+        assert!(wrap_vmk_for_recipient(&vmk, &public_key, VAULT_ID).is_err());
+    }
+}
