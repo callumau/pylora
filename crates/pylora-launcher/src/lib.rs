@@ -9,6 +9,7 @@
 mod discovery;
 mod rdp;
 pub mod ssh_probe;
+pub mod terminals;
 mod vnc;
 
 #[cfg(unix)]
@@ -16,7 +17,7 @@ mod askpass;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, TerminalAdapter,
@@ -29,6 +30,7 @@ pub use ssh_probe::{
     SshCryptoProfile, SshProbeResult, SshSecurityTier, probe_ssh_algorithms,
     validate_ssh_algorithm_list,
 };
+pub use terminals::{TerminalKind, detect_available_terminals, launch_in_terminal};
 pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
 
 #[cfg(unix)]
@@ -230,39 +232,7 @@ pub fn wrap_with_hold_on_error(inner: &LaunchSpec, pylora_bin: &Path) -> LaunchS
 ///
 /// Returns [`CoreError::Adapter`] when neither launch path can be started.
 pub fn launch_in_ghostty_tab(inner: &LaunchSpec, title: Option<&str>) -> Result<String, CoreError> {
-    let pylora_bin = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("pylora")))
-        .filter(|path| path.is_file());
-    let effective = match pylora_bin {
-        Some(bin) => wrap_with_hold_on_error(inner, &bin),
-        None => inner.clone(),
-    };
-
-    let tab = GhosttyAdapter.wrap_new_tab(&effective, title)?;
-    if let Ok(status) = Command::new(&tab.program)
-        .args(&tab.args)
-        .envs(&tab.env)
-        .status()
-        && status.success()
-    {
-        focus_ghostty_window();
-        return Ok("Opened new tab in Ghostty".to_owned());
-    }
-
-    spawn_launch_spec(&GhosttyAdapter.wrap_single_instance(&effective, title)?)?;
-    Ok("Launched Ghostty window".to_owned())
-}
-
-/// Best-effort Hyprland focus for the Ghostty window; ignored when absent.
-fn focus_ghostty_window() {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("hyprctl")
-            .args(["dispatch", "focuswindow", "class:com.mitchellh.ghostty"])
-            .stdin(Stdio::null())
-            .status();
-    }
+    launch_in_terminal(inner, title, Some(TerminalKind::Ghostty))
 }
 
 /// Spawn a [`LaunchSpec`] directly — no shell, no string concatenation.

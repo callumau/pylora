@@ -15,7 +15,7 @@ use pylora_core::{
 use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, VncProtocolAdapter, launch_in_ghostty_tab, spawn_launch_spec,
+    SshProtocolAdapter, VncProtocolAdapter, launch_in_terminal, spawn_launch_spec,
 };
 use pylora_logging::{SessionLogStore, SessionLogSummary};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
@@ -842,9 +842,10 @@ impl AppState {
 
     /// Build the spec and spawn it, updating the status bar with the outcome.
     ///
-    /// SSH goes through [`launch_in_ghostty_tab`], which opens a new tab in a
-    /// running Ghostty window and wraps the command in `pylora exec
-    /// --hold-on-error` so a failed login stays on screen for copying.
+    /// SSH goes through [`launch_in_terminal`], which opens a new tab in the
+    /// user's installed terminal (auto-detected across Linux, macOS, and
+    /// Windows) and wraps the command in `pylora exec --hold-on-error` so a
+    /// failed login stays on screen for copying.
     pub fn launch(&mut self, connection_id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error(
@@ -866,7 +867,7 @@ impl AppState {
         if matches!(conn.protocol, ProtocolKind::Ssh) {
             let launched = SshProtocolAdapter
                 .build_launch_spec(&conn, &self.variable_layers(&conn))
-                .and_then(|inner| launch_in_ghostty_tab(&inner, Some(&conn.name)));
+                .and_then(|inner| launch_in_terminal(&inner, Some(&conn.name), None));
             self.status = match launched {
                 Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", conn.name)),
                 Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
