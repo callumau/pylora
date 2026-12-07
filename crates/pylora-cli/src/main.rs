@@ -4,18 +4,18 @@
 //! headless library crates, so the desktop app and the CLI cannot drift.
 //! `askpass` is the self-invoked `SSH_ASKPASS` helper (secret over a local
 //! socket, token over the environment, never `argv`), `discover` and `status`
-//! are read-only probes, and `record` streams a child's stdout to stdout and to
-//! the session log writer without a shell.
+//! are read-only probes, and `record` runs a child inside a recorded PTY,
+//! echoing its output to this terminal and to the session log writer.
 
 #![deny(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 
 use pylora_core::{DeviceDiscovery, ProtocolKind};
 use pylora_launcher::SshConfigDiscovery;
-use pylora_logging::SessionLogStore;
+use pylora_logging::{PtyRecordConfig, SessionLogStore, run_pty_recorded};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
 use uuid::Uuid;
 
@@ -344,11 +344,11 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-/// Run the recorded command, echoing stdout while capturing it.
+/// Run the recorded command inside a PTY, echoing its output while capturing it.
 fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     let store = SessionLogStore::default_xdg().map_err(|error| error.to_string())?;
     let (cols, rows) = terminal_size();
-    let mut writer = store
+    let writer = store
         .create_session(
             &args.vault_root,
             args.vault_id,
@@ -359,50 +359,21 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
         )
         .map_err(|error| error.to_string())?;
 
-    let program = &args.command[0];
-    let mut child = Command::new(program)
-        .args(&args.command[1..])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("failed to spawn '{program}': {error}"))?;
+    let config = PtyRecordConfig {
+        program: args.command[0].clone(),
+        args: args.command[1..].to_vec(),
+        cols,
+        rows,
+    };
+    let outcome = run_pty_recorded(&config, writer, true).map_err(|error| error.to_string())?;
 
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "child stdout was not captured".to_owned())?;
-    let mut stdout = std::io::stdout().lock();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        let read = child_stdout
-            .read(&mut buffer)
-            .map_err(|error| format!("failed to read '{program}' output: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        let chunk = &buffer[..read];
-        stdout
-            .write_all(chunk)
-            .and_then(|()| stdout.flush())
-            .map_err(|error| format!("failed to write to stdout: {error}"))?;
-        writer
-            .write_chunk(chunk)
-            .map_err(|error| format!("failed to write session log: {error}"))?;
-    }
-
-    let status = child
-        .wait()
-        .map_err(|error| format!("failed to wait for '{program}': {error}"))?;
-    let paths = writer
-        .finish()
-        .map_err(|error| format!("failed to finish session log: {error}"))?;
-
-    eprintln!("raw log: {}", paths.raw_path.display());
-    eprintln!("clean log: {}", paths.clean_path.display());
-    if let Some(cast_path) = &paths.cast_path {
+    eprintln!("raw log: {}", outcome.paths.raw_path.display());
+    eprintln!("clean log: {}", outcome.paths.clean_path.display());
+    if let Some(cast_path) = &outcome.paths.cast_path {
         eprintln!("cast log: {}", cast_path.display());
     }
 
-    Ok(exit_code(status))
+    Ok(recorded_exit_code(outcome.exit_code))
 }
 
 /// Terminal size from `COLUMNS` / `LINES`, defaulting to 80x24.
@@ -415,6 +386,11 @@ fn terminal_size() -> (u16, u16) {
             .unwrap_or(default)
     };
     (dimension("COLUMNS", 80), dimension("LINES", 24))
+}
+
+/// Map a recorded PTY child's exit code onto ours, out-of-range meaning failure.
+fn recorded_exit_code(code: u32) -> ExitCode {
+    u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
 /// Map the child's exit status onto ours, treating signal death as failure.
