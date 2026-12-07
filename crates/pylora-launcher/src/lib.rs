@@ -8,6 +8,7 @@
 
 mod discovery;
 mod rdp;
+pub mod ssh_probe;
 mod vnc;
 
 #[cfg(unix)]
@@ -23,6 +24,10 @@ use pylora_core::{
 
 pub use discovery::{SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, parse_ssh_config};
 pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
+pub use ssh_probe::{
+    SshCryptoProfile, SshProbeResult, SshSecurityTier, probe_ssh_algorithms,
+    validate_ssh_algorithm_list,
+};
 pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
 
 #[cfg(unix)]
@@ -49,10 +54,21 @@ impl ProtocolAdapter for SshProtocolAdapter {
         let host = resolve_template(&conn.host, layers)?;
         validate_hostname(&host)?;
 
-        let mut args = vec![
-            "-o".to_owned(),
-            format!("KexAlgorithms={SSH_KEX_ALGORITHMS}"),
-        ];
+        let kex = ssh_algorithm_override(conn, "ssh_kex")?.unwrap_or(SSH_KEX_ALGORITHMS);
+        let mut args = vec!["-o".to_owned(), format!("KexAlgorithms={kex}")];
+
+        if let Some(ciphers) = ssh_algorithm_override(conn, "ssh_ciphers")? {
+            args.push("-o".to_owned());
+            args.push(format!("Ciphers={ciphers}"));
+        }
+        if let Some(host_key) = ssh_algorithm_override(conn, "ssh_host_key_algorithms")? {
+            args.push("-o".to_owned());
+            args.push(format!("HostKeyAlgorithms={host_key}"));
+        }
+        if let Some(pubkey) = ssh_algorithm_override(conn, "ssh_pubkey_accepted_algorithms")? {
+            args.push("-o".to_owned());
+            args.push(format!("PubkeyAcceptedAlgorithms={pubkey}"));
+        }
 
         if let Some(port) = conn.port {
             args.push("-p".to_owned());
@@ -80,6 +96,22 @@ impl ProtocolAdapter for SshProtocolAdapter {
             env: BTreeMap::new(),
         })
     }
+}
+
+/// Read a validated algorithm override from `conn.extra`.
+///
+/// Shared vaults are untrusted: an override is only used when it is a string
+/// that passes [`validate_ssh_algorithm_list`], so it can never smuggle in an
+/// extra `-o` option or shell syntax. Non-string values are ignored.
+fn ssh_algorithm_override<'a>(
+    conn: &'a ConnectionEntry,
+    field: &'static str,
+) -> Result<Option<&'a str>, CoreError> {
+    let Some(value) = conn.extra.get(field).and_then(|value| value.as_str()) else {
+        return Ok(None);
+    };
+    validate_ssh_algorithm_list(field, value)?;
+    Ok(Some(value))
 }
 
 /// Ghostty terminal adapter (V1).
@@ -227,6 +259,50 @@ mod tests {
         assert!(matches!(
             error,
             CoreError::Validation(pylora_core::ValidationError::LeadingDash { field: "username" })
+        ));
+    }
+
+    #[test]
+    fn applies_probed_legacy_profile_and_rejects_bad_override() {
+        let profile = ssh_probe::security_profiles()
+            .iter()
+            .find(|profile| profile.tier == SshSecurityTier::AncientLegacy)
+            .expect("ancient legacy profile");
+        let mut conn = connection("legacy.example.com", Some("alice"));
+        ssh_probe::apply_profile_to_extra(&mut conn.extra, profile);
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+        assert_eq!(spec.program, "ssh");
+        for option in [
+            "KexAlgorithms=diffie-hellman-group1-sha1",
+            "Ciphers=aes128-cbc,3des-cbc",
+            "HostKeyAlgorithms=ssh-rsa,ssh-dss",
+            "PubkeyAcceptedAlgorithms=ssh-rsa,ssh-dss",
+        ] {
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == option),
+                "missing {option} in {:?}",
+                spec.args
+            );
+        }
+        let len = spec.args.len();
+        assert_eq!(spec.args[len - 2], "--");
+        assert_eq!(spec.args[len - 1], "alice@legacy.example.com");
+
+        let mut invalid = connection("example.com", None);
+        invalid
+            .extra
+            .insert("ssh_kex".to_owned(), "-oProxyCommand=sh".into());
+        let error = SshProtocolAdapter
+            .build_launch_spec(&invalid, &VariableLayers::default())
+            .expect_err("algorithm override must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(pylora_core::ValidationError::LeadingDash { field: "ssh_kex" })
         ));
     }
 
