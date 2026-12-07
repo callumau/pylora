@@ -6,19 +6,24 @@
 //! view layer only renders this state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use pylora_core::{
     ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FolderEntry, LaunchSpec,
     ProtocolAdapter, ProtocolKind, SecretRef, TerminalAdapter, VariableLayers, resolve_template,
 };
+use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, VncProtocolAdapter, spawn_launch_spec,
+    SshProtocolAdapter, VncProtocolAdapter, probe_ssh_algorithms, spawn_launch_spec,
 };
 use pylora_logging::{SessionLogStore, SessionLogSummary};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
-use pylora_vault::LocalOverlay;
+use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use uuid::Uuid;
+
+/// Vault files staged for the very first commit of a freshly created vault.
+const SEED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
 
 /// Colour-coded meaning of a status message or provider pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +53,13 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Success,
+        }
+    }
+
+    fn warning(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Warning,
         }
     }
 
@@ -109,12 +121,13 @@ pub enum InspectorTab {
     #[default]
     Details,
     LocalOverlay,
+    Git,
     Logs,
 }
 
 impl InspectorTab {
     /// Every inspector tab, left to right.
-    pub const ALL: [Self; 3] = [Self::Details, Self::LocalOverlay, Self::Logs];
+    pub const ALL: [Self; 4] = [Self::Details, Self::LocalOverlay, Self::Git, Self::Logs];
 
     /// Tab label.
     #[must_use]
@@ -122,6 +135,7 @@ impl InspectorTab {
         match self {
             Self::Details => "Details",
             Self::LocalOverlay => "Local Overlay",
+            Self::Git => "Git",
             Self::Logs => "Logs",
         }
     }
@@ -168,160 +182,172 @@ pub struct AppState {
     pub ssh_agent: ProviderStatus,
     pub sessions: Vec<SessionLogSummary>,
     pub sessions_error: Option<String>,
+    /// Root of the on-disk Git-backed vault this shell is bound to.
+    pub vault_root: PathBuf,
+    /// Owner-only (`0600`) overlay store, outside the shared working tree.
+    pub overlay_store: Option<OverlayStore>,
+    /// Newest-first commits from the vault repository.
+    pub git_history: Vec<CommitSummary>,
+    /// Working-tree status records from the vault repository.
+    pub git_status: Vec<StatusEntry>,
 }
 
 impl AppState {
-    /// Build the seeded demo vault and add live `~/.ssh/config` discoveries.
+    /// Open (or create on first launch) the default on-disk Git-backed vault.
     #[must_use]
-    pub fn demo() -> Self {
-        let (discovered, discovery_error) = match SshConfigDiscovery::default().discover() {
-            Ok(devices) => (devices, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
+    pub fn load_default() -> Self {
+        let vault_root = default_vault_root();
+        let overlay_store = OverlayStore::default_xdg()
+            .unwrap_or_else(|_| OverlayStore::new(vault_root.with_file_name("overlays")));
+        let mut state = Self::load_from_paths(vault_root, overlay_store);
+        let (discovered, discovery_error) = discover_ssh_hosts();
+        state.discovered = discovered;
+        state.discovery_error = discovery_error;
+        state
+    }
+
+    /// Open the vault at `vault_root`, creating, seeding and committing it on
+    /// first launch, and read the local overlay from `overlay_store`.
+    #[must_use]
+    pub fn load_from_paths(vault_root: PathBuf, overlay_store: OverlayStore) -> Self {
+        match Self::open_or_initialize(&vault_root, &overlay_store) {
+            Ok(state) => state,
+            Err(error) => {
+                let mut state = Self::build(Vec::new(), None);
+                state.vault_root = vault_root;
+                state.overlay_store = Some(overlay_store);
+                state.status = StatusMessage::error(error);
+                state
+            }
+        }
+    }
+
+    fn open_or_initialize(vault_root: &Path, overlay_store: &OverlayStore) -> Result<Self, String> {
+        let first_launch = !vault_root.join("vault.json").is_file();
+
+        if first_launch {
+            let git = GitRepo::init(vault_root, Some("main"))
+                .map_err(|error| format!("cannot initialise vault Git repository: {error}"))?;
+            git.ensure_vault_gitignore()
+                .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
+
+            let repository = VaultRepository::init_plaintext(vault_root, "default")
+                .map_err(|error| format!("cannot create vault: {error}"))?;
+            let (folders, connections, seed_overlay) = seed_vault();
+            for folder in &folders {
+                repository
+                    .save_folder(folder, None)
+                    .map_err(|error| format!("cannot write folder '{}': {error}", folder.name))?;
+            }
+            for connection in &connections {
+                repository
+                    .save_connection(connection, None)
+                    .map_err(|error| {
+                        format!("cannot write connection '{}': {error}", connection.name)
+                    })?;
+            }
+
+            let overlay = LocalOverlay {
+                vault_id: repository.manifest().vault_id,
+                ..seed_overlay
+            };
+            overlay_store
+                .save(vault_root, &overlay)
+                .map_err(|error| format!("cannot write local overlay: {error}"))?;
+
+            commit_vault(&git, &SEED_PATHS, "vault: initialize default vault")?;
+        }
+
+        let repository = VaultRepository::open(vault_root)
+            .map_err(|error| format!("cannot open vault: {error}"))?;
+        let git = GitRepo::open(vault_root)
+            .map_err(|error| format!("cannot open vault Git repository: {error}"))?;
+        git.ensure_vault_gitignore()
+            .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
+
+        let (folders, connections, locked, note) = match repository.load_all(None) {
+            Ok(catalog) => {
+                let note = format!(
+                    "Ready — {} connections in {}",
+                    catalog.connections.len(),
+                    vault_root.display()
+                );
+                (catalog.folders, catalog.connections, false, note)
+            }
+            Err(VaultError::VaultLocked) => {
+                let (folder_ids, connection_ids) = repository
+                    .list_entity_ids()
+                    .map_err(|error| format!("cannot list locked vault entities: {error}"))?;
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                    format!(
+                        "Vault locked — {} folders and {} connections visible as structure only",
+                        folder_ids.len(),
+                        connection_ids.len()
+                    ),
+                )
+            }
+            Err(error) => return Err(format!("cannot read vault: {error}")),
         };
-        Self::build(discovered, discovery_error)
+
+        let overlay = overlay_store
+            .load(repository.manifest().vault_id)
+            .map_err(|error| format!("cannot read local overlay: {error}"))?
+            .unwrap_or_else(|| LocalOverlay {
+                vault_id: repository.manifest().vault_id,
+                ..LocalOverlay::default()
+            });
+
+        let active_vault = VaultSummary {
+            id: repository.manifest().vault_id,
+            name: repository.manifest().name.clone(),
+            branch: "main".to_owned(),
+            active: true,
+        };
+
+        Ok(Self {
+            vaults: vec![active_vault.clone()],
+            active_vault,
+            folders,
+            connections,
+            overlay,
+            discovered: Vec::new(),
+            discovery_error: None,
+            protocol_filter: ProtocolFilter::All,
+            folder_filter: None,
+            tag_filters: BTreeSet::new(),
+            selected: None,
+            selected_discovered: None,
+            inspector_tab: InspectorTab::Details,
+            locked,
+            status: if locked {
+                StatusMessage::warning(note)
+            } else {
+                StatusMessage::idle(note)
+            },
+            onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
+            ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
+            sessions: Vec::new(),
+            sessions_error: None,
+            vault_root: vault_root.to_path_buf(),
+            overlay_store: Some(overlay_store.clone()),
+            git_history: git.log(20).unwrap_or_default(),
+            git_status: git.status().unwrap_or_default(),
+        })
     }
 
     /// Seed the demo catalog with an explicit discovery result.
     fn build(discovered: Vec<DiscoveredDevice>, discovery_error: Option<String>) -> Self {
-        let vault_id = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0001);
-        let production = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0010);
-        let staging = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0011);
-        let lab = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0012);
-        let bastion = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0101);
-        let database = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0102);
-
-        let folders = vec![
-            FolderEntry {
-                id: production,
-                name: "Production".to_owned(),
-                parent_id: None,
-                defaults: BTreeMap::from([("user".to_owned(), "deploy".to_owned())]),
-            },
-            FolderEntry {
-                id: staging,
-                name: "Staging".to_owned(),
-                parent_id: None,
-                defaults: BTreeMap::new(),
-            },
-            FolderEntry {
-                id: lab,
-                name: "Lab".to_owned(),
-                parent_id: None,
-                defaults: BTreeMap::new(),
-            },
-        ];
-
-        let connections = vec![
-            ConnectionEntry {
-                id: bastion,
-                name: "prod-bastion-1".to_owned(),
-                folder_id: Some(production),
-                protocol: ProtocolKind::Ssh,
-                host: "bastion1.acme.internal".to_owned(),
-                port: Some(22),
-                username: Some("{{ user }}".to_owned()),
-                secret_ref: Some(SecretRef::OnePassword(
-                    "Acme Infra/prod-bastion/ssh".to_owned(),
-                )),
-                tags: vec!["prod".to_owned(), "bastion".to_owned()],
-                logging_enabled: true,
-                extra: BTreeMap::new(),
-            },
-            ConnectionEntry {
-                id: database,
-                name: "prod-db-primary".to_owned(),
-                folder_id: Some(production),
-                protocol: ProtocolKind::Ssh,
-                host: "db1.prod.acme.internal".to_owned(),
-                port: Some(22),
-                username: Some("{{ user }}".to_owned()),
-                secret_ref: Some(SecretRef::SshAgent("pylora/prod-db".to_owned())),
-                tags: vec!["prod".to_owned(), "db".to_owned()],
-                logging_enabled: true,
-                extra: BTreeMap::new(),
-            },
-            ConnectionEntry {
-                id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0103),
-                name: "prod-win-jump".to_owned(),
-                folder_id: Some(production),
-                protocol: ProtocolKind::Rdp,
-                host: "win1.prod.acme.internal".to_owned(),
-                port: Some(3389),
-                username: Some("{{ user }}".to_owned()),
-                secret_ref: Some(SecretRef::OnePassword(
-                    "Acme Infra/prod-win-jump/password".to_owned(),
-                )),
-                tags: vec!["prod".to_owned(), "windows".to_owned()],
-                logging_enabled: false,
-                extra: BTreeMap::new(),
-            },
-            ConnectionEntry {
-                id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0104),
-                name: "staging-web".to_owned(),
-                folder_id: Some(staging),
-                protocol: ProtocolKind::Ssh,
-                host: "web.staging.acme.internal".to_owned(),
-                port: Some(22),
-                username: Some("{{ user }}".to_owned()),
-                secret_ref: Some(SecretRef::Keychain("pylora/staging-web".to_owned())),
-                tags: vec!["staging".to_owned()],
-                logging_enabled: true,
-                extra: BTreeMap::new(),
-            },
-            ConnectionEntry {
-                id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0105),
-                name: "staging-grafana".to_owned(),
-                folder_id: Some(staging),
-                protocol: ProtocolKind::Vnc,
-                host: "grafana.staging.acme.internal".to_owned(),
-                port: Some(5900),
-                username: None,
-                secret_ref: Some(SecretRef::Keychain("pylora/staging-grafana".to_owned())),
-                tags: vec!["staging".to_owned(), "windows".to_owned()],
-                logging_enabled: false,
-                extra: BTreeMap::new(),
-            },
-            ConnectionEntry {
-                id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0106),
-                name: "lab-serial-01".to_owned(),
-                folder_id: Some(lab),
-                protocol: ProtocolKind::Ssh,
-                host: "10.0.9.14".to_owned(),
-                port: Some(22),
-                username: Some("{{ user }}".to_owned()),
-                secret_ref: Some(SecretRef::SshAgent("pylora/lab-serial".to_owned())),
-                tags: vec!["lab".to_owned(), "bastion".to_owned()],
-                logging_enabled: true,
-                extra: BTreeMap::new(),
-            },
-        ];
-
-        let overlay = LocalOverlay {
-            vault_id,
-            vault_vars: BTreeMap::from([("user".to_owned(), "alice".to_owned())]),
-            folder_vars: BTreeMap::from([(
-                production,
-                BTreeMap::from([("env".to_owned(), "production".to_owned())]),
-            )]),
-            tag_vars: BTreeMap::from([(
-                "prod".to_owned(),
-                BTreeMap::from([(
-                    "identity_file".to_owned(),
-                    "keychain://acme-infra/prod-ssh-key".to_owned(),
-                )]),
-            )]),
-            connection_overrides: BTreeMap::from([(
-                database,
-                BTreeMap::from([("user".to_owned(), "dba".to_owned())]),
-            )]),
-        };
-
+        let (folders, connections, overlay) = seed_vault();
         let active_vault = VaultSummary {
-            id: vault_id,
+            id: overlay.vault_id,
             name: "acme-infra".to_owned(),
             branch: "main".to_owned(),
             active: true,
         };
+        let selected = connections.first().map(|connection| connection.id);
 
         Self {
             vaults: vec![
@@ -342,7 +368,7 @@ impl AppState {
             protocol_filter: ProtocolFilter::All,
             folder_filter: None,
             tag_filters: BTreeSet::new(),
-            selected: Some(bastion),
+            selected,
             selected_discovered: None,
             inspector_tab: InspectorTab::Details,
             locked: false,
@@ -353,6 +379,10 @@ impl AppState {
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
             sessions_error: None,
+            vault_root: PathBuf::new(),
+            overlay_store: None,
+            git_history: Vec::new(),
+            git_status: Vec::new(),
         }
     }
 
@@ -408,9 +438,19 @@ impl AppState {
         self.folder_filter = folder_id;
     }
 
-    /// Add or remove a tag from the multi-select filter.
-    pub fn toggle_tag_filter(&mut self, tag: &str) {
-        if !self.tag_filters.remove(tag) {
+    /// Click a tag chip: a normal click selects only that tag (a second click
+    /// clears it), while `multi` (Ctrl/Cmd+click) toggles it in a multi-select.
+    pub fn select_tag(&mut self, tag: &str, multi: bool) {
+        if multi {
+            if !self.tag_filters.remove(tag) {
+                self.tag_filters.insert(tag.to_owned());
+            }
+            return;
+        }
+
+        let only_this = self.tag_filters.len() == 1 && self.tag_filters.contains(tag);
+        self.tag_filters.clear();
+        if !only_this {
             self.tag_filters.insert(tag.to_owned());
         }
     }
@@ -430,6 +470,128 @@ impl AppState {
                 "Previewing discovered host '{}' — not yet in vault",
                 device.label
             ));
+        }
+    }
+
+    /// Import one discovered host as a real vault connection and commit it.
+    pub fn import_discovered(&mut self, index: usize) {
+        let Some(device) = self.discovered.get(index).cloned() else {
+            self.status = StatusMessage::error("Import failed: no discovered host at that index");
+            return;
+        };
+
+        let (username, host, port) = split_endpoint(&device.endpoint);
+        let connection = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: device.label.clone(),
+            folder_id: None,
+            protocol: device.protocol,
+            host,
+            port,
+            username,
+            secret_ref: None,
+            tags: vec!["ssh".to_owned(), "imported".to_owned()],
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        };
+
+        match self.persist_connection(&connection, &format!("vault: import {}", connection.name)) {
+            Ok(_) => {
+                self.selected = Some(connection.id);
+                self.selected_discovered = None;
+                self.inspector_tab = InspectorTab::Details;
+                self.status = StatusMessage::success(format!(
+                    "Imported '{}' into the vault and committed it to Git",
+                    connection.name
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Import failed: {error}"));
+            }
+        }
+    }
+
+    /// Probe the selected SSH connection's negotiated algorithms and persist the
+    /// winning profile into `conn.extra`, committing the change to Git.
+    pub fn probe_selected_ssh(&mut self) {
+        let Some(connection) = self.selected_connection().cloned() else {
+            self.status = StatusMessage::error("Probe failed: no vault connection selected");
+            return;
+        };
+        if !matches!(connection.protocol, ProtocolKind::Ssh) {
+            self.status = StatusMessage::error("Probe failed: selected connection is not SSH");
+            return;
+        }
+        if self.locked {
+            self.status =
+                StatusMessage::error("Probe blocked: vault is locked — unlock it before probing");
+            return;
+        }
+
+        let host = resolve_template(&connection.host, &self.variable_layers(&connection))
+            .unwrap_or_else(|_| connection.host.clone());
+        let result = match probe_ssh_algorithms(&host, connection.port) {
+            Ok(result) => result,
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Probe failed: {error}"));
+                return;
+            }
+        };
+
+        let mut updated = connection;
+        pylora_launcher::ssh_probe::apply_profile_to_extra(&mut updated.extra, &result.profile);
+        let message = format!("vault: probe ssh ciphers for {}", updated.name);
+        match self.persist_connection(&updated, &message) {
+            Ok(_) => {
+                self.selected = Some(updated.id);
+                let tier = result.profile.tier.as_str();
+                self.status = match result.profile.warning {
+                    Some(warning) => StatusMessage::warning(format!(
+                        "SSH probe {host}: {tier} — downgraded: {warning}"
+                    )),
+                    None => StatusMessage::success(format!(
+                        "SSH probe {host}: {tier} — profile saved to '{}'",
+                        updated.name
+                    )),
+                };
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Probe failed: {error}"));
+            }
+        }
+    }
+
+    /// Delete the selected connection from the vault and commit the removal.
+    pub fn delete_selected_connection(&mut self) {
+        let Some(connection) = self.selected_connection().cloned() else {
+            self.status = StatusMessage::error("Delete failed: no vault connection selected");
+            return;
+        };
+
+        let deleted = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let path = repository
+                .delete_connection(connection.id)
+                .map_err(|error| format!("cannot delete connection: {error}"))?;
+            if let Some(path) = path.as_deref() {
+                let git = self.git_repo()?;
+                commit_vault(&git, &[path], &format!("vault: remove {}", connection.name))?;
+            }
+            Ok(())
+        })();
+
+        match deleted.and_then(|()| self.reload_catalog()) {
+            Ok(()) => {
+                self.refresh_git();
+                self.selected = self.connections.first().map(|conn| conn.id);
+                self.status = StatusMessage::success(format!(
+                    "Removed '{}' from the vault and committed it to Git",
+                    connection.name
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Delete failed: {error}"));
+            }
         }
     }
 
@@ -495,6 +657,56 @@ impl AppState {
         self.selected_discovered
             .as_deref()
             .and_then(|id| self.discovered.iter().find(|device| device.id == id))
+    }
+
+    /// Vault repository handle for the bound root.
+    fn repository(&self) -> Result<VaultRepository, String> {
+        VaultRepository::open(&self.vault_root)
+            .map_err(|error| format!("vault unavailable: {error}"))
+    }
+
+    /// Git working-tree handle for the bound vault.
+    fn git_repo(&self) -> Result<GitRepo, String> {
+        GitRepo::open(&self.vault_root).map_err(|error| format!("Git unavailable: {error}"))
+    }
+
+    /// Reload folders and connections from the vault on disk.
+    fn reload_catalog(&mut self) -> Result<(), String> {
+        let repository = self.repository()?;
+        let catalog = repository
+            .load_all(None)
+            .map_err(|error| format!("cannot reload vault: {error}"))?;
+        self.folders = catalog.folders;
+        self.connections = catalog.connections;
+        Ok(())
+    }
+
+    /// Refresh commit history and working-tree status from Git.
+    fn refresh_git(&mut self) {
+        let Ok(git) = self.git_repo() else {
+            self.git_history.clear();
+            self.git_status.clear();
+            return;
+        };
+        self.git_history = git.log(20).unwrap_or_default();
+        self.git_status = git.status().unwrap_or_default();
+    }
+
+    /// Save one connection, commit it, and reload catalog plus Git state.
+    fn persist_connection(
+        &mut self,
+        connection: &ConnectionEntry,
+        message: &str,
+    ) -> Result<String, String> {
+        let repository = self.repository()?;
+        let path = repository
+            .save_connection(connection, None)
+            .map_err(|error| format!("cannot write connection: {error}"))?;
+        let git = self.git_repo()?;
+        commit_vault(&git, &[path.as_str()], message)?;
+        self.reload_catalog()?;
+        self.refresh_git();
+        Ok(path)
     }
 
     /// Folder name for a folder UUID.
@@ -751,6 +963,231 @@ impl AppState {
     }
 }
 
+/// Starter catalog shared by the in-memory demo and a first-launch vault.
+///
+/// The UUIDs are deterministic so a freshly created vault produces stable,
+/// diff-friendly canonical JSON files.
+fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
+    let vault_id = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0001);
+    let production = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0010);
+    let staging = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0011);
+    let lab = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0012);
+    let bastion = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0101);
+    let database = Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0102);
+
+    let folders = vec![
+        FolderEntry {
+            id: production,
+            name: "Production".to_owned(),
+            parent_id: None,
+            defaults: BTreeMap::from([("user".to_owned(), "deploy".to_owned())]),
+        },
+        FolderEntry {
+            id: staging,
+            name: "Staging".to_owned(),
+            parent_id: None,
+            defaults: BTreeMap::new(),
+        },
+        FolderEntry {
+            id: lab,
+            name: "Lab".to_owned(),
+            parent_id: None,
+            defaults: BTreeMap::new(),
+        },
+    ];
+
+    let connections = vec![
+        ConnectionEntry {
+            id: bastion,
+            name: "prod-bastion-1".to_owned(),
+            folder_id: Some(production),
+            protocol: ProtocolKind::Ssh,
+            host: "bastion1.acme.internal".to_owned(),
+            port: Some(22),
+            username: Some("{{ user }}".to_owned()),
+            secret_ref: Some(SecretRef::OnePassword(
+                "acme-infra/prod-bastion/ssh".to_owned(),
+            )),
+            tags: vec!["prod".to_owned(), "bastion".to_owned()],
+            logging_enabled: true,
+            extra: BTreeMap::new(),
+        },
+        ConnectionEntry {
+            id: database,
+            name: "prod-db-primary".to_owned(),
+            folder_id: Some(production),
+            protocol: ProtocolKind::Ssh,
+            host: "db1.prod.acme.internal".to_owned(),
+            port: Some(22),
+            username: Some("{{ user }}".to_owned()),
+            secret_ref: Some(SecretRef::SshAgent("pylora/prod-db".to_owned())),
+            tags: vec!["prod".to_owned(), "db".to_owned()],
+            logging_enabled: true,
+            extra: BTreeMap::new(),
+        },
+        ConnectionEntry {
+            id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0103),
+            name: "prod-win-jump".to_owned(),
+            folder_id: Some(production),
+            protocol: ProtocolKind::Rdp,
+            host: "win1.prod.acme.internal".to_owned(),
+            port: Some(3389),
+            username: Some("{{ user }}".to_owned()),
+            secret_ref: Some(SecretRef::OnePassword(
+                "acme-infra/prod-win-jump/password".to_owned(),
+            )),
+            tags: vec!["prod".to_owned(), "windows".to_owned()],
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        },
+        ConnectionEntry {
+            id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0104),
+            name: "staging-web".to_owned(),
+            folder_id: Some(staging),
+            protocol: ProtocolKind::Ssh,
+            host: "web.staging.acme.internal".to_owned(),
+            port: Some(22),
+            username: Some("{{ user }}".to_owned()),
+            secret_ref: Some(SecretRef::Keychain("pylora/staging-web".to_owned())),
+            tags: vec!["staging".to_owned()],
+            logging_enabled: true,
+            extra: BTreeMap::new(),
+        },
+        ConnectionEntry {
+            id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0105),
+            name: "staging-grafana".to_owned(),
+            folder_id: Some(staging),
+            protocol: ProtocolKind::Vnc,
+            host: "grafana.staging.acme.internal".to_owned(),
+            port: Some(5900),
+            username: None,
+            secret_ref: Some(SecretRef::Keychain("pylora/staging-grafana".to_owned())),
+            tags: vec!["staging".to_owned(), "windows".to_owned()],
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        },
+        ConnectionEntry {
+            id: Uuid::from_u128(0xace0_0000_0000_0000_0000_0000_0000_0106),
+            name: "lab-serial-01".to_owned(),
+            folder_id: Some(lab),
+            protocol: ProtocolKind::Ssh,
+            host: "10.0.9.14".to_owned(),
+            port: Some(22),
+            username: Some("{{ user }}".to_owned()),
+            secret_ref: Some(SecretRef::SshAgent("pylora/lab-serial".to_owned())),
+            tags: vec!["lab".to_owned(), "bastion".to_owned()],
+            logging_enabled: true,
+            extra: BTreeMap::new(),
+        },
+    ];
+
+    let overlay = LocalOverlay {
+        vault_id,
+        vault_vars: BTreeMap::from([("user".to_owned(), "alice".to_owned())]),
+        folder_vars: BTreeMap::from([(
+            production,
+            BTreeMap::from([("env".to_owned(), "production".to_owned())]),
+        )]),
+        tag_vars: BTreeMap::from([(
+            "prod".to_owned(),
+            BTreeMap::from([(
+                "identity_file".to_owned(),
+                "keychain://acme-infra/prod-ssh-key".to_owned(),
+            )]),
+        )]),
+        connection_overrides: BTreeMap::from([(
+            database,
+            BTreeMap::from([("user".to_owned(), "dba".to_owned())]),
+        )]),
+    };
+
+    (folders, connections, overlay)
+}
+
+/// Live `~/.ssh/config` discovery, reporting failures as a status string.
+fn discover_ssh_hosts() -> (Vec<DiscoveredDevice>, Option<String>) {
+    match SshConfigDiscovery::default().discover() {
+        Ok(devices) => (devices, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
+}
+
+/// Split a discovered `[user@]host[:port]` endpoint.
+fn split_endpoint(endpoint: &str) -> (Option<String>, String, Option<u16>) {
+    let (username, rest) = match endpoint.split_once('@') {
+        Some((user, rest)) => (Some(user.to_owned()), rest),
+        None => (None, endpoint),
+    };
+
+    match rest.rsplit_once(':') {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) => (username, host.to_owned(), Some(port)),
+            Err(_) => (username, rest.to_owned(), None),
+        },
+        None => (username, rest.to_owned(), None),
+    }
+}
+
+/// Stage `paths` and commit them, retrying once with a repository-local
+/// identity when `git` has no `user.name` / `user.email` configured.
+fn commit_vault(git: &GitRepo, paths: &[&str], message: &str) -> Result<(), String> {
+    let paths = paths
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect::<Vec<_>>();
+    match git.add(&paths).and_then(|()| git.commit(message)) {
+        Ok(_) => Ok(()),
+        Err(error) if missing_git_identity(&error) => {
+            git.config_local("user.name", "Pylora User")
+                .map_err(|error| format!("cannot configure Git user.name: {error}"))?;
+            git.config_local("user.email", "pylora@local")
+                .map_err(|error| format!("cannot configure Git user.email: {error}"))?;
+            git.add(&paths)
+                .and_then(|()| git.commit(message))
+                .map(|_| ())
+                .map_err(|error| format!("Git commit failed: {error}"))
+        }
+        Err(error) => Err(format!("Git commit failed: {error}")),
+    }
+}
+
+/// True when `git commit` failed only because no author identity is configured.
+fn missing_git_identity(error: &GitError) -> bool {
+    matches!(error, GitError::CommandFailed { stderr, .. } if stderr.contains("Please tell me who you are")
+        || stderr.contains("unable to auto-detect email address")
+        || stderr.contains("empty ident name"))
+}
+
+#[cfg(unix)]
+fn default_vault_root() -> PathBuf {
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    data_dir.join("pylora").join("vaults").join("default")
+}
+
+#[cfg(windows)]
+fn default_vault_root() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("pylora")
+        .join("vaults")
+        .join("default")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn default_vault_root() -> PathBuf {
+    std::env::temp_dir()
+        .join("pylora")
+        .join("vaults")
+        .join("default")
+}
+
 fn provider_label(name: &str, status: &ProviderStatus) -> String {
     match status {
         ProviderStatus::Connected { .. } => format!("{name}: connected"),
@@ -816,6 +1253,33 @@ mod tests {
             .collect()
     }
 
+    /// Minimal RAII temporary directory (no extra crates).
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "pylora-gui-{tag}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn join(&self, relative: &str) -> PathBuf {
+            self.path.join(relative)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn filters_by_folder_protocol_and_tag() {
         let mut state = state();
@@ -838,17 +1302,17 @@ mod tests {
 
         state.set_folder_filter(None);
         state.set_protocol_filter(ProtocolFilter::All);
-        state.toggle_tag_filter("bastion");
+        state.select_tag("bastion", true);
         assert_eq!(names(&state), ["prod-bastion-1", "lab-serial-01"]);
 
         // Multiple tags are AND-combined.
-        state.toggle_tag_filter("prod");
+        state.select_tag("prod", true);
         assert_eq!(names(&state), ["prod-bastion-1"]);
 
-        state.toggle_tag_filter("prod");
+        state.select_tag("prod", true);
         assert_eq!(names(&state), ["prod-bastion-1", "lab-serial-01"]);
 
-        state.toggle_tag_filter("bastion");
+        state.select_tag("bastion", true);
         assert_eq!(state.visible_connections().len(), 6);
     }
 
@@ -981,5 +1445,190 @@ mod tests {
         );
         assert_eq!(state.display_host(&bastion), "bastion1.acme.internal");
         assert_eq!(state.display_username(&bastion).as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn select_tag_replaces_or_toggles() {
+        let mut state = state();
+
+        state.select_tag("prod", false);
+        assert_eq!(
+            state
+                .tag_filters
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["prod"]
+        );
+
+        // A normal click on the only active tag clears the filter.
+        state.select_tag("prod", false);
+        assert!(state.tag_filters.is_empty());
+
+        // Ctrl+click accumulates tags.
+        state.select_tag("prod", true);
+        state.select_tag("bastion", true);
+        assert_eq!(state.tag_filters.len(), 2);
+
+        // Ctrl+click on an active tag removes just that tag.
+        state.select_tag("bastion", true);
+        assert_eq!(
+            state
+                .tag_filters
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["prod"]
+        );
+
+        // A normal click replaces the whole multi-selection.
+        state.select_tag("lab", false);
+        assert_eq!(
+            state
+                .tag_filters
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["lab"]
+        );
+    }
+
+    #[test]
+    fn load_from_paths_creates_git_vault_and_private_overlay() {
+        let temp = TempDir::new("load");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+
+        let state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        assert_eq!(state.status.tone, Tone::Idle, "{}", state.status.text);
+        assert!(!state.locked);
+        assert_eq!(state.active_vault.name, "default");
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.folders.len(), 3);
+        assert!(vault_root.join("vault.json").is_file());
+        assert!(vault_root.join(".git").is_dir());
+        assert_eq!(state.git_history.len(), 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: initialize default vault"
+        );
+        assert!(
+            state.git_status.is_empty(),
+            "working tree should be clean: {:?}",
+            state.git_status
+        );
+
+        let overlay_path = store.overlay_path(state.active_vault.id);
+        assert!(overlay_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&overlay_path)
+                .expect("overlay metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.active_vault.id, state.active_vault.id);
+        assert_eq!(reloaded.connections.len(), 6);
+        assert_eq!(
+            reloaded.overlay.vault_vars.get("user").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(reloaded.git_history.len(), 1);
+    }
+
+    #[test]
+    fn import_discovered_commits_new_connection_and_survives_reload() {
+        let temp = TempDir::new("import");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let history_before = state.git_history.len();
+
+        state.discovered = vec![DiscoveredDevice {
+            id: "ssh-config:edge".to_owned(),
+            label: "edge-router".to_owned(),
+            protocol: ProtocolKind::Ssh,
+            endpoint: "netops@edge.example.com:2222".to_owned(),
+            source: "ssh-config".to_owned(),
+        }];
+        state.import_discovered(0);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(state.connections.len(), 7);
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(state.git_history[0].subject, "vault: import edge-router");
+
+        let imported = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "edge-router")
+            .expect("imported connection")
+            .clone();
+        assert_eq!(imported.host, "edge.example.com");
+        assert_eq!(imported.port, Some(2222));
+        assert_eq!(imported.username.as_deref(), Some("netops"));
+        assert_eq!(imported.tags, vec!["ssh".to_owned(), "imported".to_owned()]);
+        assert_eq!(state.selected, Some(imported.id));
+        assert!(
+            vault_root
+                .join("connections")
+                .join(format!("{}.json", imported.id))
+                .is_file()
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.connections.len(), 7);
+        assert!(
+            reloaded
+                .connections
+                .iter()
+                .any(|conn| conn.name == "edge-router")
+        );
+    }
+
+    #[test]
+    fn delete_selected_connection_removes_file_and_commits() {
+        let temp = TempDir::new("delete");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let target = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "staging-web")
+            .expect("staging-web")
+            .clone();
+        let history_before = state.git_history.len();
+
+        state.select_connection(target.id);
+        state.delete_selected_connection();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(state.connections.len(), 5);
+        assert!(!state.connections.iter().any(|conn| conn.id == target.id));
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(state.git_history[0].subject, "vault: remove staging-web");
+        assert!(
+            !temp
+                .join("vault")
+                .join("connections")
+                .join(format!("{}.json", target.id))
+                .exists()
+        );
+        assert_ne!(state.selected, Some(target.id));
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.connections.len(), 5);
+        assert!(
+            !reloaded
+                .connections
+                .iter()
+                .any(|conn| conn.name == "staging-web")
+        );
     }
 }

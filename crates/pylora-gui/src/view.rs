@@ -4,7 +4,7 @@
 //! launch-spec building and lock semantics live in `state`.
 
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, Hsla, SharedString, div, px, rgb};
+use gpui::{ClickEvent, Div, FontWeight, Hsla, SharedString, div, px, rgb};
 
 use crate::state::{AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, protocol_label};
 use crate::theme;
@@ -15,10 +15,11 @@ pub struct PyloraApp {
 }
 
 impl PyloraApp {
-    /// Seed the demo vault, probe secret providers, and load local sessions.
+    /// Open the on-disk Git-backed vault, probe secret providers, and load
+    /// local sessions.
     #[must_use]
     pub fn new() -> Self {
-        let mut state = AppState::demo();
+        let mut state = AppState::load_default();
         state.refresh_providers();
         state.load_sessions();
         Self { state }
@@ -294,7 +295,11 @@ impl PyloraApp {
         }
         content = content.child(folders);
 
-        let mut tags = div().flex().flex_col().gap_1().child(section_title("Tags"));
+        let mut tags = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title_with_hint("Tags", "Ctrl+click"));
         for (index, (tag, count)) in self.state.tag_counts().into_iter().enumerate() {
             let filter_tag = tag.clone();
             let active = self.state.tag_filters.contains(&tag);
@@ -318,8 +323,9 @@ impl PyloraApp {
                         rgb(theme::MUTED)
                     })
                     .hover(|style| style.bg(rgb(theme::ELEVATED)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.toggle_tag_filter(&filter_tag);
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        let multi = event.modifiers().control || event.modifiers().platform;
+                        this.state.select_tag(&filter_tag, multi);
                         cx.notify();
                     }))
                     .child(label),
@@ -638,7 +644,13 @@ impl PyloraApp {
                 if let Some(conn) = self.state.selected_connection() {
                     content = content.child(self.details(conn, cx));
                 } else if let Some(device) = self.state.selected_discovered_device() {
-                    content = content.child(self.discovered_details(device));
+                    let index = self
+                        .state
+                        .discovered
+                        .iter()
+                        .position(|candidate| candidate.id == device.id)
+                        .unwrap_or_default();
+                    content = content.child(self.discovered_details(device, index, cx));
                 } else {
                     content = content.child(empty_state("Select a connection to inspect."));
                 }
@@ -654,6 +666,9 @@ impl PyloraApp {
             }
             InspectorTab::Logs => {
                 content = content.child(self.logs_content());
+            }
+            InspectorTab::Git => {
+                content = content.child(self.git_content());
             }
         }
 
@@ -724,6 +739,11 @@ impl PyloraApp {
             .and_then(|folder_id| self.state.folder_name(folder_id))
             .unwrap_or("—")
             .to_owned();
+        let tier = conn
+            .extra
+            .get("ssh_security_tier")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
 
         let mut details = div()
             .flex()
@@ -787,6 +807,54 @@ impl PyloraApp {
                     ),
             );
 
+        if let Some(tier) = tier {
+            details = details.child(field_row("SSH tier", tier));
+        }
+
+        if matches!(conn.protocol, pylora_core::ProtocolKind::Ssh) {
+            details = details.child(
+                div()
+                    .id("probe-ssh")
+                    .mt_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT))
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.probe_selected_ssh();
+                        cx.notify();
+                    }))
+                    .child("Probe SSH Ciphers"),
+            );
+        }
+
+        details = details.child(
+            div()
+                .id("delete-connection")
+                .mt_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(theme::SURFACE))
+                .border_1()
+                .border_color(rgb(theme::RED))
+                .text_xs()
+                .text_color(rgb(theme::RED))
+                .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.delete_selected_connection();
+                    cx.notify();
+                }))
+                .child("Delete"),
+        );
+
         if self.state.locked {
             details = details.child(
                 div()
@@ -813,7 +881,12 @@ impl PyloraApp {
         details
     }
 
-    fn discovered_details(&self, device: &pylora_core::DiscoveredDevice) -> Div {
+    fn discovered_details(
+        &self,
+        device: &pylora_core::DiscoveredDevice,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .flex_col()
@@ -842,6 +915,25 @@ impl PyloraApp {
                     .text_color(rgb(theme::MUTED))
                     .child("Discovered from ~/.ssh/config — not yet in the vault."),
             )
+            .child(
+                div()
+                    .id("import-discovered")
+                    .mt_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::ACCENT))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::CANVAS))
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.import_discovered(index);
+                        cx.notify();
+                    }))
+                    .child("Import to Vault"),
+            )
     }
 
     fn overlay_content(&self, conn: &pylora_core::ConnectionEntry) -> Div {
@@ -857,6 +949,107 @@ impl PyloraApp {
         for binding in bindings {
             content = content.child(binding_row(&binding));
         }
+        content
+    }
+
+    fn git_content(&self) -> Div {
+        let root = self.state.vault_root.display().to_string();
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+            .child(section_title("Vault repository"))
+            .child(field_row("Root", root))
+            .child(field_row("Branch", self.state.active_vault.branch.clone()))
+            .child(field_row(
+                "Working tree",
+                if self.state.git_status.is_empty() {
+                    "Clean".to_owned()
+                } else {
+                    format!("{} changed file(s)", self.state.git_status.len())
+                },
+            ));
+
+        for (index, entry) in self.state.git_status.iter().take(8).enumerate() {
+            content = content.child(
+                div()
+                    .id(("git-status", index))
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .font_family("monospace")
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme::AMBER))
+                            .child(format!("{}{}", entry.index_status, entry.worktree_status)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(theme::TEXT))
+                            .child(entry.path.clone()),
+                    ),
+            );
+        }
+
+        content = content.child(section_title("Recent commits"));
+        if self.state.git_history.is_empty() {
+            return content.child(empty_state("No commits yet"));
+        }
+
+        for (index, commit) in self.state.git_history.iter().enumerate() {
+            let short: String = commit.hash.chars().take(7).collect();
+            content = content.child(
+                div()
+                    .id(("commit", index))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::ELEVATED))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family("monospace")
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child(short),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(commit.subject.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!("{} · {}", commit.author, commit.timestamp)),
+                    ),
+            );
+        }
+
         content
     }
 
@@ -1007,6 +1200,22 @@ fn section_title(text: &str) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::MUTED))
         .child(text.to_owned())
+}
+
+fn section_title_with_hint(text: &str, hint: &str) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(section_title(text))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .opacity(0.7)
+                .child(hint.to_owned()),
+        )
 }
 
 fn field_row(label: &str, value: impl Into<SharedString>) -> Div {

@@ -48,21 +48,29 @@ created: 2026-12-06
   - OSC sequence stripping in `VtCleaner`, `SessionLogStore` (`0700`/`0600` outside-vault enforcement), and `SessionLogWriter` streaming verbatim `.raw` + live VT100-cleaned `.log` + optional asciicast v2 `.cast`.
 - **Milestone 5 — Initial GPUI Desktop App (`pylora-gui`):**
   - Launchable dark 3-pane **GPUI (`0.2.2`)** desktop app (`cargo run -p pylora-gui`): top command bar with protocol filters, PQC lock/unlock pill, live 1Password & SSH Agent status pills; left navigator with vaults, folders, tags, and live `~/.ssh/config` discovery; center connection table with working Ghostty/RDP/VNC launch; right tabbed inspector (Details + argv preview, Local Overlay provenance, Session Logs); and bottom status bar.
+- **Milestone 6 — Live Git-Backed Vault & Real GUI Actions (`pylora-gui`):**
+  - **On-disk `VaultRepository`:** `AppState::load_default()` binds the shell to `$XDG_DATA_HOME/pylora/vaults/default` (`~/.local/share/...` fallback, `%LOCALAPPDATA%` on Windows), opens the per-entity canonical JSON vault, initialises `.git` (with `ensure_vault_gitignore` and a local `Pylora User` identity fallback), and seeds `Production`/`Staging`/`Lab` plus the six starter connections into real `folders/…` and `connections/…` files committed as `vault: initialize default vault`. Encrypted vaults degrade to `locked` with structure-only counts, and the PQC `VaultRepository` remains the single on-disk format.
+  - **Real `0600` overlay:** the local `LocalOverlay` is read/written through `OverlayStore` outside the working tree (`0700` dirs, `0600` atomic file), so personal identities never enter Git.
+  - **Live Git History inspector tab:** `Details | Local Overlay | Git | Logs`, showing vault root, active branch, working-tree status (clean / changed files) and the newest commits with 7-char hashes, subject, author and timestamp.
+  - **Real vault actions:** one-click **Import to Vault** for discovered `~/.ssh/config` hosts (parses `user@host:port`, writes + commits `vault: import <name>`), **Probe SSH Ciphers** (`probe_ssh_algorithms` → `apply_profile_to_extra`, committed as `vault: probe ssh ciphers for <name>`, tier shown in Details), and **Delete** (`vault: remove <name>`, deletion staged with `git add --`).
+  - **Ctrl+click tag multi-select:** `select_tag(tag, multi)` replaces the filter on a normal click (second click clears) and toggles tags on Ctrl/Cmd+click, with a muted `Ctrl+click to multi-select` hint beside the tag header.
 - **Verified green:**
   - `cargo fmt --all -- --check` (pass)
   - `cargo clippy --workspace --all-targets -- -D warnings` (pass, 0 warnings)
-  - `cargo test --workspace` (149 passed, 0 failed)
+  - `cargo test --workspace` (164 passed, 0 failed)
   - `cargo build -p pylora-gui` (pass)
 
 ---
 
 ## 2. Next Session Priorities
 
-1. **Dedicated UI Polish & Design Session (`pylora-gui`):**
-   - Refine visual hierarchy, typography, keyboard navigation (`Ctrl+K` command palette, `j`/`k`/`Enter`), resizable panes, and real on-disk encrypted vault open/create/unlock/edit flows.
-2. **Real Vault Persistence & Git Sync Wiring in GUI/CLI:**
-   - Connect `pylora-gui` to live on-disk Git-backed PQC vaults (`pylora-vault` + `pylora-git`) instead of the initial demo seed catalog.
-3. **Full Interactive PTY Shim (`pylora record`):**
+1. **Welcome Guide Tour (`pylora-gui`):**
+   - First-launch walkthrough that explains vaults, local overlays, discovered hosts, the Git history tab, and how launching hands off to Ghostty / FreeRDP / TigerVNC.
+2. **Encrypted Vault Unlock Dialog in the GUI:**
+   - Password and hybrid PQC recipient unlock prompts over `VaultRepository::unlock_with_password` / `unlock_with_recipient`, so a locked vault can reveal hosts without leaving the desktop app.
+3. **Dedicated UI Polish & Design Session (`pylora-gui`):**
+   - Refine visual hierarchy, typography, keyboard navigation (`Ctrl+K` command palette, `j`/`k`/`Enter`), and resizable panes.
+4. **Full Interactive PTY Shim (`pylora record`):**
    - Upgrade `pylora record` to a true interactive PTY proxy (`portable-pty` or POSIX PTY) for full TUI/ncurses/interactive SSH fidelity.
 
 ---
