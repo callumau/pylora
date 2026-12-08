@@ -14,10 +14,11 @@ use gpui::{
 
 use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
 use crate::palette::{CommandPaletteState, PaletteItem};
+use crate::settings::FONT_FAMILIES;
 use crate::state::{
     AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, log_layout_label, protocol_label,
 };
-use crate::theme;
+use crate::theme::{self, ThemePreset};
 use pylora_logging::LogFolderLayout;
 
 /// Which splitter handle is being dragged.
@@ -76,9 +77,9 @@ impl PyloraApp {
             .h(px(44.))
             .px_3()
             .flex_none()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -90,8 +91,8 @@ impl PyloraApp {
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(rgb(theme::ACCENT))
-                            .text_color(rgb(theme::CANVAS))
+                            .bg(rgb(theme::accent()))
+                            .text_color(rgb(theme::canvas()))
                             .font_weight(FontWeight::BOLD)
                             .text_sm()
                             .child("Pylora"),
@@ -136,22 +137,22 @@ impl PyloraApp {
                     .cursor_pointer()
                     .text_xs()
                     .bg(if active {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::surface())
                     } else {
-                        rgb(theme::SURFACE)
+                        rgb(theme::panel())
                     })
                     .text_color(if active {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     } else {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     })
                     .border_1()
                     .border_color(if active {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     } else {
-                        rgb(theme::BORDER)
+                        rgb(theme::border())
                     })
-                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .hover(|style| style.bg(rgb(theme::surface())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_protocol_filter(filter);
                         cx.notify();
@@ -167,11 +168,11 @@ impl PyloraApp {
             .px_2()
             .py_0p5()
             .rounded_sm()
-            .bg(rgb(theme::ELEVATED))
+            .bg(rgb(theme::surface()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .text_xs()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(format!(
                 "Vault: {} · {}",
                 self.state.active_vault.name, self.state.active_vault.branch
@@ -181,9 +182,9 @@ impl PyloraApp {
     fn lock_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.state.locked;
         let color = if locked {
-            rgb(theme::AMBER)
+            rgb(theme::amber())
         } else {
-            rgb(theme::GREEN)
+            rgb(theme::green())
         };
         div()
             .id("pqc-lock")
@@ -191,7 +192,7 @@ impl PyloraApp {
             .py_0p5()
             .rounded_sm()
             .cursor_pointer()
-            .bg(rgb(theme::ELEVATED))
+            .bg(rgb(theme::surface()))
             .border_1()
             .border_color(color)
             .text_xs()
@@ -218,7 +219,7 @@ impl PyloraApp {
             .px_2()
             .py_0p5()
             .rounded_sm()
-            .bg(rgb(theme::ELEVATED))
+            .bg(rgb(theme::surface()))
             .border_1()
             .border_color(color)
             .text_xs()
@@ -244,7 +245,7 @@ impl PyloraApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(theme::TEXT)))
+                    .hover(|style| style.text_color(rgb(theme::text())))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.toggle_vaults_section();
                         cx.notify();
@@ -259,9 +260,9 @@ impl PyloraApp {
             for (index, vault) in self.state.vaults.iter().enumerate() {
                 let active = vault.active;
                 let color = if active {
-                    rgb(theme::GREEN)
+                    rgb(theme::green())
                 } else {
-                    rgb(theme::MUTED)
+                    rgb(theme::muted())
                 };
                 vaults = vaults.child(
                     div()
@@ -274,15 +275,15 @@ impl PyloraApp {
                         .py_1()
                         .rounded_sm()
                         .bg(if active {
-                            rgb(theme::ELEVATED)
+                            rgb(theme::surface())
                         } else {
-                            rgb(theme::SURFACE)
+                            rgb(theme::panel())
                         })
                         .text_xs()
                         .text_color(if active {
-                            rgb(theme::TEXT)
+                            rgb(theme::text())
                         } else {
-                            rgb(theme::MUTED)
+                            rgb(theme::muted())
                         })
                         .child(
                             div()
@@ -292,7 +293,7 @@ impl PyloraApp {
                         .child(div().flex_1().child(vault.name.clone()))
                         .child(
                             div()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .child(vault.branch.clone()),
                         ),
                 );
@@ -326,16 +327,16 @@ impl PyloraApp {
                 .cursor_pointer()
                 .text_xs()
                 .bg(if all_active {
-                    rgb(theme::ELEVATED)
+                    rgb(theme::surface())
                 } else {
-                    rgb(theme::SURFACE)
+                    rgb(theme::panel())
                 })
                 .text_color(if all_active {
-                    rgb(theme::TEXT)
+                    rgb(theme::text())
                 } else {
-                    rgb(theme::MUTED)
+                    rgb(theme::muted())
                 })
-                .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                .hover(|style| style.bg(rgb(theme::surface())))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.select_all_connections();
                     cx.notify();
@@ -362,11 +363,11 @@ impl PyloraApp {
                 .w(px(10.))
                 .flex_none()
                 .text_xs()
-                .text_color(rgb(theme::MUTED));
+                .text_color(rgb(theme::muted()));
             if node.has_children {
                 chevron_cell = chevron_cell
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(theme::ACCENT)))
+                    .hover(|style| style.text_color(rgb(theme::accent())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.toggle_folder_expanded(folder_id);
@@ -389,16 +390,16 @@ impl PyloraApp {
                     .cursor_pointer()
                     .text_xs()
                     .bg(if active {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::surface())
                     } else {
-                        rgb(theme::SURFACE)
+                        rgb(theme::panel())
                     })
                     .text_color(if active {
-                        rgb(theme::TEXT)
+                        rgb(theme::text())
                     } else {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     })
-                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .hover(|style| style.bg(rgb(theme::surface())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.select_folder(folder_id);
                         cx.notify();
@@ -431,16 +432,16 @@ impl PyloraApp {
                 .cursor_pointer()
                 .text_xs()
                 .bg(if discovered_active {
-                    rgb(theme::ELEVATED)
+                    rgb(theme::surface())
                 } else {
-                    rgb(theme::SURFACE)
+                    rgb(theme::panel())
                 })
                 .text_color(if discovered_active {
-                    rgb(theme::ACCENT)
+                    rgb(theme::accent())
                 } else {
-                    rgb(theme::MUTED)
+                    rgb(theme::muted())
                 })
-                .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                .hover(|style| style.bg(rgb(theme::surface())))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.select_discovered_folder();
                     cx.notify();
@@ -449,7 +450,7 @@ impl PyloraApp {
                     div()
                         .w(px(10.))
                         .flex_none()
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::accent()))
                         .child("⌁"),
                 )
                 .child(
@@ -468,7 +469,7 @@ impl PyloraApp {
                 div()
                     .px_2()
                     .text_xs()
-                    .text_color(rgb(theme::RED))
+                    .text_color(rgb(theme::red()))
                     .child(format!("Discovery failed: {error}")),
             );
         }
@@ -482,7 +483,7 @@ impl PyloraApp {
             .items_center()
             .gap_2()
             .cursor_pointer()
-            .hover(|style| style.text_color(rgb(theme::TEXT)))
+            .hover(|style| style.text_color(rgb(theme::text())))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.toggle_tags_section();
                 cx.notify();
@@ -505,7 +506,7 @@ impl PyloraApp {
             .flex_col()
             .gap_1()
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(tags_header);
         if self.state.tags_expanded {
             for (index, (tag, count)) in tag_counts.into_iter().enumerate() {
@@ -521,16 +522,16 @@ impl PyloraApp {
                         .cursor_pointer()
                         .text_xs()
                         .bg(if active {
-                            rgb(theme::ELEVATED)
+                            rgb(theme::surface())
                         } else {
-                            rgb(theme::SURFACE)
+                            rgb(theme::panel())
                         })
                         .text_color(if active {
-                            rgb(theme::ACCENT)
+                            rgb(theme::accent())
                         } else {
-                            rgb(theme::MUTED)
+                            rgb(theme::muted())
                         })
-                        .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                        .hover(|style| style.bg(rgb(theme::surface())))
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             let multi = event.modifiers().control || event.modifiers().platform;
                             this.state.select_tag(&filter_tag, multi);
@@ -547,9 +548,9 @@ impl PyloraApp {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(vaults)
             .child(folders)
             .child(tags)
@@ -609,7 +610,7 @@ impl PyloraApp {
             .flex_col()
             .flex_1()
             .min_w(px(0.))
-            .bg(rgb(theme::CANVAS))
+            .bg(rgb(theme::canvas()))
             .child(if discovered_mode {
                 self.discovered_table_header()
             } else {
@@ -625,9 +626,9 @@ impl PyloraApp {
                     .px_3()
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(counts)
                     .child(filters),
             )
@@ -643,12 +644,12 @@ impl PyloraApp {
             .h(px(32.))
             .px_3()
             .flex_none()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme::MUTED))
+            .text_color(rgb(theme::muted()))
             .child(div().flex_1().min_w(px(140.)).child("Name"))
             .child(div().w(px(64.)).child("Proto"))
             .child(div().w(px(190.)).child("Endpoint"))
@@ -678,13 +679,13 @@ impl PyloraApp {
             .py_1p5()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .bg(if selected {
-                rgb(theme::ELEVATED)
+                rgb(theme::surface())
             } else {
-                rgb(theme::CANVAS)
+                rgb(theme::canvas())
             })
-            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.select_discovered(&row_id);
@@ -698,16 +699,16 @@ impl PyloraApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_color(if selected {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     } else {
-                        rgb(theme::TEXT)
+                        rgb(theme::text())
                     })
                     .child(device.label.clone()),
             )
             .child(
                 div()
                     .w(px(64.))
-                    .child(badge(label, color, rgb(theme::ELEVATED).into())),
+                    .child(badge(label, color, rgb(theme::surface()).into())),
             )
             .child(
                 div()
@@ -716,7 +717,7 @@ impl PyloraApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(device.endpoint.clone()),
             )
             .child(
@@ -729,10 +730,10 @@ impl PyloraApp {
                     .justify_center()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .text_color(rgb(theme::ACCENT))
+                    .border_color(rgb(theme::border()))
+                    .text_color(rgb(theme::accent()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_xs()
                     .cursor_pointer()
@@ -755,14 +756,14 @@ impl PyloraApp {
                     .py_1()
                     .rounded_sm()
                     .bg(if locked {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::surface())
                     } else {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     })
                     .text_color(if locked {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     } else {
-                        rgb(theme::CANVAS)
+                        rgb(theme::canvas())
                     })
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_xs()
@@ -785,12 +786,12 @@ impl PyloraApp {
             .h(px(32.))
             .px_3()
             .flex_none()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme::MUTED))
+            .text_color(rgb(theme::muted()))
             .child(div().flex_1().min_w(px(140.)).child("Name"))
             .child(div().w(px(64.)).child("Protocol"))
             .child(div().w(px(190.)).child("Host"))
@@ -827,9 +828,9 @@ impl PyloraApp {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(format!("#{tag}")),
             );
         }
@@ -844,13 +845,13 @@ impl PyloraApp {
             .py_1p5()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .bg(if selected {
-                rgb(theme::ELEVATED)
+                rgb(theme::surface())
             } else {
-                rgb(theme::CANVAS)
+                rgb(theme::canvas())
             })
-            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.select_connection(row_id);
@@ -863,13 +864,13 @@ impl PyloraApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(conn.name.clone()),
             )
             .child(
                 div()
                     .w(px(64.))
-                    .child(badge(label, color, rgb(theme::ELEVATED).into())),
+                    .child(badge(label, color, rgb(theme::surface()).into())),
             )
             .child(
                 div()
@@ -878,7 +879,7 @@ impl PyloraApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(format!("{host}:{port}")),
             )
             .child(
@@ -886,9 +887,9 @@ impl PyloraApp {
                     .w(px(76.))
                     .text_xs()
                     .text_color(if overridden {
-                        rgb(theme::GREEN)
+                        rgb(theme::green())
                     } else {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     })
                     .child(if overridden { "● local" } else { "—" }),
             )
@@ -904,14 +905,14 @@ impl PyloraApp {
                     .py_1()
                     .rounded_sm()
                     .bg(if locked {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::surface())
                     } else {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     })
                     .text_color(if locked {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     } else {
-                        rgb(theme::CANVAS)
+                        rgb(theme::canvas())
                     })
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_xs()
@@ -949,9 +950,9 @@ impl PyloraApp {
     fn new_connection_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let locked = self.state.locked;
         let color = if locked {
-            rgb(theme::MUTED)
+            rgb(theme::muted())
         } else {
-            rgb(theme::ACCENT)
+            rgb(theme::accent())
         };
         div()
             .id("new-connection")
@@ -960,13 +961,13 @@ impl PyloraApp {
             .rounded_sm()
             .cursor_pointer()
             .text_xs()
-            .bg(rgb(theme::ELEVATED))
+            .bg(rgb(theme::surface()))
             .text_color(color)
             .border_1()
             .border_color(if locked {
-                rgb(theme::BORDER)
+                rgb(theme::border())
             } else {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             })
             .hover(|style| style.opacity(0.85))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -986,22 +987,22 @@ impl PyloraApp {
             .cursor_pointer()
             .text_xs()
             .bg(if active {
-                rgb(theme::ELEVATED)
+                rgb(theme::surface())
             } else {
-                rgb(theme::SURFACE)
+                rgb(theme::panel())
             })
             .text_color(if active {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             } else {
-                rgb(theme::MUTED)
+                rgb(theme::muted())
             })
             .border_1()
             .border_color(if active {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             } else {
-                rgb(theme::BORDER)
+                rgb(theme::border())
             })
-            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.toggle_settings();
                 cx.notify();
@@ -1019,22 +1020,22 @@ impl PyloraApp {
             .cursor_pointer()
             .text_xs()
             .bg(if active {
-                rgb(theme::ELEVATED)
+                rgb(theme::surface())
             } else {
-                rgb(theme::SURFACE)
+                rgb(theme::panel())
             })
             .text_color(if active {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             } else {
-                rgb(theme::MUTED)
+                rgb(theme::muted())
             })
             .border_1()
             .border_color(if active {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             } else {
-                rgb(theme::BORDER)
+                rgb(theme::border())
             })
-            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.palette.toggle();
                 cx.notify();
@@ -1050,8 +1051,8 @@ impl PyloraApp {
             .flex_none()
             .h_full()
             .cursor_col_resize()
-            .bg(rgb(theme::BORDER))
-            .hover(|style| style.bg(rgb(theme::ACCENT)))
+            .bg(rgb(theme::border()))
+            .hover(|style| style.bg(rgb(theme::accent())))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1168,7 +1169,7 @@ impl PyloraApp {
             let detail = item.detail().to_owned();
             let badge_label = item.badge().to_owned();
             let badge_color = if matches!(item, PaletteItem::Action(_)) {
-                rgb(theme::AMBER).into()
+                rgb(theme::amber()).into()
             } else {
                 protocol_color(&badge_label)
             };
@@ -1185,11 +1186,11 @@ impl PyloraApp {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(if selected {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::surface())
                     } else {
-                        rgb(theme::SURFACE)
+                        rgb(theme::panel())
                     })
-                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .hover(|style| style.bg(rgb(theme::surface())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_palette_item(&item);
                         cx.notify();
@@ -1201,7 +1202,7 @@ impl PyloraApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(label),
                     )
                     .child(
@@ -1212,10 +1213,14 @@ impl PyloraApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child(detail),
                     )
-                    .child(badge(badge_label, badge_color, rgb(theme::ELEVATED).into())),
+                    .child(badge(
+                        badge_label,
+                        badge_color,
+                        rgb(theme::surface()).into(),
+                    )),
             );
         }
 
@@ -1249,9 +1254,9 @@ impl PyloraApp {
                     .flex_col()
                     .rounded_lg()
                     .overflow_hidden()
-                    .bg(rgb(theme::SURFACE))
+                    .bg(rgb(theme::panel()))
                     .border_1()
-                    .border_color(rgb(theme::ACCENT))
+                    .border_color(rgb(theme::accent()))
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -1264,8 +1269,13 @@ impl PyloraApp {
                             .py_2()
                             .flex_none()
                             .border_b_1()
-                            .border_color(rgb(theme::BORDER))
-                            .child(div().flex_none().text_color(rgb(theme::ACCENT)).child("⌘"))
+                            .border_color(rgb(theme::border()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(theme::accent()))
+                                    .child("⌘"),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1275,9 +1285,9 @@ impl PyloraApp {
                                     .text_ellipsis()
                                     .font_family("monospace")
                                     .text_color(if empty_query {
-                                        rgb(theme::MUTED)
+                                        rgb(theme::muted())
                                     } else {
-                                        rgb(theme::TEXT)
+                                        rgb(theme::text())
                                     })
                                     .child(query_display),
                             )
@@ -1294,9 +1304,9 @@ impl PyloraApp {
                             .py_2()
                             .flex_none()
                             .border_t_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::border()))
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child("↑↓ Navigate")
                             .child("Enter Run")
                             .child("Esc Close")
@@ -1312,7 +1322,7 @@ impl PyloraApp {
             .min_w(px(0.))
             .min_h(px(0.))
             .overflow_y_scroll()
-            .bg(rgb(theme::CANVAS))
+            .bg(rgb(theme::canvas()))
             .p_6()
             .flex()
             .flex_col()
@@ -1333,10 +1343,10 @@ impl PyloraApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child("Settings"),
                             )
-                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                            .child(div().text_xs().text_color(rgb(theme::muted())).child(
                                 "Preferences stay outside every Git vault — 0700 dir · 0600 file.",
                             )),
                     )
@@ -1350,13 +1360,14 @@ impl PyloraApp {
                     ),
             )
             .child(self.terminal_settings_card(cx))
+            .child(self.appearance_settings_card(cx))
             .child(self.logging_settings_card(cx))
             .child(self.welcome_tour_card(cx))
     }
 
     fn welcome_tour_card(&self, cx: &mut Context<Self>) -> Div {
         settings_card("Welcome Tour")
-            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
                 "A five-step guide to Git-backed PQC vaults, local overlays, host discovery, \
                  external launch targets and live session logging.",
             ))
@@ -1374,7 +1385,7 @@ impl PyloraApp {
                             }),
                         ),
                     )
-                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                    .child(div().text_xs().text_color(rgb(theme::muted())).child(
                         if self.state.settings.welcome_tour_completed {
                             "Already completed once — replay anytime."
                         } else {
@@ -1450,9 +1461,9 @@ impl PyloraApp {
                     .gap_3()
                     .p_6()
                     .rounded_md()
-                    .bg(rgb(theme::SURFACE))
+                    .bg(rgb(theme::panel()))
                     .border_1()
-                    .border_color(rgb(theme::ACCENT))
+                    .border_color(rgb(theme::accent()))
                     .shadow_lg()
                     .child(
                         div()
@@ -1465,13 +1476,13 @@ impl PyloraApp {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::ACCENT))
+                                    .text_color(rgb(theme::accent()))
                                     .child(position),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::MUTED))
+                                    .text_color(rgb(theme::muted()))
                                     .child("Esc to dismiss"),
                             ),
                     )
@@ -1479,13 +1490,13 @@ impl PyloraApp {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(step.title),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child(step.description),
                     )
                     .child(actions),
@@ -1523,7 +1534,7 @@ impl PyloraApp {
 
         let mut card =
             settings_card("Terminal Emulator")
-                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                .child(div().text_xs().text_color(rgb(theme::muted())).child(
                 "SSH sessions open in the chosen terminal; RDP and VNC keep their native clients.",
             ));
         card = card.child(pills);
@@ -1533,13 +1544,224 @@ impl PyloraApp {
         card
     }
 
+    fn appearance_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.state.settings.appearance.theme;
+        let font_family = self.state.settings.appearance.font_family.clone();
+        let font_size = self.state.settings.appearance.font_size;
+        let custom_bg = self.state.settings.appearance.custom_bg;
+        let custom_text = self.state.settings.appearance.custom_text;
+        let palette = self.state.palette();
+
+        let mut themes = div().flex().flex_row().flex_wrap().items_center().gap_2();
+        for (index, preset) in ThemePreset::ALL.iter().enumerate() {
+            let preset = *preset;
+            themes = themes.child(
+                settings_pill(("theme-preset", index), preset.label(), theme == preset).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.set_theme(preset);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let mut fonts = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                settings_pill(("font-family", 0), "System Default", font_family.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.set_font_family(None);
+                        cx.notify();
+                    })),
+            );
+        for (index, family) in FONT_FAMILIES.iter().enumerate() {
+            let family = *family;
+            let active = font_family.as_deref() == Some(family);
+            fonts = fonts.child(
+                settings_pill(("font-family", index + 1), family, active).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.state.set_font_family(Some(family.to_owned()));
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
+        let mut backgrounds = div().flex().flex_row().flex_wrap().items_center().gap_2();
+        for (index, hex) in theme::BACKGROUND_SWATCHES.iter().enumerate() {
+            let Some(color) = theme::parse_hex_color(hex) else {
+                continue;
+            };
+            backgrounds = backgrounds.child(
+                swatch(("bg-swatch", index), color, custom_bg == Some(color)).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.set_custom_bg(Some(color));
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        backgrounds = backgrounds.child(
+            settings_pill(
+                ("bg-swatch", theme::BACKGROUND_SWATCHES.len()),
+                "Theme default",
+                custom_bg.is_none(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.set_custom_bg(None);
+                cx.notify();
+            })),
+        );
+
+        let mut texts = div().flex().flex_row().flex_wrap().items_center().gap_2();
+        for (index, hex) in theme::TEXT_SWATCHES.iter().enumerate() {
+            let Some(color) = theme::parse_hex_color(hex) else {
+                continue;
+            };
+            texts = texts.child(
+                swatch(("text-swatch", index), color, custom_text == Some(color)).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.set_custom_text(Some(color));
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        texts = texts.child(
+            settings_pill(
+                ("text-swatch", theme::TEXT_SWATCHES.len()),
+                "Theme default",
+                custom_text.is_none(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.set_custom_text(None);
+                cx.notify();
+            })),
+        );
+
+        settings_card("Appearance")
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_xs().text_color(rgb(palette.muted)).child(
+                        "Themes, fonts and custom colours apply instantly and persist outside every Git \
+                         vault.",
+                    ))
+                    .child(
+                        settings_pill(("appearance-reset", 0), "Reset Appearance", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.reset_appearance();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title_with_hint("Theme preset", "12 bundled presets"))
+                    .child(themes),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title_with_hint("Font family", "Fonts installed on the system"))
+                    .child(fonts),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title_with_hint("Font size", "10–20 px"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                settings_pill(("font-size", 0), "−", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.state.set_font_size(font_size.saturating_sub(1));
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text))
+                                    .child(format!("{font_size}px")),
+                            )
+                            .child(
+                                settings_pill(("font-size", 1), "+", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.state.set_font_size(font_size + 1);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Background colour"))
+                    .child(backgrounds),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Text colour"))
+                    .child(texts),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        settings_pill(
+                            ("appearance-reset-colors", 0),
+                            "Reset to theme default",
+                            custom_bg.is_none() && custom_text.is_none(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.set_custom_bg(None);
+                            this.state.set_custom_text(None);
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().text_xs().text_color(rgb(palette.muted)).child(
+                        "Custom colours override only the preset canvas and text.",
+                    )),
+            )
+    }
+
     fn logging_settings_card(&self, cx: &mut Context<Self>) -> Div {
         let layout = self.state.settings.logging.layout;
         let cast = self.state.settings.logging.enable_cast;
         let redact = self.state.settings.logging.redact_secrets;
         let filename_template = self.state.settings.logging.filename_template.clone();
-        let green = rgb(theme::GREEN).into();
-        let elevated = rgb(theme::ELEVATED).into();
+        let green = rgb(theme::green()).into();
+        let elevated = rgb(theme::surface()).into();
 
         settings_card("Session Logging")
             .child(
@@ -1563,7 +1785,7 @@ impl PyloraApp {
                                     .text_ellipsis()
                                     .font_family("monospace")
                                     .text_xs()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child(self.state.log_dir_display.clone()),
                             )
                             .child(
@@ -1681,14 +1903,14 @@ impl PyloraApp {
                         div()
                             .font_family("monospace")
                             .text_xs()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(filename_template),
                     ),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child("0700 dirs · 0600 files · strictly outside Git vaults"),
             )
     }
@@ -1743,9 +1965,9 @@ impl PyloraApp {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::panel()))
             .border_l_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(self.inspector_tabs(cx))
             .child(content)
     }
@@ -1760,7 +1982,7 @@ impl PyloraApp {
             .px_2()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .border_color(rgb(theme::border()));
         for (index, tab) in InspectorTab::ALL.iter().enumerate() {
             let tab = *tab;
             let active = self.state.inspector_tab == tab;
@@ -1773,16 +1995,16 @@ impl PyloraApp {
                     .cursor_pointer()
                     .text_xs()
                     .bg(if active {
-                        rgb(theme::ELEVATED)
+                        rgb(theme::surface())
                     } else {
-                        rgb(theme::SURFACE)
+                        rgb(theme::panel())
                     })
                     .text_color(if active {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     } else {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     })
-                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .hover(|style| style.bg(rgb(theme::surface())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_inspector_tab(tab);
                         cx.notify();
@@ -1818,7 +2040,7 @@ impl PyloraApp {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(conn.name.clone()),
             )
             .child(field_row(
@@ -1863,11 +2085,11 @@ impl PyloraApp {
                             .w_full()
                             .p_2()
                             .rounded_sm()
-                            .bg(rgb(theme::ELEVATED))
+                            .bg(rgb(theme::surface()))
                             .border_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::border()))
                             .text_xs()
-                            .text_color(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::accent()))
                             .child(self.state.launch_command_preview(conn)),
                     ),
             );
@@ -1879,9 +2101,9 @@ impl PyloraApp {
         if matches!(conn.protocol, pylora_core::ProtocolKind::Ssh) {
             let is_probing = self.state.probing_connection_id == Some(conn.id);
             let probe_color = if is_probing {
-                rgb(theme::AMBER)
+                rgb(theme::amber())
             } else {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             };
             details = details.child(
                 div()
@@ -1891,7 +2113,7 @@ impl PyloraApp {
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .border_1()
                     .border_color(probe_color)
                     .text_xs()
@@ -1934,11 +2156,11 @@ impl PyloraApp {
                 .py_1()
                 .rounded_sm()
                 .cursor_pointer()
-                .bg(rgb(theme::ELEVATED))
+                .bg(rgb(theme::surface()))
                 .border_1()
-                .border_color(rgb(theme::ACCENT))
+                .border_color(rgb(theme::accent()))
                 .text_xs()
-                .text_color(rgb(theme::ACCENT))
+                .text_color(rgb(theme::accent()))
                 .hover(|style| style.opacity(0.85))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.open_edit_connection();
@@ -1955,12 +2177,12 @@ impl PyloraApp {
                 .py_1()
                 .rounded_sm()
                 .cursor_pointer()
-                .bg(rgb(theme::SURFACE))
+                .bg(rgb(theme::panel()))
                 .border_1()
-                .border_color(rgb(theme::RED))
+                .border_color(rgb(theme::red()))
                 .text_xs()
-                .text_color(rgb(theme::RED))
-                .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                .text_color(rgb(theme::red()))
+                .hover(|style| style.bg(rgb(theme::surface())))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.delete_selected_connection();
                     cx.notify();
@@ -1977,11 +2199,11 @@ impl PyloraApp {
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::AMBER))
+                    .border_color(rgb(theme::amber()))
                     .text_xs()
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::amber()))
                     .hover(|style| style.opacity(0.85))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.open_unlock_dialog();
@@ -2008,7 +2230,7 @@ impl PyloraApp {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(device.label.clone()),
             )
             .child(field_row(
@@ -2022,10 +2244,10 @@ impl PyloraApp {
                     .mt_2()
                     .p_2()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .text_color(rgb(theme::MUTED))
+                    .border_color(rgb(theme::border()))
+                    .text_color(rgb(theme::muted()))
                     .child("Discovered from ~/.ssh/config — not yet in the vault."),
             )
             .child(
@@ -2036,10 +2258,10 @@ impl PyloraApp {
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::ACCENT))
+                    .bg(rgb(theme::accent()))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::CANVAS))
+                    .text_color(rgb(theme::canvas()))
                     .hover(|style| style.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.import_discovered(index);
@@ -2052,7 +2274,7 @@ impl PyloraApp {
     fn overlay_content(&self, conn: &pylora_core::ConnectionEntry) -> Div {
         let mut content = div().flex().flex_col().gap_2().child(banner(
             "Local only — 0600 outside Git vault",
-            rgb(theme::AMBER).into(),
+            rgb(theme::amber()).into(),
         ));
         let bindings = self.state.local_bindings(conn);
         if bindings.is_empty() {
@@ -2094,12 +2316,12 @@ impl PyloraApp {
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .font_family("monospace")
                     .child(
                         div()
                             .flex_none()
-                            .text_color(rgb(theme::AMBER))
+                            .text_color(rgb(theme::amber()))
                             .child(format!("{}{}", entry.index_status, entry.worktree_status)),
                     )
                     .child(
@@ -2109,7 +2331,7 @@ impl PyloraApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(entry.path.clone()),
                     ),
             );
@@ -2131,7 +2353,7 @@ impl PyloraApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .child(
                         div()
                             .flex()
@@ -2141,7 +2363,7 @@ impl PyloraApp {
                                 div()
                                     .flex_none()
                                     .font_family("monospace")
-                                    .text_color(rgb(theme::ACCENT))
+                                    .text_color(rgb(theme::accent()))
                                     .child(short),
                             )
                             .child(
@@ -2151,13 +2373,13 @@ impl PyloraApp {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child(commit.subject.clone()),
                             ),
                     )
                     .child(
                         div()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child(format!("{} · {}", commit.author, commit.timestamp)),
                     ),
             );
@@ -2178,7 +2400,10 @@ impl PyloraApp {
             .flex()
             .flex_col()
             .gap_2()
-            .child(banner("0600 · outside Git vault", rgb(theme::GREEN).into()))
+            .child(banner(
+                "0600 · outside Git vault",
+                rgb(theme::green()).into(),
+            ))
             .child(
                 div()
                     .flex()
@@ -2187,18 +2412,18 @@ impl PyloraApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .child(
                         div()
                             .text_xs()
                             .font_family("monospace")
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(format!("Log directory: {}", self.state.log_dir_display)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child(format!("Layout: {layout_label}")),
                     )
                     .child(div().flex().flex_row().justify_end().child(
@@ -2214,7 +2439,7 @@ impl PyloraApp {
         if let Some(error) = &self.state.sessions_error {
             return content.child(banner(
                 &format!("Log store unavailable: {error}"),
-                rgb(theme::RED).into(),
+                rgb(theme::red()).into(),
             ));
         }
         if self.state.sessions.is_empty() {
@@ -2238,18 +2463,18 @@ impl PyloraApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::ELEVATED))
+                    .bg(rgb(theme::surface()))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .justify_between()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(session.session_id.clone())
                             .child(format!("{} B raw", session.raw_bytes)),
                     )
-                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(path)),
+                    .child(div().text_xs().text_color(rgb(theme::muted())).child(path)),
             );
         }
         content
@@ -2277,7 +2502,7 @@ impl PyloraApp {
 
         let mut content = div().flex().flex_col().gap_2().child(rows);
         if let Some(error) = form.error.as_deref() {
-            content = content.child(banner(error, rgb(theme::RED).into()));
+            content = content.child(banner(error, rgb(theme::red()).into()));
         }
 
         let mut buttons = div().flex().flex_row().items_center().justify_end().gap_2();
@@ -2311,15 +2536,15 @@ impl PyloraApp {
             .rounded_sm()
             .cursor_pointer()
             .bg(if active {
-                rgb(theme::ELEVATED)
+                rgb(theme::surface())
             } else {
-                rgb(theme::CANVAS)
+                rgb(theme::canvas())
             })
             .border_1()
             .border_color(if active {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             } else {
-                rgb(theme::BORDER)
+                rgb(theme::border())
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.focus_form_field(field);
@@ -2330,7 +2555,7 @@ impl PyloraApp {
                     .w(px(88.))
                     .flex_none()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(field.label()),
             );
 
@@ -2355,20 +2580,20 @@ impl PyloraApp {
                             .cursor_pointer()
                             .text_xs()
                             .bg(if selected {
-                                rgb(theme::SURFACE)
+                                rgb(theme::panel())
                             } else {
-                                rgb(theme::CANVAS)
+                                rgb(theme::canvas())
                             })
                             .text_color(if selected {
-                                rgb(theme::ACCENT)
+                                rgb(theme::accent())
                             } else {
-                                rgb(theme::MUTED)
+                                rgb(theme::muted())
                             })
                             .border_1()
                             .border_color(if selected {
-                                rgb(theme::ACCENT)
+                                rgb(theme::accent())
                             } else {
-                                rgb(theme::BORDER)
+                                rgb(theme::border())
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -2389,7 +2614,7 @@ impl PyloraApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(form.value_label(field, &self.state.folders)),
                     )
                     .child(
@@ -2400,10 +2625,10 @@ impl PyloraApp {
                             .rounded_sm()
                             .cursor_pointer()
                             .text_xs()
-                            .bg(rgb(theme::CANVAS))
-                            .text_color(rgb(theme::MUTED))
+                            .bg(rgb(theme::canvas()))
+                            .text_color(rgb(theme::muted()))
                             .border_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::border()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.state.cycle_form_folder(true);
@@ -2423,20 +2648,20 @@ impl PyloraApp {
                         .cursor_pointer()
                         .text_xs()
                         .bg(if on {
-                            rgb(theme::ELEVATED)
+                            rgb(theme::surface())
                         } else {
-                            rgb(theme::CANVAS)
+                            rgb(theme::canvas())
                         })
                         .text_color(if on {
-                            rgb(theme::GREEN)
+                            rgb(theme::green())
                         } else {
-                            rgb(theme::MUTED)
+                            rgb(theme::muted())
                         })
                         .border_1()
                         .border_color(if on {
-                            rgb(theme::GREEN)
+                            rgb(theme::green())
                         } else {
-                            rgb(theme::BORDER)
+                            rgb(theme::border())
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -2456,14 +2681,14 @@ impl PyloraApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(form.value_label(field, &self.state.folders)),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::accent()))
                             .child(if active { "▌" } else { " " }),
                     );
             }
@@ -2481,9 +2706,9 @@ impl PyloraApp {
         let save = field == FormField::Save;
         let active = form.active_field == field;
         let color = if save {
-            rgb(theme::ACCENT)
+            rgb(theme::accent())
         } else {
-            rgb(theme::MUTED)
+            rgb(theme::muted())
         };
         div()
             .id(("form-button", field.index()))
@@ -2494,13 +2719,13 @@ impl PyloraApp {
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .bg(if save {
-                rgb(theme::ACCENT)
+                rgb(theme::accent())
             } else {
-                rgb(theme::CANVAS)
+                rgb(theme::canvas())
             })
-            .text_color(if save { rgb(theme::CANVAS) } else { color })
+            .text_color(if save { rgb(theme::canvas()) } else { color })
             .border_1()
-            .border_color(if active { color } else { rgb(theme::BORDER) })
+            .border_color(if active { color } else { rgb(theme::border()) })
             .hover(|style| style.opacity(0.85))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if save {
@@ -2533,9 +2758,9 @@ impl PyloraApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::CANVAS))
+                    .bg(rgb(theme::canvas()))
                     .border_1()
-                    .border_color(rgb(theme::ACCENT))
+                    .border_color(rgb(theme::accent()))
                     .child(
                         div()
                             .flex_1()
@@ -2545,20 +2770,20 @@ impl PyloraApp {
                             .font_family("monospace")
                             .text_xs()
                             .text_color(if dialog.is_empty() {
-                                rgb(theme::MUTED)
+                                rgb(theme::muted())
                             } else {
-                                rgb(theme::TEXT)
+                                rgb(theme::text())
                             })
                             .child(masked),
                     )
-                    .child(div().flex_none().text_xs().text_color(rgb(theme::ACCENT)).child("▌")),
+                    .child(div().flex_none().text_xs().text_color(rgb(theme::accent())).child("▌")),
             )
-            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
                 "Argon2id unwraps the 256-bit VMK on this device; the password is zeroized right after use and never logged.",
             ));
 
         if let Some(error) = dialog.error.as_deref() {
-            content = content.child(banner(error, rgb(theme::RED).into()));
+            content = content.child(banner(error, rgb(theme::red()).into()));
         }
 
         content = content.child(
@@ -2577,8 +2802,8 @@ impl PyloraApp {
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(theme::ACCENT))
-                        .text_color(rgb(theme::CANVAS))
+                        .bg(rgb(theme::accent()))
+                        .text_color(rgb(theme::canvas()))
                         .hover(|style| style.opacity(0.85))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.submit_unlock();
@@ -2594,11 +2819,11 @@ impl PyloraApp {
                         .rounded_sm()
                         .cursor_pointer()
                         .text_xs()
-                        .bg(rgb(theme::CANVAS))
-                        .text_color(rgb(theme::MUTED))
+                        .bg(rgb(theme::canvas()))
+                        .text_color(rgb(theme::muted()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                        .border_color(rgb(theme::border()))
+                        .hover(|style| style.bg(rgb(theme::surface())))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.cancel_unlock_dialog();
                             cx.notify();
@@ -2623,9 +2848,9 @@ impl PyloraApp {
             .h(px(28.))
             .px_3()
             .flex_none()
-            .bg(rgb(theme::SURFACE))
+            .bg(rgb(theme::panel()))
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex_1()
@@ -2645,7 +2870,7 @@ impl PyloraApp {
                     .gap_3()
                     .flex_none()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(format!(
                         "{} connections · {} discovered",
                         self.state.connections.len(),
@@ -2664,6 +2889,13 @@ impl Default for PyloraApp {
 
 impl Render for PyloraApp {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let appearance = self.state.settings.appearance.clone();
+        let palette = self.state.palette();
+        // Repaint every `theme::` accessor with the resolved palette and scale
+        // the `text_*` rem sizes with the chosen font size.
+        theme::set_active_palette(palette);
+        window.set_rem_size(px(f32::from(appearance.font_size)));
+
         let focus_handle = self.focus_handle.get_or_init(|| cx.focus_handle()).clone();
         if !focus_handle.is_focused(window) {
             focus_handle.focus(window);
@@ -2679,9 +2911,12 @@ impl Render for PyloraApp {
             .flex_col()
             .relative()
             .size_full()
-            .bg(rgb(theme::CANVAS))
-            .text_color(rgb(theme::TEXT))
-            .text_sm()
+            .bg(rgb(palette.canvas))
+            .text_color(rgb(palette.text))
+            .text_size(px(f32::from(appearance.font_size)))
+            .when_some(appearance.font_family.clone(), |this, family| {
+                this.font_family(family)
+            })
             .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
@@ -2791,7 +3026,7 @@ impl Render for PyloraApp {
 
 /// Centered modal shell over a dimmed scrim.
 fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
-    let scrim: Hsla = rgb(theme::CANVAS).into();
+    let scrim: Hsla = rgb(theme::canvas()).into();
     div()
         .absolute()
         .top_0()
@@ -2810,9 +3045,9 @@ fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
                 .gap_3()
                 .p_4()
                 .rounded_sm()
-                .bg(rgb(theme::SURFACE))
+                .bg(rgb(theme::panel()))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .child(
                     div()
                         .flex()
@@ -2822,13 +3057,13 @@ fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::text()))
                                 .child(title.to_owned()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .child(subtitle.to_owned()),
                         ),
                 )
@@ -2838,19 +3073,19 @@ fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
 
 fn tone_color(tone: Tone) -> Hsla {
     match tone {
-        Tone::Idle => rgb(theme::MUTED).into(),
-        Tone::Success => rgb(theme::GREEN).into(),
-        Tone::Warning => rgb(theme::AMBER).into(),
-        Tone::Error => rgb(theme::RED).into(),
+        Tone::Idle => rgb(theme::muted()).into(),
+        Tone::Success => rgb(theme::green()).into(),
+        Tone::Warning => rgb(theme::amber()).into(),
+        Tone::Error => rgb(theme::red()).into(),
     }
 }
 
 fn protocol_color(label: &str) -> Hsla {
     match label {
-        "SSH" => rgb(theme::ACCENT).into(),
-        "RDP" => rgb(theme::AMBER).into(),
-        "VNC" => rgb(theme::GREEN).into(),
-        _ => rgb(theme::MUTED).into(),
+        "SSH" => rgb(theme::accent()).into(),
+        "RDP" => rgb(theme::amber()).into(),
+        "VNC" => rgb(theme::green()).into(),
+        _ => rgb(theme::muted()).into(),
     }
 }
 
@@ -2859,7 +3094,7 @@ fn chevron(expanded: bool) -> Div {
         .w(px(10.))
         .flex_none()
         .text_xs()
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::muted()))
         .child(if expanded { "▾" } else { "▸" })
 }
 
@@ -2867,7 +3102,7 @@ fn count_badge(count: usize) -> Div {
     div()
         .flex_none()
         .text_xs()
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::muted()))
         .opacity(0.8)
         .child(count.to_string())
 }
@@ -2876,7 +3111,7 @@ fn section_title(text: &str) -> Div {
     div()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::muted()))
         .child(text.to_owned())
 }
 
@@ -2890,7 +3125,7 @@ fn section_title_with_hint(text: &str, hint: &str) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .opacity(0.7)
                 .child(hint.to_owned()),
         )
@@ -2907,7 +3142,7 @@ fn field_row(label: &str, value: impl Into<SharedString>) -> Div {
                 .w(px(92.))
                 .flex_none()
                 .text_xs()
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .child(label.to_owned()),
         )
         .child(
@@ -2915,7 +3150,7 @@ fn field_row(label: &str, value: impl Into<SharedString>) -> Div {
                 .flex_1()
                 .min_w(px(0.))
                 .text_xs()
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .child(value.into()),
         )
 }
@@ -2937,9 +3172,9 @@ fn banner(text: &str, color: Hsla) -> Div {
         .px_2()
         .py_1()
         .rounded_sm()
-        .bg(rgb(theme::ELEVATED))
+        .bg(rgb(theme::surface()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .text_xs()
         .text_color(color)
         .child(text.to_owned())
@@ -2952,14 +3187,14 @@ fn settings_card(title: &str) -> Div {
         .gap_3()
         .p_4()
         .rounded_sm()
-        .bg(rgb(theme::SURFACE))
+        .bg(rgb(theme::panel()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .child(title.to_owned()),
         )
 }
@@ -2973,23 +3208,40 @@ fn settings_pill(id: (&'static str, usize), label: &str, active: bool) -> Statef
         .cursor_pointer()
         .text_xs()
         .bg(if active {
-            rgb(theme::ELEVATED)
+            rgb(theme::surface())
         } else {
-            rgb(theme::CANVAS)
+            rgb(theme::canvas())
         })
         .text_color(if active {
-            rgb(theme::ACCENT)
+            rgb(theme::accent())
         } else {
-            rgb(theme::MUTED)
+            rgb(theme::muted())
         })
         .border_1()
         .border_color(if active {
-            rgb(theme::ACCENT)
+            rgb(theme::accent())
         } else {
-            rgb(theme::BORDER)
+            rgb(theme::border())
         })
-        .hover(|style| style.bg(rgb(theme::ELEVATED)))
+        .hover(|style| style.bg(rgb(theme::surface())))
         .child(label.to_owned())
+}
+
+fn swatch(id: (&'static str, usize), color: u32, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(20.))
+        .h(px(20.))
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(rgb(color))
+        .border_1()
+        .border_color(if active {
+            rgb(theme::accent())
+        } else {
+            rgb(theme::border())
+        })
+        .hover(|style| style.opacity(0.8))
 }
 
 fn empty_state(text: &str) -> Div {
@@ -2998,7 +3250,7 @@ fn empty_state(text: &str) -> Div {
         .p_3()
         .rounded_sm()
         .text_xs()
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::muted()))
         .child(text.to_owned())
 }
 
@@ -3010,7 +3262,7 @@ fn binding_row(binding: &OverlayBinding) -> Div {
         .px_2()
         .py_1()
         .rounded_sm()
-        .bg(rgb(theme::ELEVATED))
+        .bg(rgb(theme::surface()))
         .child(
             div()
                 .flex()
@@ -3020,13 +3272,13 @@ fn binding_row(binding: &OverlayBinding) -> Div {
                 .text_xs()
                 .child(
                     div()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .child(format!("{} = \"{}\"", binding.key, binding.value)),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child(binding.provenance.clone()),
                 ),
         )
