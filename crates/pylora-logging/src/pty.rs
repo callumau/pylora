@@ -57,6 +57,24 @@ pub struct PtyRecordOutcome {
 /// Returns [`LoggingError::Pty`] when the PTY cannot be created or the child
 /// cannot be spawned, [`LoggingError::Io`] when the PTY or stdout cannot be
 /// read from or written to, and any [`LoggingError`] surfaced by `writer`.
+/// Map a host `TERM` to the portable value a recorded child should use, or
+/// `None` when the host value is already portable.
+fn normalize_term(term: Option<&str>) -> Option<&'static str> {
+    match term {
+        Some(t)
+            if !t.is_empty()
+                && t != "dumb"
+                && t != "xterm-ghostty"
+                && t != "xterm-kitty"
+                && t != "wezterm"
+                && !t.starts_with("foot") =>
+        {
+            None
+        }
+        _ => Some("xterm-256color"),
+    }
+}
+
 pub fn run_pty_recorded(
     config: &PtyRecordConfig,
     mut writer: SessionLogWriter,
@@ -87,19 +105,9 @@ pub fn run_pty_recorded(
     // Ghostty's single-instance daemon sets `TERM=xterm-ghostty` on spawned
     // tabs, which remote servers often lack terminfo for. Normalize to the
     // portable `xterm-256color` inside the recorded PTY.
-    let needs_portable_term = match std::env::var("TERM") {
-        Ok(term) => {
-            term.is_empty()
-                || term == "dumb"
-                || term == "xterm-ghostty"
-                || term == "xterm-kitty"
-                || term == "wezterm"
-                || term.starts_with("foot")
-        }
-        Err(_) => true,
-    };
-    if needs_portable_term {
-        command.env("TERM", "xterm-256color");
+    let current_term = std::env::var("TERM").ok();
+    if let Some(portable) = normalize_term(current_term.as_deref()) {
+        command.env("TERM", portable);
     }
 
     let mut child = slave
@@ -336,6 +344,45 @@ mod tests {
             cols: 80,
             rows: 24,
         }
+    }
+
+    #[test]
+    fn normalize_term_rewrites_terminal_specific_and_empty_values() {
+        for term in [
+            None,
+            Some(""),
+            Some("dumb"),
+            Some("xterm-ghostty"),
+            Some("xterm-kitty"),
+            Some("wezterm"),
+            Some("foot"),
+            Some("foot-extra"),
+        ] {
+            assert_eq!(normalize_term(term), Some("xterm-256color"), "{term:?}");
+        }
+        assert_eq!(normalize_term(Some("xterm-256color")), None);
+        assert_eq!(normalize_term(Some("tmux-256color")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_pty_child_receives_portable_term() {
+        let temp = TempDir::new("term");
+        let writer = session_writer(&temp, "pty-term", false, 80, 24);
+
+        let outcome =
+            run_pty_recorded(&sh("printf '%s\\n' \"$TERM\""), writer, false).expect("record");
+        assert_eq!(outcome.exit_code, 0);
+
+        let clean = fs::read_to_string(outcome.paths.clean_path.as_deref().expect("clean path"))
+            .expect("read clean");
+        let term = clean.lines().next().unwrap_or_default().trim();
+        assert!(!term.is_empty(), "child TERM must be set: {clean:?}");
+        assert_ne!(term, "dumb", "child TERM must not be dumb: {clean:?}");
+        assert_ne!(
+            term, "xterm-ghostty",
+            "child TERM must be portable: {clean:?}"
+        );
     }
 
     #[cfg(unix)]
