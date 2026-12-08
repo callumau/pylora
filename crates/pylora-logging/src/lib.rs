@@ -9,6 +9,7 @@
 #![deny(unsafe_code)]
 
 pub mod pty;
+pub mod redact;
 pub mod store;
 pub mod vt;
 
@@ -32,8 +33,9 @@ pub enum LoggingError {
 }
 
 pub use pty::{PtyRecordConfig, PtyRecordOutcome, run_pty_recorded};
+pub use redact::{REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor};
 pub use store::{
-    LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore, SessionLogSummary,
-    SessionLogWriter,
+    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore,
+    SessionLogSummary, SessionLogWriter, format_session_id, format_session_id_now, utc_datetime,
 };
 pub use vt::{SessionLogBuffers, VtCleaner};

@@ -13,15 +13,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{LoggingError, VtCleaner};
+use crate::{LoggingError, SecretRedactor, VtCleaner};
 
 const RAW_EXTENSION: &str = "raw";
 const CLEAN_EXTENSION: &str = "log";
 const CAST_EXTENSION: &str = "cast";
 /// Per-sink write buffer size for the streaming session writer.
 const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
-/// Seconds in one UTC day, used by [`utc_year_month`].
+/// Seconds in one UTC day, used by [`utc_datetime`].
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+/// Default session filename template: `<UTC timestamp>_<name>_<host>_<id>`.
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "{timestamp}_{name}_{host}_{id}";
 
 /// Directory shape used for a vault's session logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,13 @@ pub struct LogSettings {
     /// Also write an asciicast v2 `.cast` capture.
     #[serde(default)]
     pub enable_cast: bool,
+    /// Session filename template; see [`format_session_id`] for the
+    /// `{timestamp}`, `{name}`, `{host}`, and `{id}` placeholders.
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
+    /// Scrub known secrets and token/password patterns from every artifact.
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
 }
 
 impl Default for LogSettings {
@@ -65,6 +74,8 @@ impl Default for LogSettings {
             store_raw: true,
             store_clean: true,
             enable_cast: false,
+            filename_template: default_filename_template(),
+            redact_secrets: true,
         }
     }
 }
@@ -74,13 +85,30 @@ const fn default_true() -> bool {
     true
 }
 
+/// Serde default for the session filename template.
+fn default_filename_template() -> String {
+    DEFAULT_FILENAME_TEMPLATE.to_owned()
+}
+
 /// Split `unix_secs` into its UTC `(year, month)`.
 ///
 /// Pure civil-date arithmetic (Howard Hinnant's `civil_from_days`) so the
 /// logging crate needs no date library.
 #[must_use]
 pub fn utc_year_month(unix_secs: u64) -> (u32, u8) {
+    let (year, month, _, _, _, _) = utc_datetime(unix_secs);
+    (year, month)
+}
+
+/// Split `unix_secs` into UTC `(year, month, day, hour, minute, second)`.
+///
+/// Pure civil-date arithmetic (Howard Hinnant's `civil_from_days`) so the
+/// logging crate needs no date library.
+#[must_use]
+pub fn utc_datetime(unix_secs: u64) -> (u32, u8, u8, u8, u8, u8) {
     let days = (unix_secs / SECONDS_PER_DAY) as i64;
+    let seconds_of_day = (unix_secs % SECONDS_PER_DAY) as u32;
+
     let shifted = days + 719_468;
     let era = if shifted >= 0 {
         shifted
@@ -98,7 +126,90 @@ pub fn utc_year_month(unix_secs: u64) -> (u32, u8) {
         shifted_month - 9
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year as u32, month as u8)
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    (
+        year as u32,
+        month as u8,
+        day as u8,
+        (seconds_of_day / 3_600) as u8,
+        ((seconds_of_day % 3_600) / 60) as u8,
+        (seconds_of_day % 60) as u8,
+    )
+}
+
+/// Format a session id from `template` at `unix_secs` (UTC).
+///
+/// `{timestamp}` renders as `YYYYMMDD-HHMMSS`, `{name}`, `{host}`, and `{id}`
+/// are sanitized to `[A-Za-z0-9-]` slugs. `{host}` is dropped when it is empty
+/// or repeats `{name}`, so `router1` never renders as `router1_router1`. The
+/// result is always accepted by the session-id validator.
+#[must_use]
+pub fn format_session_id(
+    template: &str,
+    name: &str,
+    host: &str,
+    short_id: &str,
+    unix_secs: u64,
+) -> String {
+    let (year, month, day, hour, minute, second) = utc_datetime(unix_secs);
+    let timestamp = format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}");
+
+    let name = sanitize_fragment(name);
+    let mut host = sanitize_fragment(host);
+    if host.is_empty() || host.eq_ignore_ascii_case(&name) {
+        host.clear();
+    }
+    let id = sanitize_fragment(short_id);
+
+    let rendered = template
+        .replace("{timestamp}", &timestamp)
+        .replace("{name}", &name)
+        .replace("{host}", &host)
+        .replace("{id}", &id);
+
+    let mut slug = String::with_capacity(rendered.len());
+    for character in rendered.chars() {
+        let separator = matches!(character, '_' | '-');
+        let keep = character.is_ascii_alphanumeric()
+            || (separator
+                && !slug.is_empty()
+                && !matches!(slug.as_bytes().last(), Some(b'_' | b'-')));
+        if keep {
+            slug.push(character);
+        }
+    }
+    let slug = slug.trim_matches(['_', '-']);
+    if slug.is_empty() {
+        "session".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// [`format_session_id`] for the current UTC time.
+#[must_use]
+pub fn format_session_id_now(template: &str, name: &str, host: &str, short_id: &str) -> String {
+    format_session_id(template, name, host, short_id, unix_now())
+}
+
+/// Slugify one template fragment: runs of non-alphanumerics become `-`.
+fn sanitize_fragment(value: &str) -> String {
+    let mut slug = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+/// Current wall-clock time in seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// Files written for one session.
@@ -283,11 +394,7 @@ impl SessionLogStore {
         let session_dir = match layout {
             LogFolderLayout::Flat => vault_dir,
             LogFolderLayout::YearMonth => {
-                let (year, month) = utc_year_month(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_secs()),
-                );
+                let (year, month) = utc_year_month(unix_now());
                 let month_dir = vault_dir.join(year.to_string()).join(format!("{month:02}"));
                 create_private_dir(&month_dir)?;
                 month_dir
@@ -308,9 +415,7 @@ impl SessionLogStore {
                 version: 2,
                 width: cols,
                 height: rows,
-                timestamp: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_secs()),
+                timestamp: unix_now(),
             };
             writeln!(file, "{}", serde_json::to_string(&header)?)?;
             cast = Some(BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, file));
@@ -326,6 +431,7 @@ impl SessionLogStore {
             cast,
             line_buf: Vec::new(),
             cleaner: VtCleaner::new(),
+            redactor: Some(SecretRedactor::new()),
             started: Instant::now(),
         })
     }
@@ -356,17 +462,46 @@ pub struct SessionLogWriter {
     /// Reused per-chunk line scratch space so huge dumps stay O(1) in memory.
     line_buf: Vec<String>,
     cleaner: VtCleaner,
+    /// Scrubs secrets before any artifact sees the bytes.
+    redactor: Option<SecretRedactor>,
     started: Instant,
 }
 
 impl SessionLogWriter {
+    /// Register a literal secret that must never reach any artifact.
+    ///
+    /// Has no effect while redaction is disabled.
+    pub fn add_known_secret(&mut self, secret: impl Into<String>) {
+        if let Some(redactor) = self.redactor.as_mut() {
+            redactor.add_known_secret(secret);
+        }
+    }
+
+    /// Enable or disable redaction for the chunks written from now on.
+    pub fn set_redaction_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.redactor.get_or_insert_with(SecretRedactor::new);
+        } else {
+            self.redactor = None;
+        }
+    }
+
     /// Append one chunk of PTY stdout to every enabled artifact.
+    ///
+    /// The chunk is redacted once, before it reaches `.raw`, `.log`, or
+    /// `.cast`, so all three artifacts agree.
     ///
     /// # Errors
     ///
     /// Returns [`LoggingError::Io`] or [`LoggingError::Serialize`] when a sink
     /// cannot be written.
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
+        let redacted = self
+            .redactor
+            .as_mut()
+            .map(|redactor| redactor.redact_bytes(bytes));
+        let bytes = redacted.as_deref().unwrap_or(bytes);
+
         self.raw.write_all(bytes)?;
 
         self.cleaner.process(bytes, &mut self.line_buf);
@@ -376,6 +511,22 @@ impl SessionLogWriter {
             let event = serde_json::to_string(&String::from_utf8_lossy(bytes))?;
             let elapsed = self.started.elapsed().as_secs_f64();
             writeln!(cast, "[{elapsed}, \"o\", {event}]")?;
+        }
+
+        self.flush()
+    }
+
+    /// Flush all active log sinks to the OS so mid-session reads and crash
+    /// recovery see every chunk written so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::Io`] when a sink cannot be flushed.
+    pub fn flush(&mut self) -> Result<(), LoggingError> {
+        self.raw.flush()?;
+        self.clean.flush()?;
+        if let Some(cast) = self.cast.as_mut() {
+            cast.flush()?;
         }
         Ok(())
     }
@@ -388,12 +539,7 @@ impl SessionLogWriter {
     pub fn finish(mut self) -> Result<SessionLogPaths, LoggingError> {
         self.cleaner.finish(&mut self.line_buf);
         self.write_clean_lines()?;
-
-        self.raw.flush()?;
-        self.clean.flush()?;
-        if let Some(cast) = self.cast.as_mut() {
-            cast.flush()?;
-        }
+        self.flush()?;
 
         Ok(SessionLogPaths {
             raw_path: self.raw_path,
@@ -628,6 +774,8 @@ mod tests {
         assert!(defaults.store_raw);
         assert!(defaults.store_clean);
         assert!(!defaults.enable_cast);
+        assert_eq!(defaults.filename_template, DEFAULT_FILENAME_TEMPLATE);
+        assert!(defaults.redact_secrets);
         assert_eq!(
             serde_json::from_str::<LogSettings>("{}").expect("defaults from empty object"),
             defaults
@@ -639,6 +787,8 @@ mod tests {
             store_raw: false,
             store_clean: false,
             enable_cast: true,
+            filename_template: "{name}-{id}".to_owned(),
+            redact_secrets: false,
         };
         let json = serde_json::to_string(&custom).expect("serialize settings");
         assert!(json.contains("\"layout\":\"flat\""), "{json}");
@@ -656,6 +806,97 @@ mod tests {
                 .expect("serialize settings")
                 .contains("custom_dir")
         );
+    }
+
+    #[test]
+    fn utc_datetime_matches_known_instants() {
+        assert_eq!(utc_datetime(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_datetime(1_700_000_000), (2023, 11, 14, 22, 13, 20));
+        assert_eq!(utc_datetime(1_709_164_800), (2024, 2, 29, 0, 0, 0));
+        assert_eq!(utc_datetime(946_684_799), (1999, 12, 31, 23, 59, 59));
+        assert_eq!(utc_datetime(1_796_601_600), (2026, 12, 7, 0, 0, 0));
+        // The month helper stays consistent with the full split.
+        assert_eq!(utc_year_month(1_700_000_000), (2023, 11));
+    }
+
+    #[test]
+    fn format_session_id_uses_the_default_template() {
+        assert_eq!(
+            format_session_id(
+                DEFAULT_FILENAME_TEMPLATE,
+                "Prod Router",
+                "router1.example.com",
+                "a1b2c3",
+                1_700_000_000,
+            ),
+            "20231114-221320_Prod-Router_router1-example-com_a1b2c3"
+        );
+        assert_eq!(DEFAULT_FILENAME_TEMPLATE, "{timestamp}_{name}_{host}_{id}");
+    }
+
+    #[test]
+    fn format_session_id_honours_a_custom_template() {
+        assert_eq!(
+            format_session_id("{name}-{id}", "web", "web", "abc123", 0),
+            "web-abc123"
+        );
+        assert_eq!(
+            format_session_id("{host}-{name}", "db", "db1", "x", 0),
+            "db1-db"
+        );
+        assert_eq!(format_session_id("fixed-name", "", "", "", 0), "fixed-name");
+    }
+
+    #[test]
+    fn format_session_id_drops_a_host_that_repeats_the_name() {
+        assert_eq!(
+            format_session_id(
+                DEFAULT_FILENAME_TEMPLATE,
+                "router1",
+                "ROUTER1",
+                "id1",
+                1_700_000_000,
+            ),
+            "20231114-221320_router1_id1"
+        );
+        assert_eq!(
+            format_session_id("{name}_{host}_{id}", "edge", "", "id1", 0),
+            "edge_id1"
+        );
+    }
+
+    #[test]
+    fn format_session_id_sanitizes_special_characters() {
+        assert_eq!(
+            format_session_id(
+                "{name}_{host}_{id}",
+                "ubuntu@prod (db) #2",
+                "192.168.1.1",
+                "a/b",
+                0,
+            ),
+            "ubuntu-prod-db-2_192-168-1-1_a-b"
+        );
+        assert_eq!(
+            format_session_id("{name}_{id}", "a b", "h", "x*y", 0),
+            "a-b_x-y"
+        );
+        assert_eq!(format_session_id("  {name}  ", " ", "h", "", 0), "session");
+    }
+
+    #[test]
+    fn format_session_id_always_validates() {
+        for (template, name, host, id) in [
+            (DEFAULT_FILENAME_TEMPLATE, "a", "b", "c"),
+            ("", "", "", ""),
+            ("{host}", "same", "same", ""),
+            ("{name} {host}", "ünïcode", "10.0.0.1", "--"),
+            ("{timestamp}", "", "", ""),
+        ] {
+            let session_id = format_session_id(template, name, host, id, 1_700_000_000);
+            validate_session_id(&session_id).expect("formatted id must validate");
+        }
+        assert!(!format_session_id_now(DEFAULT_FILENAME_TEMPLATE, "n", "h", "i").is_empty());
     }
 
     #[test]
@@ -774,6 +1015,90 @@ mod tests {
             events += 1;
         }
         assert_eq!(events, 2);
+    }
+
+    #[test]
+    fn write_chunk_flushes_live_before_finish() {
+        let temp = TempDir::new("live");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "live", true, 80, 24)
+            .expect("create session");
+        writer
+            .write_chunk(b"\x1b[32mhello\x1b[0m\n")
+            .expect("write");
+
+        let vault_dir = store.base_dir().join(vault_id().to_string());
+        let raw_path = vault_dir.join("live.raw");
+        let clean_path = vault_dir.join("live.log");
+        let cast_path = vault_dir.join("live.cast");
+
+        assert_eq!(
+            fs::read(&raw_path).expect("read raw mid-session"),
+            b"\x1b[32mhello\x1b[0m\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&clean_path).expect("read clean mid-session"),
+            "hello\n"
+        );
+        let cast = fs::read_to_string(&cast_path).expect("read cast mid-session");
+        assert!(cast.lines().count() >= 2, "{cast}");
+        assert!(cast.lines().any(|line| line.contains("hello")), "{cast}");
+
+        writer.finish().expect("finish");
+    }
+
+    #[test]
+    fn write_chunk_redacts_raw_clean_and_cast() {
+        let temp = TempDir::new("redacted");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "redacted", true, 80, 24)
+            .expect("create session");
+        writer.add_known_secret("hunter2");
+        writer
+            .write_chunk(b"login password hunter2\n")
+            .expect("write");
+        writer
+            .write_chunk(b"Authorization: Bearer ghp_0123456789abcdef\n")
+            .expect("write");
+        let paths = writer.finish().expect("finish");
+
+        let expected = "login password [REDACTED]\nAuthorization: Bearer [REDACTED]\n";
+        assert_eq!(
+            fs::read_to_string(&paths.raw_path).expect("read raw"),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.clean_path).expect("read clean"),
+            expected
+        );
+
+        let cast = fs::read_to_string(paths.cast_path.expect("cast enabled")).expect("read cast");
+        assert!(!cast.contains("hunter2"), "{cast}");
+        assert!(!cast.contains("ghp_"), "{cast}");
+        assert_eq!(cast.matches("[REDACTED]").count(), 2, "{cast}");
+    }
+
+    #[test]
+    fn redaction_can_be_disabled() {
+        let temp = TempDir::new("unredacted");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "unredacted", false, 80, 24)
+            .expect("create session");
+        writer.set_redaction_enabled(false);
+        writer.add_known_secret("hunter2");
+        writer.write_chunk(b"password=hunter2\n").expect("write");
+        let paths = writer.finish().expect("finish");
+
+        assert_eq!(
+            fs::read_to_string(&paths.clean_path).expect("read clean"),
+            "password=hunter2\n"
+        );
     }
 
     #[test]
