@@ -21,9 +21,11 @@ use pylora_launcher::{
 };
 use pylora_logging::{LogFolderLayout, SessionLogStore, SessionLogSummary, format_session_id_now};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
+use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use uuid::Uuid;
 
+use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
 use crate::palette::PaletteAction;
 use crate::settings::AppSettings;
 use crate::tour::TourState;
@@ -84,6 +86,41 @@ pub struct VaultSummary {
     pub name: String,
     pub branch: String,
     pub active: bool,
+}
+
+/// Unwrapped vault master key held while an encrypted vault stays open.
+///
+/// The VMK has no `Debug`/`Clone` of its own by design; this wrapper adds a
+/// redacted `Debug` and a copy that both zeroize on drop, so [`AppState`] can
+/// keep deriving `Debug` and `Clone` without leaking key material.
+pub struct UnlockedKey {
+    key: VaultMasterKey,
+}
+
+impl UnlockedKey {
+    /// Wrap a freshly unwrapped VMK.
+    #[must_use]
+    pub fn new(key: VaultMasterKey) -> Self {
+        Self { key }
+    }
+
+    /// Borrow the VMK for authenticated vault reads and writes.
+    #[must_use]
+    pub fn key(&self) -> &VaultMasterKey {
+        &self.key
+    }
+}
+
+impl Clone for UnlockedKey {
+    fn clone(&self) -> Self {
+        Self::new(VaultMasterKey::from_bytes(*self.key.as_bytes()))
+    }
+}
+
+impl std::fmt::Debug for UnlockedKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("UnlockedKey(<redacted>)")
+    }
 }
 
 /// Protocol filter pills in the command bar.
@@ -268,6 +305,12 @@ pub struct AppState {
     /// Resizable navigator and inspector widths.
     pub panes: PaneLayout,
     pub locked: bool,
+    /// Open add/edit connection modal, if any.
+    pub connection_form: Option<ConnectionFormState>,
+    /// Open vault-password modal, if any.
+    pub unlock_dialog: Option<UnlockDialogState>,
+    /// Unwrapped VMK held while an encrypted vault is unlocked.
+    unlocked_key: Option<UnlockedKey>,
     pub status: StatusMessage,
     /// Connection whose SSH cipher probe is running off-thread, if any.
     pub probing_connection_id: Option<Uuid>,
@@ -438,6 +481,9 @@ impl AppState {
             inspector_tab: InspectorTab::Details,
             panes: PaneLayout::default(),
             locked,
+            connection_form: None,
+            unlock_dialog: None,
+            unlocked_key: None,
             status: if locked {
                 StatusMessage::warning(note)
             } else {
@@ -504,6 +550,9 @@ impl AppState {
             inspector_tab: InspectorTab::Details,
             panes: PaneLayout::default(),
             locked: false,
+            connection_form: None,
+            unlock_dialog: None,
+            unlocked_key: None,
             status: StatusMessage::idle(
                 "Ready — pick a connection and launch it into Ghostty / FreeRDP / TigerVNC",
             ),
@@ -1189,9 +1238,311 @@ impl AppState {
         self.inspector_tab = tab;
     }
 
+    /// True while a modal dialog owns the keyboard.
+    #[must_use]
+    pub fn dialog_open(&self) -> bool {
+        self.connection_form.is_some() || self.unlock_dialog.is_some()
+    }
+
+    /// Open the add-connection modal, pre-scoped to the selected folder.
+    pub fn open_add_connection(&mut self) {
+        if self.locked {
+            self.open_unlock_dialog();
+            self.status = StatusMessage::error(
+                "Add blocked: vault is locked — unlock it before adding a connection",
+            );
+            return;
+        }
+        self.connection_form = Some(ConnectionFormState::new_add(self.folder_filter));
+        self.status =
+            StatusMessage::idle("New connection — Enter saves, Esc cancels, Tab moves focus");
+    }
+
+    /// Open the edit modal for the selected connection.
+    pub fn open_edit_connection(&mut self) {
+        let Some(connection) = self.selected_connection().cloned() else {
+            self.status = StatusMessage::error("Edit failed: no vault connection selected");
+            return;
+        };
+        self.connection_form = Some(ConnectionFormState::new_edit(&connection));
+        self.status = StatusMessage::idle(format!(
+            "Editing '{}' — Enter saves, Esc cancels",
+            connection.name
+        ));
+    }
+
+    /// Close the add/edit modal without writing anything.
+    pub fn cancel_connection_form(&mut self) {
+        self.connection_form = None;
+        self.status = StatusMessage::idle("Connection edit cancelled");
+    }
+
+    /// Focus one form field (click or programmatic focus).
+    pub fn focus_form_field(&mut self, field: FormField) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.active_field = field;
+        }
+    }
+
+    /// Choose the form protocol, which follows its default port.
+    pub fn set_form_protocol(&mut self, protocol: ProtocolKind) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.active_field = FormField::Protocol;
+            form.error = None;
+            form.set_protocol(protocol);
+        }
+    }
+
+    /// Cycle the form folder through Root and every vault folder.
+    pub fn cycle_form_folder(&mut self, forward: bool) {
+        let folders = self
+            .folders
+            .iter()
+            .map(|folder| folder.id)
+            .collect::<Vec<_>>();
+        if let Some(form) = self.connection_form.as_mut() {
+            form.active_field = FormField::Folder;
+            form.cycle_folder(forward, &folders);
+        }
+    }
+
+    /// Invert the form's session-logging switch.
+    pub fn toggle_form_logging(&mut self) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.active_field = FormField::Logging;
+            form.logging_enabled = !form.logging_enabled;
+        }
+    }
+
+    /// Validate the open form, write it through the vault repository, commit
+    /// it to Git, then select the saved connection and close the modal.
+    pub fn save_connection_form(&mut self) {
+        let Some(form) = self.connection_form.clone() else {
+            return;
+        };
+        let existing = form
+            .editing_id
+            .and_then(|id| self.connections.iter().find(|conn| conn.id == id))
+            .cloned();
+        let connection = match form.to_connection(existing.as_ref()) {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.form_error(error);
+                return;
+            }
+        };
+        let message = if form.is_edit() {
+            format!("vault: update {}", connection.name)
+        } else {
+            format!("vault: add {}", connection.name)
+        };
+
+        match self.persist_connection(&connection, &message) {
+            Ok(_) => {
+                self.connection_form = None;
+                self.selected = Some(connection.id);
+                self.selected_discovered = None;
+                self.show_discovered_folder = false;
+                self.inspector_tab = InspectorTab::Details;
+                self.status = StatusMessage::success(format!(
+                    "Saved '{}' to the vault and committed it to Git",
+                    connection.name
+                ));
+            }
+            Err(error) => self.form_error(error),
+        }
+    }
+
+    fn form_error(&mut self, error: String) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.error = Some(error.clone());
+        }
+        self.status = StatusMessage::error(format!("Save failed: {error}"));
+    }
+
+    /// Open the vault-password modal while the vault is locked.
+    pub fn open_unlock_dialog(&mut self) {
+        if !self.locked {
+            self.status = StatusMessage::idle("Vault is already unlocked");
+            return;
+        }
+        self.unlock_dialog = Some(UnlockDialogState::new());
+        self.status = StatusMessage::idle(
+            "Vault locked — type the vault password, Enter unlocks, Esc cancels",
+        );
+    }
+
+    /// Close the unlock modal, leaving the vault locked.
+    pub fn cancel_unlock_dialog(&mut self) {
+        self.unlock_dialog = None;
+        self.status = StatusMessage::idle("Unlock cancelled — the vault stays locked");
+    }
+
+    /// Unwrap the VMK with the password typed into the unlock modal, then
+    /// reload the decrypted catalog and Git history.
+    pub fn submit_unlock(&mut self) {
+        let Some(password) = self
+            .unlock_dialog
+            .as_mut()
+            .and_then(UnlockDialogState::take_password)
+        else {
+            if self.unlock_dialog.is_some() {
+                self.unlock_error("the vault password is required".to_owned());
+            }
+            return;
+        };
+
+        let repository = match VaultRepository::open(&self.vault_root) {
+            Ok(repository) => repository,
+            Err(error) => {
+                self.unlock_error(format!("cannot open the vault: {error}"));
+                return;
+            }
+        };
+        let unlocked = repository.unlock_with_password(&password);
+        // The password never outlives the key derivation: zeroize it now.
+        drop(password);
+
+        let key = match unlocked {
+            Ok(key) => key,
+            Err(VaultError::MissingKeyring) => {
+                self.unlock_error(
+                    "this vault has no password wrap block — unlock it with a recipient key"
+                        .to_owned(),
+                );
+                return;
+            }
+            Err(error) => {
+                self.unlock_error(format!("wrong password or tampered keyring ({error})"));
+                return;
+            }
+        };
+
+        self.unlocked_key = Some(UnlockedKey::new(key));
+        match self.reload_catalog() {
+            Ok(()) => {
+                self.locked = false;
+                self.unlock_dialog = None;
+                self.refresh_git();
+                self.sync_selection();
+                self.load_sessions();
+                self.status = StatusMessage::success(format!(
+                    "Vault unlocked — {} connection(s) decrypted with ML-KEM-1024 + XChaCha20",
+                    self.connections.len()
+                ));
+            }
+            Err(error) => {
+                self.unlocked_key = None;
+                self.unlock_error(format!("cannot read the vault: {error}"));
+            }
+        }
+    }
+
+    fn unlock_error(&mut self, error: String) {
+        if let Some(dialog) = self.unlock_dialog.as_mut() {
+            dialog.error = Some(error.clone());
+        }
+        self.status = StatusMessage::error(format!("Unlock failed: {error}"));
+    }
+
+    /// Route one keystroke to the open modal.
+    pub fn dialog_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        if self.connection_form.is_some() {
+            self.form_key(key, typed, shift);
+        } else if self.unlock_dialog.is_some() {
+            self.unlock_key(key, typed);
+        }
+    }
+
+    fn form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        match key {
+            "escape" => {
+                self.cancel_connection_form();
+                return;
+            }
+            "enter" => {
+                self.save_connection_form();
+                return;
+            }
+            _ => {}
+        }
+
+        let folders = self
+            .folders
+            .iter()
+            .map(|folder| folder.id)
+            .collect::<Vec<_>>();
+        let Some(form) = self.connection_form.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => {
+                if shift {
+                    form.focus_prev();
+                } else {
+                    form.focus_next();
+                }
+            }
+            "backspace" => form.backspace(),
+            "left" => form.adjust(false, &folders),
+            "right" => form.adjust(true, &folders),
+            "space" => {
+                if form.active_field == FormField::Logging {
+                    form.logging_enabled = !form.logging_enabled;
+                } else if let Some(text) = typed {
+                    form.insert_str(text);
+                }
+            }
+            _ => {
+                if let Some(text) = typed {
+                    form.insert_str(text);
+                }
+            }
+        }
+    }
+
+    fn unlock_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "escape" => {
+                self.cancel_unlock_dialog();
+                return;
+            }
+            "enter" => {
+                self.submit_unlock();
+                return;
+            }
+            _ => {}
+        }
+        let Some(dialog) = self.unlock_dialog.as_mut() else {
+            return;
+        };
+        match key {
+            "backspace" => dialog.backspace(),
+            _ => {
+                if let Some(text) = typed {
+                    dialog.push_str(text);
+                }
+            }
+        }
+    }
+
+    /// Lock the vault, wiping the unwrapped VMK from memory.
+    pub fn lock_vault(&mut self) {
+        self.locked = true;
+        self.unlocked_key = None;
+        self.unlock_dialog = None;
+        self.status =
+            StatusMessage::idle("Vault locked — host and user fields masked, launches blocked");
+    }
+
     /// Lock or unlock the vault; locked fields are masked and launches refused.
     pub fn toggle_lock(&mut self) {
-        self.locked = !self.locked;
+        if self.locked {
+            self.locked = false;
+        } else {
+            self.lock_vault();
+            return;
+        }
         self.status = StatusMessage::idle(if self.locked {
             "Vault locked — host and user fields masked, launches blocked"
         } else {
@@ -1263,7 +1614,7 @@ impl AppState {
     fn reload_catalog(&mut self) -> Result<(), String> {
         let repository = self.repository()?;
         let catalog = repository
-            .load_all(None)
+            .load_all(self.unlocked_key.as_ref().map(UnlockedKey::key))
             .map_err(|error| format!("cannot reload vault: {error}"))?;
         self.folders = catalog.folders;
         self.connections = catalog.connections;
@@ -1289,7 +1640,7 @@ impl AppState {
     ) -> Result<String, String> {
         let repository = self.repository()?;
         let path = repository
-            .save_connection(connection, None)
+            .save_connection(connection, self.unlocked_key.as_ref().map(UnlockedKey::key))
             .map_err(|error| format!("cannot write connection: {error}"))?;
         let git = self.git_repo()?;
         commit_vault(&git, &[path.as_str()], message)?;
@@ -2078,6 +2429,8 @@ mod tests {
     use super::*;
     use pylora_launcher::ssh_probe::security_profiles;
     use pylora_launcher::{SshProbeResult, SshSecurityTier};
+    use pylora_vault::crypto::Argon2Params;
+    use secrecy::{ExposeSecret, SecretString};
 
     fn state() -> AppState {
         AppState::build(Vec::new(), None)
@@ -3138,5 +3491,347 @@ mod tests {
         state.launch_discovered(0);
         assert_eq!(state.status.tone, Tone::Error);
         assert!(state.status.text.contains("locked"));
+    }
+
+    /// Type a string through the dialog key router, one keystroke at a time.
+    fn type_text(state: &mut AppState, text: &str) {
+        for ch in text.chars() {
+            let key = ch.to_string();
+            state.dialog_key(&key, Some(&key), false);
+        }
+    }
+
+    #[test]
+    fn add_connection_form_persists_and_commits() {
+        let temp = TempDir::new("add-form");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let history_before = state.git_history.len();
+        let production = folder_id(&state, "Production");
+
+        state.open_add_connection();
+        assert!(state.dialog_open());
+        // Typing goes through the same buffer the view feeds.
+        type_text(&mut state, "prod-nas-2");
+        {
+            let form = state.connection_form.as_mut().expect("add form");
+            assert!(!form.is_edit());
+            assert_eq!(form.name, "prod-nas-2");
+            assert_eq!(form.active_field, FormField::Name);
+            form.host = "nas2.prod.acme.internal".to_owned();
+            form.username = "ops".to_owned();
+            form.tags = "prod, nas".to_owned();
+            form.folder_id = Some(production);
+        }
+        state.dialog_key("tab", None, false);
+        assert_eq!(
+            state.connection_form.as_ref().expect("form").active_field,
+            FormField::Protocol
+        );
+        state.save_connection_form();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.dialog_open());
+        assert_eq!(state.connections.len(), 7);
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(state.git_history[0].subject, "vault: add prod-nas-2");
+
+        let added = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "prod-nas-2")
+            .expect("added connection")
+            .clone();
+        assert_eq!(added.host, "nas2.prod.acme.internal");
+        assert_eq!(added.port, Some(22));
+        assert_eq!(added.folder_id, Some(production));
+        assert_eq!(added.tags, ["nas", "prod"]);
+        assert!(added.logging_enabled);
+        assert_eq!(state.selected, Some(added.id));
+        assert!(
+            vault_root
+                .join("connections")
+                .join(format!("{}.json", added.id))
+                .is_file()
+        );
+
+        let repository = VaultRepository::open(&vault_root).expect("vault repository");
+        let persisted = repository.load_all(None).expect("catalog");
+        assert!(persisted.connections.iter().any(|conn| conn.id == added.id));
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert!(
+            reloaded
+                .connections
+                .iter()
+                .any(|conn| conn.name == "prod-nas-2")
+        );
+    }
+
+    #[test]
+    fn edit_connection_form_updates_and_commits() {
+        let temp = TempDir::new("edit-form");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let target = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "staging-web")
+            .expect("staging-web")
+            .clone();
+        let history_before = state.git_history.len();
+
+        state.select_connection(target.id);
+        state.open_edit_connection();
+        {
+            let form = state.connection_form.as_mut().expect("edit form");
+            assert!(form.is_edit());
+            assert_eq!(form.title(), "Edit Connection");
+            assert_eq!(form.editing_id, Some(target.id));
+            assert_eq!(form.name, "staging-web");
+            assert_eq!(form.host, target.host);
+            form.name = "staging-web-2".to_owned();
+            form.set_protocol(ProtocolKind::Vnc);
+            form.port = "5901".to_owned();
+            form.tags = "staging, vnc".to_owned();
+            form.logging_enabled = false;
+        }
+        state.save_connection_form();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.dialog_open());
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(state.git_history[0].subject, "vault: update staging-web-2");
+
+        let updated = state
+            .connections
+            .iter()
+            .find(|conn| conn.id == target.id)
+            .expect("updated connection")
+            .clone();
+        assert_eq!(updated.name, "staging-web-2");
+        assert_eq!(updated.protocol, ProtocolKind::Vnc);
+        assert_eq!(updated.port, Some(5901));
+        assert!(!updated.logging_enabled);
+        assert_eq!(state.selected, Some(target.id));
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.connections.len(), 6);
+        assert!(
+            reloaded
+                .connections
+                .iter()
+                .any(|conn| conn.id == target.id && conn.name == "staging-web-2")
+        );
+    }
+
+    #[test]
+    fn connection_form_validation_blocks_bad_input_and_escape_cancels() {
+        let temp = TempDir::new("form-validation");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let history_before = state.git_history.len();
+
+        // Empty name.
+        state.open_add_connection();
+        {
+            let form = state.connection_form.as_mut().expect("form");
+            form.host = "nas.lab.example.com".to_owned();
+        }
+        state.save_connection_form();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(
+            state.connection_form.as_ref().expect("form open").error,
+            Some("Name must not be empty".to_owned())
+        );
+
+        // Empty host.
+        {
+            let form = state.connection_form.as_mut().expect("form");
+            form.name = "lab-nas".to_owned();
+            form.host = "   ".to_owned();
+        }
+        state.save_connection_form();
+        assert_eq!(
+            state.connection_form.as_ref().expect("form open").error,
+            Some("Host must not be empty".to_owned())
+        );
+
+        // Out-of-range and non-numeric ports.
+        for port in ["70000", "not-a-port", "0", ""] {
+            {
+                let form = state.connection_form.as_mut().expect("form");
+                form.host = "nas.lab.example.com".to_owned();
+                form.port = port.to_owned();
+            }
+            state.save_connection_form();
+            assert_eq!(state.status.tone, Tone::Error, "port '{port}' must fail");
+            assert!(state.connection_form.is_some());
+        }
+
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.git_history.len(), history_before);
+
+        state.dialog_key("escape", None, false);
+        assert!(!state.dialog_open());
+        assert_eq!(state.status.tone, Tone::Idle);
+    }
+
+    /// Lay down a password-encrypted vault with one sealed connection.
+    fn encrypted_vault(temp: &TempDir) -> (PathBuf, OverlayStore, SecretString) {
+        let vault_root = temp.join("vault");
+        std::fs::create_dir_all(&vault_root).expect("vault dir");
+        let git = GitRepo::init(&vault_root, Some("main")).expect("git init");
+        git.ensure_vault_gitignore().expect("gitignore");
+
+        let password = SecretString::from("correct horse battery".to_owned());
+        // The minimum policy parameters keep the test key derivation quick.
+        let params = Argon2Params {
+            memory_kib: 65_536,
+            time_cost: 1,
+            parallelism: 4,
+        };
+        let (repository, vmk) =
+            VaultRepository::init_encrypted_password(&vault_root, "team", &password, params)
+                .expect("encrypted vault");
+        let sealed = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: "team-gateway".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: "gateway.team.example.com".to_owned(),
+            port: Some(22),
+            username: Some("ops".to_owned()),
+            secret_ref: None,
+            tags: vec!["team".to_owned()],
+            logging_enabled: true,
+            extra: BTreeMap::new(),
+        };
+        repository
+            .save_connection(&sealed, Some(&vmk))
+            .expect("sealed connection");
+        commit_vault(
+            &git,
+            &[
+                "vault.json",
+                "vault.key.json",
+                "connections",
+                "folders",
+                ".gitignore",
+            ],
+            "vault: initialize encrypted vault",
+        )
+        .expect("commit encrypted vault");
+
+        (
+            vault_root,
+            OverlayStore::new(temp.join("overlays")),
+            password,
+        )
+    }
+
+    #[test]
+    fn unlock_dialog_opens_password_encrypted_vault() {
+        let temp = TempDir::new("unlock");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+
+        assert!(state.locked);
+        assert!(state.connections.is_empty());
+        assert!(state.unlock_dialog.is_none());
+        assert_eq!(state.vault_lock_label(), "Locked");
+
+        // Writes are refused while locked and pop the password prompt.
+        state.selected = None;
+        state.open_add_connection();
+        assert!(state.connection_form.is_none());
+        assert!(state.unlock_dialog.is_some());
+        assert_eq!(state.status.tone, Tone::Error);
+
+        // Empty password is rejected without touching the vault.
+        state.unlock_dialog = None;
+        state.open_unlock_dialog();
+        state.submit_unlock();
+        assert!(state.locked);
+        assert!(
+            state
+                .unlock_dialog
+                .as_ref()
+                .expect("dialog stays open")
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("required"))
+        );
+
+        // An incorrect password fails cleanly and keeps the vault locked.
+        type_text(&mut state, "wrong password");
+        assert_eq!(
+            state.unlock_dialog.as_ref().expect("dialog").masked(),
+            "••••••••••••••"
+        );
+        state.dialog_key("enter", None, false);
+        assert!(state.locked);
+        assert!(state.connections.is_empty());
+        assert_eq!(state.status.tone, Tone::Error);
+        let failure = state
+            .unlock_dialog
+            .as_ref()
+            .expect("dialog stays open for a retry")
+            .error
+            .clone()
+            .expect("error message");
+        assert!(failure.contains("wrong password"), "{failure}");
+
+        // The right password unwraps the VMK and reloads the catalog.
+        type_text(&mut state, password.expose_secret());
+        state.dialog_key("enter", None, false);
+        assert!(!state.locked);
+        assert!(!state.dialog_open());
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(
+            state.vault_lock_label(),
+            "Unlocked · ML-KEM-1024 + XChaCha20"
+        );
+        assert_eq!(state.connections.len(), 1);
+        assert_eq!(state.connections[0].name, "team-gateway");
+        assert_eq!(state.selected, Some(state.connections[0].id));
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: initialize encrypted vault"
+        );
+
+        // Saving while unlocked writes a sealed entity and commits it.
+        state.open_add_connection();
+        {
+            let form = state.connection_form.as_mut().expect("form");
+            form.name = "sealed-nas".to_owned();
+            form.host = "nas.team.example.com".to_owned();
+        }
+        state.save_connection_form();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(state.connections.len(), 2);
+        assert_eq!(state.git_history[0].subject, "vault: add sealed-nas");
+        let sealed = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "sealed-nas")
+            .expect("sealed connection")
+            .clone();
+        assert!(
+            vault_root
+                .join("connections")
+                .join(format!("{}.enc", sealed.id))
+                .is_file(),
+            "encrypted vaults must write .enc entities"
+        );
+
+        // Locking drops the key, so the sealed file can no longer be read.
+        state.lock_vault();
+        assert!(state.locked);
+        assert!(state.unlocked_key.is_none());
     }
 }

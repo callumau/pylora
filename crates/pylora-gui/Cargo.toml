@@ -15,9 +15,11 @@ pylora-launcher.workspace = true
 pylora-logging.workspace = true
 pylora-secrets.workspace = true
 pylora-vault.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

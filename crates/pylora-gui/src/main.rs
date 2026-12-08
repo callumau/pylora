@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+mod dialogs;
 mod palette;
 mod settings;
 mod state;
