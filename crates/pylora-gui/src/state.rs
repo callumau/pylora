@@ -24,6 +24,7 @@ use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use uuid::Uuid;
 
+use crate::palette::PaletteAction;
 use crate::settings::AppSettings;
 use crate::tour::TourState;
 
@@ -110,6 +111,17 @@ impl ProtocolFilter {
         }
     }
 
+    /// The next filter pill, wrapping back to `All`.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Ssh,
+            Self::Ssh => Self::Rdp,
+            Self::Rdp => Self::Vnc,
+            Self::Vnc => Self::All,
+        }
+    }
+
     fn matches(self, protocol: &ProtocolKind) -> bool {
         match self {
             Self::All => true,
@@ -117,6 +129,57 @@ impl ProtocolFilter {
             Self::Rdp => matches!(protocol, ProtocolKind::Rdp),
             Self::Vnc => matches!(protocol, ProtocolKind::Vnc),
         }
+    }
+}
+
+/// Horizontal split widths of the three-pane shell, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneLayout {
+    pub sidebar_width: f32,
+    pub inspector_width: f32,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self {
+            sidebar_width: Self::DEFAULT_SIDEBAR_WIDTH,
+            inspector_width: Self::DEFAULT_INSPECTOR_WIDTH,
+        }
+    }
+}
+
+impl PaneLayout {
+    /// Default navigator width (`240px`).
+    pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+    /// Default inspector width (`340px`).
+    pub const DEFAULT_INSPECTOR_WIDTH: f32 = 340.0;
+    /// Narrowest navigator width that keeps the folder tree readable.
+    pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+    /// Widest navigator width that keeps the center table usable.
+    pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
+    /// Narrowest inspector width that keeps `field_row` labels readable.
+    pub const MIN_INSPECTOR_WIDTH: f32 = 260.0;
+    /// Widest inspector width that keeps the center table usable.
+    pub const MAX_INSPECTOR_WIDTH: f32 = 560.0;
+
+    /// Clamp and store the navigator width.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = width.clamp(Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH);
+    }
+
+    /// Clamp and store the inspector width.
+    pub fn set_inspector_width(&mut self, width: f32) {
+        self.inspector_width = width.clamp(Self::MIN_INSPECTOR_WIDTH, Self::MAX_INSPECTOR_WIDTH);
+    }
+
+    /// Restore the navigator to its default width.
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar_width = Self::DEFAULT_SIDEBAR_WIDTH;
+    }
+
+    /// Restore the inspector to its default width.
+    pub fn reset_inspector_width(&mut self) {
+        self.inspector_width = Self::DEFAULT_INSPECTOR_WIDTH;
     }
 }
 
@@ -202,6 +265,8 @@ pub struct AppState {
     pub selected: Option<Uuid>,
     pub selected_discovered: Option<String>,
     pub inspector_tab: InspectorTab,
+    /// Resizable navigator and inspector widths.
+    pub panes: PaneLayout,
     pub locked: bool,
     pub status: StatusMessage,
     /// Connection whose SSH cipher probe is running off-thread, if any.
@@ -371,6 +436,7 @@ impl AppState {
             selected: None,
             selected_discovered: None,
             inspector_tab: InspectorTab::Details,
+            panes: PaneLayout::default(),
             locked,
             status: if locked {
                 StatusMessage::warning(note)
@@ -436,6 +502,7 @@ impl AppState {
             selected,
             selected_discovered: None,
             inspector_tab: InspectorTab::Details,
+            panes: PaneLayout::default(),
             locked: false,
             status: StatusMessage::idle(
                 "Ready — pick a connection and launch it into Ghostty / FreeRDP / TigerVNC",
@@ -626,6 +693,54 @@ impl AppState {
     /// Filter to one folder (or `None` for all connections).
     pub fn set_folder_filter(&mut self, folder_id: Option<Uuid>) {
         self.folder_filter = folder_id;
+    }
+
+    /// Clamp and store the navigator pane width.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.panes.set_sidebar_width(width);
+    }
+
+    /// Clamp and store the inspector pane width.
+    pub fn set_inspector_width(&mut self, width: f32) {
+        self.panes.set_inspector_width(width);
+    }
+
+    /// Restore the navigator to its default width (splitter double-click).
+    pub fn reset_sidebar_width(&mut self) {
+        self.panes.reset_sidebar_width();
+    }
+
+    /// Restore the inspector to its default width (splitter double-click).
+    pub fn reset_inspector_width(&mut self) {
+        self.panes.reset_inspector_width();
+    }
+
+    /// Drop the protocol, folder and tag filters and show every connection.
+    pub fn clear_filters(&mut self) {
+        self.protocol_filter = ProtocolFilter::All;
+        self.tag_filters.clear();
+        self.set_folder_filter(None);
+        self.show_discovered_folder = false;
+        self.sync_selection();
+        self.status = StatusMessage::idle(format!(
+            "Filters cleared — showing all {} connections",
+            self.connections.len()
+        ));
+    }
+
+    /// Run one command-palette quick action.
+    pub fn run_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::ToggleSettings => self.toggle_settings(),
+            PaletteAction::RefreshSessions => self.load_sessions(),
+            PaletteAction::ClearFilters => self.clear_filters(),
+            PaletteAction::CycleProtocolFilter => {
+                let next = self.protocol_filter.next();
+                self.set_protocol_filter(next);
+                self.sync_selection();
+                self.status = StatusMessage::idle(format!("Protocol filter: {}", next.label()));
+            }
+        }
     }
 
     /// Fold or unfold one folder's subtree in the navigator.
@@ -2881,6 +2996,73 @@ mod tests {
         assert!(state.tour.open);
         assert_eq!(state.tour.step, 0);
         assert!(state.settings.welcome_tour_completed);
+    }
+
+    #[test]
+    fn pane_widths_clamp_and_reset() {
+        let mut state = state();
+        assert_eq!(state.panes.sidebar_width, 240.0);
+        assert_eq!(state.panes.inspector_width, 340.0);
+
+        state.set_sidebar_width(320.0);
+        assert_eq!(state.panes.sidebar_width, 320.0);
+        state.set_sidebar_width(10.0);
+        assert_eq!(state.panes.sidebar_width, PaneLayout::MIN_SIDEBAR_WIDTH);
+        state.set_sidebar_width(9_000.0);
+        assert_eq!(state.panes.sidebar_width, PaneLayout::MAX_SIDEBAR_WIDTH);
+
+        state.set_inspector_width(500.0);
+        assert_eq!(state.panes.inspector_width, 500.0);
+        state.set_inspector_width(0.0);
+        assert_eq!(state.panes.inspector_width, PaneLayout::MIN_INSPECTOR_WIDTH);
+        state.set_inspector_width(9_000.0);
+        assert_eq!(state.panes.inspector_width, PaneLayout::MAX_INSPECTOR_WIDTH);
+
+        // Double-click on one splitter restores only that pane.
+        state.reset_sidebar_width();
+        assert_eq!(state.panes.sidebar_width, PaneLayout::DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(state.panes.inspector_width, PaneLayout::MAX_INSPECTOR_WIDTH);
+        state.reset_inspector_width();
+        assert_eq!(
+            state.panes.inspector_width,
+            PaneLayout::DEFAULT_INSPECTOR_WIDTH
+        );
+
+        // Both panes are back at their defaults.
+        assert_eq!(state.panes, PaneLayout::default());
+    }
+
+    #[test]
+    fn palette_actions_drive_state() {
+        let mut state = state();
+
+        state.run_palette_action(PaletteAction::ToggleSettings);
+        assert!(state.show_settings);
+        state.run_palette_action(PaletteAction::ToggleSettings);
+        assert!(!state.show_settings);
+
+        state.set_protocol_filter(ProtocolFilter::Vnc);
+        state.select_tag("prod", false);
+        state.run_palette_action(PaletteAction::CycleProtocolFilter);
+        assert_eq!(state.protocol_filter, ProtocolFilter::All);
+        assert_eq!(state.status.text, "Protocol filter: All");
+
+        state.run_palette_action(PaletteAction::ClearFilters);
+        assert_eq!(state.protocol_filter, ProtocolFilter::All);
+        assert!(state.tag_filters.is_empty());
+        assert_eq!(state.folder_filter, None);
+        assert_eq!(state.visible_connections().len(), 6);
+        assert_eq!(
+            state.status.text,
+            "Filters cleared — showing all 6 connections"
+        );
+
+        // Every filter pill cycles back to `All`.
+        let mut filter = ProtocolFilter::All;
+        for _ in 0..4 {
+            filter = filter.next();
+        }
+        assert_eq!(filter, ProtocolFilter::All);
     }
 
     #[test]
