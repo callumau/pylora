@@ -3,12 +3,22 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag to build and publish (e.g. v0.1.0-alpha.1)"
+      bump:
+        description: >-
+          SemVer bump from latest vX.Y.Z tag (or 'custom' to specify tag)
         required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - custom
+      tag:
+        description: "Custom SemVer tag when bump=custom (e.g. v0.1.0)"
+        required: false
         type: string
 
 # Least privilege by default; only the final publish job requests contents: write.
@@ -19,8 +29,82 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare Release Tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: resolve
+        name: Resolve & validate release tag
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          else
+            if [[ "${INPUT_BUMP}" == "custom" ]]; then
+              if [[ -z "${INPUT_TAG}" ]]; then
+                echo "::error::bump=custom requires a 'tag' input (e.g. v0.1.0)"
+                exit 1
+              fi
+              TAG_NAME="${INPUT_TAG}"
+            else
+              LATEST="$(git tag -l 'v*.*.*' --sort=-v:refname \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+              if [[ -z "${LATEST}" ]]; then
+                WORKSPACE_VER="$(
+                  grep -E '^version\s*=\s*"' Cargo.toml \
+                    | head -n 1 \
+                    | sed -E 's/.*"([^"]+)".*/\1/'
+                )"
+                TAG_NAME="v${WORKSPACE_VER}"
+              else
+                IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+                if [[ "${INPUT_BUMP}" == "minor" ]]; then
+                  MINOR=$((MINOR + 1))
+                  PATCH=0
+                else
+                  PATCH=$((PATCH + 1))
+                fi
+                TAG_NAME="v${MAJOR}.${MINOR}.${PATCH}"
+              fi
+            fi
+          fi
+
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "${TAG_NAME}" =~ ${TAG_RE} ]]; then
+            echo "::error::Invalid release tag '${TAG_NAME}'" \
+              "(expected vX.Y.Z or vX.Y.Z-prerelease)"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${TAG_NAME}" == v0.* ]] || [[ "${TAG_NAME}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag: ${TAG_NAME}"
+          echo "Prerelease: ${IS_PRERELEASE}"
+
   build:
     name: Build Release (${{ matrix.target_label }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -71,7 +155,7 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
           TARGET_LABEL: ${{ matrix.target_label }}
         run: |
           set -euo pipefail
@@ -86,7 +170,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
           TARGET_LABEL: ${{ matrix.target_label }}
         run: |
           $stage = "pylora-$env:TAG_NAME-$env:TARGET_LABEL"
@@ -107,7 +191,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Checksums
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -130,18 +214,24 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" artifacts/* --clobber --repo "${GITHUB_REPOSITORY}"
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              gh release edit "${TAG_NAME}" --prerelease \
+                --repo "${GITHUB_REPOSITORY}"
+            fi
           else
             PRERELEASE_FLAG=""
-            if [[ "${TAG_NAME}" == *-* ]]; then
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
               PRERELEASE_FLAG="--prerelease"
             fi
             gh release create "${TAG_NAME}" artifacts/* \
               --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
               --title "Pylora ${TAG_NAME}" \
               --generate-notes \
               ${PRERELEASE_FLAG}
