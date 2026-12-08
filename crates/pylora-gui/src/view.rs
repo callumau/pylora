@@ -7,10 +7,11 @@ use std::cell::OnceCell;
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString, Stateful, div, px,
-    rgb,
+    AnyElement, ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString,
+    Stateful, div, px, rgb,
 };
 
+use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
 use crate::state::{
     AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, log_layout_label, protocol_label,
 };
@@ -70,7 +71,8 @@ impl PyloraApp {
                             .text_sm()
                             .child("Pylora"),
                     )
-                    .child(self.protocol_pills(cx)),
+                    .child(self.protocol_pills(cx))
+                    .child(self.new_connection_button(cx)),
             )
             .child(
                 div()
@@ -170,10 +172,18 @@ impl PyloraApp {
             .text_color(color)
             .hover(|style| style.opacity(0.85))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.state.toggle_lock();
+                if this.state.locked {
+                    this.state.open_unlock_dialog();
+                } else {
+                    this.state.toggle_lock();
+                }
                 cx.notify();
             }))
-            .child(self.state.vault_lock_label())
+            .child(if locked {
+                "Unlock Vault"
+            } else {
+                self.state.vault_lock_label()
+            })
     }
 
     fn provider_pill(&self, label: String, tone: Tone) -> Div {
@@ -910,6 +920,36 @@ impl PyloraApp {
         parts.join(" · ")
     }
 
+    fn new_connection_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let locked = self.state.locked;
+        let color = if locked {
+            rgb(theme::MUTED)
+        } else {
+            rgb(theme::ACCENT)
+        };
+        div()
+            .id("new-connection")
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .bg(rgb(theme::ELEVATED))
+            .text_color(color)
+            .border_1()
+            .border_color(if locked {
+                rgb(theme::BORDER)
+            } else {
+                rgb(theme::ACCENT)
+            })
+            .hover(|style| style.opacity(0.85))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.open_add_connection();
+                cx.notify();
+            }))
+            .child("+ New Connection")
+    }
+
     fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let active = self.state.show_settings;
         div()
@@ -1389,6 +1429,27 @@ impl PyloraApp {
 
         details = details.child(
             div()
+                .id("edit-connection")
+                .mt_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(theme::ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::ACCENT))
+                .text_xs()
+                .text_color(rgb(theme::ACCENT))
+                .hover(|style| style.opacity(0.85))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.open_edit_connection();
+                    cx.notify();
+                }))
+                .child("Edit"),
+        );
+
+        details = details.child(
+            div()
                 .id("delete-connection")
                 .mt_2()
                 .px_2()
@@ -1424,7 +1485,7 @@ impl PyloraApp {
                     .text_color(rgb(theme::AMBER))
                     .hover(|style| style.opacity(0.85))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.toggle_lock();
+                        this.state.open_unlock_dialog();
                         cx.notify();
                     }))
                     .child("Unlock vault to reveal host, user and argv"),
@@ -1695,6 +1756,365 @@ impl PyloraApp {
         content
     }
 
+    /// Open modal, rendered above the three bands.
+    fn modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(form) = self.state.connection_form.as_ref() {
+            return Some(self.connection_form_modal(form, cx).into_any_element());
+        }
+        self.state
+            .unlock_dialog
+            .as_ref()
+            .map(|dialog| self.unlock_modal(dialog, cx).into_any_element())
+    }
+
+    fn connection_form_modal(&self, form: &ConnectionFormState, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap_1();
+        for field in FormField::ALL {
+            if matches!(field, FormField::Save | FormField::Cancel) {
+                continue;
+            }
+            rows = rows.child(self.form_field_row(form, field, cx));
+        }
+
+        let mut content = div().flex().flex_col().gap_2().child(rows);
+        if let Some(error) = form.error.as_deref() {
+            content = content.child(banner(error, rgb(theme::RED).into()));
+        }
+
+        let mut buttons = div().flex().flex_row().items_center().justify_end().gap_2();
+        for field in [FormField::Save, FormField::Cancel] {
+            buttons = buttons.child(self.form_button(form, field, cx));
+        }
+        content = content.child(buttons);
+
+        modal_shell(
+            form.title(),
+            "Saved to the Git vault · Enter saves · Esc cancels · Tab / Shift+Tab moves focus",
+            content,
+        )
+    }
+
+    fn form_field_row(
+        &self,
+        form: &ConnectionFormState,
+        field: FormField,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = form.active_field == field;
+        let mut row = div()
+            .id(("form-row", field.index()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(if active {
+                rgb(theme::ELEVATED)
+            } else {
+                rgb(theme::CANVAS)
+            })
+            .border_1()
+            .border_color(if active {
+                rgb(theme::ACCENT)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.focus_form_field(field);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(88.))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(field.label()),
+            );
+
+        match field {
+            FormField::Protocol => {
+                for (index, protocol) in [
+                    pylora_core::ProtocolKind::Ssh,
+                    pylora_core::ProtocolKind::Rdp,
+                    pylora_core::ProtocolKind::Vnc,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let selected = form.protocol == protocol;
+                    let label = protocol_label(&protocol).to_owned();
+                    row = row.child(
+                        div()
+                            .id(("form-protocol", index))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected {
+                                rgb(theme::SURFACE)
+                            } else {
+                                rgb(theme::CANVAS)
+                            })
+                            .text_color(if selected {
+                                rgb(theme::ACCENT)
+                            } else {
+                                rgb(theme::MUTED)
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgb(theme::ACCENT)
+                            } else {
+                                rgb(theme::BORDER)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.set_form_protocol(protocol.clone());
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
+            }
+            FormField::Folder => {
+                row = row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .child(form.value_label(field, &self.state.folders)),
+                    )
+                    .child(
+                        div()
+                            .id("form-folder-next")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(theme::CANVAS))
+                            .text_color(rgb(theme::MUTED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.cycle_form_folder(true);
+                                cx.notify();
+                            }))
+                            .child("next ›"),
+                    );
+            }
+            FormField::Logging => {
+                let on = form.logging_enabled;
+                row = row.child(
+                    div()
+                        .id("form-logging")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if on {
+                            rgb(theme::ELEVATED)
+                        } else {
+                            rgb(theme::CANVAS)
+                        })
+                        .text_color(if on {
+                            rgb(theme::GREEN)
+                        } else {
+                            rgb(theme::MUTED)
+                        })
+                        .border_1()
+                        .border_color(if on {
+                            rgb(theme::GREEN)
+                        } else {
+                            rgb(theme::BORDER)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.toggle_form_logging();
+                            cx.notify();
+                        }))
+                        .child(form.value_label(field, &self.state.folders)),
+                );
+            }
+            _ => {
+                row = row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .child(form.value_label(field, &self.state.folders)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme::ACCENT))
+                            .child(if active { "▌" } else { " " }),
+                    );
+            }
+        }
+
+        row
+    }
+
+    fn form_button(
+        &self,
+        form: &ConnectionFormState,
+        field: FormField,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let save = field == FormField::Save;
+        let active = form.active_field == field;
+        let color = if save {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::MUTED)
+        };
+        div()
+            .id(("form-button", field.index()))
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(if save {
+                rgb(theme::ACCENT)
+            } else {
+                rgb(theme::CANVAS)
+            })
+            .text_color(if save { rgb(theme::CANVAS) } else { color })
+            .border_1()
+            .border_color(if active { color } else { rgb(theme::BORDER) })
+            .hover(|style| style.opacity(0.85))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if save {
+                    this.state.save_connection_form();
+                } else {
+                    this.state.cancel_connection_form();
+                }
+                cx.notify();
+            }))
+            .child(field.label())
+    }
+
+    fn unlock_modal(&self, dialog: &UnlockDialogState, cx: &mut Context<Self>) -> Div {
+        let masked = if dialog.is_empty() {
+            "type the vault password".to_owned()
+        } else {
+            dialog.masked()
+        };
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::CANVAS))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(if dialog.is_empty() {
+                                rgb(theme::MUTED)
+                            } else {
+                                rgb(theme::TEXT)
+                            })
+                            .child(masked),
+                    )
+                    .child(div().flex_none().text_xs().text_color(rgb(theme::ACCENT)).child("▌")),
+            )
+            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                "Argon2id unwraps the 256-bit VMK on this device; the password is zeroized right after use and never logged.",
+            ));
+
+        if let Some(error) = dialog.error.as_deref() {
+            content = content.child(banner(error, rgb(theme::RED).into()));
+        }
+
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .id("unlock-submit")
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::CANVAS))
+                        .hover(|style| style.opacity(0.85))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.submit_unlock();
+                            cx.notify();
+                        }))
+                        .child("Unlock"),
+                )
+                .child(
+                    div()
+                        .id("unlock-cancel")
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(rgb(theme::CANVAS))
+                        .text_color(rgb(theme::MUTED))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.cancel_unlock_dialog();
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                ),
+        );
+
+        modal_shell(
+            "Unlock Vault",
+            "ML-KEM-1024 + X25519 VMK · XChaCha20-Poly1305 per-file encryption at rest",
+            content,
+        )
+    }
+
     fn status_bar(&self) -> Div {
         div()
             .flex()
@@ -1750,7 +2170,7 @@ impl Render for PyloraApp {
             focus_handle.focus(window);
         }
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -1760,6 +2180,16 @@ impl Render for PyloraApp {
             .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
+                // An open modal owns every keystroke.
+                if this.state.dialog_open() {
+                    this.state.dialog_key(
+                        keystroke.key.as_str(),
+                        keystroke.key_char.as_deref(),
+                        keystroke.modifiers.shift,
+                    );
+                    cx.notify();
+                    return;
+                }
                 // Leave chords to future shortcuts; plain keys drive the table.
                 if keystroke.modifiers.control
                     || keystroke.modifiers.alt
@@ -1790,8 +2220,60 @@ impl Render for PyloraApp {
                     })
                     .child(self.inspector(cx)),
             )
-            .child(self.status_bar())
+            .child(self.status_bar());
+
+        if let Some(modal) = self.modal(cx) {
+            root = root.child(modal);
+        }
+        root
     }
+}
+
+/// Centered modal shell over a dimmed scrim.
+fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
+    let scrim: Hsla = rgb(theme::CANVAS).into();
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(scrim.alpha(0.86))
+        .occlude()
+        .child(
+            div()
+                .w(px(520.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_sm()
+                .bg(rgb(theme::SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT))
+                                .child(title.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(subtitle.to_owned()),
+                        ),
+                )
+                .child(content),
+        )
 }
 
 fn tone_color(tone: Tone) -> Hsla {
