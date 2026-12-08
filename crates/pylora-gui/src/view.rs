@@ -1534,162 +1534,280 @@ impl PyloraApp {
     }
 
     fn logging_settings_card(&self, cx: &mut Context<Self>) -> Div {
-        let layout = self.state.settings.logging.layout;
-        let cast = self.state.settings.logging.enable_cast;
-        let redact = self.state.settings.logging.redact_secrets;
-        let filename_template = self.state.settings.logging.filename_template.clone();
-        let green = rgb(theme::GREEN).into();
-        let elevated = rgb(theme::ELEVATED).into();
+        let logging = &self.state.settings.logging;
+        let layout = logging.layout;
+        let redact = logging.redact_secrets;
+        let enabled = logging.enabled;
+        let store_raw = logging.store_raw;
+        let store_clean = logging.store_clean;
+        let cast = logging.enable_cast;
+        let all_formats_off = enabled && !logging.any_sink_enabled();
 
-        settings_card("Session Logging")
+        let mut card = settings_card("Session Logging")
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(section_title("Storage directory"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_family("monospace")
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(self.state.log_dir_display.clone()),
-                            )
-                            .child(
-                                settings_pill(("open-logs-settings", 0), "Open Folder", false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.open_logs_folder();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_title("Subfolder layout"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                settings_pill(
-                                    ("log-layout", 0),
-                                    log_layout_label(LogFolderLayout::YearMonth),
-                                    layout == LogFolderLayout::YearMonth,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.state.set_log_layout(LogFolderLayout::YearMonth);
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                settings_pill(
-                                    ("log-layout", 1),
-                                    log_layout_label(LogFolderLayout::Flat),
-                                    layout == LogFolderLayout::Flat,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.state.set_log_layout(LogFolderLayout::Flat);
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_title("Artifacts"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(badge("Raw (.raw) — always on", green, elevated))
-                            .child(badge("Clean VT100 (.log) — always on", green, elevated))
-                            .child(
-                                settings_pill(
-                                    ("log-cast", 0),
-                                    if cast {
-                                        "Asciicast v2 (.cast): On"
-                                    } else {
-                                        "Asciicast v2 (.cast): Off"
-                                    },
-                                    cast,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.state.toggle_log_cast();
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_title("Secret redaction"))
+                    .gap_1()
+                    .child(section_title("Master switch"))
                     .child(
                         settings_pill(
-                            ("log-redact", 0),
-                            if redact {
-                                "Redact Secrets: On"
+                            ("log-enabled", 0),
+                            if enabled {
+                                "Session Logging: Enabled"
                             } else {
-                                "Redact Secrets: Off"
+                                "Session Logging: Disabled"
                             },
-                            redact,
+                            enabled,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.toggle_redact_secrets();
+                            this.state.toggle_logging_enabled();
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                        "Wraps every enabled SSH session in `pylora record` inside your terminal.",
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(section_title("Filename template"))
-                    .child(
-                        div()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT))
-                            .child(filename_template),
-                    ),
+                    .child(section_title("Log formats"))
+                    .child(self.log_format_toggle(
+                        ("log-clean", 0),
+                        "Clean Transcript (.log)",
+                        "Human-readable VT100-cleaned text with escape codes stripped; best for \
+                         troubleshooting & sharing.",
+                        store_clean,
+                        AppState::toggle_store_clean,
+                        cx,
+                    ))
+                    .child(self.log_format_toggle(
+                        ("log-raw", 0),
+                        "Raw Stream (.raw)",
+                        "Lossless verbatim PTY bytes for exact re-rendering or forensic audit.",
+                        store_raw,
+                        AppState::toggle_store_raw,
+                        cx,
+                    ))
+                    .child(self.log_format_toggle(
+                        ("log-cast", 0),
+                        "Asciicast v2 (.cast)",
+                        "Timestamped terminal replay playable with `asciinema play`.",
+                        cast,
+                        AppState::toggle_log_cast,
+                        cx,
+                    )),
+            );
+
+        if all_formats_off {
+            card = card.child(banner(
+                "Session logging is enabled, but all log formats are turned off — enable at \
+                 least one format above to record sessions.",
+                rgb(theme::AMBER).into(),
+            ));
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_title("Storage directory"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_family("monospace")
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT))
+                                .child(self.state.log_dir_display.clone()),
+                        )
+                        .child(
+                            settings_pill(("open-logs-settings", 0), "Open Folder", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.open_logs_folder();
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_title("Subfolder layout"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            settings_pill(
+                                ("log-layout", 0),
+                                log_layout_label(LogFolderLayout::YearMonth),
+                                layout == LogFolderLayout::YearMonth,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.set_log_layout(LogFolderLayout::YearMonth);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            settings_pill(
+                                ("log-layout", 1),
+                                log_layout_label(LogFolderLayout::Flat),
+                                layout == LogFolderLayout::Flat,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.set_log_layout(LogFolderLayout::Flat);
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_title("Secret redaction"))
+                .child(
+                    settings_pill(
+                        ("log-redact", 0),
+                        if redact {
+                            "Redact Secrets: On"
+                        } else {
+                            "Redact Secrets: Off"
+                        },
+                        redact,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_redact_secrets();
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title("Filename template"))
+                .child(self.filename_template_input(cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(r"Placeholders: {timestamp} {name} {host} {id}"),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child("0700 dirs · 0600 files · strictly outside Git vaults"),
+        )
+    }
+
+    /// One log-format pill with its one-line explanation underneath.
+    fn log_format_toggle(
+        &self,
+        id: (&'static str, usize),
+        title: &str,
+        caption: &str,
+        active: bool,
+        toggle: fn(&mut AppState),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                settings_pill(
+                    id,
+                    &format!("{title}: {}", if active { "On" } else { "Off" }),
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    toggle(&mut this.state);
+                    cx.notify();
+                })),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child("0700 dirs · 0600 files · strictly outside Git vaults"),
+                    .child(caption.to_owned()),
+            )
+    }
+
+    /// Click-to-edit filename template with a `Reset` restore button.
+    fn filename_template_input(&self, cx: &mut Context<Self>) -> Div {
+        let editing = self.state.filename_template_editor.as_deref();
+        let value = match editing {
+            Some(buffer) => format!("{buffer}▌"),
+            None => self.state.settings.logging.filename_template.clone(),
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("filename-template")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .font_family("monospace")
+                    .text_xs()
+                    .bg(rgb(theme::CANVAS))
+                    .border_1()
+                    .border_color(if editing.is_some() {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::BORDER)
+                    })
+                    .text_color(if editing.is_some() {
+                        rgb(theme::TEXT)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.start_editing_filename_template();
+                        cx.notify();
+                    }))
+                    .child(value),
+            )
+            .child(
+                settings_pill(("log-template-reset", 0), "Reset", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.reset_filename_template();
+                        cx.notify();
+                    },
+                )),
             )
     }
 
@@ -2226,9 +2344,16 @@ impl PyloraApp {
             let path = session
                 .clean_path
                 .as_ref()
-                .unwrap_or(&session.raw_path)
-                .display()
-                .to_string();
+                .or(session.raw_path.as_ref())
+                .or(session.cast_path.as_ref())
+                .map_or_else(
+                    || session.session_id.clone(),
+                    |path| path.display().to_string(),
+                );
+            let bytes = session
+                .raw_bytes
+                .or(session.clean_bytes)
+                .unwrap_or_default();
             content = content.child(
                 div()
                     .id(("session", index))
@@ -2247,7 +2372,7 @@ impl PyloraApp {
                             .text_xs()
                             .text_color(rgb(theme::TEXT))
                             .child(session.session_id.clone())
-                            .child(format!("{} B raw", session.raw_bytes)),
+                            .child(format!("{bytes} B")),
                     )
                     .child(div().text_xs().text_color(rgb(theme::MUTED)).child(path)),
             );
@@ -2691,6 +2816,15 @@ impl Render for PyloraApp {
                         keystroke.key.as_str(),
                         keystroke.key_char.as_deref(),
                         keystroke.modifiers.shift,
+                    );
+                    cx.notify();
+                    return;
+                }
+                // The Settings filename-template input owns typing while open.
+                if this.state.filename_template_editor.is_some() {
+                    this.state.filename_template_key(
+                        keystroke.key.as_str(),
+                        keystroke.key_char.as_deref(),
                     );
                     cx.notify();
                     return;

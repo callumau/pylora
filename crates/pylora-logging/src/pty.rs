@@ -235,7 +235,7 @@ mod tests {
 
         assert_eq!(outcome.exit_code, 0);
 
-        let raw = fs::read(&outcome.paths.raw_path).expect("read raw");
+        let raw = fs::read(outcome.paths.raw_path.as_deref().expect("raw path")).expect("read raw");
         let ansi: &[u8] = b"\x1b[32mhello\x1b[0m";
         assert!(
             raw.windows(ansi.len()).any(|window| window == ansi),
@@ -243,7 +243,8 @@ mod tests {
             String::from_utf8_lossy(&raw)
         );
 
-        let clean = fs::read_to_string(&outcome.paths.clean_path).expect("read clean");
+        let clean = fs::read_to_string(outcome.paths.clean_path.as_deref().expect("clean path"))
+            .expect("read clean");
         let lines = clean.lines().collect::<Vec<_>>();
         assert_eq!(lines, ["hello", "world"]);
         assert!(!clean.contains('\u{1b}'), "clean log keeps escapes");

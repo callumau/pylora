@@ -19,7 +19,10 @@ use pylora_launcher::{
     SshProtocolAdapter, TerminalKind, VncProtocolAdapter, detect_available_terminals,
     launch_in_terminal, spawn_launch_spec,
 };
-use pylora_logging::{LogFolderLayout, SessionLogStore, SessionLogSummary, format_session_id_now};
+use pylora_logging::{
+    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
+    format_session_id_now,
+};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
 use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
@@ -328,6 +331,8 @@ pub struct AppState {
     pub git_status: Vec<StatusEntry>,
     /// Persisted desktop preferences (terminal choice, log layout).
     pub settings: AppSettings,
+    /// Filename-template buffer, `Some` while the Settings input is focused.
+    pub filename_template_editor: Option<String>,
     /// Where `settings` is written, when a config directory is resolvable.
     pub settings_path: Option<PathBuf>,
     /// Whether the center pane shows the Settings view.
@@ -500,6 +505,7 @@ impl AppState {
             git_status: git.status().unwrap_or_default(),
             settings,
             settings_path,
+            filename_template_editor: None,
             show_settings: false,
             available_terminals: detect_available_terminals(),
             log_dir_display,
@@ -567,6 +573,7 @@ impl AppState {
             git_status: Vec::new(),
             settings,
             settings_path,
+            filename_template_editor: None,
             show_settings: false,
             available_terminals: detect_available_terminals(),
             log_dir_display,
@@ -894,6 +901,108 @@ impl AppState {
         };
     }
 
+    /// Toggle the master session-logging switch and persist it.
+    pub fn toggle_logging_enabled(&mut self) {
+        self.settings.logging.enabled = !self.settings.logging.enabled;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(if self.settings.logging.enabled {
+                "Session logging enabled"
+            } else {
+                "Session logging disabled"
+            }),
+        };
+    }
+
+    /// Toggle the lossless `.raw` stream and persist it.
+    pub fn toggle_store_raw(&mut self) {
+        self.settings.logging.store_raw = !self.settings.logging.store_raw;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(if self.settings.logging.store_raw {
+                "Raw stream (.raw) enabled"
+            } else {
+                "Raw stream (.raw) disabled"
+            }),
+        };
+    }
+
+    /// Toggle the clean VT100 `.log` transcript and persist it.
+    pub fn toggle_store_clean(&mut self) {
+        self.settings.logging.store_clean = !self.settings.logging.store_clean;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(if self.settings.logging.store_clean {
+                "Clean transcript (.log) enabled"
+            } else {
+                "Clean transcript (.log) disabled"
+            }),
+        };
+    }
+
+    /// Start editing the session filename template in the Settings card.
+    pub fn start_editing_filename_template(&mut self) {
+        self.filename_template_editor = Some(self.settings.logging.filename_template.clone());
+        self.status =
+            StatusMessage::idle("Filename template — Enter saves, Esc cancels, Reset restores");
+    }
+
+    /// Route one keystroke to the filename-template input.
+    pub fn filename_template_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "enter" => return self.save_filename_template(),
+            "escape" => {
+                self.filename_template_editor = None;
+                self.status = StatusMessage::idle("Filename template edit cancelled");
+                return;
+            }
+            _ => {}
+        }
+        let Some(buffer) = self.filename_template_editor.as_mut() else {
+            return;
+        };
+        match key {
+            "backspace" => {
+                buffer.pop();
+            }
+            _ => {
+                if let Some(text) = typed {
+                    buffer.push_str(text);
+                }
+            }
+        }
+    }
+
+    /// Commit the edited filename template, falling back to the default.
+    pub fn save_filename_template(&mut self) {
+        let Some(edit) = self.filename_template_editor.take() else {
+            return;
+        };
+        let trimmed = edit.trim();
+        let template = if trimmed.is_empty() {
+            DEFAULT_FILENAME_TEMPLATE.to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        self.settings.logging.filename_template = template.clone();
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(format!("Session filename template: {template}")),
+        };
+    }
+
+    /// Restore the default session filename template and persist it.
+    pub fn reset_filename_template(&mut self) {
+        self.filename_template_editor = None;
+        self.settings.logging.filename_template = DEFAULT_FILENAME_TEMPLATE.to_owned();
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(format!(
+                "Session filename template reset to {DEFAULT_FILENAME_TEMPLATE}"
+            )),
+        };
+    }
+
     /// Toggle secret redaction in session artifacts and persist it.
     pub fn toggle_redact_secrets(&mut self) {
         self.settings.logging.redact_secrets = !self.settings.logging.redact_secrets;
@@ -1092,7 +1201,7 @@ impl AppState {
             username,
             secret_ref: None,
             tags: vec!["ssh".to_owned(), "imported".to_owned()],
-            logging_enabled: false,
+            logging_enabled: true,
             extra: BTreeMap::new(),
         };
 
@@ -1744,10 +1853,15 @@ impl AppState {
 
     /// Wrap `inner` in `pylora record` when the connection logs sessions.
     ///
-    /// Falls back to `inner` when logging is disabled, the vault root is
-    /// unknown, or no sibling `pylora` binary is available.
+    /// Falls back to `inner` when logging is switched off globally or for the
+    /// connection, when every log format is disabled, when the vault root is
+    /// unknown, or when no sibling `pylora` binary is available.
     fn wrap_with_session_recording(&self, conn: &ConnectionEntry, inner: LaunchSpec) -> LaunchSpec {
-        if !conn.logging_enabled || self.vault_root.as_os_str().is_empty() {
+        if !self.settings.logging.enabled
+            || !conn.logging_enabled
+            || !self.settings.logging.any_sink_enabled()
+            || self.vault_root.as_os_str().is_empty()
+        {
             return inner;
         }
         let Some(pylora_bin) = self.pylora_bin.as_deref() else {
@@ -1784,6 +1898,12 @@ impl AppState {
         }
         if self.settings.logging.enable_cast {
             args.push("--cast".to_owned());
+        }
+        if !self.settings.logging.store_raw {
+            args.push("--no-raw".to_owned());
+        }
+        if !self.settings.logging.store_clean {
+            args.push("--no-clean".to_owned());
         }
         if !self.settings.logging.redact_secrets {
             args.push("--no-redact".to_owned());
@@ -2330,20 +2450,34 @@ fn commit_vault(git: &GitRepo, paths: &[&str], message: &str) -> Result<(), Stri
         .iter()
         .map(|path| (*path).to_owned())
         .collect::<Vec<_>>();
-    match git.add(&paths).and_then(|()| git.commit(message)) {
-        Ok(_) => Ok(()),
+    match stage_and_commit(git, &paths, message) {
+        Ok(()) => Ok(()),
         Err(error) if missing_git_identity(&error) => {
             git.config_local("user.name", "Pylora User")
                 .map_err(|error| format!("cannot configure Git user.name: {error}"))?;
             git.config_local("user.email", "pylora@local")
                 .map_err(|error| format!("cannot configure Git user.email: {error}"))?;
-            git.add(&paths)
-                .and_then(|()| git.commit(message))
-                .map(|_| ())
+            stage_and_commit(git, &paths, message)
                 .map_err(|error| format!("Git commit failed: {error}"))
         }
         Err(error) => Err(format!("Git commit failed: {error}")),
     }
+}
+
+/// Stage `paths`, then commit only when the index actually has a change.
+///
+/// Re-saving an unmodified entity rewrites identical bytes, so `git commit`
+/// would fail with "nothing to commit"; the no-op returns success instead.
+fn stage_and_commit(git: &GitRepo, paths: &[String], message: &str) -> Result<(), GitError> {
+    git.add(paths)?;
+    let staged = git
+        .status()?
+        .iter()
+        .any(|entry| !matches!(entry.index_status, ' ' | '?'));
+    if staged {
+        git.commit(message)?;
+    }
+    Ok(())
 }
 
 /// True when `git commit` failed only because no author identity is configured.
@@ -2588,6 +2722,9 @@ mod tests {
         state.pylora_bin = Some(PathBuf::from("/opt/pylora/bin/pylora"));
         state.settings.logging.custom_dir = Some(PathBuf::from("/var/log/pylora"));
         state.settings.logging.layout = LogFolderLayout::Flat;
+        state.settings.logging.enabled = true;
+        state.settings.logging.store_raw = true;
+        state.settings.logging.store_clean = true;
         state.settings.logging.enable_cast = true;
         state.settings.logging.redact_secrets = false;
         state.settings.logging.filename_template = "{name}_{host}_{id}".to_owned();
@@ -2655,8 +2792,55 @@ mod tests {
 
         assert_eq!(arg_value(&wrapped.args, "--layout"), Some("year-month"));
         assert!(!wrapped.args.contains(&"--cast".to_owned()));
+        assert!(!wrapped.args.contains(&"--no-raw".to_owned()));
+        assert!(!wrapped.args.contains(&"--no-clean".to_owned()));
         assert!(!wrapped.args.contains(&"--no-redact".to_owned()));
         assert!(arg_value(&wrapped.args, "--log-dir").is_none());
+    }
+
+    #[test]
+    fn record_wrapper_respects_the_global_switch_and_sink_flags() {
+        let mut state = state();
+        state.vault_root = PathBuf::from("/tmp/pylora-vault");
+        state.pylora_bin = Some(PathBuf::from("/opt/pylora/bin/pylora"));
+        let bastion = connection(&state, "prod-bastion-1").clone();
+        let inner = LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec!["host".to_owned()],
+            env: BTreeMap::new(),
+        };
+
+        // Every format off: no recording even though the host logs.
+        state.settings.logging.enabled = true;
+        state.settings.logging.store_raw = false;
+        state.settings.logging.store_clean = false;
+        state.settings.logging.enable_cast = false;
+        assert_eq!(
+            state.wrap_with_session_recording(&bastion, inner.clone()),
+            inner
+        );
+
+        // Clean transcript only: pass `--no-raw`.
+        state.settings.logging.store_clean = true;
+        let wrapped = state.wrap_with_session_recording(&bastion, inner.clone());
+        assert!(wrapped.args.contains(&"--no-raw".to_owned()));
+        assert!(!wrapped.args.contains(&"--no-clean".to_owned()));
+
+        // Raw stream only: pass `--no-clean`.
+        state.settings.logging.store_raw = true;
+        state.settings.logging.store_clean = false;
+        let wrapped = state.wrap_with_session_recording(&bastion, inner.clone());
+        assert!(wrapped.args.contains(&"--no-clean".to_owned()));
+        assert!(!wrapped.args.contains(&"--no-raw".to_owned()));
+
+        // Master switch off: no recording regardless of the format switches.
+        state.settings.logging.enabled = false;
+        state.settings.logging.store_raw = true;
+        state.settings.logging.store_clean = true;
+        assert_eq!(
+            state.wrap_with_session_recording(&bastion, inner.clone()),
+            inner
+        );
     }
 
     #[test]
@@ -3044,6 +3228,10 @@ mod tests {
         assert_eq!(imported.port, Some(2222));
         assert_eq!(imported.username.as_deref(), Some("netops"));
         assert_eq!(imported.tags, vec!["ssh".to_owned(), "imported".to_owned()]);
+        assert!(
+            imported.logging_enabled,
+            "imported SSH hosts log by default"
+        );
         assert_eq!(state.selected, Some(imported.id));
         assert!(
             vault_root
@@ -3279,7 +3467,7 @@ mod tests {
             LogFolderLayout::Flat
         );
 
-        assert!(!state.settings.logging.enable_cast);
+        state.settings.logging.enable_cast = false;
         state.toggle_log_cast();
         assert!(state.settings.logging.enable_cast);
         assert!(
@@ -3287,6 +3475,96 @@ mod tests {
                 .expect("persisted settings")
                 .logging
                 .enable_cast
+        );
+
+        // Master switch, raw stream, and clean transcript toggles persist too.
+        state.settings.logging.enabled = true;
+        state.toggle_logging_enabled();
+        assert!(!state.settings.logging.enabled);
+        assert!(
+            !AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .enabled
+        );
+        state.toggle_logging_enabled();
+        assert!(state.settings.logging.enabled);
+
+        state.settings.logging.store_raw = true;
+        state.toggle_store_raw();
+        assert!(!state.settings.logging.store_raw);
+        assert!(
+            !AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .store_raw
+        );
+
+        state.settings.logging.store_clean = true;
+        state.toggle_store_clean();
+        assert!(!state.settings.logging.store_clean);
+        assert!(
+            !AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .store_clean
+        );
+
+        // The filename template is click-to-edit, Enter saves, Reset restores.
+        state.settings.logging.filename_template = DEFAULT_FILENAME_TEMPLATE.to_owned();
+        state.start_editing_filename_template();
+        assert_eq!(
+            state.filename_template_editor.as_deref(),
+            Some(DEFAULT_FILENAME_TEMPLATE)
+        );
+        while state
+            .filename_template_editor
+            .as_deref()
+            .is_some_and(|buffer| !buffer.is_empty())
+        {
+            state.filename_template_key("backspace", None);
+        }
+        for character in "{name}-{id}".chars() {
+            let key = character.to_string();
+            state.filename_template_key(&key, Some(&key));
+        }
+        state.filename_template_key("escape", None);
+        assert_eq!(state.filename_template_editor, None);
+        assert_eq!(
+            state.settings.logging.filename_template,
+            DEFAULT_FILENAME_TEMPLATE
+        );
+
+        state.start_editing_filename_template();
+        for character in "-{id}".chars() {
+            let key = character.to_string();
+            state.filename_template_key(&key, Some(&key));
+        }
+        state.filename_template_key("enter", None);
+        assert_eq!(state.filename_template_editor, None);
+        assert_eq!(
+            state.settings.logging.filename_template,
+            format!("{DEFAULT_FILENAME_TEMPLATE}-{{id}}")
+        );
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .filename_template,
+            format!("{DEFAULT_FILENAME_TEMPLATE}-{{id}}")
+        );
+
+        state.reset_filename_template();
+        assert_eq!(
+            state.settings.logging.filename_template,
+            DEFAULT_FILENAME_TEMPLATE
+        );
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .logging
+                .filename_template,
+            DEFAULT_FILENAME_TEMPLATE
         );
 
         state.set_preferred_terminal(Some("ghostty".to_owned()));
@@ -3626,6 +3904,33 @@ mod tests {
                 .iter()
                 .any(|conn| conn.id == target.id && conn.name == "staging-web-2")
         );
+    }
+
+    #[test]
+    fn saving_an_unmodified_connection_is_a_clean_noop() {
+        let temp = TempDir::new("noop-save");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let history_before = state.git_history.len();
+        let target = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "staging-web")
+            .expect("staging-web")
+            .clone();
+
+        // Re-saving the identical connection must not fail with "nothing to
+        // commit" — it succeeds silently and adds no Git commit.
+        state.select_connection(target.id);
+        state.open_edit_connection();
+        state.save_connection_form();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.dialog_open());
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.git_history.len(), history_before);
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
     }
 
     #[test]

@@ -137,23 +137,25 @@ fn cisco_switch_pager_transcript_is_lossless_raw_and_clean_on_disk()
     }
     let paths = writer.finish()?;
 
+    let raw_path = paths.raw_path.as_ref().expect("raw path");
+    let clean_path = paths.clean_path.as_ref().expect("clean path");
     assert_eq!(
-        paths.raw_path.extension().and_then(|ext| ext.to_str()),
+        raw_path.extension().and_then(|ext| ext.to_str()),
         Some("raw")
     );
     assert_eq!(
-        paths.clean_path.extension().and_then(|ext| ext.to_str()),
+        clean_path.extension().and_then(|ext| ext.to_str()),
         Some("log")
     );
 
     // The raw capture is byte-for-byte the PTY stdout stream.
-    let raw = fs::read(&paths.raw_path)?;
+    let raw = fs::read(raw_path)?;
     assert_eq!(raw, CISCO_RUNNING_CONFIG.as_bytes());
     assert!(raw.windows(8).any(|window| window == b"--More--"));
     assert!(raw.contains(&0x1b));
 
     // The clean transcript has no escapes, no pager prompt, no CR garbage.
-    let clean_bytes = fs::read(&paths.clean_path)?;
+    let clean_bytes = fs::read(clean_path)?;
     assert!(!clean_bytes.contains(&b'\r'), "clean log must be LF-only");
     assert!(!clean_bytes.contains(&0x1b), "clean log must have no ESC");
     let clean = String::from_utf8(clean_bytes)?;
@@ -282,10 +284,10 @@ fn multi_session_store_lists_newest_first_and_refuses_vault_paths()
     ];
     for (summary, (session_id, size, cast)) in listed.iter().zip(expected) {
         assert_eq!(summary.session_id, session_id);
-        assert_eq!(summary.raw_bytes, size, "{session_id} raw size");
+        assert_eq!(summary.raw_bytes, Some(size), "{session_id} raw size");
         assert_eq!(summary.clean_bytes, Some(size), "{session_id} clean size");
         assert_eq!(summary.cast_path.is_some(), cast, "{session_id} cast");
-        assert!(summary.raw_path.is_file());
+        assert!(summary.raw_path.as_deref().is_some_and(Path::is_file));
         assert!(summary.clean_path.as_deref().is_some_and(Path::is_file));
     }
 

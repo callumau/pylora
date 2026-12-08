@@ -36,6 +36,7 @@ Usage:
   pylora status                     Probe the external secret providers
   pylora record --vault-root <path> --vault-id <uuid> --session-id <id>
                 [--layout <year-month|flat>] [--log-dir <path>] [--cast] [--no-redact]
+                [--no-raw] [--no-clean]
                 -- <cmd> [args...]
                                     Record a command's output into session logs
   pylora exec [--hold-on-error] -- <cmd> [args...]
@@ -186,6 +187,8 @@ struct RecordArgs {
     layout: LogFolderLayout,
     log_dir: Option<PathBuf>,
     cast: bool,
+    store_raw: bool,
+    store_clean: bool,
     no_redact: bool,
     command: Vec<String>,
 }
@@ -222,6 +225,8 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
     let mut layout = LogFolderLayout::default();
     let mut log_dir = None;
     let mut cast = false;
+    let mut no_raw = false;
+    let mut no_clean = false;
     let mut no_redact = false;
     let mut command = Vec::new();
 
@@ -245,6 +250,8 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
                 log_dir = Some(PathBuf::from(take_value(&mut args, "--log-dir")?));
             }
             "--cast" => cast = true,
+            "--no-raw" => no_raw = true,
+            "--no-clean" => no_clean = true,
             "--no-redact" => no_redact = true,
             "--" => {
                 command.extend(args);
@@ -264,6 +271,9 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
     if command.is_empty() {
         return Err("missing command after '--'".to_owned());
     }
+    if no_raw && no_clean && !cast {
+        return Err("at least one log format (.raw, .log, or .cast) must be enabled".to_owned());
+    }
 
     Ok(RecordArgs {
         vault_root: vault_root.ok_or_else(|| "missing required --vault-root".to_owned())?,
@@ -272,6 +282,8 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
         layout,
         log_dir,
         cast,
+        store_raw: !no_raw,
+        store_clean: !no_clean,
         no_redact,
         command,
     })
@@ -386,11 +398,13 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     };
     let (cols, rows) = terminal_size();
     let mut writer = store
-        .create_session_with_layout(
+        .create_session_with_options(
             &args.vault_root,
             args.vault_id,
             &args.session_id,
             args.layout,
+            args.store_raw,
+            args.store_clean,
             args.cast,
             cols,
             rows,
@@ -408,8 +422,12 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     };
     let outcome = run_pty_recorded(&config, writer, true).map_err(|error| error.to_string())?;
 
-    eprintln!("raw log: {}", outcome.paths.raw_path.display());
-    eprintln!("clean log: {}", outcome.paths.clean_path.display());
+    if let Some(raw_path) = &outcome.paths.raw_path {
+        eprintln!("raw log: {}", raw_path.display());
+    }
+    if let Some(clean_path) = &outcome.paths.clean_path {
+        eprintln!("clean log: {}", clean_path.display());
+    }
     if let Some(cast_path) = &outcome.paths.cast_path {
         eprintln!("cast log: {}", cast_path.display());
     }
@@ -501,10 +519,52 @@ mod tests {
         ]))
         .expect("parse");
         assert!(!parsed.cast);
+        assert!(parsed.store_raw);
+        assert!(parsed.store_clean);
         assert_eq!(parsed.layout, LogFolderLayout::YearMonth);
         assert!(parsed.log_dir.is_none());
         assert!(!parsed.no_redact);
         assert_eq!(parsed.command, ["true".to_owned()]);
+    }
+
+    #[test]
+    fn rejects_record_with_every_log_format_disabled() {
+        let error = parse_record_args(args(&[
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--no-raw",
+            "--no-clean",
+            "--",
+            "true",
+        ]))
+        .expect_err("no sinks enabled");
+        assert_eq!(
+            error,
+            "at least one log format (.raw, .log, or .cast) must be enabled"
+        );
+
+        // `.cast` alone keeps the recording valid.
+        let parsed = parse_record_args(args(&[
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--no-raw",
+            "--no-clean",
+            "--cast",
+            "--",
+            "true",
+        ]))
+        .expect("cast-only recording");
+        assert!(!parsed.store_raw);
+        assert!(!parsed.store_clean);
+        assert!(parsed.cast);
     }
 
     #[test]
@@ -530,6 +590,39 @@ mod tests {
         assert_eq!(parsed.layout, LogFolderLayout::Flat);
         assert_eq!(parsed.log_dir, Some(PathBuf::from("/var/log/pylora")));
         assert!(parsed.no_redact);
+    }
+
+    #[test]
+    fn parses_record_sink_flags() {
+        let parsed = parse_record_args(args(&[
+            "--no-raw",
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--",
+            "true",
+        ]))
+        .expect("parse");
+        assert!(!parsed.store_raw);
+        assert!(parsed.store_clean);
+
+        let parsed = parse_record_args(args(&[
+            "--no-clean",
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--",
+            "true",
+        ]))
+        .expect("parse");
+        assert!(parsed.store_raw);
+        assert!(!parsed.store_clean);
     }
 
     #[test]

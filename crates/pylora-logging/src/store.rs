@@ -42,6 +42,9 @@ pub enum LogFolderLayout {
 /// clean transcript while leaving asciicast capture off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSettings {
+    /// Master switch for session logging; on by default.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Explicit log root, overriding the platform state directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_dir: Option<PathBuf>,
@@ -66,9 +69,18 @@ pub struct LogSettings {
     pub redact_secrets: bool,
 }
 
+impl LogSettings {
+    /// True when at least one artifact (`.raw`, `.log`, or `.cast`) is on.
+    #[must_use]
+    pub fn any_sink_enabled(&self) -> bool {
+        self.store_raw || self.store_clean || self.enable_cast
+    }
+}
+
 impl Default for LogSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             custom_dir: None,
             layout: LogFolderLayout::default(),
             store_raw: true,
@@ -215,10 +227,10 @@ fn unix_now() -> u64 {
 /// Files written for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLogPaths {
-    /// Verbatim PTY stdout bytes.
-    pub raw_path: PathBuf,
-    /// Escape-free VT100 transcript.
-    pub clean_path: PathBuf,
+    /// Verbatim PTY stdout bytes, present unless raw storage was disabled.
+    pub raw_path: Option<PathBuf>,
+    /// Escape-free VT100 transcript, present unless cleaning was disabled.
+    pub clean_path: Option<PathBuf>,
     /// Asciicast v2 capture, present only when casting was enabled.
     pub cast_path: Option<PathBuf>,
 }
@@ -226,16 +238,16 @@ pub struct SessionLogPaths {
 /// Listed artifacts and sizes of a finished or in-progress session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLogSummary {
-    /// Session identifier taken from the `.raw` file stem.
+    /// Session identifier shared by the session's artifacts.
     pub session_id: String,
-    /// Verbatim PTY stdout bytes.
-    pub raw_path: PathBuf,
+    /// Verbatim PTY stdout bytes, when the `.raw` artifact exists.
+    pub raw_path: Option<PathBuf>,
     /// Escape-free transcript, when it exists.
     pub clean_path: Option<PathBuf>,
     /// Asciicast v2 capture, when it exists.
     pub cast_path: Option<PathBuf>,
-    /// Size of the `.raw` file in bytes.
-    pub raw_bytes: u64,
+    /// Size of the `.raw` file in bytes, when it exists.
+    pub raw_bytes: Option<u64>,
     /// Size of the `.log` file in bytes, when it exists.
     pub clean_bytes: Option<u64>,
 }
@@ -384,6 +396,43 @@ impl SessionLogStore {
         cols: u16,
         rows: u16,
     ) -> Result<SessionLogWriter, LoggingError> {
+        self.create_session_with_options(
+            vault_root,
+            vault_id,
+            session_id,
+            layout,
+            true,
+            true,
+            enable_cast,
+            cols,
+            rows,
+        )
+    }
+
+    /// Create the session artifacts, skipping the disabled sinks.
+    ///
+    /// [`LogFolderLayout::YearMonth`] adds the current UTC `<YYYY>/<MM>`
+    /// subdirectories under the vault's log directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::InvalidSessionId`] for a session id that could
+    /// escape the log directory, [`LoggingError::LogInsideVault`] when the log
+    /// root is inside `vault_root`, and [`LoggingError::Io`] or
+    /// [`LoggingError::Serialize`] on filesystem or header failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_options(
+        &self,
+        vault_root: &Path,
+        vault_id: Uuid,
+        session_id: &str,
+        layout: LogFolderLayout,
+        store_raw: bool,
+        store_clean: bool,
+        enable_cast: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SessionLogWriter, LoggingError> {
         validate_session_id(session_id)?;
         self.assert_outside_vault(vault_root)?;
 
@@ -401,10 +450,18 @@ impl SessionLogStore {
             }
         };
 
-        let raw_path = session_dir.join(format!("{session_id}.{RAW_EXTENSION}"));
-        let clean_path = session_dir.join(format!("{session_id}.{CLEAN_EXTENSION}"));
-        let raw = open_private(&raw_path)?;
-        let clean = open_private(&clean_path)?;
+        let raw_path = store_raw.then(|| session_dir.join(format!("{session_id}.{RAW_EXTENSION}")));
+        let clean_path =
+            store_clean.then(|| session_dir.join(format!("{session_id}.{CLEAN_EXTENSION}")));
+        let buffer = |file: File| BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, file);
+        let raw = raw_path
+            .as_ref()
+            .map(|path| open_private(path).map(buffer))
+            .transpose()?;
+        let clean = clean_path
+            .as_ref()
+            .map(|path| open_private(path).map(buffer))
+            .transpose()?;
 
         let mut cast = None;
         let mut cast_path = None;
@@ -418,7 +475,7 @@ impl SessionLogStore {
                 timestamp: unix_now(),
             };
             writeln!(file, "{}", serde_json::to_string(&header)?)?;
-            cast = Some(BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, file));
+            cast = Some(buffer(file));
             cast_path = Some(path);
         }
 
@@ -426,8 +483,8 @@ impl SessionLogStore {
             raw_path,
             clean_path,
             cast_path,
-            raw: BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, raw),
-            clean: BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, clean),
+            raw,
+            clean,
             cast,
             line_buf: Vec::new(),
             cleaner: VtCleaner::new(),
@@ -453,11 +510,11 @@ impl SessionLogStore {
 /// Streaming writer for one session's raw, clean, and cast artifacts.
 #[derive(Debug)]
 pub struct SessionLogWriter {
-    raw_path: PathBuf,
-    clean_path: PathBuf,
+    raw_path: Option<PathBuf>,
+    clean_path: Option<PathBuf>,
     cast_path: Option<PathBuf>,
-    raw: BufWriter<File>,
-    clean: BufWriter<File>,
+    raw: Option<BufWriter<File>>,
+    clean: Option<BufWriter<File>>,
     cast: Option<BufWriter<File>>,
     /// Reused per-chunk line scratch space so huge dumps stay O(1) in memory.
     line_buf: Vec<String>,
@@ -502,10 +559,14 @@ impl SessionLogWriter {
             .map(|redactor| redactor.redact_bytes(bytes));
         let bytes = redacted.as_deref().unwrap_or(bytes);
 
-        self.raw.write_all(bytes)?;
+        if let Some(raw) = self.raw.as_mut() {
+            raw.write_all(bytes)?;
+        }
 
-        self.cleaner.process(bytes, &mut self.line_buf);
-        self.write_clean_lines()?;
+        if self.clean.is_some() {
+            self.cleaner.process(bytes, &mut self.line_buf);
+            self.write_clean_lines()?;
+        }
 
         if let Some(cast) = self.cast.as_mut() {
             let event = serde_json::to_string(&String::from_utf8_lossy(bytes))?;
@@ -523,10 +584,11 @@ impl SessionLogWriter {
     ///
     /// Returns [`LoggingError::Io`] when a sink cannot be flushed.
     pub fn flush(&mut self) -> Result<(), LoggingError> {
-        self.raw.flush()?;
-        self.clean.flush()?;
-        if let Some(cast) = self.cast.as_mut() {
-            cast.flush()?;
+        for sink in [self.raw.as_mut(), self.clean.as_mut(), self.cast.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            sink.flush()?;
         }
         Ok(())
     }
@@ -537,8 +599,10 @@ impl SessionLogWriter {
     ///
     /// Returns [`LoggingError::Io`] when a sink cannot be flushed.
     pub fn finish(mut self) -> Result<SessionLogPaths, LoggingError> {
-        self.cleaner.finish(&mut self.line_buf);
-        self.write_clean_lines()?;
+        if self.clean.is_some() {
+            self.cleaner.finish(&mut self.line_buf);
+            self.write_clean_lines()?;
+        }
         self.flush()?;
 
         Ok(SessionLogPaths {
@@ -550,10 +614,14 @@ impl SessionLogWriter {
 
     /// Emit the buffered clean lines, then clear the scratch buffer in place.
     fn write_clean_lines(&mut self) -> Result<(), LoggingError> {
+        let Some(clean) = self.clean.as_mut() else {
+            self.line_buf.clear();
+            return Ok(());
+        };
         let mut lines = std::mem::take(&mut self.line_buf);
         let result = lines
             .iter()
-            .try_for_each(|line| writeln!(self.clean, "{line}").map_err(LoggingError::from));
+            .try_for_each(|line| writeln!(clean, "{line}").map_err(LoggingError::from));
         lines.clear();
         self.line_buf = lines;
         result
@@ -582,7 +650,7 @@ fn validate_session_id(session_id: &str) -> Result<(), LoggingError> {
     }
 }
 
-/// Recursively collect `.raw` artifacts under `dir` down to `depth` 3, which
+/// Recursively collect session artifacts under `dir` down to `depth` 3, which
 /// covers both the flat and `<YYYY>/<MM>` layouts.
 fn collect_sessions(
     dir: &Path,
@@ -603,25 +671,37 @@ fn collect_sessions(
             }
             continue;
         }
+        // Any artifact identifies a session, so a raw-less session still lists.
         if path
             .extension()
-            .is_none_or(|extension| extension != RAW_EXTENSION)
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| {
+                !matches!(extension, RAW_EXTENSION | CLEAN_EXTENSION | CAST_EXTENSION)
+            })
         {
             continue;
         }
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        if sessions
+            .iter()
+            .any(|session| session.session_id == session_id)
+        {
+            continue;
+        }
 
+        let raw_path = path.with_extension(RAW_EXTENSION);
+        let raw_bytes = file_len(&raw_path)?;
         let clean_path = path.with_extension(CLEAN_EXTENSION);
         let clean_bytes = file_len(&clean_path)?;
         let cast_path = path.with_extension(CAST_EXTENSION);
         sessions.push(SessionLogSummary {
             session_id: session_id.to_owned(),
-            raw_path: path.clone(),
+            raw_path: raw_bytes.map(|_| raw_path),
             clean_path: clean_bytes.map(|_| clean_path),
             cast_path: file_len(&cast_path)?.map(|_| cast_path),
-            raw_bytes: fs::metadata(&path)?.len(),
+            raw_bytes,
             clean_bytes,
         });
     }
@@ -774,6 +854,15 @@ mod tests {
         assert!(defaults.store_raw);
         assert!(defaults.store_clean);
         assert!(!defaults.enable_cast);
+        assert!(defaults.enabled);
+        assert!(defaults.any_sink_enabled());
+        let no_sinks = LogSettings {
+            store_raw: false,
+            store_clean: false,
+            enable_cast: false,
+            ..LogSettings::default()
+        };
+        assert!(!no_sinks.any_sink_enabled());
         assert_eq!(defaults.filename_template, DEFAULT_FILENAME_TEMPLATE);
         assert!(defaults.redact_secrets);
         assert_eq!(
@@ -782,6 +871,7 @@ mod tests {
         );
 
         let custom = LogSettings {
+            enabled: false,
             custom_dir: Some(PathBuf::from("/var/log/pylora")),
             layout: LogFolderLayout::Flat,
             store_raw: false,
@@ -919,7 +1009,11 @@ mod tests {
         nested.write_chunk(b"nested\n").expect("write");
         let nested_paths = nested.finish().expect("finish");
 
-        let month_dir = nested_paths.raw_path.parent().expect("month dir");
+        let month_dir = nested_paths
+            .raw_path
+            .as_deref()
+            .and_then(Path::parent)
+            .expect("month dir");
         let year_dir = month_dir.parent().expect("year dir");
         assert_eq!(year_dir.parent().expect("vault dir"), vault_dir);
         let year = year_dir
@@ -952,7 +1046,10 @@ mod tests {
             .expect("create flat session");
         flat.write_chunk(b"flat\n").expect("write");
         let flat_paths = flat.finish().expect("finish");
-        assert_eq!(flat_paths.raw_path.parent().expect("flat dir"), vault_dir);
+        assert_eq!(
+            flat_paths.raw_path.as_deref().and_then(Path::parent),
+            Some(vault_dir.as_path())
+        );
 
         let summaries = store.list_sessions(vault_id()).expect("list sessions");
         assert_eq!(
@@ -963,7 +1060,7 @@ mod tests {
             ["nested", "flat"]
         );
         assert_eq!(summaries[0].raw_path, nested_paths.raw_path);
-        assert_eq!(summaries[0].raw_bytes, 7);
+        assert_eq!(summaries[0].raw_bytes, Some(7));
         assert_eq!(summaries[0].clean_bytes, Some(7));
     }
 
@@ -983,13 +1080,14 @@ mod tests {
             .expect("write");
         let paths = writer.finish().expect("finish");
 
-        let raw = fs::read(&paths.raw_path).expect("read raw");
+        let raw = fs::read(paths.raw_path.as_deref().expect("raw path")).expect("read raw");
         assert_eq!(
             raw,
             b"\x1b]0;user@host\x07\x1b[31mhello\x1b[0m\r\x1b[Kworld\n"
         );
         assert_eq!(
-            fs::read_to_string(&paths.clean_path).expect("read clean"),
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+                .expect("read clean"),
             "world\n"
         );
 
@@ -1068,11 +1166,12 @@ mod tests {
 
         let expected = "login password [REDACTED]\nAuthorization: Bearer [REDACTED]\n";
         assert_eq!(
-            fs::read_to_string(&paths.raw_path).expect("read raw"),
+            fs::read_to_string(paths.raw_path.as_deref().expect("raw path")).expect("read raw"),
             expected
         );
         assert_eq!(
-            fs::read_to_string(&paths.clean_path).expect("read clean"),
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+                .expect("read clean"),
             expected
         );
 
@@ -1096,7 +1195,8 @@ mod tests {
         let paths = writer.finish().expect("finish");
 
         assert_eq!(
-            fs::read_to_string(&paths.clean_path).expect("read clean"),
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+                .expect("read clean"),
             "password=hunter2\n"
         );
     }
@@ -1113,11 +1213,78 @@ mod tests {
         let paths = writer.finish().expect("finish");
 
         assert_eq!(paths.cast_path, None);
-        assert!(!paths.clean_path.with_extension(CAST_EXTENSION).exists());
+        assert!(
+            !paths
+                .clean_path
+                .as_deref()
+                .expect("clean path")
+                .with_extension(CAST_EXTENSION)
+                .exists()
+        );
         assert_eq!(
-            fs::read_to_string(&paths.clean_path).expect("read clean"),
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+                .expect("read clean"),
             "only line\n"
         );
+    }
+
+    #[test]
+    fn individual_sinks_can_be_disabled() {
+        let temp = TempDir::new("nosinks");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session_with_options(
+                &vault_root,
+                vault_id(),
+                "clean-only",
+                LogFolderLayout::Flat,
+                false,
+                true,
+                false,
+                80,
+                24,
+            )
+            .expect("create clean-only session");
+        writer.write_chunk(b"clean only\n").expect("write");
+        let paths = writer.finish().expect("finish");
+
+        assert_eq!(paths.raw_path, None);
+        assert_eq!(paths.cast_path, None);
+        let clean_path = paths.clean_path.as_deref().expect("clean path");
+        assert_eq!(
+            fs::read_to_string(clean_path).expect("read clean"),
+            "clean only\n"
+        );
+        assert!(!clean_path.with_extension(RAW_EXTENSION).exists());
+
+        // A session without a `.raw` artifact is still listed.
+        let summaries = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, "clean-only");
+        assert_eq!(summaries[0].raw_path, None);
+        assert_eq!(summaries[0].clean_bytes, Some(11));
+
+        let mut writer = store
+            .create_session_with_options(
+                &vault_root,
+                vault_id(),
+                "raw-only",
+                LogFolderLayout::Flat,
+                true,
+                false,
+                false,
+                80,
+                24,
+            )
+            .expect("create raw-only session");
+        writer.write_chunk(b"raw only\n").expect("write");
+        let paths = writer.finish().expect("finish");
+
+        assert_eq!(paths.clean_path, None);
+        let raw_path = paths.raw_path.as_deref().expect("raw path");
+        assert_eq!(fs::read(raw_path).expect("read raw"), b"raw only\n");
+        assert!(!raw_path.with_extension(CLEAN_EXTENSION).exists());
     }
 
     #[cfg(unix)]
@@ -1134,12 +1301,14 @@ mod tests {
         writer.write_chunk(b"hello\n").expect("write");
         let paths = writer.finish().expect("finish");
 
-        let vault_dir = paths.raw_path.parent().expect("vault dir");
+        let raw_path = paths.raw_path.as_deref().expect("raw path");
+        let clean_path = paths.clean_path.as_deref().expect("clean path");
+        let vault_dir = raw_path.parent().expect("vault dir");
         let mode_of =
             |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode_of(vault_dir), 0o700);
-        assert_eq!(mode_of(&paths.raw_path), 0o600);
-        assert_eq!(mode_of(&paths.clean_path), 0o600);
+        assert_eq!(mode_of(raw_path), 0o600);
+        assert_eq!(mode_of(clean_path), 0o600);
         assert_eq!(mode_of(&paths.cast_path.expect("cast")), 0o600);
     }
 
@@ -1216,18 +1385,19 @@ mod tests {
         );
 
         let beta = &summaries[0];
-        assert_eq!(beta.raw_bytes, 5);
+        assert_eq!(beta.raw_bytes, Some(5));
         assert_eq!(beta.clean_bytes, Some(5));
         assert_eq!(beta.cast_path, None);
         assert_eq!(
             beta.raw_path,
-            store.base_dir.join(vault_id().to_string()).join("beta.raw")
+            Some(store.base_dir.join(vault_id().to_string()).join("beta.raw"))
         );
 
         let alpha = &summaries[1];
-        assert_eq!(alpha.raw_bytes, 6);
+        assert_eq!(alpha.raw_bytes, Some(6));
         assert_eq!(alpha.clean_bytes, Some(6));
-        assert_eq!(alpha.clean_path, Some(alpha.raw_path.with_extension("log")));
-        assert_eq!(alpha.cast_path, Some(alpha.raw_path.with_extension("cast")));
+        let alpha_raw = alpha.raw_path.as_deref().expect("alpha raw path");
+        assert_eq!(alpha.clean_path, Some(alpha_raw.with_extension("log")));
+        assert_eq!(alpha.cast_path, Some(alpha_raw.with_extension("cast")));
     }
 }

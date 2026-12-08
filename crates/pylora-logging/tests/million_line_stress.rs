@@ -113,7 +113,11 @@ fn million_lines_stream_in_bounded_memory() {
     let paths = writer.finish().expect("finish session");
 
     // Layout: <base>/<vault-id>/<YYYY>/<MM>/<session>.{raw,log}
-    let month_dir = paths.raw_path.parent().expect("month dir");
+    let month_dir = paths
+        .raw_path
+        .as_deref()
+        .and_then(Path::parent)
+        .expect("month dir");
     let year_dir = month_dir.parent().expect("year dir");
     assert_eq!(
         year_dir.parent().expect("vault dir"),
@@ -134,7 +138,8 @@ fn million_lines_stream_in_bounded_memory() {
     assert_eq!(paths.cast_path, None);
 
     // Streaming scan of the clean transcript: no full-file read, no String.
-    let clean_file = File::open(&paths.clean_path).expect("open clean log");
+    let clean_file =
+        File::open(paths.clean_path.as_deref().expect("clean path")).expect("open clean log");
     let mut reader = BufReader::with_capacity(64 * 1024, clean_file);
     let mut line = String::new();
     let mut last_line = String::new();
@@ -169,12 +174,13 @@ fn million_lines_stream_in_bounded_memory() {
     );
 
     // The raw stream stays byte-for-byte lossless.
+    let raw_path = paths.raw_path.as_deref().expect("raw path");
     assert_eq!(
-        fs::metadata(&paths.raw_path).expect("raw metadata").len(),
+        fs::metadata(raw_path).expect("raw metadata").len(),
         total_raw_bytes
     );
     let mut raw_head = [0_u8; 64];
-    let mut raw_file = File::open(&paths.raw_path).expect("open raw log");
+    let mut raw_file = File::open(raw_path).expect("open raw log");
     let raw_head_len = raw_file.read(&mut raw_head).expect("read raw head");
     assert!(raw_head[..raw_head_len].contains(&0x1b));
     assert!(raw_head[..raw_head_len].contains(&b'\r'));
@@ -185,11 +191,8 @@ fn million_lines_stream_in_bounded_memory() {
     let summary = &summaries[0];
     assert_eq!(summary.session_id, "stress-1m");
     assert_eq!(summary.raw_path, paths.raw_path);
-    assert_eq!(
-        summary.clean_path.as_deref(),
-        Some(paths.clean_path.as_path())
-    );
+    assert_eq!(summary.clean_path.as_deref(), paths.clean_path.as_deref());
     assert_eq!(summary.cast_path, None);
-    assert_eq!(summary.raw_bytes, total_raw_bytes);
+    assert_eq!(summary.raw_bytes, Some(total_raw_bytes));
     assert_eq!(summary.clean_bytes, Some(clean_bytes));
 }
