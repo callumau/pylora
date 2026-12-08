@@ -11,18 +11,24 @@ use std::process::{Command, Stdio};
 
 use pylora_core::{
     ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FolderEntry, LaunchSpec,
-    ProtocolAdapter, ProtocolKind, SecretRef, TerminalAdapter, VariableLayers, resolve_template,
+    ProtocolAdapter, ProtocolKind, SecretProvider, SecretRef, TerminalAdapter, VariableLayers,
+    resolve_template,
 };
 use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, TerminalKind, VncProtocolAdapter, detect_available_terminals,
-    launch_in_terminal, spawn_launch_spec,
+    SshProtocolAdapter, TerminalKind, VncProtocolAdapter, attach_ssh_askpass,
+    detect_available_terminals, enable_rdp_stdin_password, launch_in_terminal, spawn_launch_spec,
+    spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 use pylora_logging::{LogFolderLayout, SessionLogStore, SessionLogSummary, format_session_id_now};
-use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
+use pylora_secrets::{
+    CompositeSecretProvider, KeychainProvider, OnePasswordProvider, ProviderStatus,
+    SshAgentProvider,
+};
 use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
+use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
@@ -1806,6 +1812,7 @@ impl AppState {
     /// Windows) and wraps the command in `pylora exec --hold-on-error` so a
     /// failed login stays on screen for copying. Connections with logging
     /// enabled run inside `pylora record` first.
+    /// Anything holding a resolved secret is dropped before this returns.
     pub fn launch(&mut self, connection_id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error(
@@ -1824,34 +1831,79 @@ impl AppState {
             return;
         };
 
-        if matches!(conn.protocol, ProtocolKind::Ssh) {
-            let preferred = self.preferred_terminal();
-            let launched = SshProtocolAdapter
-                .build_launch_spec(&conn, &self.variable_layers(&conn))
-                .map(|inner| self.wrap_with_session_recording(&conn, inner))
-                .and_then(|inner| launch_in_terminal(&inner, Some(&conn.name), preferred));
-            self.status = match launched {
-                Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", conn.name)),
-                Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
-            };
-            return;
-        }
-
-        match self.build_launch_spec(&conn) {
-            Ok(spec) => {
-                let command = format_launch_command(&spec);
-                match spawn_launch_spec(&spec) {
-                    Ok(_child) => {
-                        self.status = StatusMessage::success(format!("Launched: {command}"));
-                    }
-                    Err(error) => {
-                        self.status = StatusMessage::error(format!("Launch failed: {error}"));
-                    }
+        // Vendor-agnostic auto-login: whichever backend the reference names
+        // (`op://`, `keychain://`, `ssh-agent://`) resolves to one zeroizing
+        // secret, and an unreachable or locked backend stops the launch with a
+        // clear message instead of opening a client that cannot log in.
+        let secret = match conn.secret_ref.as_ref() {
+            Some(secret_ref) => match secret_provider().resolve(secret_ref) {
+                Ok(secret) => Some(secret),
+                Err(error) => {
+                    self.status = StatusMessage::error(format!(
+                        "Launch failed: cannot resolve the {} secret reference: {error}",
+                        secret_ref.scheme()
+                    ));
+                    return;
                 }
+            },
+            None => None,
+        };
+
+        self.status = match self.launch_with_autologin(&conn, secret) {
+            Ok(message) => StatusMessage::success(message),
+            Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
+        };
+    }
+
+    /// Build the protocol spec, attach auto-login, then open or spawn it.
+    ///
+    /// SSH keeps its interactive terminal (inside `pylora record` when logging
+    /// is enabled) and takes the password through one-shot `SSH_ASKPASS`; RDP
+    /// reads it from piped stdin (`/from-stdin`); VNC gets a `0600` password
+    /// file that is wiped right after the handoff.
+    fn launch_with_autologin(
+        &self,
+        conn: &ConnectionEntry,
+        secret: Option<SecretString>,
+    ) -> Result<String, CoreError> {
+        let layers = self.variable_layers(conn);
+        match &conn.protocol {
+            ProtocolKind::Ssh => {
+                let mut spec = SshProtocolAdapter.build_launch_spec(conn, &layers)?;
+                spec = self.wrap_with_session_recording(conn, spec);
+                if let (Some(secret), Some(pylora_bin)) = (secret, self.pylora_bin.as_deref()) {
+                    // The handle is detached: SSH asks for the secret after this
+                    // call returns, so the server keeps serving in the background.
+                    let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
+                }
+                let outcome =
+                    launch_in_terminal(&spec, Some(&conn.name), self.preferred_terminal())?;
+                Ok(format!("{outcome}: {}", conn.name))
             }
-            Err(error) => {
-                self.status = StatusMessage::error(format!("Launch failed: {error}"));
+            ProtocolKind::Rdp => {
+                let mut spec = RdpProtocolAdapter::default().build_launch_spec(conn, &layers)?;
+                if secret.is_some() {
+                    enable_rdp_stdin_password(&mut spec);
+                }
+                let command = format_launch_command(&spec);
+                match secret {
+                    Some(secret) => spawn_with_stdin_secret(&spec, &secret)?,
+                    None => spawn_launch_spec(&spec)?,
+                };
+                Ok(format!("Launched: {command}"))
             }
+            ProtocolKind::Vnc => {
+                let spec = VncProtocolAdapter::default().build_launch_spec(conn, &layers)?;
+                let command = format_launch_command(&spec);
+                match secret {
+                    Some(secret) => spawn_vnc_with_secret(&spec, &secret)?,
+                    None => spawn_launch_spec(&spec)?,
+                };
+                Ok(format!("Launched: {command}"))
+            }
+            ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
+                "no launcher adapter for custom protocol '{name}'"
+            ))),
         }
     }
 
@@ -2237,6 +2289,17 @@ fn log_layout_arg(layout: LogFolderLayout) -> &'static str {
         LogFolderLayout::YearMonth => "year-month",
         LogFolderLayout::Flat => "flat",
     }
+}
+
+/// One dispatcher over every supported secret backend.
+///
+/// Vendor-agnostic by construction: each backend registers under its own
+/// scheme, so any `secret_ref` the vault carries resolves the same way.
+fn secret_provider() -> CompositeSecretProvider {
+    CompositeSecretProvider::new()
+        .with(Box::new(OnePasswordProvider::default()))
+        .with(Box::new(KeychainProvider::default()))
+        .with(Box::new(SshAgentProvider::default()))
 }
 
 /// The `pylora` CLI sitting next to the current executable, if any.
@@ -3465,6 +3528,34 @@ mod tests {
         state.select_prev();
         assert_eq!(state.selected, None);
         assert_eq!(state.status.text, "No connections match these filters");
+    }
+
+    #[test]
+    fn unresolvable_secret_reference_blocks_the_launch() {
+        let mut state = state();
+        for conn in &mut state.connections {
+            if conn.name == "prod-bastion-1" {
+                // `var://` must be resolved through VariableLayers, so any
+                // backend (or none) fails before a client is spawned.
+                conn.secret_ref = Some(SecretRef::Variable("user.prod_ssh_user".to_owned()));
+            }
+        }
+        let id = connection(&state, "prod-bastion-1").id;
+        state.launch(id);
+
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(
+            state.status.text.contains("cannot resolve the var secret"),
+            "unexpected status: {}",
+            state.status.text
+        );
+        assert!(!state.status.text.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn secret_provider_dispatches_every_supported_scheme() {
+        assert_eq!(secret_provider().schemes(), ["keychain", "op", "ssh-agent"]);
+        assert!(!format!("{:?}", secret_provider()).contains("password"));
     }
 
     #[test]

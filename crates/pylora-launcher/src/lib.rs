@@ -6,6 +6,7 @@
 //! OpenSSH supports it, RDP/VNC clients are invoked with validated endpoints and
 //! an option terminator, and passwords are never placed in `argv`.
 
+pub mod autologin;
 mod discovery;
 mod rdp;
 pub mod ssh_probe;
@@ -24,6 +25,10 @@ use pylora_core::{
     VariableLayers, resolve_template, validate_hostname, validate_username,
 };
 
+pub use autologin::{
+    AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass, enable_rdp_stdin_password,
+    spawn_vnc_with_secret, spawn_with_stdin_secret,
+};
 pub use discovery::{SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, parse_ssh_config};
 pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
 pub use ssh_probe::{
