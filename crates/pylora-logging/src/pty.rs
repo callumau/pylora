@@ -84,6 +84,23 @@ pub fn run_pty_recorded(
     // argv only: a program plus arguments, never a shell command line.
     let mut command = CommandBuilder::new(&config.program);
     command.args(&config.args);
+    // Ghostty's single-instance daemon sets `TERM=xterm-ghostty` on spawned
+    // tabs, which remote servers often lack terminfo for. Normalize to the
+    // portable `xterm-256color` inside the recorded PTY.
+    let needs_portable_term = match std::env::var("TERM") {
+        Ok(term) => {
+            term.is_empty()
+                || term == "dumb"
+                || term == "xterm-ghostty"
+                || term == "xterm-kitty"
+                || term == "wezterm"
+                || term.starts_with("foot")
+        }
+        Err(_) => true,
+    };
+    if needs_portable_term {
+        command.env("TERM", "xterm-256color");
+    }
 
     let mut child = slave
         .spawn_command(command)
