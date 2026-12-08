@@ -989,6 +989,145 @@ impl PyloraApp {
             )
             .child(self.terminal_settings_card(cx))
             .child(self.logging_settings_card(cx))
+            .child(self.welcome_tour_card(cx))
+    }
+
+    fn welcome_tour_card(&self, cx: &mut Context<Self>) -> Div {
+        settings_card("Welcome Tour")
+            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                "A five-step guide to Git-backed PQC vaults, local overlays, host discovery, \
+                 external launch targets and live session logging.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        settings_pill(("tour-replay", 0), "Replay Welcome Tour", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.open_tour();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                        if self.state.settings.welcome_tour_completed {
+                            "Already completed once — replay anytime."
+                        } else {
+                            "Shown automatically on first launch."
+                        },
+                    )),
+            )
+    }
+
+    fn tour_modal(&self, cx: &mut Context<Self>) -> Div {
+        let step = self.state.tour.current_step();
+        let position = format!(
+            "Step {} of {}",
+            self.state.tour.step + 1,
+            self.state.tour.step_count()
+        );
+        let last = self.state.tour.is_last();
+
+        let mut nav = div().flex().flex_row().items_center().gap_2();
+        if self.state.tour.step > 0 {
+            nav = nav.child(
+                settings_pill(("tour-back", 0), "Back", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.tour_prev();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        nav = nav.child(
+            settings_pill(("tour-next", 0), if last { "Finish" } else { "Next" }, true).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if last {
+                        this.state.dismiss_tour();
+                    } else {
+                        this.state.tour_next();
+                    }
+                    cx.notify();
+                }),
+            ),
+        );
+
+        let actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                settings_pill(("tour-skip", 0), "Skip", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.dismiss_tour();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(nav);
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.72))
+            .child(
+                div()
+                    .id("tour-modal")
+                    .w(px(620.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_6()
+                    .rounded_md()
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child(position),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("Esc to dismiss"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child(step.title),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::MUTED))
+                            .child(step.description),
+                    )
+                    .child(actions),
+            )
     }
 
     fn terminal_settings_card(&self, cx: &mut Context<Self>) -> Div {
@@ -1749,6 +1888,11 @@ impl Render for PyloraApp {
         if !focus_handle.is_focused(window) {
             focus_handle.focus(window);
         }
+        let tour_overlay = self
+            .state
+            .tour
+            .open
+            .then(|| self.tour_modal(cx).into_any_element());
 
         div()
             .flex()
@@ -1765,6 +1909,14 @@ impl Render for PyloraApp {
                     || keystroke.modifiers.alt
                     || keystroke.modifiers.platform
                 {
+                    return;
+                }
+                // The welcome tour owns the keyboard while it is open.
+                if this.state.tour.open {
+                    if keystroke.key.as_str() == "escape" {
+                        this.state.dismiss_tour();
+                        cx.notify();
+                    }
                     return;
                 }
                 match keystroke.key.as_str() {
@@ -1791,6 +1943,7 @@ impl Render for PyloraApp {
                     .child(self.inspector(cx)),
             )
             .child(self.status_bar())
+            .when_some(tour_overlay, |this, overlay| this.child(overlay))
     }
 }
 

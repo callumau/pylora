@@ -25,6 +25,7 @@ use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use uuid::Uuid;
 
 use crate::settings::AppSettings;
+use crate::tour::TourState;
 
 /// Vault files staged for the very first commit of a freshly created vault.
 const SEED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
@@ -227,6 +228,8 @@ pub struct AppState {
     pub available_terminals: Vec<TerminalKind>,
     /// Resolved `<log root>/<vault id>` directory shown in the UI.
     pub log_dir_display: String,
+    /// First-launch welcome guide overlay.
+    pub tour: TourState,
 }
 
 impl AppState {
@@ -344,6 +347,7 @@ impl AppState {
             active: true,
         };
         let (settings, settings_path) = load_settings();
+        let tour = TourState::new(!settings.welcome_tour_completed);
         let log_dir_display = log_dir_display(active_vault.id);
 
         Ok(Self {
@@ -384,6 +388,7 @@ impl AppState {
             show_settings: false,
             available_terminals: detect_available_terminals(),
             log_dir_display,
+            tour,
         })
     }
 
@@ -444,6 +449,7 @@ impl AppState {
             show_settings: false,
             available_terminals: detect_available_terminals(),
             log_dir_display,
+            tour: TourState::new(false),
         }
     }
 
@@ -657,6 +663,30 @@ impl AppState {
     /// Show or hide the Settings view in the center pane.
     pub fn toggle_settings(&mut self) {
         self.show_settings = !self.show_settings;
+    }
+
+    /// Advance the welcome tour one step.
+    pub fn tour_next(&mut self) {
+        self.tour.next();
+    }
+
+    /// Go back one step in the welcome tour.
+    pub fn tour_prev(&mut self) {
+        self.tour.prev();
+    }
+
+    /// Close the welcome tour and remember that it was completed.
+    pub fn dismiss_tour(&mut self) {
+        self.tour.skip();
+        self.settings.welcome_tour_completed = true;
+        if let Some(error) = self.persist_settings() {
+            self.status = StatusMessage::error(format!("Cannot save settings: {error}"));
+        }
+    }
+
+    /// Reopen the welcome tour at the first step (Replay from Settings).
+    pub fn open_tour(&mut self) {
+        self.tour.restart();
     }
 
     /// Persist the session-log subfolder layout and report it.
@@ -2593,6 +2623,48 @@ mod tests {
                 .preferred_terminal,
             None
         );
+    }
+
+    #[test]
+    fn welcome_tour_navigation_and_completion_round_trip() {
+        let temp = TempDir::new("tour");
+        let path = temp.join("settings.json");
+        let mut state = state();
+        state.settings_path = Some(path.clone());
+        assert!(!state.tour.open, "test helpers start with the tour closed");
+
+        state.open_tour();
+        assert!(state.tour.open);
+        assert_eq!(state.tour.step, 0);
+        assert_eq!(state.tour.current_step().title, "Git-Backed PQC Vaults");
+
+        state.tour_next();
+        assert_eq!(state.tour.step, 1);
+        state.tour_prev();
+        assert_eq!(state.tour.step, 0);
+
+        // Navigation clamps instead of wrapping or panicking.
+        state.tour_prev();
+        assert_eq!(state.tour.step, 0);
+        for _ in 0..state.tour.step_count() {
+            state.tour_next();
+        }
+        assert_eq!(state.tour.step, state.tour.step_count() - 1);
+
+        state.dismiss_tour();
+        assert!(!state.tour.open);
+        assert!(state.settings.welcome_tour_completed);
+        assert!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .welcome_tour_completed
+        );
+
+        // Replaying reopens at the first step without touching the saved flag.
+        state.open_tour();
+        assert!(state.tour.open);
+        assert_eq!(state.tour.step, 0);
+        assert!(state.settings.welcome_tour_completed);
     }
 
     #[test]
