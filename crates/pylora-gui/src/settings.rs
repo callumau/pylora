@@ -27,6 +27,12 @@ pub struct AppSettings {
     /// Terminal emulator binary chosen by the user; `None` auto-detects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_terminal: Option<String>,
+    /// Whether the first-launch welcome guide tour has been dismissed.
+    ///
+    /// Defaults to `false` so a fresh install shows the tour, while existing
+    /// `settings.json` files keep loading without the new field.
+    #[serde(default)]
+    pub welcome_tour_completed: bool,
 }
 
 impl AppSettings {
@@ -191,6 +197,7 @@ mod tests {
                 ..LogSettings::default()
             },
             preferred_terminal: Some("ghostty".to_owned()),
+            welcome_tour_completed: true,
         };
         settings.save_to_path(&path).expect("save settings");
 
@@ -211,5 +218,18 @@ mod tests {
                 .mode();
             assert_eq!(dir_mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn existing_settings_without_the_tour_flag_still_load() {
+        let temp = TempDir::new("legacy");
+        let path = temp.join("settings.json");
+        std::fs::write(&path, "{\n  \"logging\": {}\n}\n").expect("write legacy settings");
+
+        let settings = AppSettings::load_from_path(&path).expect("legacy settings");
+        assert!(
+            !settings.welcome_tour_completed,
+            "a legacy settings file shows the tour on first launch"
+        );
     }
 }

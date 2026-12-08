@@ -10,6 +10,7 @@
 mod settings;
 mod state;
 mod theme;
+mod tour;
 mod view;
 
 use gpui::{App, AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
