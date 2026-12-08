@@ -12,7 +12,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -118,6 +118,64 @@ impl VaultRepository {
         };
         repository.create_layout()?;
         Ok((repository, vmk))
+    }
+
+    /// Upgrade this plaintext vault to password encryption in place.
+    ///
+    /// Generates a fresh random VMK, wraps it with `Argon2id` under `password`,
+    /// persists the wrapping material in `vault.key.json`, re-seals every
+    /// existing folder and connection with `XChaCha20-Poly1305` under a
+    /// per-file `HKDF-SHA3-256` subkey and path-bound AAD, then flips the
+    /// manifest to encrypted mode and deletes the plaintext entity files.
+    ///
+    /// The handle keeps its new encrypted state in memory; per the crate's
+    /// stateless-VMK convention the key itself is never stored in the handle,
+    /// so callers obtain it with [`VaultRepository::unlock_with_password`]
+    /// using the same password.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::AlreadyEncrypted`] when the vault is not
+    /// plaintext, [`VaultError::EmptyPassword`] for an empty password, and
+    /// [`VaultError`] when reading, wrapping, sealing, or writing fails.
+    pub fn enable_password_encryption(
+        &mut self,
+        password: &SecretString,
+    ) -> Result<(), VaultError> {
+        if self.manifest.encrypted {
+            return Err(VaultError::AlreadyEncrypted);
+        }
+        if password.expose_secret().is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
+
+        // Snapshot every plaintext entity before touching any file so a failed
+        // upgrade can roll back to a still-readable plaintext vault.
+        let catalog = self.load_all(None)?;
+        let vmk = VaultMasterKey::generate()?;
+        let keyring = VaultKeyring {
+            password_wrap: Some(wrap_vmk_with_password(
+                &vmk,
+                password,
+                self.manifest.vault_id,
+                Argon2Params::default(),
+            )?),
+            recipient_wraps: Vec::new(),
+        };
+        self.write_contents(KEYRING_FILE, &to_canonical_json(&keyring)?)?;
+
+        self.manifest.encrypted = true;
+        self.keyring = Some(keyring);
+        if let Err(error) = self.seal_catalog(&catalog, &vmk) {
+            // Roll back to the plaintext manifest still on disk; stray keyring
+            // and `.enc` files carry no plaintext and are ignored in that mode.
+            self.manifest.encrypted = false;
+            self.keyring = None;
+            let _ = fs::remove_file(self.root.join(KEYRING_FILE));
+            return Err(error);
+        }
+
+        self.remove_plaintext_entities()
     }
 
     /// Open an existing vault without unlocking it.
@@ -315,6 +373,38 @@ impl VaultRepository {
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)?;
         if let Some(keyring) = self.keyring.as_ref() {
             self.write_contents(KEYRING_FILE, &to_canonical_json(keyring)?)?;
+        }
+        Ok(())
+    }
+
+    /// Re-seal a plaintext catalog under this (now encrypted) handle's manifest.
+    fn seal_catalog(&self, catalog: &VaultCatalog, vmk: &VaultMasterKey) -> Result<(), VaultError> {
+        for folder in &catalog.folders {
+            self.save_folder(folder, Some(vmk))?;
+        }
+        for connection in &catalog.connections {
+            self.save_connection(connection, Some(vmk))?;
+        }
+        self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)
+    }
+
+    /// Delete leftover plaintext entity files after an in-place upgrade.
+    fn remove_plaintext_entities(&self) -> Result<(), VaultError> {
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR] {
+            let dir_path = self.root.join(dir);
+            let entries = match fs::read_dir(&dir_path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&dir_path, error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error(&dir_path, error))?;
+                let path = entry.path();
+                if path.extension().and_then(OsStr::to_str) != Some(PLAINTEXT_EXT) {
+                    continue;
+                }
+                fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
+            }
         }
         Ok(())
     }
@@ -630,6 +720,62 @@ mod tests {
                 connections: vec![conn],
             }
         );
+    }
+
+    #[test]
+    fn in_place_encryption_upgrade_seals_existing_entities() {
+        let temp = TempDir::new("upgrade");
+        let root = temp.path().join("vault");
+        let mut repository = VaultRepository::init_plaintext(&root, "Personal").expect("init");
+
+        let fol = folder(Uuid::from_u128(31), "prod");
+        let conn = connection(Uuid::from_u128(32), "web", "web.example.internal");
+        repository.save_folder(&fol, None).expect("save folder");
+        repository
+            .save_connection(&conn, None)
+            .expect("save connection");
+
+        let vault_password = password("upgrade password");
+        assert!(matches!(
+            repository.enable_password_encryption(&password("")),
+            Err(VaultError::EmptyPassword)
+        ));
+        assert!(!repository.manifest().encrypted);
+
+        repository
+            .enable_password_encryption(&vault_password)
+            .expect("enable encryption");
+        assert!(repository.manifest().encrypted);
+        assert!(repository.keyring().is_some());
+        assert!(matches!(
+            repository.enable_password_encryption(&vault_password),
+            Err(VaultError::AlreadyEncrypted)
+        ));
+
+        // No plaintext entity file survives the upgrade.
+        for rel in [
+            format!("folders/{}.json", fol.id),
+            format!("connections/{}.json", conn.id),
+        ] {
+            assert!(!root.join(rel).exists(), "plaintext entity must be gone");
+        }
+        let sealed = fs::read_to_string(root.join(format!("connections/{}.enc", conn.id)))
+            .expect("read sealed connection");
+        assert!(!sealed.contains("web.example.internal"));
+
+        // The handle needs an explicit VMK, like every other encrypted repo.
+        assert!(matches!(
+            repository.load_all(None),
+            Err(VaultError::VaultLocked)
+        ));
+
+        let unlocked = VaultRepository::open(&root)
+            .expect("reopen")
+            .unlock_with_password(&vault_password)
+            .expect("unlock");
+        let catalog = repository.load_all(Some(&unlocked)).expect("load all");
+        assert_eq!(catalog.folders, vec![fol]);
+        assert_eq!(catalog.connections, vec![conn]);
     }
 
     #[test]

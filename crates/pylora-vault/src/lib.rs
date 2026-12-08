@@ -55,6 +55,10 @@ pub enum VaultError {
     Random(#[from] getrandom::Error),
     #[error("vault is locked: unlock it before reading or writing encrypted entities")]
     VaultLocked,
+    #[error("vault is already encrypted")]
+    AlreadyEncrypted,
+    #[error("vault password must not be empty")]
+    EmptyPassword,
     #[error("vault keyring is missing or has no matching wrap block")]
     MissingKeyring,
 }
