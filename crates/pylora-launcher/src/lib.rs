@@ -101,7 +101,7 @@ impl ProtocolAdapter for SshProtocolAdapter {
         Ok(LaunchSpec {
             program: "ssh".to_owned(),
             args,
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
         })
     }
 }
@@ -303,7 +303,10 @@ mod tests {
             ]
             .map(str::to_owned)
         );
-        assert!(spec.env.is_empty());
+        assert_eq!(
+            spec.env.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
         assert_eq!(SshProtocolAdapter.protocol(), ProtocolKind::Ssh);
     }
 
