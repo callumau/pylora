@@ -19,7 +19,7 @@ use pylora_launcher::{
     SshProtocolAdapter, TerminalKind, VncProtocolAdapter, detect_available_terminals,
     launch_in_terminal, spawn_launch_spec,
 };
-use pylora_logging::{LogFolderLayout, SessionLogStore, SessionLogSummary};
+use pylora_logging::{LogFolderLayout, SessionLogStore, SessionLogSummary, format_session_id_now};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use uuid::Uuid;
@@ -227,6 +227,8 @@ pub struct AppState {
     pub available_terminals: Vec<TerminalKind>,
     /// Resolved `<log root>/<vault id>` directory shown in the UI.
     pub log_dir_display: String,
+    /// `pylora` CLI beside this executable, used to wrap recorded sessions.
+    pylora_bin: Option<PathBuf>,
 }
 
 impl AppState {
@@ -344,7 +346,8 @@ impl AppState {
             active: true,
         };
         let (settings, settings_path) = load_settings();
-        let log_dir_display = log_dir_display(active_vault.id);
+        let log_dir_display =
+            log_dir_display(settings.logging.custom_dir.as_deref(), active_vault.id);
 
         Ok(Self {
             vaults: vec![active_vault.clone()],
@@ -384,6 +387,7 @@ impl AppState {
             show_settings: false,
             available_terminals: detect_available_terminals(),
             log_dir_display,
+            pylora_bin: sibling_pylora_binary(),
         })
     }
 
@@ -398,7 +402,8 @@ impl AppState {
         };
         let selected = connections.first().map(|connection| connection.id);
         let (settings, settings_path) = load_settings();
-        let log_dir_display = log_dir_display(active_vault.id);
+        let log_dir_display =
+            log_dir_display(settings.logging.custom_dir.as_deref(), active_vault.id);
 
         Self {
             vaults: vec![
@@ -444,6 +449,7 @@ impl AppState {
             show_settings: false,
             available_terminals: detect_available_terminals(),
             log_dir_display,
+            pylora_bin: sibling_pylora_binary(),
         }
     }
 
@@ -455,8 +461,11 @@ impl AppState {
 
     /// Load this vault's recorded sessions from the local log store.
     pub fn load_sessions(&mut self) {
-        let result = SessionLogStore::default_xdg()
-            .and_then(|store| store.list_sessions(self.active_vault.id));
+        let result = self.log_store().and_then(|store| {
+            store
+                .list_sessions(self.active_vault.id)
+                .map_err(|error| error.to_string())
+        });
         match result {
             Ok(sessions) => {
                 self.sessions = sessions;
@@ -464,8 +473,16 @@ impl AppState {
             }
             Err(error) => {
                 self.sessions.clear();
-                self.sessions_error = Some(error.to_string());
+                self.sessions_error = Some(error);
             }
+        }
+    }
+
+    /// Session-log store rooted at the configured directory, else the XDG default.
+    fn log_store(&self) -> Result<SessionLogStore, String> {
+        match &self.settings.logging.custom_dir {
+            Some(dir) => Ok(SessionLogStore::new(dir)),
+            None => SessionLogStore::default_xdg().map_err(|error| error.to_string()),
         }
     }
 
@@ -683,6 +700,19 @@ impl AppState {
         };
     }
 
+    /// Toggle secret redaction in session artifacts and persist it.
+    pub fn toggle_redact_secrets(&mut self) {
+        self.settings.logging.redact_secrets = !self.settings.logging.redact_secrets;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(if self.settings.logging.redact_secrets {
+                "Secret redaction enabled"
+            } else {
+                "Secret redaction disabled"
+            }),
+        };
+    }
+
     /// Choose the terminal emulator (`None` restores auto-detection).
     pub fn set_preferred_terminal(&mut self, terminal: Option<String>) {
         let label = terminal.as_deref().map_or_else(
@@ -705,7 +735,7 @@ impl AppState {
     /// outside the vault working tree, refused: logs are never written inside a
     /// Git vault.
     pub fn open_logs_folder(&mut self) {
-        let store = match SessionLogStore::default_xdg() {
+        let store = match self.log_store() {
             Ok(store) => store,
             Err(error) => {
                 self.status =
@@ -1216,12 +1246,70 @@ impl AppState {
         }
     }
 
+    /// Wrap `inner` in `pylora record` when the connection logs sessions.
+    ///
+    /// Falls back to `inner` when logging is disabled, the vault root is
+    /// unknown, or no sibling `pylora` binary is available.
+    fn wrap_with_session_recording(&self, conn: &ConnectionEntry, inner: LaunchSpec) -> LaunchSpec {
+        if !conn.logging_enabled || self.vault_root.as_os_str().is_empty() {
+            return inner;
+        }
+        let Some(pylora_bin) = self.pylora_bin.as_deref() else {
+            return inner;
+        };
+
+        let short_id: String = Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(6)
+            .collect();
+        let session_id = format_session_id_now(
+            &self.settings.logging.filename_template,
+            &conn.name,
+            &conn.host,
+            &short_id,
+        );
+
+        let mut args = vec![
+            "record".to_owned(),
+            "--vault-root".to_owned(),
+            self.vault_root.display().to_string(),
+            "--vault-id".to_owned(),
+            self.active_vault.id.to_string(),
+            "--session-id".to_owned(),
+            session_id,
+            "--layout".to_owned(),
+            log_layout_arg(self.settings.logging.layout).to_owned(),
+        ];
+        if let Some(dir) = &self.settings.logging.custom_dir {
+            args.push("--log-dir".to_owned());
+            args.push(dir.display().to_string());
+        }
+        if self.settings.logging.enable_cast {
+            args.push("--cast".to_owned());
+        }
+        if !self.settings.logging.redact_secrets {
+            args.push("--no-redact".to_owned());
+        }
+        args.push("--".to_owned());
+        args.push(inner.program.clone());
+        args.extend(inner.args.iter().cloned());
+
+        LaunchSpec {
+            program: pylora_bin.display().to_string(),
+            args,
+            env: inner.env.clone(),
+        }
+    }
+
     /// Build the spec and spawn it, updating the status bar with the outcome.
     ///
     /// SSH goes through [`launch_in_terminal`], which opens a new tab in the
     /// user's installed terminal (auto-detected across Linux, macOS, and
     /// Windows) and wraps the command in `pylora exec --hold-on-error` so a
-    /// failed login stays on screen for copying.
+    /// failed login stays on screen for copying. Connections with logging
+    /// enabled run inside `pylora record` first.
     pub fn launch(&mut self, connection_id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error(
@@ -1244,6 +1332,7 @@ impl AppState {
             let preferred = self.preferred_terminal();
             let launched = SshProtocolAdapter
                 .build_launch_spec(&conn, &self.variable_layers(&conn))
+                .map(|inner| self.wrap_with_session_recording(&conn, inner))
                 .and_then(|inner| launch_in_terminal(&inner, Some(&conn.name), preferred));
             self.status = match launched {
                 Ok(outcome) => StatusMessage::success(format!("{outcome}: {}", conn.name)),
@@ -1646,6 +1735,26 @@ pub fn log_layout_label(layout: LogFolderLayout) -> &'static str {
     }
 }
 
+/// CLI value name for a log folder layout.
+fn log_layout_arg(layout: LogFolderLayout) -> &'static str {
+    match layout {
+        LogFolderLayout::YearMonth => "year-month",
+        LogFolderLayout::Flat => "flat",
+    }
+}
+
+/// The `pylora` CLI sitting next to the current executable, if any.
+fn sibling_pylora_binary() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let name = if cfg!(windows) {
+        "pylora.exe"
+    } else {
+        "pylora"
+    };
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
 /// Load persisted preferences and the path they are written back to.
 fn load_settings() -> (AppSettings, Option<PathBuf>) {
     let path = AppSettings::default_path();
@@ -1656,17 +1765,19 @@ fn load_settings() -> (AppSettings, Option<PathBuf>) {
 }
 
 /// Resolved `<log root>/<vault id>` directory shown in the Settings and Logs UI.
-fn log_dir_display(vault_id: Uuid) -> String {
-    SessionLogStore::default_xdg().map_or_else(
-        |error| format!("unavailable: {error}"),
-        |store| {
-            store
-                .base_dir()
-                .join(vault_id.to_string())
-                .display()
-                .to_string()
-        },
-    )
+fn log_dir_display(custom_dir: Option<&Path>, vault_id: Uuid) -> String {
+    let store = match custom_dir {
+        Some(dir) => Ok(SessionLogStore::new(dir)),
+        None => SessionLogStore::default_xdg().map_err(|error| error.to_string()),
+    };
+    match store {
+        Ok(store) => store
+            .base_dir()
+            .join(vault_id.to_string())
+            .display()
+            .to_string(),
+        Err(error) => format!("unavailable: {error}"),
+    }
 }
 
 /// File manager launched by [`AppState::open_logs_folder`].
@@ -1843,6 +1954,13 @@ mod tests {
             .collect()
     }
 
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .map(String::as_str)
+    }
+
     fn folder_id(state: &AppState, name: &str) -> Uuid {
         state
             .folders
@@ -1962,6 +2080,104 @@ mod tests {
             state
                 .launch_command_preview(bastion)
                 .starts_with("ghostty ")
+        );
+    }
+
+    #[test]
+    fn wraps_logged_ssh_specs_in_pylora_record() {
+        let mut state = state();
+        state.vault_root = PathBuf::from("/tmp/pylora-vault");
+        state.pylora_bin = Some(PathBuf::from("/opt/pylora/bin/pylora"));
+        state.settings.logging.custom_dir = Some(PathBuf::from("/var/log/pylora"));
+        state.settings.logging.layout = LogFolderLayout::Flat;
+        state.settings.logging.enable_cast = true;
+        state.settings.logging.redact_secrets = false;
+        state.settings.logging.filename_template = "{name}_{host}_{id}".to_owned();
+
+        let bastion = connection(&state, "prod-bastion-1").clone();
+        assert!(bastion.logging_enabled);
+        let inner = LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec!["--".to_owned(), "alice@bastion1.acme.internal".to_owned()],
+            env: BTreeMap::from([("PYLORA_TEST".to_owned(), "1".to_owned())]),
+        };
+
+        let wrapped = state.wrap_with_session_recording(&bastion, inner.clone());
+
+        assert_eq!(wrapped.program, "/opt/pylora/bin/pylora");
+        assert_eq!(wrapped.env, inner.env);
+        assert_eq!(wrapped.args.first().map(String::as_str), Some("record"));
+        assert_eq!(
+            arg_value(&wrapped.args, "--vault-root"),
+            Some("/tmp/pylora-vault")
+        );
+        assert_eq!(
+            arg_value(&wrapped.args, "--vault-id"),
+            Some(state.active_vault.id.to_string().as_str())
+        );
+        let session_id = arg_value(&wrapped.args, "--session-id").expect("--session-id");
+        assert!(
+            session_id.starts_with("prod-bastion-1_bastion1-acme-internal_"),
+            "{session_id}"
+        );
+        assert_eq!(arg_value(&wrapped.args, "--layout"), Some("flat"));
+        assert_eq!(
+            arg_value(&wrapped.args, "--log-dir"),
+            Some("/var/log/pylora")
+        );
+        assert!(wrapped.args.contains(&"--cast".to_owned()));
+        assert!(wrapped.args.contains(&"--no-redact".to_owned()));
+
+        // Everything after the `--` separator is the inner command, verbatim.
+        let separator = wrapped
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("-- separator");
+        assert_eq!(
+            &wrapped.args[separator + 1..],
+            ["ssh", "--", "alice@bastion1.acme.internal"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn record_wrapper_defaults_to_year_month_layout_with_redaction() {
+        let mut state = state();
+        state.vault_root = PathBuf::from("/tmp/pylora-vault");
+        state.pylora_bin = Some(PathBuf::from("/opt/pylora/bin/pylora"));
+        state.settings.logging = pylora_logging::LogSettings::default();
+
+        let bastion = connection(&state, "prod-bastion-1").clone();
+        let inner = LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec!["host".to_owned()],
+            env: BTreeMap::new(),
+        };
+        let wrapped = state.wrap_with_session_recording(&bastion, inner);
+
+        assert_eq!(arg_value(&wrapped.args, "--layout"), Some("year-month"));
+        assert!(!wrapped.args.contains(&"--cast".to_owned()));
+        assert!(!wrapped.args.contains(&"--no-redact".to_owned()));
+        assert!(arg_value(&wrapped.args, "--log-dir").is_none());
+    }
+
+    #[test]
+    fn leaves_specs_untouched_when_logging_is_disabled() {
+        let mut state = state();
+        state.vault_root = PathBuf::from("/tmp/pylora-vault");
+        state.pylora_bin = Some(PathBuf::from("/opt/pylora/bin/pylora"));
+
+        let mut bastion = connection(&state, "prod-bastion-1").clone();
+        bastion.logging_enabled = false;
+        let inner = LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec!["host".to_owned()],
+            env: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            state.wrap_with_session_recording(&bastion, inner.clone()),
+            inner
         );
     }
 

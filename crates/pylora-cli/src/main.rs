@@ -15,7 +15,7 @@ use std::process::{Command, ExitCode};
 
 use pylora_core::{DeviceDiscovery, ProtocolKind};
 use pylora_launcher::SshConfigDiscovery;
-use pylora_logging::{PtyRecordConfig, SessionLogStore, run_pty_recorded};
+use pylora_logging::{LogFolderLayout, PtyRecordConfig, SessionLogStore, run_pty_recorded};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
 use uuid::Uuid;
 
@@ -34,7 +34,9 @@ Usage:
   pylora askpass                    SSH_ASKPASS helper mode (self-invoked)
   pylora discover                   List SSH hosts found in ~/.ssh/config
   pylora status                     Probe the external secret providers
-  pylora record --vault-root <path> --vault-id <uuid> --session-id <id> [--cast] -- <cmd> [args...]
+  pylora record --vault-root <path> --vault-id <uuid> --session-id <id>
+                [--layout <year-month|flat>] [--log-dir <path>] [--cast] [--no-redact]
+                -- <cmd> [args...]
                                     Record a command's output into session logs
   pylora exec [--hold-on-error] -- <cmd> [args...]
                                     Run a command in this TTY, optionally keeping the
@@ -181,7 +183,10 @@ struct RecordArgs {
     vault_root: PathBuf,
     vault_id: Uuid,
     session_id: String,
+    layout: LogFolderLayout,
+    log_dir: Option<PathBuf>,
     cast: bool,
+    no_redact: bool,
     command: Vec<String>,
 }
 
@@ -214,7 +219,10 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
     let mut vault_root = None;
     let mut vault_id = None;
     let mut session_id = None;
+    let mut layout = LogFolderLayout::default();
+    let mut log_dir = None;
     let mut cast = false;
+    let mut no_redact = false;
     let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -229,7 +237,15 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
                 })?);
             }
             "--session-id" => session_id = Some(take_value(&mut args, "--session-id")?),
+            "--layout" => {
+                let raw = take_value(&mut args, "--layout")?;
+                layout = parse_log_layout(&raw)?;
+            }
+            "--log-dir" => {
+                log_dir = Some(PathBuf::from(take_value(&mut args, "--log-dir")?));
+            }
             "--cast" => cast = true,
+            "--no-redact" => no_redact = true,
             "--" => {
                 command.extend(args);
                 break;
@@ -253,9 +269,27 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
         vault_root: vault_root.ok_or_else(|| "missing required --vault-root".to_owned())?,
         vault_id: vault_id.ok_or_else(|| "missing required --vault-id".to_owned())?,
         session_id: session_id.ok_or_else(|| "missing required --session-id".to_owned())?,
+        layout,
+        log_dir,
         cast,
+        no_redact,
         command,
     })
+}
+
+/// Parse a `--layout` value, rejecting anything but the two known layouts.
+///
+/// # Errors
+///
+/// Returns a short message naming the accepted values for an unknown layout.
+fn parse_log_layout(raw: &str) -> Result<LogFolderLayout, String> {
+    match raw {
+        "year-month" => Ok(LogFolderLayout::YearMonth),
+        "flat" => Ok(LogFolderLayout::Flat),
+        other => Err(format!(
+            "invalid --layout '{other}' (expected 'year-month' or 'flat')"
+        )),
+    }
 }
 
 /// Parsed `pylora exec` invocation.
@@ -346,18 +380,25 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 
 /// Run the recorded command inside a PTY, echoing its output while capturing it.
 fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
-    let store = SessionLogStore::default_xdg().map_err(|error| error.to_string())?;
+    let store = match &args.log_dir {
+        Some(dir) => SessionLogStore::new(dir),
+        None => SessionLogStore::default_xdg().map_err(|error| error.to_string())?,
+    };
     let (cols, rows) = terminal_size();
-    let writer = store
-        .create_session(
+    let mut writer = store
+        .create_session_with_layout(
             &args.vault_root,
             args.vault_id,
             &args.session_id,
+            args.layout,
             args.cast,
             cols,
             rows,
         )
         .map_err(|error| error.to_string())?;
+    if args.no_redact {
+        writer.set_redaction_enabled(false);
+    }
 
     let config = PtyRecordConfig {
         program: args.command[0].clone(),
@@ -460,7 +501,56 @@ mod tests {
         ]))
         .expect("parse");
         assert!(!parsed.cast);
+        assert_eq!(parsed.layout, LogFolderLayout::YearMonth);
+        assert!(parsed.log_dir.is_none());
+        assert!(!parsed.no_redact);
         assert_eq!(parsed.command, ["true".to_owned()]);
+    }
+
+    #[test]
+    fn parses_record_logging_flags() {
+        let parsed = parse_record_args(args(&[
+            "--log-dir",
+            "/var/log/pylora",
+            "--layout",
+            "flat",
+            "--no-redact",
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--",
+            "ssh",
+            "host",
+        ]))
+        .expect("parse");
+
+        assert_eq!(parsed.layout, LogFolderLayout::Flat);
+        assert_eq!(parsed.log_dir, Some(PathBuf::from("/var/log/pylora")));
+        assert!(parsed.no_redact);
+    }
+
+    #[test]
+    fn rejects_invalid_record_layout() {
+        let error = parse_record_args(args(&[
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--layout",
+            "weekly",
+            "--",
+            "true",
+        ]))
+        .expect_err("invalid layout");
+        assert_eq!(
+            error,
+            "invalid --layout 'weekly' (expected 'year-month' or 'flat')"
+        );
     }
 
     #[test]
