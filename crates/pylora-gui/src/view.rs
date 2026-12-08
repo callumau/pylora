@@ -7,19 +7,41 @@ use std::cell::OnceCell;
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString, Stateful, div, px,
-    rgb,
+    ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful, div, px, rgb, rgba,
 };
 
+use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::state::{
     AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, log_layout_label, protocol_label,
 };
 use crate::theme;
 use pylora_logging::LogFolderLayout;
 
+/// Which splitter handle is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneEdge {
+    /// Between the navigator and the center table.
+    Sidebar,
+    /// Between the center table and the inspector.
+    Inspector,
+}
+
+/// An in-flight splitter drag: edge, pointer origin, and starting pane width.
+#[derive(Debug, Clone, Copy)]
+struct PaneDrag {
+    edge: PaneEdge,
+    origin_x: f32,
+    origin_width: f32,
+}
+
 /// Root GPUI view for the three-band Pylora window.
 pub struct PyloraApp {
     state: AppState,
+    /// `Ctrl+K` command palette overlay.
+    palette: CommandPaletteState,
+    /// Splitter currently being dragged, if any.
+    pane_drag: Option<PaneDrag>,
     /// Keyboard focus target for the window root.
     ///
     /// `PyloraApp::new()` has no `Context`, so the handle is created on the
@@ -37,6 +59,8 @@ impl PyloraApp {
         state.load_sessions();
         Self {
             state,
+            palette: CommandPaletteState::new(),
+            pane_drag: None,
             focus_handle: OnceCell::new(),
         }
     }
@@ -79,6 +103,7 @@ impl PyloraApp {
                     .items_center()
                     .gap_2()
                     .child(self.vault_pill())
+                    .child(self.palette_button(cx))
                     .child(self.settings_button(cx))
                     .child(self.lock_pill(cx))
                     .child(self.provider_pill(
@@ -506,7 +531,7 @@ impl PyloraApp {
         }
 
         div()
-            .w(px(240.))
+            .w(px(self.state.panes.sidebar_width))
             .flex_none()
             .h_full()
             .flex()
@@ -943,6 +968,302 @@ impl PyloraApp {
             .child("Settings")
     }
 
+    fn palette_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.palette.open;
+        div()
+            .id("palette-button")
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .bg(if active {
+                rgb(theme::ELEVATED)
+            } else {
+                rgb(theme::SURFACE)
+            })
+            .text_color(if active {
+                rgb(theme::ACCENT)
+            } else {
+                rgb(theme::MUTED)
+            })
+            .border_1()
+            .border_color(if active {
+                rgb(theme::ACCENT)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .hover(|style| style.bg(rgb(theme::ELEVATED)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.palette.toggle();
+                cx.notify();
+            }))
+            .child("Ctrl+K")
+    }
+
+    /// 4px draggable splitter between two panes; double-click restores default.
+    fn splitter(&self, edge: PaneEdge, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(("splitter", edge as usize))
+            .w(px(4.))
+            .flex_none()
+            .h_full()
+            .cursor_col_resize()
+            .bg(rgb(theme::BORDER))
+            .hover(|style| style.bg(rgb(theme::ACCENT)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.pane_drag = None;
+                        match edge {
+                            PaneEdge::Sidebar => this.state.reset_sidebar_width(),
+                            PaneEdge::Inspector => this.state.reset_inspector_width(),
+                        }
+                    } else {
+                        let origin_width = match edge {
+                            PaneEdge::Sidebar => this.state.panes.sidebar_width,
+                            PaneEdge::Inspector => this.state.panes.inspector_width,
+                        };
+                        this.pane_drag = Some(PaneDrag {
+                            edge,
+                            origin_x: event.position.x.into(),
+                            origin_width,
+                        });
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn palette_results(&self) -> Vec<PaletteItem> {
+        self.palette.results(&self.state.connections)
+    }
+
+    /// Run the highlighted palette item: launch a connection or run an action.
+    fn run_palette_item(&mut self, item: &PaletteItem) {
+        self.palette.hide();
+        match item {
+            PaletteItem::Connection { id, .. } => {
+                self.state.select_connection(*id);
+                self.state.launch(*id);
+            }
+            PaletteItem::Action(action) => self.state.run_palette_action(*action),
+        }
+    }
+
+    /// Route one keystroke into the open palette; returns `true` when consumed.
+    fn handle_palette_key(&mut self, keystroke: &Keystroke) -> bool {
+        match keystroke.key.as_str() {
+            "escape" => {
+                self.palette.hide();
+                true
+            }
+            "up" => {
+                self.palette.select_prev();
+                true
+            }
+            "down" => {
+                let len = self.palette_results().len();
+                self.palette.select_next(len);
+                true
+            }
+            "enter" => {
+                let results = self.palette_results();
+                match self.palette.selected_item(&results).cloned() {
+                    Some(item) => self.run_palette_item(&item),
+                    None => self.palette.hide(),
+                }
+                true
+            }
+            "backspace" => {
+                self.palette.pop_char();
+                true
+            }
+            "space" => {
+                self.palette.push_char(' ');
+                true
+            }
+            _ => {
+                if keystroke.modifiers.control
+                    || keystroke.modifiers.alt
+                    || keystroke.modifiers.platform
+                {
+                    return true;
+                }
+                match &keystroke.key_char {
+                    Some(text) => {
+                        for character in text.chars().filter(|character| !character.is_control()) {
+                            self.palette.push_char(character);
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Centered modal overlay: search input, results, keyboard hints.
+    fn palette_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let results = self.palette_results();
+        let mut rows = div()
+            .id("palette-results")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_2();
+
+        if results.is_empty() {
+            rows = rows.child(empty_state("No matching connections or actions."));
+        }
+
+        for (index, item) in results.iter().enumerate() {
+            let selected = index == self.palette.selected;
+            let label = item.label().to_owned();
+            let detail = item.detail().to_owned();
+            let badge_label = item.badge().to_owned();
+            let badge_color = if matches!(item, PaletteItem::Action(_)) {
+                rgb(theme::AMBER).into()
+            } else {
+                protocol_color(&badge_label)
+            };
+            let item = item.clone();
+            rows = rows.child(
+                div()
+                    .id(("palette-item", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        rgb(theme::ELEVATED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .hover(|style| style.bg(rgb(theme::ELEVATED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_palette_item(&item);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(theme::TEXT))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(detail),
+                    )
+                    .child(badge(badge_label, badge_color, rgb(theme::ELEVATED).into())),
+            );
+        }
+
+        let empty_query = self.palette.query.is_empty();
+        let query_display = if empty_query {
+            "Type a connection or command…▍".to_owned()
+        } else {
+            format!("{}▍", self.palette.query)
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(88.))
+            .bg(rgba(0x0d_11_17_cc))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.palette.hide();
+                    this.pane_drag = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(560.))
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER))
+                            .child(div().flex_none().text_color(rgb(theme::ACCENT)).child("⌘"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family("monospace")
+                                    .text_color(if empty_query {
+                                        rgb(theme::MUTED)
+                                    } else {
+                                        rgb(theme::TEXT)
+                                    })
+                                    .child(query_display),
+                            )
+                            .child(count_badge(results.len())),
+                    )
+                    .child(rows)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .flex_none()
+                            .border_t_1()
+                            .border_color(rgb(theme::BORDER))
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child("↑↓ Navigate")
+                            .child("Enter Run")
+                            .child("Esc Close")
+                            .child("Ctrl+K Toggle"),
+                    ),
+            )
+    }
+
     fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("settings-scroll")
@@ -1199,7 +1520,7 @@ impl PyloraApp {
         }
 
         div()
-            .w(px(340.))
+            .w(px(self.state.panes.inspector_width))
             .flex_none()
             .h_full()
             .flex()
@@ -1753,6 +2074,7 @@ impl Render for PyloraApp {
         div()
             .flex()
             .flex_col()
+            .relative()
             .size_full()
             .bg(rgb(theme::CANVAS))
             .text_color(rgb(theme::TEXT))
@@ -1760,6 +2082,21 @@ impl Render for PyloraApp {
             .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
+                let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+
+                // `Ctrl+K` / `Cmd+K` toggles the command palette from anywhere.
+                if command && keystroke.key.eq_ignore_ascii_case("k") {
+                    this.palette.toggle();
+                    cx.notify();
+                    return;
+                }
+                // While the palette is open it owns typing, navigation and Enter.
+                if this.palette.open {
+                    if this.handle_palette_key(keystroke) {
+                        cx.notify();
+                    }
+                    return;
+                }
                 // Leave chords to future shortcuts; plain keys drive the table.
                 if keystroke.modifiers.control
                     || keystroke.modifiers.alt
@@ -1783,14 +2120,45 @@ impl Render for PyloraApp {
                     .flex_1()
                     .min_h(px(0.))
                     .child(self.navigator(cx))
+                    .child(self.splitter(PaneEdge::Sidebar, cx))
                     .child(if self.state.show_settings {
                         self.settings_view(cx).into_any_element()
                     } else {
                         self.table(cx).into_any_element()
                     })
-                    .child(self.inspector(cx)),
+                    .child(self.splitter(PaneEdge::Inspector, cx))
+                    .child(self.inspector(cx))
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        let Some(drag) = this.pane_drag else {
+                            return;
+                        };
+                        let pointer: f32 = event.position.x.into();
+                        let delta = pointer - drag.origin_x;
+                        match drag.edge {
+                            PaneEdge::Sidebar => {
+                                this.state.set_sidebar_width(drag.origin_width + delta)
+                            }
+                            PaneEdge::Inspector => {
+                                this.state.set_inspector_width(drag.origin_width - delta)
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            if this.pane_drag.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    ),
             )
             .child(self.status_bar())
+            .children(if self.palette.open {
+                Some(self.palette_overlay(cx))
+            } else {
+                None
+            })
     }
 }
 
