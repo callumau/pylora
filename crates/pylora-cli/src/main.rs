@@ -9,7 +9,7 @@
 
 #![deny(unsafe_code)]
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -435,8 +435,13 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     Ok(recorded_exit_code(outcome.exit_code))
 }
 
-/// Terminal size from `COLUMNS` / `LINES`, defaulting to 80x24.
+/// Terminal size: the real TTY size first, then `COLUMNS` / `LINES`, then 80x24.
 fn terminal_size() -> (u16, u16) {
+    if std::io::stdin().is_terminal()
+        && let Some(size) = pylora_logging::pty::query_terminal_size()
+    {
+        return size;
+    }
     let dimension = |key: &str, default: u16| {
         std::env::var(key)
             .ok()

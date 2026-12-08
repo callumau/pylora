@@ -11,6 +11,9 @@
 
 use std::io::{IsTerminal, Read, Write};
 
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
 use portable_pty::{CommandBuilder, PtyPair, PtySize, native_pty_system};
 
 use crate::{LoggingError, SessionLogPaths, SessionLogWriter};
@@ -93,7 +96,18 @@ pub fn run_pty_recorded(
         .try_clone_reader()
         .map_err(|error| LoggingError::Pty(error.to_string()))?;
 
-    if forward_to_stdout && std::io::stdin().is_terminal() {
+    let interactive = forward_to_stdout && std::io::stdin().is_terminal();
+    // The outer terminal must be raw before stdin is handed to the PTY, so Tab,
+    // arrow keys, and Ctrl+C reach the child instead of being line-buffered or
+    // swallowed by local echo and signal generation.
+    #[cfg(unix)]
+    let raw_guard = if interactive {
+        RawModeGuard::enter()
+    } else {
+        None
+    };
+
+    if interactive {
         let pty_writer = master
             .take_writer()
             .map_err(|error| LoggingError::Pty(error.to_string()))?;
@@ -116,11 +130,93 @@ pub fn run_pty_recorded(
     }
 
     let status = child.wait()?;
+    // Restore the user's terminal before touching anything else.
+    #[cfg(unix)]
+    drop(raw_guard);
+
     let paths = writer.finish()?;
     Ok(PtyRecordOutcome {
         exit_code: status.exit_code(),
         paths,
     })
+}
+
+/// RAII raw-mode switch for the outer terminal (`stty`-based, Unix only).
+///
+/// The exact prior settings are captured with `stty -g` and restored on drop, so
+/// the user's terminal is never left raw after a recorded session.
+#[cfg(unix)]
+struct RawModeGuard {
+    saved: String,
+}
+
+#[cfg(unix)]
+impl RawModeGuard {
+    /// Switch the outer terminal to raw mode, or `None` when `stty` is absent.
+    fn enter() -> Option<Self> {
+        let saved = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()
+            .ok()?;
+        if !saved.status.success() {
+            return None;
+        }
+        let saved = String::from_utf8(saved.stdout).ok()?;
+        let saved = saved.trim().to_owned();
+        if saved.is_empty() {
+            return None;
+        }
+
+        let switched = Command::new("stty")
+            .args(["raw", "-echo"])
+            .stdin(Stdio::inherit())
+            .status()
+            .is_ok_and(|status| status.success());
+        switched.then_some(Self { saved })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("stty")
+            .arg(&self.saved)
+            .stdin(Stdio::inherit())
+            .status();
+    }
+}
+
+/// Real window size of the terminal driving this process, as `(cols, rows)`.
+#[cfg(unix)]
+pub fn query_terminal_size() -> Option<(u16, u16)> {
+    let output = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::inherit())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_terminal_size(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Windows has no `stty`; the caller falls back to `COLUMNS`/`LINES`.
+#[cfg(not(unix))]
+pub fn query_terminal_size() -> Option<(u16, u16)> {
+    None
+}
+
+/// Parse `stty size` output (`"<rows> <cols>"`) into `(cols, rows)`.
+#[cfg(unix)]
+fn parse_terminal_size(output: &str) -> Option<(u16, u16)> {
+    let mut fields = output.split_whitespace();
+    let rows = fields.next()?.parse::<u16>().ok()?;
+    let cols = fields.next()?.parse::<u16>().ok()?;
+    if fields.next().is_some() || rows == 0 || cols == 0 {
+        return None;
+    }
+    Some((cols, rows))
 }
 
 /// Pipe this terminal's stdin into the PTY until EOF or a write error.
@@ -136,6 +232,11 @@ fn spawn_stdin_forwarder(mut pty_writer: Box<dyn Write + Send>) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
                     if pty_writer.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                    // Deliver each keystroke at once: without this, Tab and
+                    // arrow keys sit in the buffer and completion feels laggy.
+                    if pty_writer.flush().is_err() {
                         break;
                     }
                 }
@@ -283,6 +384,19 @@ mod tests {
         }
         assert!(events > 0, "cast must contain output events");
         assert!(output.contains("one") && output.contains("two"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stty_size_output_parses_into_cols_and_rows() {
+        assert_eq!(parse_terminal_size("40 160\n"), Some((160, 40)));
+        assert_eq!(parse_terminal_size("40 160"), Some((160, 40)));
+        assert_eq!(parse_terminal_size(""), None);
+        assert_eq!(parse_terminal_size("garbage"), None);
+        assert_eq!(parse_terminal_size("40"), None);
+        assert_eq!(parse_terminal_size("40 160 9"), None);
+        assert_eq!(parse_terminal_size("0 160"), None);
+        assert_eq!(parse_terminal_size("40 0"), None);
     }
 
     #[cfg(unix)]
