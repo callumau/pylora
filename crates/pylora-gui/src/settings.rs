@@ -15,12 +15,63 @@ use serde::{Deserialize, Serialize};
 use pylora_logging::LogSettings;
 use pylora_vault::to_canonical_json;
 
+use crate::theme::ThemePreset;
+
 /// File name of the settings document inside the Pylora config directory.
 const FILE_NAME: &str = "settings.json";
+
+/// Curated font families offered in the Appearance settings.
+pub const FONT_FAMILIES: [&str; 6] = [
+    "JetBrains Mono",
+    "Inter",
+    "Fira Code",
+    "Cascadia Code",
+    "SF Mono",
+    "Ubuntu Mono",
+];
+
+fn default_font_size() -> u16 {
+    13
+}
+
+/// Appearance preferences: theme preset, font, and custom colour overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppearanceSettings {
+    /// Bundled colour preset.
+    #[serde(default)]
+    pub theme: ThemePreset,
+    /// Chosen font family; `None` uses the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// Base font size in logical pixels (clamped to `10..=20` on write).
+    #[serde(default = "default_font_size")]
+    pub font_size: u16,
+    /// Custom window background (`#RRGGBB`), overriding the preset canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_bg: Option<u32>,
+    /// Custom primary text colour (`#RRGGBB`), overriding the preset text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<u32>,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreset::default(),
+            font_family: None,
+            font_size: default_font_size(),
+            custom_bg: None,
+            custom_text: None,
+        }
+    }
+}
 
 /// Desktop preferences persisted between launches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
+    /// Theme, font, and colour overrides.
+    #[serde(default)]
+    pub appearance: AppearanceSettings,
     /// Session-logging preferences (artifact switches, layout).
     #[serde(default)]
     pub logging: LogSettings,
@@ -198,6 +249,13 @@ mod tests {
             },
             preferred_terminal: Some("ghostty".to_owned()),
             welcome_tour_completed: true,
+            appearance: AppearanceSettings {
+                theme: ThemePreset::Nord,
+                font_family: Some("JetBrains Mono".to_owned()),
+                font_size: 15,
+                custom_bg: Some(0x0012_3456),
+                custom_text: Some(0x00ab_cdef),
+            },
         };
         settings.save_to_path(&path).expect("save settings");
 
@@ -231,5 +289,38 @@ mod tests {
             !settings.welcome_tour_completed,
             "a legacy settings file shows the tour on first launch"
         );
+        assert_eq!(settings.appearance, AppearanceSettings::default());
+        assert_eq!(settings.appearance.theme, ThemePreset::PyloraDark);
+        assert_eq!(settings.appearance.font_size, 13);
+        assert_eq!(settings.appearance.font_family, None);
+    }
+
+    #[test]
+    fn appearance_round_trips_through_json() {
+        let appearance = AppearanceSettings {
+            theme: ThemePreset::GitHubLight,
+            font_family: Some("Fira Code".to_owned()),
+            font_size: 18,
+            custom_bg: Some(0x0028_2a36),
+            custom_text: Some(0x00e0_def4),
+        };
+        let settings = AppSettings {
+            appearance: appearance.clone(),
+            ..AppSettings::default()
+        };
+
+        let json = to_canonical_json(&settings).expect("serialize settings");
+        assert!(json.contains("\"theme\": \"git-hub-light\""), "{json}");
+        let decoded: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(decoded.appearance, appearance);
+
+        // Defaults serialize compactly: no fonts, colours, or `None` noise.
+        let minimal = to_canonical_json(&AppSettings::default()).expect("serialize defaults");
+        assert!(!minimal.contains("custom_bg"), "{minimal}");
+        assert!(!minimal.contains("font_family"), "{minimal}");
+        let legacy: AppSettings =
+            serde_json::from_str("{\"appearance\": {\"theme\": \"nord\"}}").expect("partial");
+        assert_eq!(legacy.appearance.theme, ThemePreset::Nord);
+        assert_eq!(legacy.appearance.font_size, 13);
     }
 }

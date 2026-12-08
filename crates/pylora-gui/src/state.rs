@@ -36,7 +36,8 @@ use uuid::Uuid;
 
 use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
 use crate::palette::PaletteAction;
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, AppearanceSettings};
+use crate::theme::{ThemePalette, ThemePreset};
 use crate::tour::TourState;
 
 /// Vault files staged for the very first commit of a freshly created vault.
@@ -1035,6 +1036,70 @@ impl AppState {
         self.status = match self.persist_settings() {
             Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
             None => StatusMessage::success(format!("Preferred terminal: {label}")),
+        };
+    }
+
+    /// Resolved colour palette: the chosen preset plus any custom overrides.
+    #[must_use]
+    pub fn palette(&self) -> ThemePalette {
+        let appearance = &self.settings.appearance;
+        appearance
+            .theme
+            .palette()
+            .with_overrides(appearance.custom_bg, appearance.custom_text)
+    }
+
+    /// Select a bundled theme preset and persist it.
+    pub fn set_theme(&mut self, theme: ThemePreset) {
+        self.settings.appearance.theme = theme;
+        self.persist_appearance(format!("Theme: {}", theme.label()));
+    }
+
+    /// Choose the UI font family (`None` restores the system default).
+    pub fn set_font_family(&mut self, family: Option<String>) {
+        let label = family.as_deref().unwrap_or("System Default").to_owned();
+        self.settings.appearance.font_family = family;
+        self.persist_appearance(format!("Font: {label}"));
+    }
+
+    /// Set the base font size, clamped to `10..=20` px, and persist it.
+    pub fn set_font_size(&mut self, size: u16) {
+        let size = size.clamp(10, 20);
+        self.settings.appearance.font_size = size;
+        self.persist_appearance(format!("Font size: {size}px"));
+    }
+
+    /// Override the window background (`None` restores the preset colour).
+    pub fn set_custom_bg(&mut self, color: Option<u32>) {
+        self.settings.appearance.custom_bg = color;
+        let label = color.map_or_else(
+            || "theme default".to_owned(),
+            |color| format!("#{color:06x}"),
+        );
+        self.persist_appearance(format!("Background colour: {label}"));
+    }
+
+    /// Override the primary text colour (`None` restores the preset colour).
+    pub fn set_custom_text(&mut self, color: Option<u32>) {
+        self.settings.appearance.custom_text = color;
+        let label = color.map_or_else(
+            || "theme default".to_owned(),
+            |color| format!("#{color:06x}"),
+        );
+        self.persist_appearance(format!("Text colour: {label}"));
+    }
+
+    /// Restore every appearance preference to its default and persist it.
+    pub fn reset_appearance(&mut self) {
+        self.settings.appearance = AppearanceSettings::default();
+        self.persist_appearance("Appearance reset to defaults".to_owned());
+    }
+
+    /// Persist the appearance change and report it in the status bar.
+    fn persist_appearance(&mut self, status: String) {
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(status),
         };
     }
 
@@ -2630,7 +2695,12 @@ mod tests {
     use secrecy::{ExposeSecret, SecretString};
 
     fn state() -> AppState {
-        AppState::build(Vec::new(), None)
+        let mut state = AppState::build(Vec::new(), None);
+        // Keep tests hermetic: never read or write the developer's real
+        // `settings.json`.
+        state.settings = AppSettings::default();
+        state.settings_path = None;
+        state
     }
 
     fn connection<'a>(state: &'a AppState, name: &str) -> &'a ConnectionEntry {
@@ -3647,6 +3717,56 @@ mod tests {
                 .expect("persisted settings")
                 .preferred_terminal,
             None
+        );
+    }
+
+    #[test]
+    fn appearance_mutators_update_palette_and_persist() {
+        let temp = TempDir::new("appearance");
+        let path = temp.join("settings.json");
+        let mut state = state();
+        state.settings_path = Some(path.clone());
+
+        assert_eq!(state.palette(), ThemePreset::PyloraDark.palette());
+
+        state.set_theme(ThemePreset::Nord);
+        assert_eq!(state.settings.appearance.theme, ThemePreset::Nord);
+        assert_eq!(state.palette(), ThemePreset::Nord.palette());
+        assert_eq!(state.status.tone, Tone::Success);
+
+        state.set_custom_bg(Some(0x0012_3456));
+        assert_eq!(state.palette().canvas, 0x0012_3456);
+        assert_eq!(state.palette().panel, ThemePreset::Nord.palette().panel);
+
+        state.set_custom_text(Some(0x00ab_cdef));
+        assert_eq!(state.palette().text, 0x00ab_cdef);
+
+        state.set_font_size(4);
+        assert_eq!(state.settings.appearance.font_size, 10);
+        state.set_font_size(255);
+        assert_eq!(state.settings.appearance.font_size, 20);
+        state.set_font_size(14);
+        assert_eq!(state.settings.appearance.font_size, 14);
+
+        state.set_font_family(Some("JetBrains Mono".to_owned()));
+        assert_eq!(
+            state.settings.appearance.font_family.as_deref(),
+            Some("JetBrains Mono")
+        );
+
+        let persisted = AppSettings::load_from_path(&path).expect("persisted settings");
+        assert_eq!(persisted.appearance, state.settings.appearance);
+        assert_eq!(persisted.appearance.font_size, 14);
+        assert_eq!(persisted.appearance.custom_bg, Some(0x0012_3456));
+
+        state.reset_appearance();
+        assert_eq!(state.settings.appearance, AppearanceSettings::default());
+        assert_eq!(state.palette(), ThemePreset::PyloraDark.palette());
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .appearance,
+            AppearanceSettings::default()
         );
     }
 
