@@ -1035,6 +1035,8 @@ impl PyloraApp {
     fn logging_settings_card(&self, cx: &mut Context<Self>) -> Div {
         let layout = self.state.settings.logging.layout;
         let cast = self.state.settings.logging.enable_cast;
+        let redact = self.state.settings.logging.redact_secrets;
+        let filename_template = self.state.settings.logging.filename_template.clone();
         let green = rgb(theme::GREEN).into();
         let elevated = rgb(theme::ELEVATED).into();
 
@@ -1144,6 +1146,42 @@ impl PyloraApp {
                                     },
                                 )),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Secret redaction"))
+                    .child(
+                        settings_pill(
+                            ("log-redact", 0),
+                            if redact {
+                                "Redact Secrets: On"
+                            } else {
+                                "Redact Secrets: Off"
+                            },
+                            redact,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.toggle_redact_secrets();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title("Filename template"))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .child(filename_template),
                     ),
             )
             .child(
