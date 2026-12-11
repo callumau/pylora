@@ -50,6 +50,10 @@ pub struct LocalOverlay {
 /// One user's private bindings for a shared [`IdentityEntry`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLocalOverride {
+    /// Personal identity from [`crate::PersonalIdentityStore`] that supplies
+    /// every field this user has not overridden directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_personal_identity_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<FieldValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,29 +76,76 @@ pub struct ResolvedIdentity {
     pub custom_fields: BTreeMap<String, FieldValue>,
     /// Whether this user has any local binding for the identity.
     pub has_local_override: bool,
+    /// Personal identity this user linked to the vault identity, if any.
+    pub linked_personal_identity_id: Option<Uuid>,
+    /// Name of the linked personal identity, for display in the UI.
+    pub linked_personal_identity_name: Option<String>,
 }
 
 /// Overlay `overlay`'s private bindings for `identity` on top of its shared ones.
 ///
-/// An identity whose `share_bindings` is `false` has no bindings in the vault
-/// file (see [`IdentityEntry::for_vault_storage`]), so starting from its fields
-/// here means exactly the bindings this user holds locally. Everything the
-/// overlay sets explicitly wins; unset overlay fields keep the shared value.
+/// Equivalent to [`resolve_identity_with_personal`] with no personal identities
+/// in scope: an overlay value wins over the shared vault value, and an identity
+/// whose `share_bindings` is `false` resolves to nothing but its overlay
+/// bindings, since its vault file holds no bindings at all (see
+/// [`IdentityEntry::for_vault_storage`]).
 #[must_use]
 pub fn resolve_identity(identity: &IdentityEntry, overlay: &LocalOverlay) -> ResolvedIdentity {
+    resolve_identity_with_personal(identity, overlay, &[])
+}
+
+/// Resolve `identity` from the shared vault, the linked personal identity, and
+/// this user's overlay, in descending precedence:
+///
+/// 1. direct per-field override in `overlay.identity_overrides`,
+/// 2. the personal identity linked by `linked_personal_identity_id`,
+/// 3. the shared vault identity's fields (only when `share_bindings` is set).
+///
+/// Custom fields merge per key, so a personal identity can supply an OTP
+/// reference while the overlay still replaces a single shared field.
+#[must_use]
+pub fn resolve_identity_with_personal(
+    identity: &IdentityEntry,
+    overlay: &LocalOverlay,
+    personal: &[IdentityEntry],
+) -> ResolvedIdentity {
+    let local = overlay.identity_overrides.get(&identity.id);
+    let linked = local
+        .and_then(|local| local.linked_personal_identity_id)
+        .and_then(|id| personal.iter().find(|candidate| candidate.id == id));
+
     let mut resolved = ResolvedIdentity {
         id: identity.id,
         name: identity.name.clone(),
         auth_method: identity.auth_method,
-        username: identity.username.clone(),
-        secret_ref: identity.secret_ref.clone(),
-        identity_file: identity.identity_file.clone(),
-        custom_fields: identity.custom_fields.clone(),
-        has_local_override: false,
+        username: None,
+        secret_ref: None,
+        identity_file: None,
+        custom_fields: BTreeMap::new(),
+        has_local_override: local.is_some(),
+        linked_personal_identity_id: linked.map(|personal| personal.id),
+        linked_personal_identity_name: linked.map(|personal| personal.name.clone()),
     };
 
-    if let Some(local) = overlay.identity_overrides.get(&identity.id) {
-        resolved.has_local_override = true;
+    // A private identity keeps no bindings in Git, so only a shared identity
+    // contributes its vault fields here.
+    if identity.share_bindings {
+        resolved.username = identity.username.clone();
+        resolved.secret_ref = identity.secret_ref.clone();
+        resolved.identity_file = identity.identity_file.clone();
+        resolved.custom_fields = identity.custom_fields.clone();
+    }
+
+    if let Some(personal) = linked {
+        resolved.username = personal.username.clone().or(resolved.username);
+        resolved.secret_ref = personal.secret_ref.clone().or(resolved.secret_ref);
+        resolved.identity_file = personal.identity_file.clone().or(resolved.identity_file);
+        for (key, value) in &personal.custom_fields {
+            resolved.custom_fields.insert(key.clone(), value.clone());
+        }
+    }
+
+    if let Some(local) = local {
         resolved.username = local.username.clone().or(resolved.username);
         resolved.secret_ref = local.secret_ref.clone().or(resolved.secret_ref);
         resolved.identity_file = local.identity_file.clone().or(resolved.identity_file);
@@ -329,12 +380,12 @@ fn normalize(path: &Path) -> Result<PathBuf, VaultError> {
     }
 }
 
-fn io_error(path: &Path, error: std::io::Error) -> VaultError {
+pub(crate) fn io_error(path: &Path, error: std::io::Error) -> VaultError {
     VaultError::Io(format!("{}: {error}", path.display()))
 }
 
 #[cfg(unix)]
-fn create_private_dir(path: &Path) -> Result<(), VaultError> {
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), VaultError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     fs::DirBuilder::new()
@@ -347,11 +398,11 @@ fn create_private_dir(path: &Path) -> Result<(), VaultError> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(path: &Path) -> Result<(), VaultError> {
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), VaultError> {
     fs::create_dir_all(path).map_err(|error| io_error(path, error))
 }
 
-fn open_private(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_private(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -364,7 +415,7 @@ fn open_private(path: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(unix)]
-fn restrict_file(path: &Path) -> Result<(), VaultError> {
+pub(crate) fn restrict_file(path: &Path) -> Result<(), VaultError> {
     use std::os::unix::fs::PermissionsExt;
 
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
@@ -372,7 +423,7 @@ fn restrict_file(path: &Path) -> Result<(), VaultError> {
 }
 
 #[cfg(not(unix))]
-fn restrict_file(_path: &Path) -> Result<(), VaultError> {
+pub(crate) fn restrict_file(_path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
@@ -717,6 +768,7 @@ mod tests {
             identity_overrides: BTreeMap::from([(
                 identity_id,
                 IdentityLocalOverride {
+                    linked_personal_identity_id: None,
                     username: Some(FieldValue::Text("bob".to_owned())),
                     secret_ref: Some(SecretRef::KeePassXc("bob.kdbx#prod".to_owned())),
                     identity_file: Some(FieldValue::Text("~/.ssh/id_bob".to_owned())),
@@ -735,5 +787,196 @@ mod tests {
         assert!(written.contains("keepassxc://bob.kdbx#prod"), "{written}");
         assert!(written.contains("\"identity_overrides\""), "{written}");
         assert!(!written.contains("op://Team/Prod/password"), "{written}");
+    }
+
+    /// A shared team vault defines a password-backed LDAP identity without any
+    /// bindings (`share_bindings: false`), so every member must supply their
+    /// own. The user defines their LDAP login once as a personal identity and
+    /// links it from their overlay.
+    fn corp_ldap_fixture() -> (IdentityEntry, IdentityEntry, LocalOverlay) {
+        let corp_ldap = IdentityEntry {
+            id: Uuid::from_u128(80),
+            name: "Corp LDAP".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: false,
+            username: None,
+            secret_ref: None,
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        };
+        let my_ldap = IdentityEntry {
+            id: Uuid::from_u128(81),
+            name: "My Enterprise LDAP".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("mish".to_owned())),
+            secret_ref: Some(
+                SecretRef::parse("op://Personal/Corp LDAP/password").expect("personal ref"),
+            ),
+            identity_file: None,
+            custom_fields: BTreeMap::from([(
+                "otp".to_owned(),
+                FieldValue::SecretRef(
+                    SecretRef::parse("op://Personal/Corp LDAP/otp").expect("otp ref"),
+                ),
+            )]),
+        };
+        let overlay = LocalOverlay {
+            vault_id: vault_id(),
+            identity_overrides: BTreeMap::from([(
+                corp_ldap.id,
+                IdentityLocalOverride {
+                    linked_personal_identity_id: Some(my_ldap.id),
+                    ..IdentityLocalOverride::default()
+                },
+            )]),
+            ..LocalOverlay::default()
+        };
+        (corp_ldap, my_ldap, overlay)
+    }
+
+    #[test]
+    fn personal_identity_link_round_trips_through_the_overlay_file() {
+        let temp = TempDir::new("identity-link");
+        let store = OverlayStore::new(temp.path().join("overlays"));
+        let (corp_ldap, my_ldap, overlay) = corp_ldap_fixture();
+
+        store
+            .save(&temp.path().join("shared-vault"), &overlay)
+            .expect("save");
+        let loaded = store.load(vault_id()).expect("load").expect("overlay file");
+        assert_eq!(loaded, overlay);
+        assert_eq!(
+            loaded
+                .identity_overrides
+                .get(&corp_ldap.id)
+                .and_then(|local| local.linked_personal_identity_id),
+            Some(my_ldap.id)
+        );
+
+        let written = fs::read_to_string(store.overlay_path(vault_id())).expect("read overlay");
+        assert!(written.contains("linked_personal_identity_id"), "{written}");
+        // The link is an id only: no personal username or secret reference is
+        // copied into the vault-side overlay file.
+        assert!(
+            !written.contains("op://Personal/Corp LDAP/password"),
+            "{written}"
+        );
+        assert!(!written.contains("mish"), "{written}");
+    }
+
+    #[test]
+    fn linked_personal_identity_supplies_the_bindings() {
+        let (corp_ldap, my_ldap, overlay) = corp_ldap_fixture();
+
+        let resolved =
+            resolve_identity_with_personal(&corp_ldap, &overlay, std::slice::from_ref(&my_ldap));
+        assert_eq!(resolved.id, corp_ldap.id);
+        assert_eq!(resolved.name, "Corp LDAP");
+        assert_eq!(resolved.username, Some(FieldValue::Text("mish".to_owned())));
+        assert_eq!(
+            resolved
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("op://Personal/Corp LDAP/password")
+        );
+        assert_eq!(
+            resolved.custom_fields.get("otp"),
+            my_ldap.custom_fields.get("otp")
+        );
+        assert!(resolved.has_local_override);
+        assert_eq!(resolved.linked_personal_identity_id, Some(my_ldap.id));
+        assert_eq!(
+            resolved.linked_personal_identity_name.as_deref(),
+            Some("My Enterprise LDAP")
+        );
+
+        // Without the personal identity in scope nothing resolves, and the
+        // link is reported as dangling rather than silently guessed.
+        let dangling = resolve_identity_with_personal(&corp_ldap, &overlay, &[]);
+        assert_eq!(dangling.username, None);
+        assert_eq!(dangling.secret_ref, None);
+        assert_eq!(dangling.linked_personal_identity_id, None);
+        assert_eq!(dangling.linked_personal_identity_name, None);
+        assert!(dangling.has_local_override);
+    }
+
+    #[test]
+    fn direct_override_beats_the_linked_personal_identity() {
+        let (corp_ldap, my_ldap, mut overlay) = corp_ldap_fixture();
+        let direct_ref = SecretRef::parse("keychain://pylora/corp-ldap").expect("direct ref");
+        overlay.identity_overrides.insert(
+            corp_ldap.id,
+            IdentityLocalOverride {
+                linked_personal_identity_id: Some(my_ldap.id),
+                username: Some(FieldValue::Text("alice".to_owned())),
+                secret_ref: Some(direct_ref.clone()),
+                identity_file: None,
+                custom_fields: BTreeMap::from([(
+                    "otp".to_owned(),
+                    FieldValue::Text("direct".to_owned()),
+                )]),
+            },
+        );
+
+        let resolved = resolve_identity_with_personal(&corp_ldap, &overlay, &[my_ldap]);
+        assert_eq!(
+            resolved.username,
+            Some(FieldValue::Text("alice".to_owned()))
+        );
+        assert_eq!(resolved.secret_ref, Some(direct_ref));
+        assert_eq!(
+            resolved.custom_fields.get("otp"),
+            Some(&FieldValue::Text("direct".to_owned()))
+        );
+    }
+
+    #[test]
+    fn shared_fields_still_fall_back_below_a_partial_personal_identity() {
+        let identity = shared_identity(Uuid::from_u128(82));
+        let personal = IdentityEntry {
+            id: Uuid::from_u128(83),
+            name: "My Team Key".to_owned(),
+            auth_method: IdentityAuthMethod::SshKey,
+            share_bindings: true,
+            username: None,
+            secret_ref: None,
+            identity_file: Some(FieldValue::Text("~/.ssh/id_mish".to_owned())),
+            custom_fields: BTreeMap::new(),
+        };
+        let overlay = LocalOverlay {
+            vault_id: vault_id(),
+            identity_overrides: BTreeMap::from([(
+                identity.id,
+                IdentityLocalOverride {
+                    linked_personal_identity_id: Some(personal.id),
+                    ..IdentityLocalOverride::default()
+                },
+            )]),
+            ..LocalOverlay::default()
+        };
+
+        let resolved = resolve_identity_with_personal(&identity, &overlay, &[personal]);
+        // The personal identity overrides the key path...
+        assert_eq!(
+            resolved.identity_file,
+            Some(FieldValue::Text("~/.ssh/id_mish".to_owned()))
+        );
+        // ...while unset personal fields keep the shared team binding.
+        assert_eq!(resolved.username, identity.username);
+        assert_eq!(resolved.secret_ref, identity.secret_ref);
+        assert_eq!(resolved.custom_fields, identity.custom_fields);
+    }
+
+    #[test]
+    fn resolve_identity_ignores_personal_identities() {
+        let (corp_ldap, _my_ldap, overlay) = corp_ldap_fixture();
+        let plain = resolve_identity(&corp_ldap, &overlay);
+        let explicit = resolve_identity_with_personal(&corp_ldap, &overlay, &[]);
+        assert_eq!(plain, explicit);
+        assert_eq!(plain.username, None);
+        assert!(plain.linked_personal_identity_id.is_none());
     }
 }

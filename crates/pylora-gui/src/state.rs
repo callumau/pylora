@@ -2411,16 +2411,18 @@ impl AppState {
             }
         };
         // The editor only owns username, secret reference and key path, so any
-        // `custom_fields` this user already bound must survive the save.
-        let custom_fields = self
-            .overlay
-            .identity_overrides
-            .get(&editor.identity_id)
+        // `custom_fields` or personal-identity link this user already bound
+        // must survive the save.
+        let existing = self.overlay.identity_overrides.get(&editor.identity_id);
+        let custom_fields = existing
             .map(|local| local.custom_fields.clone())
             .unwrap_or_default();
+        let linked_personal_identity_id =
+            existing.and_then(|local| local.linked_personal_identity_id);
         self.overlay.identity_overrides.insert(
             editor.identity_id,
             IdentityLocalOverride {
+                linked_personal_identity_id,
                 username: bindings.username,
                 secret_ref: bindings.secret_ref,
                 identity_file: bindings.identity_file,
@@ -2615,6 +2617,11 @@ impl AppState {
         self.overlay.identity_overrides.insert(
             identity.id,
             IdentityLocalOverride {
+                linked_personal_identity_id: self
+                    .overlay
+                    .identity_overrides
+                    .get(&identity.id)
+                    .and_then(|local| local.linked_personal_identity_id),
                 username: identity.username.clone(),
                 secret_ref: identity.secret_ref.clone(),
                 identity_file: identity.identity_file.clone(),
@@ -7311,6 +7318,7 @@ mod tests {
         state.overlay.identity_overrides.insert(
             identity_id,
             IdentityLocalOverride {
+                linked_personal_identity_id: None,
                 username: None,
                 secret_ref: None,
                 identity_file: None,
@@ -7363,6 +7371,7 @@ mod tests {
         state.overlay.identity_overrides.insert(
             shared_id,
             IdentityLocalOverride {
+                linked_personal_identity_id: None,
                 username: Some(FieldValue::Text("bob".to_owned())),
                 secret_ref: Some(
                     SecretRef::parse("keepassxc://~/bob.kdbx#prod").expect("local ref"),

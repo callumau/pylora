@@ -21,6 +21,12 @@ const VAULT_GITIGNORE_ENTRIES: [&str; 5] =
 
 const GITIGNORE_FILE: &str = ".gitignore";
 
+/// Never let Git rewrite canonical LF vault JSON to CRLF on checkout.
+const AUTOCRLF_KEY: &str = "core.autocrlf";
+
+/// `git remote get-url` stderr when the remote does not exist.
+const MISSING_REMOTE_MARKER: &str = "No such remote";
+
 /// Field separator emitted by `git log --format` (`%x1f`).
 const LOG_FIELD_SEPARATOR: char = '\u{1f}';
 
@@ -92,6 +98,83 @@ impl GitRepo {
         Ok(repo)
     }
 
+    /// Clone `url` into `dest` and attach to the new working tree.
+    ///
+    /// The destination's parent is created with `0700` before cloning and the
+    /// clone itself is restricted to `0700` afterwards on Unix, so a vault is
+    /// never readable by other local users. Git is pinned to
+    /// `core.autocrlf=false` locally so canonical LF vault JSON survives the
+    /// checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] for an option-shaped URL or an
+    /// unusable destination, [`GitError::Io`] when the parent directory cannot
+    /// be created, and [`GitError::CommandFailed`] when `git clone` fails.
+    pub fn clone_repo(url: &str, dest: &Path) -> Result<Self, GitError> {
+        let invocation = GitInvocation::new().clone_repo(url, dest)?;
+        let parent = match dest.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => std::env::current_dir()
+                .map_err(|error| GitError::Io(format!("current directory: {error}")))?,
+        };
+        create_private_dir(&parent)?;
+
+        run_git(&parent, &invocation)?;
+
+        let repo = Self::open(dest)?;
+        // Vault JSON is canonical LF; never let Git rewrite it to CRLF.
+        repo.config_local(AUTOCRLF_KEY, "false")?;
+        restrict_private_dir(dest)?;
+        Ok(repo)
+    }
+
+    /// Configured URL of `remote`, or `None` when the remote does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for an unsafe remote and
+    /// [`GitError::CommandFailed`] when `git remote get-url` fails for another
+    /// reason (e.g. the path is not a repository).
+    pub fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError> {
+        let invocation = GitInvocation::new().remote_get_url(remote)?;
+        match self.run(&invocation) {
+            Ok(output) => Ok(Some(output.stdout.trim().to_owned())),
+            Err(error) => {
+                // `git` translates its diagnostics, so confirm the remote really
+                // is absent (the marker is only a fast path) before reporting
+                // `None` to a caller that may then add the remote.
+                if !is_missing_remote(&error) || self.remote_exists(remote)? {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether `remote` is configured in this repository.
+    fn remote_exists(&self, remote: &str) -> Result<bool, GitError> {
+        let output = self.run(&GitInvocation::new().list_remotes())?;
+        Ok(output.stdout.lines().any(|line| line.trim() == remote))
+    }
+
+    /// Point `remote` at `url`, adding the remote when it does not exist yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for an unsafe remote,
+    /// [`GitError::InvalidArgument`] for an option-shaped or whitespace-bearing
+    /// URL, and [`GitError::CommandFailed`] when `git remote` fails.
+    pub fn set_remote(&self, remote: &str, url: &str) -> Result<(), GitError> {
+        let invocation = if self.remote_url(remote)?.is_some() {
+            GitInvocation::new().remote_set_url(remote, url)?
+        } else {
+            GitInvocation::new().remote_add(remote, url)?
+        };
+        self.run(&invocation)?;
+        Ok(())
+    }
+
     /// Repository working-tree root.
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -105,30 +188,7 @@ impl GitRepo {
     /// Returns [`GitError::SpawnFailed`] when the process cannot start and
     /// [`GitError::CommandFailed`] when it exits non-zero.
     pub fn run(&self, invocation: &GitInvocation) -> Result<GitOutput, GitError> {
-        let output = Command::new(invocation.program())
-            .current_dir(&self.root)
-            .args(invocation.args())
-            .envs(invocation.env())
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| GitError::SpawnFailed(format!("{}: {error}", invocation.program())))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        if !output.status.success() {
-            return Err(GitError::CommandFailed {
-                args: invocation.args().to_vec(),
-                exit_code: output.status.code(),
-                stderr,
-            });
-        }
-
-        Ok(GitOutput {
-            stdout,
-            stderr,
-            exit_code: output.status.code().unwrap_or(0),
-        })
+        run_git(&self.root, invocation)
     }
 
     /// Parse `git status --porcelain=v1`.
@@ -283,6 +343,34 @@ impl GitRepo {
     }
 }
 
+/// Spawn `git` in `current_dir` with the invocation's argv and captured output.
+fn run_git(current_dir: &Path, invocation: &GitInvocation) -> Result<GitOutput, GitError> {
+    let output = Command::new(invocation.program())
+        .current_dir(current_dir)
+        .args(invocation.args())
+        .envs(invocation.env())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| GitError::SpawnFailed(format!("{}: {error}", invocation.program())))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if !output.status.success() {
+        return Err(GitError::CommandFailed {
+            args: invocation.args().to_vec(),
+            exit_code: output.status.code(),
+            stderr,
+        });
+    }
+
+    Ok(GitOutput {
+        stdout,
+        stderr,
+        exit_code: output.status.code().unwrap_or(0),
+    })
+}
+
 /// Parse porcelain v1 records (`XY path`, renames as `XY old -> new`).
 fn parse_status(stdout: &str) -> Result<Vec<StatusEntry>, GitError> {
     let mut entries = Vec::new();
@@ -338,6 +426,14 @@ fn is_unborn_branch(error: &GitError) -> bool {
     )
 }
 
+/// `git remote get-url` on an unknown remote (the fast path; exit code 2).
+fn is_missing_remote(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::CommandFailed { stderr, .. } if stderr.contains(MISSING_REMOTE_MARKER)
+    )
+}
+
 /// Create a repository root that only its owner can traverse.
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<(), GitError> {
@@ -355,6 +451,20 @@ fn create_private_dir(path: &Path) -> Result<(), GitError> {
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> Result<(), GitError> {
     fs::create_dir_all(path).map_err(|error| GitError::Io(format!("{}: {error}", path.display())))
+}
+
+/// Restrict an existing directory to its owner.
+#[cfg(unix)]
+fn restrict_private_dir(path: &Path) -> Result<(), GitError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn restrict_private_dir(_path: &Path) -> Result<(), GitError> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -624,5 +734,134 @@ mod tests {
             "{}\n"
         );
         assert_eq!(clone.log(5).expect("log").len(), 1);
+    }
+
+    /// A bare remote seeded with one commit, returning its URL.
+    fn seeded_bare_remote(temp: &TempDir) -> String {
+        let bare = temp.path().join("origin.git");
+        fs::create_dir_all(&bare).expect("bare dir");
+        git(&bare, &["init", "--bare", "--initial-branch", "main", "."]);
+        let bare_url = bare.to_str().expect("utf-8 temp path").to_owned();
+
+        let source = init_repo(&temp.path().join("source"));
+        fs::write(source.root().join("vault.json"), "{}\n").expect("write");
+        source.add(&["vault.json".to_owned()]).expect("add");
+        source.commit("vault: initial").expect("commit");
+        git(source.root(), &["remote", "add", "origin", &bare_url]);
+        source.push("origin", "main").expect("push");
+        bare_url
+    }
+
+    #[test]
+    fn clone_repo_clones_the_remote_and_pins_autocrlf() {
+        let temp = TempDir::new("clone");
+        let bare_url = seeded_bare_remote(&temp);
+        let dest = temp.path().join("nested").join("clone");
+
+        let clone = GitRepo::clone_repo(&bare_url, &dest).expect("clone");
+        assert_eq!(clone.root(), dest.as_path());
+        assert_eq!(
+            fs::read_to_string(dest.join("vault.json")).expect("read"),
+            "{}\n"
+        );
+        assert_eq!(
+            clone.remote_url("origin").expect("origin url").as_deref(),
+            Some(bare_url.as_str())
+        );
+        assert_eq!(clone.log(5).expect("log").len(), 1);
+        assert_eq!(
+            git(&dest, &["config", "--local", "--get", AUTOCRLF_KEY]).trim(),
+            "false"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_repo_restricts_the_working_tree_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("clone-mode");
+        let bare_url = seeded_bare_remote(&temp);
+        let dest = temp.path().join("clone");
+
+        GitRepo::clone_repo(&bare_url, &dest).expect("clone");
+        let mode = fs::metadata(&dest).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn remote_url_and_set_remote_add_then_update() {
+        let temp = TempDir::new("set-remote");
+        let repo = init_repo(&temp.path().join("vault"));
+
+        assert_eq!(repo.remote_url("origin").expect("missing remote"), None);
+
+        repo.set_remote("origin", "/tmp/first.git")
+            .expect("add origin");
+        assert_eq!(
+            repo.remote_url("origin").expect("url").as_deref(),
+            Some("/tmp/first.git")
+        );
+
+        repo.set_remote("origin", "/tmp/second.git")
+            .expect("update origin");
+        assert_eq!(
+            repo.remote_url("origin").expect("url").as_deref(),
+            Some("/tmp/second.git")
+        );
+        // Updating must never add a second remote.
+        assert_eq!(git(repo.root(), &["remote"]).trim(), "origin");
+    }
+
+    #[test]
+    fn remote_url_fails_outside_a_repository_instead_of_reporting_absence() {
+        let temp = TempDir::new("not-a-repo");
+        let repo = GitRepo::open(temp.path()).expect("open plain directory");
+        assert!(matches!(
+            repo.remote_url("origin"),
+            Err(GitError::CommandFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn clone_and_remote_commands_reject_option_shaped_values() {
+        let temp = TempDir::new("reject-options");
+        let dest = temp.path().join("clone");
+
+        for url in [
+            "",
+            "--upload-pack=evil",
+            "-u",
+            "/tmp/with space.git",
+            "/tmp/new\nline.git",
+            "/tmp/tab\there.git",
+            "/tmp/nul\0byte.git",
+        ] {
+            assert_eq!(
+                GitInvocation::new().clone_repo(url, &dest),
+                Err(GitError::InvalidArgument(url.to_owned())),
+                "url {url:?}"
+            );
+            assert_eq!(
+                GitRepo::clone_repo(url, &dest),
+                Err(GitError::InvalidArgument(url.to_owned())),
+                "url {url:?}"
+            );
+            assert!(!dest.exists(), "a rejected clone must not create {dest:?}");
+        }
+
+        let repo = init_repo(&temp.path().join("vault"));
+        for remote in ["--upload-pack=evil", "-u", "", "ori gin", "a\0b"] {
+            assert_eq!(
+                repo.remote_url(remote),
+                Err(GitError::InvalidRefName(remote.to_owned())),
+                "remote {remote:?}"
+            );
+            assert_eq!(
+                repo.set_remote(remote, "/tmp/x.git"),
+                Err(GitError::InvalidRefName(remote.to_owned())),
+                "remote {remote:?}"
+            );
+        }
     }
 }

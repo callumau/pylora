@@ -8,6 +8,7 @@ pub mod aad;
 pub mod canonical;
 pub mod crypto;
 pub mod overlay_store;
+pub mod personal_identities;
 pub mod repo;
 
 use std::path::PathBuf;
@@ -75,5 +76,7 @@ pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
 pub use overlay_store::{
     IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, resolve_identity,
+    resolve_identity_with_personal,
 };
+pub use personal_identities::PersonalIdentityStore;
 pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};

@@ -14,7 +14,7 @@
 #![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -285,10 +285,106 @@ impl GitInvocation {
         ]))
     }
 
+    /// `git clone -- <url> <destination>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] when `url` is empty, option-shaped,
+    /// or contains whitespace or control characters, and when `destination` is
+    /// empty or not valid UTF-8.
+    pub fn clone_repo(&self, url: &str, destination: &Path) -> Result<Self, GitError> {
+        validate_url(url)?;
+        let destination = destination
+            .to_str()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| GitError::InvalidArgument(destination.to_string_lossy().into_owned()))?;
+        Ok(self.clone().with_args([
+            "clone".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            url.to_owned(),
+            destination.to_owned(),
+        ]))
+    }
+
+    /// `git remote`
+    #[must_use]
+    pub fn list_remotes(&self) -> Self {
+        self.clone().with_args(["remote".to_owned()])
+    }
+
+    /// `git remote get-url -- <remote>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `remote` is unsafe.
+    pub fn remote_get_url(&self, remote: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        Ok(self.clone().with_args([
+            "remote".to_owned(),
+            "get-url".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+        ]))
+    }
+
+    /// `git remote add -- <remote> <url>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for an unsafe `remote` and
+    /// [`GitError::InvalidArgument`] for an unsafe `url`.
+    pub fn remote_add(&self, remote: &str, url: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        validate_url(url)?;
+        Ok(self.clone().with_args([
+            "remote".to_owned(),
+            "add".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+            url.to_owned(),
+        ]))
+    }
+
+    /// `git remote set-url -- <remote> <url>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for an unsafe `remote` and
+    /// [`GitError::InvalidArgument`] for an unsafe `url`.
+    pub fn remote_set_url(&self, remote: &str, url: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        validate_url(url)?;
+        Ok(self.clone().with_args([
+            "remote".to_owned(),
+            "set-url".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+            url.to_owned(),
+        ]))
+    }
+
     fn with_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
         self.args.extend(args);
         self
     }
+}
+
+/// Reject a remote URL that could be re-read as an option or that smuggles
+/// whitespace/control characters into the transport handoff.
+///
+/// A URL is passed to `git` as one argv element after `--`, but rejecting
+/// option-shaped values (`--upload-pack=...`) keeps a hostile value from ever
+/// being re-read as a flag by a future call site that forgets the separator.
+fn validate_url(url: &str) -> Result<(), GitError> {
+    let unsafe_url = url.is_empty()
+        || url.starts_with('-')
+        || url
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace());
+    if unsafe_url {
+        return Err(GitError::InvalidArgument(url.to_owned()));
+    }
+    Ok(())
 }
 
 /// Reject a remote or branch name that could be re-read as an option or that
@@ -580,6 +676,84 @@ mod tests {
                 "branch {branch:?}"
             );
         }
+    }
+
+    #[test]
+    fn clone_and_remote_invocations_separate_positional_arguments() {
+        let clone = GitInvocation::new()
+            .clone_repo("https://example.com/vault.git", Path::new("/tmp/vault"))
+            .expect("clone");
+        assert_eq!(
+            args(&clone),
+            ["clone", "--", "https://example.com/vault.git", "/tmp/vault"]
+        );
+        assert_eq!(clone.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
+
+        assert_eq!(args(&GitInvocation::new().list_remotes()), ["remote"]);
+
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .remote_get_url("origin")
+                    .expect("get-url")
+            ),
+            ["remote", "get-url", "--", "origin"]
+        );
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .remote_add("origin", "git@example.com:vault.git")
+                    .expect("add")
+            ),
+            ["remote", "add", "--", "origin", "git@example.com:vault.git"]
+        );
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .remote_set_url("origin", "git@example.com:vault.git")
+                    .expect("set-url")
+            ),
+            [
+                "remote",
+                "set-url",
+                "--",
+                "origin",
+                "git@example.com:vault.git"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_option_injection_in_urls() {
+        for url in [
+            "",
+            "--upload-pack=evil",
+            "-u",
+            "https://example.com/a b.git",
+            "https://example.com/a\nb.git",
+            "https://example.com/a\tb.git",
+            "https://example.com/a\0b.git",
+        ] {
+            assert_eq!(
+                GitInvocation::new().clone_repo(url, Path::new("/tmp/vault")),
+                Err(GitError::InvalidArgument(url.to_owned())),
+                "url {url:?}"
+            );
+            assert_eq!(
+                GitInvocation::new().remote_add("origin", url),
+                Err(GitError::InvalidArgument(url.to_owned())),
+                "url {url:?}"
+            );
+            assert_eq!(
+                GitInvocation::new().remote_set_url("origin", url),
+                Err(GitError::InvalidArgument(url.to_owned())),
+                "url {url:?}"
+            );
+        }
+        assert_eq!(
+            GitInvocation::new().clone_repo("https://example.com/v.git", Path::new("")),
+            Err(GitError::InvalidArgument(String::new()))
+        );
     }
 
     #[test]
