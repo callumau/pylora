@@ -8,11 +8,14 @@ use std::cell::OnceCell;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful, div, px,
-    rgb, rgba,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, div,
+    px, rgb, rgba,
 };
 
-use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
+use crate::dialogs::{
+    ConnectionFormState, FormField, SECRET_SCHEMES, SecretAttributeKind, SecretPickerInput,
+    SecretPickerState, UnlockDialogState, secret_scheme_label,
+};
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
 use crate::state::{
@@ -1342,6 +1345,7 @@ impl PyloraApp {
             .flex()
             .items_center()
             .justify_center()
+            .p_6()
             .bg(gpui::black().opacity(0.72))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1353,8 +1357,12 @@ impl PyloraApp {
             .child(
                 div()
                     .id("settings-modal")
-                    .w(px(760.))
-                    .h(px(540.))
+                    .w_full()
+                    .h_full()
+                    .max_w(px(1240.))
+                    .max_h(px(860.))
+                    .min_w(px(620.))
+                    .min_h(px(460.))
                     .flex()
                     .flex_row()
                     .rounded_lg()
@@ -1372,7 +1380,7 @@ impl PyloraApp {
     /// Left rail: title plus one quick-click button per [`SettingsSection`].
     fn settings_rail(&self, cx: &mut Context<Self>) -> Div {
         let mut rail = div()
-            .w(px(190.))
+            .w(px(220.))
             .flex_none()
             .h_full()
             .px_2()
@@ -2985,30 +2993,133 @@ impl PyloraApp {
     }
 
     fn connection_form_modal(&self, form: &ConnectionFormState, cx: &mut Context<Self>) -> Div {
-        let mut rows = div().flex().flex_col().gap_1();
+        let mut rows = div().flex().flex_col().gap_2();
         for field in FormField::ALL {
             if matches!(field, FormField::Save | FormField::Cancel) {
                 continue;
             }
             rows = rows.child(self.form_field_row(form, field, cx));
+            if field == FormField::IdentityFile && self.state.key_picker_open {
+                rows = rows.child(self.identity_key_list(cx));
+            }
         }
 
-        let mut content = div().flex().flex_col().gap_2().child(rows);
+        let mut body = div()
+            .id("form-body")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px_6()
+            .py_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(rows);
+        if form.secret_picker.open {
+            body = body.child(self.secret_picker_panel(form, cx));
+        }
         if let Some(error) = form.error.as_deref() {
-            content = content.child(banner(error, rgb(theme::red()).into()));
+            body = body.child(banner(error, rgb(theme::red()).into()));
         }
 
-        let mut buttons = div().flex().flex_row().items_center().justify_end().gap_2();
-        for field in [FormField::Save, FormField::Cancel] {
-            buttons = buttons.child(self.form_button(form, field, cx));
-        }
-        content = content.child(buttons);
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_6()
+            .py_3()
+            .flex_none()
+            .bg(rgb(theme::canvas()))
+            .border_t_1()
+            .border_color(rgb(theme::border()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child(
+                        "Enter saves · Esc cancels · Tab moves focus · Ctrl+V pastes · Ctrl+U clears",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(self.form_button(form, FormField::Cancel, cx))
+                    .child(self.form_button(form, FormField::Save, cx)),
+            );
 
-        modal_shell(
-            form.title(),
-            "Saved to the Git vault · Enter saves · Esc cancels · Tab / Shift+Tab moves focus",
-            content,
-        )
+        let scrim: Hsla = rgb(theme::canvas()).into();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(scrim.alpha(0.86))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.cancel_connection_form();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("connection-form-modal")
+                    .w_full()
+                    .h_full()
+                    .max_w(px(980.))
+                    .max_h(px(840.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .bg(rgb(theme::panel()))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .px_6()
+                            .py_4()
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(rgb(theme::border()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(form.title()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(
+                                        "Saved to the Git vault · secrets stay as references, never plaintext",
+                                    ),
+                            ),
+                    )
+                    .child(body)
+                    .child(footer),
+            )
     }
 
     fn form_field_row(
@@ -3024,8 +3135,8 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_2()
-            .py_1()
+            .px_3()
+            .py_2()
             .rounded_sm()
             .cursor_pointer()
             .bg(if active {
@@ -3039,16 +3150,21 @@ impl PyloraApp {
             } else {
                 rgb(theme::border())
             })
+            .when(active, |this| this.border_2())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.focus_form_field(field);
                 cx.notify();
             }))
             .child(
                 div()
-                    .w(px(88.))
+                    .w(px(116.))
                     .flex_none()
                     .text_xs()
-                    .text_color(rgb(theme::muted()))
+                    .text_color(if active {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::muted())
+                    })
                     .child(field.label()),
             );
 
@@ -3164,8 +3280,454 @@ impl PyloraApp {
                         .child(form.value_label(field, &self.state.folders)),
                 );
             }
-            _ => {
+            FormField::SecretRef => {
                 row = row
+                    .child(self.form_text_value(form, field))
+                    .when(active, |this| this.child(self.form_hint_badge()))
+                    .child(
+                        div()
+                            .id("form-pick-secret")
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(theme::panel()))
+                            .text_color(rgb(theme::accent()))
+                            .border_1()
+                            .border_color(rgb(theme::accent()))
+                            .hover(|style| style.bg(rgb(theme::surface())))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_secret_picker();
+                                cx.notify();
+                            }))
+                            .child(if form.secret_picker.open {
+                                "Close Picker"
+                            } else {
+                                "Pick Secret…"
+                            }),
+                    );
+            }
+            FormField::IdentityFile => {
+                row = row
+                    .child(self.form_text_value(form, field))
+                    .when(active, |this| this.child(self.form_hint_badge()))
+                    .child(
+                        div()
+                            .id("form-pick-key")
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(theme::panel()))
+                            .text_color(rgb(theme::accent()))
+                            .border_1()
+                            .border_color(rgb(theme::accent()))
+                            .hover(|style| style.bg(rgb(theme::surface())))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_key_picker();
+                                cx.notify();
+                            }))
+                            .child(if self.state.key_picker_open {
+                                "Close Keys"
+                            } else {
+                                "Pick Key…"
+                            }),
+                    );
+            }
+            _ => {
+                row = row.child(self.form_text_value(form, field));
+                if active {
+                    row = row.child(self.form_hint_badge());
+                }
+            }
+        }
+
+        row
+    }
+
+    /// Typed text of a form row with an inline caret, or its dim placeholder.
+    fn form_text_value(&self, form: &ConnectionFormState, field: FormField) -> Div {
+        let active = form.active_field == field;
+        let text = form.raw_text(field).unwrap_or_default();
+        let mut value = div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .text_xs();
+        if text.is_empty() {
+            if active {
+                value = value.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme::accent()))
+                        .child("▌"),
+                );
+            }
+            value = value.child(
+                div()
+                    .text_color(rgb(theme::muted()))
+                    .child(ConnectionFormState::placeholder(field)),
+            );
+        } else {
+            value = value.child(div().text_color(rgb(theme::text())).child(text.to_owned()));
+            if active {
+                value = value.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme::accent()))
+                        .child("▌"),
+                );
+            }
+        }
+        value
+    }
+
+    /// Focus hint shown at the right of the active text row.
+    fn form_hint_badge(&self) -> Div {
+        div()
+            .flex_none()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .text_xs()
+            .bg(rgb(theme::panel()))
+            .text_color(rgb(theme::accent()))
+            .border_1()
+            .border_color(rgb(theme::accent()))
+            .child("Editing · Ctrl+V paste")
+    }
+
+    /// Compact list of `~/.ssh` private keys shown under the identity row.
+    fn identity_key_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = div()
+            .id("form-key-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .ml(px(128.))
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(theme::panel()))
+            .border_1()
+            .border_color(rgb(theme::accent()));
+        if self.state.local_ssh_keys.is_empty() {
+            return list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child("No private keys found under ~/.ssh — type the path instead"),
+            );
+        }
+        for (index, key) in self.state.local_ssh_keys.iter().enumerate() {
+            let click_key = key.clone();
+            list = list.child(
+                div()
+                    .id(("form-key", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(theme::text()))
+                    .hover(|style| style.bg(rgb(theme::surface())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.pick_identity_file(&click_key);
+                        cx.notify();
+                    }))
+                    .child(key.clone()),
+            );
+        }
+        list
+    }
+
+    /// Inline secret-reference picker shown inside the connection modal.
+    fn secret_picker_panel(
+        &self,
+        form: &ConnectionFormState,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let picker = &form.secret_picker;
+
+        let mut pills = div().flex().flex_row().flex_wrap().items_center().gap_1();
+        for (index, scheme) in SECRET_SCHEMES.iter().enumerate() {
+            let scheme = *scheme;
+            let selected = picker.provider_scheme == scheme;
+            pills = pills.child(
+                div()
+                    .id(("secret-scheme", index))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if selected {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::panel())
+                    })
+                    .text_color(if selected {
+                        rgb(theme::canvas())
+                    } else {
+                        rgb(theme::muted())
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::border())
+                    })
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.set_secret_picker_scheme(scheme);
+                        cx.notify();
+                    }))
+                    .child(secret_scheme_label(scheme)),
+            );
+        }
+
+        let mut inputs = div().flex().flex_row().items_center().gap_2();
+        if picker.vault_visible() {
+            inputs = inputs.child(self.secret_picker_input(
+                picker,
+                SecretPickerInput::VaultOrGroup,
+                picker.vault_label(),
+                &picker.vault_or_group,
+                picker.vault_placeholder(),
+                cx,
+            ));
+        }
+        inputs = inputs.child(self.secret_picker_input(
+            picker,
+            SecretPickerInput::ItemName,
+            picker.item_label(),
+            &picker.item_name,
+            picker.item_placeholder(),
+            cx,
+        ));
+
+        let matches = picker.filtered_items();
+        let match_count = matches.len();
+        let mut list = div()
+            .id("secret-items")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(180.))
+            .overflow_y_scroll();
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child(
+                        "No discovered items for this provider — type the name above; manual entry always works.",
+                    ),
+            );
+        } else {
+            for (index, item) in matches.into_iter().enumerate() {
+                let click_item = item.clone();
+                list = list.child(
+                    div()
+                        .id(("secret-item", index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(rgb(theme::panel()))
+                        .text_color(rgb(theme::text()))
+                        .hover(|style| style.bg(rgb(theme::surface())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.apply_secret_picker_item(&click_item);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme::muted()))
+                                .child(secret_scheme_label(&item.scheme)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(item.reference_base.clone()),
+                        ),
+                );
+            }
+        }
+
+        let mut attributes = div().flex().flex_row().flex_wrap().items_center().gap_1();
+        if picker.attribute_visible() {
+            attributes = attributes.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child("Field"),
+            );
+            for kind in SecretAttributeKind::ALL {
+                let selected = picker.attribute_kind == kind;
+                attributes = attributes.child(
+                    div()
+                        .id(("secret-attribute", kind.index()))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if selected {
+                            rgb(theme::accent())
+                        } else {
+                            rgb(theme::panel())
+                        })
+                        .text_color(if selected {
+                            rgb(theme::canvas())
+                        } else {
+                            rgb(theme::muted())
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            rgb(theme::accent())
+                        } else {
+                            rgb(theme::border())
+                        })
+                        .hover(|style| style.opacity(0.85))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.set_secret_picker_attribute(kind);
+                            cx.notify();
+                        }))
+                        .child(kind.label()),
+                );
+            }
+            if picker.attribute_kind == SecretAttributeKind::Custom {
+                attributes = attributes.child(self.secret_picker_input(
+                    picker,
+                    SecretPickerInput::CustomAttribute,
+                    "Custom",
+                    &picker.custom_attribute,
+                    "sudo_password",
+                    cx,
+                ));
+            }
+        }
+
+        let uri = picker.build_uri();
+        let preview = uri
+            .clone()
+            .unwrap_or_else(|| "pick or type a secret name to build the reference".to_owned());
+
+        div()
+            .id("form-secret-picker")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_sm()
+            .bg(rgb(theme::canvas()))
+            .border_1()
+            .border_color(rgb(theme::accent()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child("Secret Reference Picker"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::muted()))
+                                    .child("Esc closes · Enter uses · Tab cycles"),
+                            )
+                            .child(
+                                div()
+                                    .id("secret-refresh")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(theme::panel()))
+                                    .text_color(rgb(theme::accent()))
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                                    .hover(|style| style.bg(rgb(theme::surface())))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.refresh_secret_picker_items();
+                                        cx.notify();
+                                    }))
+                                    .child("Refresh"),
+                            ),
+                    ),
+            )
+            .child(pills)
+            .child(inputs)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title(&format!("Matches ({match_count})")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::muted()))
+                            .child("click an item to fill the fields"),
+                    ),
+            )
+            .child(list)
+            .child(attributes)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
@@ -3173,21 +3735,159 @@ impl PyloraApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
+                            .font_family("monospace")
                             .text_xs()
-                            .text_color(rgb(theme::text()))
-                            .child(form.value_label(field, &self.state.folders)),
+                            .text_color(if uri.is_some() {
+                                rgb(theme::green())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .child(preview),
                     )
                     .child(
                         div()
+                            .flex()
                             .flex_none()
-                            .text_xs()
-                            .text_color(rgb(theme::accent()))
-                            .child(if active { "▌" } else { " " }),
-                    );
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("secret-picker-cancel")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(theme::panel()))
+                                    .text_color(rgb(theme::muted()))
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                                    .hover(|style| style.bg(rgb(theme::surface())))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.close_secret_picker();
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("secret-picker-use")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(rgb(theme::accent()))
+                                    .text_color(rgb(theme::canvas()))
+                                    .hover(|style| style.opacity(0.85))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.apply_secret_picker();
+                                        cx.notify();
+                                    }))
+                                    .child("Use Secret"),
+                            ),
+                    ),
+            )
+    }
+
+    /// One clickable input row of the secret picker, with inline caret.
+    fn secret_picker_input(
+        &self,
+        picker: &SecretPickerState,
+        input: SecretPickerInput,
+        label: &str,
+        value: &str,
+        placeholder: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = picker.active_input == input;
+        let mut field = div()
+            .id(("secret-input", input.index()))
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(if active {
+                rgb(theme::surface())
+            } else {
+                rgb(theme::panel())
+            })
+            .border_1()
+            .border_color(if active {
+                rgb(theme::accent())
+            } else {
+                rgb(theme::border())
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.state.focus_secret_picker_input(input);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(if active {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::muted())
+                    })
+                    .child(label.to_owned()),
+            );
+        if value.is_empty() {
+            if active {
+                field = field.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(theme::accent()))
+                        .child("▌"),
+                );
+            }
+            field = field.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child(placeholder.to_owned()),
+            );
+        } else {
+            field = field.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(theme::text()))
+                    .child(value.to_owned()),
+            );
+            if active {
+                field = field.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(theme::accent()))
+                        .child("▌"),
+                );
             }
         }
-
-        row
+        field
     }
 
     fn form_button(
@@ -3214,7 +3914,7 @@ impl PyloraApp {
             .bg(if save {
                 rgb(theme::accent())
             } else {
-                rgb(theme::canvas())
+                rgb(theme::panel())
             })
             .text_color(if save { rgb(theme::canvas()) } else { color })
             .border_1()
@@ -3328,6 +4028,7 @@ impl PyloraApp {
         modal_shell(
             "Unlock Vault",
             "ML-KEM-1024 + X25519 VMK · XChaCha20-Poly1305 per-file encryption at rest",
+            px(480.),
             content,
         )
     }
@@ -3415,6 +4116,30 @@ impl Render for PyloraApp {
                 let keystroke = &event.keystroke;
                 // An open dialog modal owns every keystroke.
                 if this.state.dialog_open() {
+                    let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+                    if command {
+                        match keystroke.key.as_str() {
+                            "v" => {
+                                if let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                {
+                                    let cleaned = text
+                                        .chars()
+                                        .filter(|ch| !matches!(ch, '\r' | '\n'))
+                                        .collect::<String>();
+                                    if !cleaned.is_empty() {
+                                        this.state.dialog_paste(&cleaned);
+                                    }
+                                }
+                            }
+                            "u" | "backspace" => this.state.dialog_clear_active_field(),
+                            // Other chords stay inert: never type a literal letter
+                            // while Ctrl or Cmd is held.
+                            _ => return,
+                        }
+                        cx.notify();
+                        return;
+                    }
                     this.state.dialog_key(
                         keystroke.key.as_str(),
                         keystroke.key_char.as_deref(),
@@ -3537,7 +4262,7 @@ impl Render for PyloraApp {
 }
 
 /// Centered modal shell over a dimmed scrim.
-fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
+fn modal_shell(title: &str, subtitle: &str, width: Pixels, content: Div) -> Div {
     let scrim: Hsla = rgb(theme::canvas()).into();
     div()
         .absolute()
@@ -3551,7 +4276,7 @@ fn modal_shell(title: &str, subtitle: &str, content: Div) -> Div {
         .occlude()
         .child(
             div()
-                .w(px(520.))
+                .w(width)
                 .flex()
                 .flex_col()
                 .gap_3()

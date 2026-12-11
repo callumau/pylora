@@ -16,6 +16,7 @@ use pylora_core::{
     validate_jump_host,
 };
 
+use crate::settings::PasswordManagerChoice;
 use crate::state::protocol_label;
 
 /// Focusable rows of the add/edit connection form, in `Tab` order.
@@ -84,6 +85,506 @@ impl FormField {
     }
 }
 
+/// Secret-reference schemes offered as provider pills in the picker.
+pub const SECRET_SCHEMES: [&str; 7] = [
+    "op",
+    "bw",
+    "keychain",
+    "keepassxc",
+    "pass",
+    "ssh-agent",
+    "var",
+];
+
+/// Human label of a secret-reference scheme pill.
+#[must_use]
+pub fn secret_scheme_label(scheme: &str) -> &'static str {
+    match scheme {
+        "op" => "1Password",
+        "bw" => "Bitwarden",
+        "keychain" => "OS Keychain",
+        "keepassxc" => "KeePassXC",
+        "pass" => "pass",
+        "ssh-agent" => "SSH Agent",
+        "var" => "Variable",
+        _ => "Custom",
+    }
+}
+
+/// Input row that receives typing inside the secret picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPickerInput {
+    VaultOrGroup,
+    ItemName,
+    CustomAttribute,
+}
+
+impl SecretPickerInput {
+    /// Stable index used for GPUI element ids.
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::VaultOrGroup => 0,
+            Self::ItemName => 1,
+            Self::CustomAttribute => 2,
+        }
+    }
+}
+
+/// Attribute of the selected secret item written into the reference URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretAttributeKind {
+    Password,
+    Username,
+    Notes,
+    PrivateKey,
+    Custom,
+}
+
+impl SecretAttributeKind {
+    /// Every attribute pill, left to right.
+    pub const ALL: [Self; 5] = [
+        Self::Password,
+        Self::Username,
+        Self::Notes,
+        Self::PrivateKey,
+        Self::Custom,
+    ];
+
+    /// Pill label shown in the picker.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Username => "username",
+            Self::Notes => "notes",
+            Self::PrivateKey => "private key",
+            Self::Custom => "Custom field",
+        }
+    }
+
+    /// Stable index used for GPUI element ids.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|kind| *kind == self)
+            .unwrap_or_default()
+    }
+
+    /// Split a URI attribute segment back into a pill and its custom text.
+    fn from_uri_segment(segment: &str) -> (Self, String) {
+        match segment {
+            "password" | "" => (Self::Password, String::new()),
+            "username" => (Self::Username, String::new()),
+            "notes" => (Self::Notes, String::new()),
+            "private_key" => (Self::PrivateKey, String::new()),
+            other => (Self::Custom, other.to_owned()),
+        }
+    }
+}
+
+/// One discovered secret item offered by the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretPickerItem {
+    pub scheme: String,
+    pub vault: Option<String>,
+    pub name: String,
+    pub reference_base: String,
+}
+
+impl SecretPickerItem {
+    /// Discover an item from a reference already stored in the vault.
+    ///
+    /// Discovery is a placeholder for the live CLI listing that ships with
+    /// `feat/secret-picker-backend`; manual entry always stays available.
+    #[must_use]
+    pub fn from_reference(reference: &SecretRef) -> Option<Self> {
+        let scheme = reference.scheme().to_owned();
+        let path = reference.path();
+        if path.is_empty() {
+            return None;
+        }
+        let (vault, name) = match scheme.as_str() {
+            "op" => {
+                // `op://vault/item[/attribute]`; the bare `op://item` form has
+                // no vault segment.
+                let mut parts = path.splitn(3, '/');
+                let first = parts.next().unwrap_or_default();
+                parts.next().map_or((None, first.to_owned()), |item| {
+                    (Some(first.to_owned()), item.to_owned())
+                })
+            }
+            "keychain" => path.split_once('/').map_or_else(
+                || (None, path.to_owned()),
+                |(service, account)| (Some(service.to_owned()), account.to_owned()),
+            ),
+            "keepassxc" => path.split_once('#').map_or_else(
+                || (None, path.to_owned()),
+                |(database, entry)| (Some(database.to_owned()), entry.to_owned()),
+            ),
+            _ => (None, path.to_owned()),
+        };
+        Some(Self {
+            scheme,
+            vault,
+            name,
+            reference_base: reference.as_uri(),
+        })
+    }
+}
+
+/// Inline secret-reference picker state, owned by the connection form.
+#[derive(Debug, Clone)]
+pub struct SecretPickerState {
+    /// True while the picker panel is expanded inside the connection modal.
+    pub open: bool,
+    pub provider_scheme: String,
+    pub vault_or_group: String,
+    pub item_name: String,
+    pub attribute_kind: SecretAttributeKind,
+    pub custom_attribute: String,
+    pub active_input: SecretPickerInput,
+    pub items: Vec<SecretPickerItem>,
+}
+
+impl SecretPickerState {
+    /// Closed picker for `provider_scheme`, falling back to `op`.
+    #[must_use]
+    pub fn new(provider_scheme: &str) -> Self {
+        let provider_scheme = normalize_scheme(provider_scheme);
+        let active_input = if matches!(provider_scheme.as_str(), "op" | "keychain" | "keepassxc") {
+            SecretPickerInput::VaultOrGroup
+        } else {
+            SecretPickerInput::ItemName
+        };
+        Self {
+            open: false,
+            provider_scheme,
+            vault_or_group: String::new(),
+            item_name: String::new(),
+            attribute_kind: SecretAttributeKind::Password,
+            custom_attribute: String::new(),
+            active_input,
+            items: Vec::new(),
+        }
+    }
+
+    /// Scheme seeded from the user's preferred password manager.
+    #[must_use]
+    pub fn scheme_for(choice: PasswordManagerChoice) -> &'static str {
+        match choice {
+            PasswordManagerChoice::Auto | PasswordManagerChoice::OnePassword => "op",
+            PasswordManagerChoice::Keychain => "keychain",
+            PasswordManagerChoice::Bitwarden => "bw",
+            PasswordManagerChoice::KeePassXc => "keepassxc",
+            PasswordManagerChoice::Pass => "pass",
+        }
+    }
+
+    /// Picker prefilled from an existing reference, keeping `provider_scheme`
+    /// when the field is blank or cannot be parsed.
+    #[must_use]
+    pub fn from_secret_ref(provider_scheme: &str, raw: &str) -> Self {
+        let mut picker = Self::new(provider_scheme);
+        if let Ok(reference) = SecretRef::parse(raw) {
+            picker.provider_scheme = reference.scheme().to_owned();
+            picker.fill_from_path(reference.path());
+        }
+        picker
+    }
+
+    fn fill_from_path(&mut self, path: &str) {
+        match self.provider_scheme.as_str() {
+            "op" => {
+                let mut parts = path.splitn(3, '/');
+                let vault = parts.next().unwrap_or_default();
+                match parts.next() {
+                    Some(item) => {
+                        self.vault_or_group = vault.to_owned();
+                        self.item_name = item.to_owned();
+                        if let Some(attribute) = parts.next() {
+                            self.set_attribute(attribute);
+                        }
+                    }
+                    None => self.item_name = vault.to_owned(),
+                }
+            }
+            "bw" => {
+                if let Some((item, attribute)) = path.split_once('/') {
+                    self.item_name = item.to_owned();
+                    self.set_attribute(attribute);
+                } else {
+                    self.item_name = path.to_owned();
+                }
+            }
+            "keychain" => {
+                if let Some((service, account)) = path.split_once('/') {
+                    self.vault_or_group = service.to_owned();
+                    self.item_name = account.to_owned();
+                } else {
+                    self.vault_or_group = path.to_owned();
+                }
+            }
+            "keepassxc" => {
+                if let Some((database, entry)) = path.split_once('#') {
+                    self.vault_or_group = database.to_owned();
+                    self.item_name = entry.to_owned();
+                } else {
+                    self.vault_or_group = path.to_owned();
+                }
+            }
+            _ => self.item_name = path.to_owned(),
+        }
+        self.active_input = self.default_input();
+    }
+
+    fn set_attribute(&mut self, attribute: &str) {
+        let (kind, custom) = SecretAttributeKind::from_uri_segment(attribute);
+        self.attribute_kind = kind;
+        self.custom_attribute = custom;
+    }
+
+    fn default_input(&self) -> SecretPickerInput {
+        if self.vault_visible() {
+            SecretPickerInput::VaultOrGroup
+        } else {
+            SecretPickerInput::ItemName
+        }
+    }
+
+    /// Whether this scheme groups items under a vault/service/database.
+    #[must_use]
+    pub fn vault_visible(&self) -> bool {
+        matches!(
+            self.provider_scheme.as_str(),
+            "op" | "keychain" | "keepassxc"
+        )
+    }
+
+    /// Whether this scheme addresses a field inside the item.
+    #[must_use]
+    pub fn attribute_visible(&self) -> bool {
+        matches!(self.provider_scheme.as_str(), "op" | "bw")
+    }
+
+    /// Label of the vault/service/database input for the current scheme.
+    #[must_use]
+    pub fn vault_label(&self) -> &'static str {
+        match self.provider_scheme.as_str() {
+            "keychain" => "Service",
+            "keepassxc" => "Database path",
+            _ => "Vault",
+        }
+    }
+
+    /// Placeholder of the vault/service/database input.
+    #[must_use]
+    pub fn vault_placeholder(&self) -> &'static str {
+        match self.provider_scheme.as_str() {
+            "keychain" => "pylora",
+            "keepassxc" => "~/vaults/infra.kdbx",
+            _ => "acme-infra",
+        }
+    }
+
+    /// Label of the item/entry input for the current scheme.
+    #[must_use]
+    pub fn item_label(&self) -> &'static str {
+        match self.provider_scheme.as_str() {
+            "keychain" => "Account",
+            "keepassxc" => "Entry",
+            "pass" => "Entry",
+            "ssh-agent" => "Key",
+            "var" => "Variable",
+            _ => "Item",
+        }
+    }
+
+    /// Placeholder of the item/entry input.
+    #[must_use]
+    pub fn item_placeholder(&self) -> &'static str {
+        match self.provider_scheme.as_str() {
+            "op" | "bw" => "prod-bastion-1",
+            "keychain" => "alice@bastion1",
+            "keepassxc" => "Bastions/prod-bastion-1",
+            "ssh-agent" => "pylora/prod-bastion",
+            "var" => "prod_ssh_password",
+            _ => "infra/bastions/prod",
+        }
+    }
+
+    /// Switch provider pill, keeping typed values that still apply.
+    pub fn set_scheme(&mut self, scheme: &str) {
+        self.provider_scheme = normalize_scheme(scheme);
+        if !self.attribute_visible() {
+            self.attribute_kind = SecretAttributeKind::Password;
+            self.custom_attribute.clear();
+        }
+        self.active_input = self.default_input();
+    }
+
+    /// Step focus through the visible picker inputs.
+    pub fn cycle_input(&mut self, forward: bool) {
+        let inputs = self.visible_inputs();
+        let current = inputs
+            .iter()
+            .position(|input| *input == self.active_input)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % inputs.len()
+        } else {
+            (current + inputs.len() - 1) % inputs.len()
+        };
+        self.active_input = inputs[next];
+    }
+
+    fn visible_inputs(&self) -> Vec<SecretPickerInput> {
+        let mut inputs = Vec::new();
+        if self.vault_visible() {
+            inputs.push(SecretPickerInput::VaultOrGroup);
+        }
+        inputs.push(SecretPickerInput::ItemName);
+        if self.attribute_visible() && self.attribute_kind == SecretAttributeKind::Custom {
+            inputs.push(SecretPickerInput::CustomAttribute);
+        }
+        inputs
+    }
+
+    /// Focus one picker input (click or programmatic focus).
+    pub fn focus_input(&mut self, input: SecretPickerInput) {
+        self.active_input = input;
+    }
+
+    /// Append typed characters to the focused picker input.
+    pub fn insert_str(&mut self, text: &str) {
+        let text = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if text.is_empty() {
+            return;
+        }
+        self.buffer_mut().push_str(&text);
+    }
+
+    /// Delete the last typed character of the focused picker input.
+    pub fn backspace(&mut self) {
+        self.buffer_mut().pop();
+    }
+
+    /// Clear the focused picker input.
+    pub fn clear_active(&mut self) {
+        self.buffer_mut().clear();
+    }
+
+    fn buffer_mut(&mut self) -> &mut String {
+        match self.active_input {
+            SecretPickerInput::VaultOrGroup => &mut self.vault_or_group,
+            SecretPickerInput::ItemName => &mut self.item_name,
+            SecretPickerInput::CustomAttribute => &mut self.custom_attribute,
+        }
+    }
+
+    /// Fill the vault and item fields from one discovered item.
+    pub fn apply_item(&mut self, item: &SecretPickerItem) {
+        self.provider_scheme = normalize_scheme(&item.scheme);
+        if let Some(vault) = item.vault.as_deref() {
+            self.vault_or_group = vault.to_owned();
+        }
+        self.item_name = item.name.clone();
+        self.active_input = SecretPickerInput::ItemName;
+    }
+
+    /// Items of the active scheme matching the typed item name / filter.
+    #[must_use]
+    pub fn filtered_items(&self) -> Vec<&SecretPickerItem> {
+        let query = self.item_name.trim().to_lowercase();
+        self.items
+            .iter()
+            .filter(|item| item.scheme == self.provider_scheme)
+            .filter(|item| {
+                query.is_empty()
+                    || item.name.to_lowercase().contains(&query)
+                    || item.reference_base.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// Attribute segment written into the URI, `None` when it is incomplete.
+    #[must_use]
+    pub fn attribute_segment(&self) -> Option<String> {
+        let segment = match self.attribute_kind {
+            SecretAttributeKind::Password => "password".to_owned(),
+            SecretAttributeKind::Username => "username".to_owned(),
+            SecretAttributeKind::Notes => "notes".to_owned(),
+            SecretAttributeKind::PrivateKey => "private_key".to_owned(),
+            SecretAttributeKind::Custom => secret_segment(&self.custom_attribute),
+        };
+        (!segment.is_empty()).then_some(segment)
+    }
+
+    /// Build the `scheme://path` URI for the current picker values.
+    ///
+    /// Returns `None` while the selection is incomplete, and only ever returns
+    /// a URI that [`SecretRef::parse`] accepts.
+    #[must_use]
+    pub fn build_uri(&self) -> Option<String> {
+        let item = secret_segment(&self.item_name);
+        if item.is_empty() {
+            return None;
+        }
+        let vault = secret_segment(&self.vault_or_group);
+        let uri = match self.provider_scheme.as_str() {
+            "op" => {
+                let attribute = self.attribute_segment()?;
+                if vault.is_empty() {
+                    format!("op://{item}/{attribute}")
+                } else {
+                    format!("op://{vault}/{item}/{attribute}")
+                }
+            }
+            "bw" => format!("bw://{item}/{}", self.attribute_segment()?),
+            "keychain" => {
+                if vault.is_empty() {
+                    return None;
+                }
+                format!("keychain://{vault}/{item}")
+            }
+            "keepassxc" => {
+                if vault.is_empty() {
+                    return None;
+                }
+                format!("keepassxc://{vault}#{item}")
+            }
+            "pass" => format!("pass://{item}"),
+            "ssh-agent" => format!("ssh-agent://{item}"),
+            "var" => format!("var://{item}"),
+            _ => return None,
+        };
+        SecretRef::parse(&uri).ok().map(|_| uri)
+    }
+}
+
+/// Normalise a provider scheme, falling back to `op` for unknown input.
+fn normalize_scheme(scheme: &str) -> String {
+    let trimmed = scheme.trim().trim_end_matches("://");
+    if SECRET_SCHEMES.contains(&trimmed) {
+        trimmed.to_owned()
+    } else {
+        "op".to_owned()
+    }
+}
+
+/// Trim a URI segment and replace inner whitespace so the URI stays parseable.
+fn secret_segment(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| if ch.is_whitespace() { '_' } else { ch })
+        .collect()
+}
+
 /// Typed state of the add (`editing_id: None`) or edit connection modal.
 #[derive(Debug, Clone)]
 pub struct ConnectionFormState {
@@ -106,6 +607,8 @@ pub struct ConnectionFormState {
     pub logging_enabled: bool,
     /// Row that receives typed characters.
     pub active_field: FormField,
+    /// Inline secret-reference picker, closed by default.
+    pub secret_picker: SecretPickerState,
     /// Validation or persistence failure shown inside the modal.
     pub error: Option<String>,
 }
@@ -138,6 +641,7 @@ impl ConnectionFormState {
             tags: String::new(),
             logging_enabled: true,
             active_field: FormField::Name,
+            secret_picker: SecretPickerState::new("op"),
             error: None,
         }
     }
@@ -166,6 +670,7 @@ impl ConnectionFormState {
             tags: connection.tags.join(", "),
             logging_enabled: connection.logging_enabled,
             active_field: FormField::Name,
+            secret_picker: SecretPickerState::new("op"),
             error: None,
         }
     }
@@ -238,51 +743,94 @@ impl ConnectionFormState {
 
     /// Append typed characters to the focused text field.
     pub fn insert_str(&mut self, text: &str) {
-        match self.active_field {
-            FormField::Name => self.name.push_str(text),
-            FormField::Host => self.host.push_str(text),
-            FormField::Port => self.port.push_str(text),
-            FormField::Username => self.username.push_str(text),
-            FormField::SecretRef => self.secret_ref.push_str(text),
-            FormField::JumpHost => self.jump_host.push_str(text),
-            FormField::IdentityFile => self.identity_file.push_str(text),
-            FormField::Tags => self.tags.push_str(text),
-            FormField::Protocol | FormField::Folder | FormField::Logging => {}
-            FormField::Save | FormField::Cancel => {}
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.push_str(text);
         }
+    }
+
+    /// Insert pasted text into the focused text field without line breaks.
+    pub fn paste(&mut self, text: &str) {
+        let cleaned = text
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.insert_str(&cleaned);
     }
 
     /// Delete the last typed character of the focused text field.
     pub fn backspace(&mut self) {
-        match self.active_field {
-            FormField::Name => {
-                self.name.pop();
-            }
-            FormField::Host => {
-                self.host.pop();
-            }
-            FormField::Port => {
-                self.port.pop();
-            }
-            FormField::Username => {
-                self.username.pop();
-            }
-            FormField::SecretRef => {
-                self.secret_ref.pop();
-            }
-            FormField::JumpHost => {
-                self.jump_host.pop();
-            }
-            FormField::IdentityFile => {
-                self.identity_file.pop();
-            }
-            FormField::Tags => {
-                self.tags.pop();
-            }
-            FormField::Protocol | FormField::Folder | FormField::Logging => {}
-            FormField::Save | FormField::Cancel => {}
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.pop();
         }
         self.error = None;
+    }
+
+    /// Clear the focused text field.
+    pub fn clear_active_field(&mut self) {
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.clear();
+        }
+        self.error = None;
+    }
+
+    /// Raw typed text of a text row; `None` for protocol, folder and action
+    /// rows, which render their own controls.
+    #[must_use]
+    pub fn raw_text(&self, field: FormField) -> Option<&str> {
+        self.field_text(field).map(String::as_str)
+    }
+
+    /// Hint rendered in dim text while a text row is still empty.
+    #[must_use]
+    pub fn placeholder(field: FormField) -> &'static str {
+        match field {
+            FormField::Name => "prod-bastion-1",
+            FormField::Host => "bastion1.acme.internal",
+            FormField::Port => "22",
+            FormField::Username => "alice",
+            FormField::SecretRef => "op://infra/bastion/password",
+            FormField::JumpHost => "user@bastion:2222 (optional)",
+            FormField::IdentityFile => "~/.ssh/id_ed25519 (optional)",
+            FormField::Tags => "prod, bastion",
+            FormField::Protocol | FormField::Folder | FormField::Logging => "",
+            FormField::Save | FormField::Cancel => "",
+        }
+    }
+
+    fn field_text(&self, field: FormField) -> Option<&String> {
+        match field {
+            FormField::Name => Some(&self.name),
+            FormField::Host => Some(&self.host),
+            FormField::Port => Some(&self.port),
+            FormField::Username => Some(&self.username),
+            FormField::SecretRef => Some(&self.secret_ref),
+            FormField::JumpHost => Some(&self.jump_host),
+            FormField::IdentityFile => Some(&self.identity_file),
+            FormField::Tags => Some(&self.tags),
+            FormField::Protocol | FormField::Folder | FormField::Logging => None,
+            FormField::Save | FormField::Cancel => None,
+        }
+    }
+
+    fn field_text_mut(&mut self, field: FormField) -> Option<&mut String> {
+        match field {
+            FormField::Name => Some(&mut self.name),
+            FormField::Host => Some(&mut self.host),
+            FormField::Port => Some(&mut self.port),
+            FormField::Username => Some(&mut self.username),
+            FormField::SecretRef => Some(&mut self.secret_ref),
+            FormField::JumpHost => Some(&mut self.jump_host),
+            FormField::IdentityFile => Some(&mut self.identity_file),
+            FormField::Tags => Some(&mut self.tags),
+            FormField::Protocol | FormField::Folder | FormField::Logging => None,
+            FormField::Save | FormField::Cancel => None,
+        }
     }
 
     /// Left/right arrows on non-text rows: cycle protocol, folder, or logging.
@@ -456,6 +1004,12 @@ impl UnlockDialogState {
     /// Delete the last typed character.
     pub fn backspace(&mut self) {
         self.password.pop();
+    }
+
+    /// Clear the typed password buffer (Ctrl+U).
+    pub fn clear(&mut self) {
+        self.password.clear();
+        self.error = None;
     }
 
     /// True when nothing has been typed yet.
@@ -795,5 +1349,147 @@ mod tests {
         assert_eq!(password.expose_secret(), "hunter");
         assert!(dialog.is_empty());
         assert!(dialog.take_password().is_none());
+    }
+
+    #[test]
+    fn raw_text_placeholders_and_paste_cover_every_text_row() {
+        let mut form = filled_form();
+        assert_eq!(form.raw_text(FormField::Name), Some("lab-nas"));
+        assert_eq!(form.raw_text(FormField::Port), Some("22"));
+        assert_eq!(form.raw_text(FormField::Protocol), None);
+        assert_eq!(form.raw_text(FormField::Save), None);
+        assert_eq!(
+            ConnectionFormState::placeholder(FormField::SecretRef),
+            "op://infra/bastion/password"
+        );
+        assert_eq!(ConnectionFormState::placeholder(FormField::Protocol), "");
+
+        form.active_field = FormField::Host;
+        form.clear_active_field();
+        assert_eq!(form.raw_text(FormField::Host), Some(""));
+        form.paste("nas.lab\r\n.example.com");
+        assert_eq!(form.host, "nas.lab.example.com");
+    }
+
+    #[test]
+    fn secret_picker_builds_every_provider_uri() {
+        let mut picker = SecretPickerState::new("op");
+        assert!(picker.build_uri().is_none());
+        picker.vault_or_group = "infra".to_owned();
+        picker.item_name = "bastion".to_owned();
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("op://infra/bastion/password")
+        );
+
+        picker.set_scheme("bw");
+        assert_eq!(picker.build_uri().as_deref(), Some("bw://bastion/password"));
+        picker.attribute_kind = SecretAttributeKind::Notes;
+        assert_eq!(picker.build_uri().as_deref(), Some("bw://bastion/notes"));
+
+        picker.set_scheme("keychain");
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("keychain://infra/bastion")
+        );
+
+        picker.set_scheme("keepassxc");
+        picker.vault_or_group = "~/vaults/infra.kdbx".to_owned();
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("keepassxc://~/vaults/infra.kdbx#bastion")
+        );
+        picker.vault_or_group.clear();
+        assert!(picker.build_uri().is_none());
+
+        for scheme in ["pass", "ssh-agent", "var"] {
+            picker.set_scheme(scheme);
+            assert_eq!(picker.build_uri(), Some(format!("{scheme}://bastion")));
+        }
+
+        picker.set_scheme("op");
+        picker.vault_or_group.clear();
+        picker.attribute_kind = SecretAttributeKind::Custom;
+        picker.custom_attribute = "sudo password".to_owned();
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("op://bastion/sudo_password")
+        );
+        picker.custom_attribute.clear();
+        assert!(picker.build_uri().is_none());
+    }
+
+    #[test]
+    fn secret_picker_parses_existing_references_and_filters_items() {
+        let picker = SecretPickerState::from_secret_ref("bw", "op://acme-infra/prod-bastion/ssh");
+        assert_eq!(picker.provider_scheme, "op");
+        assert_eq!(picker.vault_or_group, "acme-infra");
+        assert_eq!(picker.item_name, "prod-bastion");
+        assert_eq!(picker.attribute_kind, SecretAttributeKind::Custom);
+        assert_eq!(picker.custom_attribute, "ssh");
+        assert!(!picker.open);
+
+        let picker = SecretPickerState::from_secret_ref("op", "keychain://pylora/alice@bastion1");
+        assert_eq!(picker.provider_scheme, "keychain");
+        assert_eq!(picker.vault_or_group, "pylora");
+        assert_eq!(picker.item_name, "alice@bastion1");
+
+        let picker = SecretPickerState::from_secret_ref("keychain", "not a reference");
+        assert_eq!(picker.provider_scheme, "keychain");
+        assert!(picker.item_name.is_empty());
+
+        let mut picker = SecretPickerState::new("op");
+        picker.items = vec![
+            SecretPickerItem {
+                scheme: "op".to_owned(),
+                vault: Some("acme-infra".to_owned()),
+                name: "prod-bastion".to_owned(),
+                reference_base: "op://acme-infra/prod-bastion/ssh".to_owned(),
+            },
+            SecretPickerItem {
+                scheme: "bw".to_owned(),
+                vault: None,
+                name: "prod-db".to_owned(),
+                reference_base: "bw://prod-db/password".to_owned(),
+            },
+        ];
+        assert_eq!(picker.filtered_items().len(), 1);
+        picker.item_name = "bastion".to_owned();
+        assert_eq!(picker.filtered_items().len(), 1);
+        picker.item_name.clear();
+        picker.set_scheme("bw");
+        assert_eq!(picker.filtered_items().len(), 1);
+        picker.apply_item(&picker.items[0].clone());
+        assert_eq!(picker.provider_scheme, "op");
+        assert_eq!(picker.vault_or_group, "acme-infra");
+        assert_eq!(picker.item_name, "prod-bastion");
+    }
+
+    #[test]
+    fn secret_picker_cycles_only_visible_inputs() {
+        let mut picker = SecretPickerState::new("keychain");
+        assert_eq!(picker.active_input, SecretPickerInput::VaultOrGroup);
+        picker.cycle_input(true);
+        assert_eq!(picker.active_input, SecretPickerInput::ItemName);
+        picker.cycle_input(true);
+        assert_eq!(picker.active_input, SecretPickerInput::VaultOrGroup);
+
+        picker.set_scheme("op");
+        picker.attribute_kind = SecretAttributeKind::Custom;
+        picker.cycle_input(true);
+        assert_eq!(picker.active_input, SecretPickerInput::ItemName);
+        picker.cycle_input(true);
+        assert_eq!(picker.active_input, SecretPickerInput::CustomAttribute);
+        picker.cycle_input(true);
+        assert_eq!(picker.active_input, SecretPickerInput::VaultOrGroup);
+        picker.insert_str("infra");
+        assert_eq!(picker.vault_or_group, "infra");
+        picker.backspace();
+        assert_eq!(picker.vault_or_group, "infr");
+        picker.clear_active();
+        assert!(picker.vault_or_group.is_empty());
+
+        picker.set_scheme("pass");
+        assert_eq!(picker.active_input, SecretPickerInput::ItemName);
     }
 }
