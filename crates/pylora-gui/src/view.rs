@@ -3301,6 +3301,14 @@ impl PyloraApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.state.toggle_secret_picker();
+                                if this
+                                    .state
+                                    .connection_form
+                                    .as_ref()
+                                    .is_some_and(|form| form.secret_picker.open)
+                                {
+                                    this.state.refresh_secret_picker_items();
+                                }
                                 cx.notify();
                             }))
                             .child(if form.secret_picker.open {
