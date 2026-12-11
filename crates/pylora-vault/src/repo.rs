@@ -598,6 +598,8 @@ mod tests {
             port: Some(22),
             username: Some("alice".to_owned()),
             secret_ref: Some(SecretRef::OnePassword("vault/item".to_owned())),
+            jump_host: None,
+            identity_file: None,
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
             extra: BTreeMap::new(),

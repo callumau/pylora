@@ -235,6 +235,8 @@ mod tests {
             port: Some(22),
             username: None,
             secret_ref: None,
+            jump_host: None,
+            identity_file: None,
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             logging_enabled: false,
             extra: BTreeMap::new(),

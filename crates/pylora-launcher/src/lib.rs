@@ -22,7 +22,8 @@ use std::process::{Child, Command};
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, TerminalAdapter,
-    VariableLayers, resolve_template, validate_hostname, validate_username,
+    VariableLayers, resolve_template, validate_hostname, validate_identity_file,
+    validate_jump_host, validate_username,
 };
 
 pub use autologin::{
@@ -81,6 +82,20 @@ impl ProtocolAdapter for SshProtocolAdapter {
         if let Some(port) = conn.port {
             args.push("-p".to_owned());
             args.push(port.to_string());
+        }
+
+        if let Some(jump) = conn.jump_host.as_deref() {
+            let jump = resolve_template(jump, layers)?;
+            validate_jump_host(&jump)?;
+            args.push("-J".to_owned());
+            args.push(jump);
+        }
+
+        if let Some(key) = conn.identity_file.as_deref() {
+            let key = resolve_template(key, layers)?;
+            validate_identity_file(&key)?;
+            args.push("-i".to_owned());
+            args.push(key);
         }
 
         let username = conn
@@ -275,6 +290,8 @@ mod tests {
             port: Some(2222),
             username: username.map(str::to_owned),
             secret_ref: None,
+            jump_host: None,
+            identity_file: None,
             tags: Vec::new(),
             logging_enabled: false,
             extra: BTreeMap::new(),
@@ -336,6 +353,103 @@ mod tests {
             without_user.args.last().map(String::as_str),
             Some("prod.internal")
         );
+    }
+
+    #[test]
+    fn appends_jump_host_and_identity_file_before_the_target() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.jump_host = Some("ops@bastion.example.com:2222".to_owned());
+        conn.identity_file = Some("~/.ssh/id_ed25519".to_owned());
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-J", "ops@bastion.example.com:2222"]),
+            "missing -J in {:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-i", "~/.ssh/id_ed25519"]),
+            "missing -i in {:?}",
+            spec.args
+        );
+        let len = spec.args.len();
+        assert_eq!(spec.args[len - 2], "--");
+        assert_eq!(spec.args[len - 1], "alice@example.com");
+    }
+
+    #[test]
+    fn resolves_templated_jump_host_and_identity_file() {
+        let layers = VariableLayers {
+            local_connection_overrides: BTreeMap::from([
+                (
+                    "bastion".to_owned(),
+                    "ops@bastion.example.com:2222".to_owned(),
+                ),
+                ("ssh_key".to_owned(), "~/.ssh/id_ed25519".to_owned()),
+            ]),
+            ..VariableLayers::default()
+        };
+        let mut conn = connection("example.com", Some("alice"));
+        conn.jump_host = Some("{{ var.bastion }}".to_owned());
+        conn.identity_file = Some("{{ var.ssh_key }}".to_owned());
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &layers)
+            .expect("launch spec");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-J", "ops@bastion.example.com:2222"])
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-i", "~/.ssh/id_ed25519"])
+        );
+    }
+
+    #[test]
+    fn rejects_injection_in_jump_host_and_identity_file() {
+        let layers = VariableLayers::default();
+
+        for jump in ["-oProxyCommand=sh", "bastion;rm -rf /"] {
+            let mut conn = connection("example.com", None);
+            conn.jump_host = Some(jump.to_owned());
+            let error = SshProtocolAdapter
+                .build_launch_spec(&conn, &layers)
+                .expect_err("jump host must be rejected");
+            assert!(
+                matches!(
+                    error,
+                    CoreError::Validation(
+                        pylora_core::ValidationError::LeadingDash { field: "jump_host" }
+                            | pylora_core::ValidationError::ShellMetacharacter { .. }
+                    )
+                ),
+                "jump {jump}"
+            );
+        }
+
+        for key in ["-oFoo", "-i/etc/passwd"] {
+            let mut conn = connection("example.com", None);
+            conn.identity_file = Some(key.to_owned());
+            let error = SshProtocolAdapter
+                .build_launch_spec(&conn, &layers)
+                .expect_err("identity file must be rejected");
+            assert!(matches!(
+                error,
+                CoreError::Validation(pylora_core::ValidationError::LeadingDash {
+                    field: "identity_file"
+                })
+            ));
+        }
     }
 
     #[test]

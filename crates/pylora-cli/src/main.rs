@@ -9,14 +9,22 @@
 
 #![deny(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-use pylora_core::{DeviceDiscovery, ProtocolKind};
-use pylora_launcher::SshConfigDiscovery;
+use pylora_core::{
+    ConnectionEntry, CoreError, DeviceDiscovery, LaunchSpec, ProtocolAdapter, ProtocolKind,
+    VariableLayers,
+};
+use pylora_launcher::{
+    RdpProtocolAdapter, SshConfigDiscovery, SshProtocolAdapter, VncProtocolAdapter,
+    spawn_launch_spec,
+};
 use pylora_logging::{LogFolderLayout, PtyRecordConfig, SessionLogStore, run_pty_recorded};
 use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
+use pylora_vault::{OverlayStore, VaultCatalog, VaultRepository};
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -42,6 +50,11 @@ Usage:
   pylora exec [--hold-on-error] -- <cmd> [args...]
                                     Run a command in this TTY, optionally keeping the
                                     tab open on failure so its output can be copied
+  pylora connect [--vault <path>] [--dry-run] <query>
+  pylora launch  [--vault <path>] [--dry-run] <query>
+                                    Launch the vault connection matching <query> (a
+                                    UUID, an exact name, or a unique host), or
+                                    print its argv with --dry-run
   pylora --help                     Show this help";
 
 #[cfg(unix)]
@@ -68,6 +81,7 @@ fn main() -> ExitCode {
         Some("status") => run_status(),
         Some("record") => run_record(args),
         Some("exec") => run_exec(args),
+        Some("connect" | "launch") => run_connect(args),
         Some("-h" | "--help") | None => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -376,6 +390,243 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
     })
 }
 
+/// Parsed `pylora connect` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConnectArgs {
+    vault: Option<PathBuf>,
+    dry_run: bool,
+    query: String,
+}
+
+/// `pylora connect`: load the vault, then launch or print the matching argv.
+fn run_connect(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_connect_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("pylora connect: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match connect(&parsed) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("pylora connect: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parse `connect` flags and its single `<query>` argument.
+///
+/// # Errors
+///
+/// Returns a short message for an unknown option, a dangling flag, a missing
+/// query, or more than one positional argument.
+fn parse_connect_args(mut args: impl Iterator<Item = String>) -> Result<ConnectArgs, String> {
+    let mut vault = None;
+    let mut dry_run = false;
+    let mut query = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--vault" => vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
+            "--dry-run" => dry_run = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => {
+                if query.is_some() {
+                    return Err(format!("unexpected argument '{other}' (one query only)"));
+                }
+                query = Some(other.to_owned());
+            }
+        }
+    }
+
+    Ok(ConnectArgs {
+        vault,
+        dry_run,
+        query: query.ok_or_else(|| "missing <query> (a UUID, name, or host)".to_owned())?,
+    })
+}
+
+/// Load the vault, resolve one connection, and launch (or print) its argv.
+fn connect(args: &ConnectArgs) -> Result<ExitCode, String> {
+    let spec = load_launch_spec(args)?;
+
+    if args.dry_run {
+        println!("{}", format_argv(&spec));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut child =
+        spawn_launch_spec(&spec).map_err(|error| format!("failed to launch: {error}"))?;
+    let status = child
+        .wait()
+        .map_err(|error| format!("failed to wait for '{}': {error}", spec.program))?;
+    Ok(exit_code(status))
+}
+
+/// Resolve `<query>` in the selected vault into a validated client argv.
+fn load_launch_spec(args: &ConnectArgs) -> Result<LaunchSpec, String> {
+    let root = args.vault.clone().unwrap_or_else(default_vault_root);
+    if !root.join("vault.json").is_file() {
+        return Err(format!(
+            "no vault at '{}' — create one in the Pylora app, or pass --vault <path>",
+            root.display()
+        ));
+    }
+
+    let repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    if repository.manifest().encrypted {
+        return Err(format!(
+            "vault '{}' at '{}' is encrypted and locked — unlock it in the app, or pass an unencrypted vault with --vault <path>",
+            repository.manifest().name,
+            root.display()
+        ));
+    }
+
+    let catalog = repository
+        .load_all(None)
+        .map_err(|error| error.to_string())?;
+    let connection = select_connection(&catalog.connections, &args.query)?;
+    let layers = variable_layers(&catalog, connection);
+    build_launch_spec(connection, &layers).map_err(|error| error.to_string())
+}
+
+/// Pick exactly one connection by UUID, exact (case-insensitive) name, or host.
+fn select_connection<'a>(
+    connections: &'a [ConnectionEntry],
+    query: &str,
+) -> Result<&'a ConnectionEntry, String> {
+    if let Ok(id) = Uuid::parse_str(query) {
+        return connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .ok_or_else(|| format!("no connection with id '{query}'"));
+    }
+
+    if let Some(connection) = connections
+        .iter()
+        .find(|connection| connection.name.eq_ignore_ascii_case(query))
+    {
+        return Ok(connection);
+    }
+
+    let hosts: Vec<&ConnectionEntry> = connections
+        .iter()
+        .filter(|connection| connection.host.eq_ignore_ascii_case(query))
+        .collect();
+    match hosts.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!(
+            "no connection matches '{query}' (expected a UUID, name, or host)"
+        )),
+        many => {
+            let names: Vec<&str> = many
+                .iter()
+                .map(|connection| connection.name.as_str())
+                .collect();
+            Err(format!(
+                "'{query}' matches {} connections: {}",
+                many.len(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// Build the protocol client argv, using the same adapters as the desktop app.
+fn build_launch_spec(
+    connection: &ConnectionEntry,
+    layers: &VariableLayers,
+) -> Result<LaunchSpec, CoreError> {
+    match &connection.protocol {
+        ProtocolKind::Ssh => SshProtocolAdapter.build_launch_spec(connection, layers),
+        ProtocolKind::Rdp => RdpProtocolAdapter::default().build_launch_spec(connection, layers),
+        ProtocolKind::Vnc => VncProtocolAdapter::default().build_launch_spec(connection, layers),
+        ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
+            "no launcher adapter for custom protocol '{name}'"
+        ))),
+    }
+}
+
+/// Four-layer variable resolution: folder defaults plus this user's local overlay.
+fn variable_layers(catalog: &VaultCatalog, connection: &ConnectionEntry) -> VariableLayers {
+    let mut folder_chain = Vec::new();
+    let mut cursor = connection.folder_id;
+    while let Some(folder_id) = cursor {
+        if folder_chain.contains(&folder_id) {
+            break;
+        }
+        let Some(folder) = catalog.folders.iter().find(|folder| folder.id == folder_id) else {
+            break;
+        };
+        folder_chain.push(folder.id);
+        cursor = folder.parent_id;
+    }
+    folder_chain.reverse();
+
+    let mut shared_defaults = BTreeMap::new();
+    for folder_id in &folder_chain {
+        if let Some(folder) = catalog
+            .folders
+            .iter()
+            .find(|folder| folder.id == *folder_id)
+        {
+            shared_defaults.extend(folder.defaults.clone());
+        }
+    }
+
+    let overlay = OverlayStore::default_xdg()
+        .ok()
+        .and_then(|store| store.load(catalog.manifest.vault_id).ok().flatten())
+        .unwrap_or_default();
+    overlay.to_variable_layers(
+        shared_defaults,
+        &folder_chain,
+        &connection.tags,
+        connection.id,
+        BTreeMap::new(),
+    )
+}
+
+/// Default vault root shared with the desktop app.
+fn default_vault_root() -> PathBuf {
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    data_dir.join("pylora").join("vaults").join("default")
+}
+
+/// Render an argv array for `--dry-run`, quoting only what needs it.
+fn format_argv(spec: &LaunchSpec) -> String {
+    std::iter::once(spec.program.as_str())
+        .chain(spec.args.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// POSIX-safe quoting for display only; the real launch never uses a shell.
+fn shell_quote(argument: &str) -> String {
+    let safe = !argument.is_empty()
+        && argument
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "-_./:=@+,".contains(ch));
+    if safe {
+        argument.to_owned()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
+}
+
 /// Keep the terminal tab open after a failure until the user acknowledges it.
 fn hold_on_error(code: i32) {
     eprintln!("\n[pylora] Command exited with status {code}. Press Enter to close...");
@@ -468,6 +719,7 @@ fn exit_code(status: std::process::ExitStatus) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_core::FolderEntry;
 
     fn args(values: &[&str]) -> std::vec::IntoIter<String> {
         values
@@ -736,6 +988,203 @@ mod tests {
 
         let error = parse_exec_args(args(&["stray", "--", "true"])).expect_err("stray");
         assert!(error.contains("unexpected argument 'stray'"), "{error}");
+    }
+
+    #[test]
+    fn parses_connect_flags_and_query() {
+        let parsed = parse_connect_args(args(&[
+            "--vault",
+            "/tmp/vault",
+            "--dry-run",
+            "prod-bastion-1",
+        ]))
+        .expect("parse");
+        assert_eq!(parsed.vault, Some(PathBuf::from("/tmp/vault")));
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.query, "prod-bastion-1");
+
+        let plain =
+            parse_connect_args(args(&["018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f"])).expect("parse");
+        assert!(plain.vault.is_none());
+        assert!(!plain.dry_run);
+        assert_eq!(plain.query, "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f");
+    }
+
+    #[test]
+    fn rejects_bad_connect_invocations() {
+        let error = parse_connect_args(args(&[])).expect_err("no query");
+        assert_eq!(error, "missing <query> (a UUID, name, or host)");
+
+        let error = parse_connect_args(args(&["--vault"])).expect_err("dangling flag");
+        assert_eq!(error, "missing value for --vault");
+
+        let error = parse_connect_args(args(&["--turbo", "host"])).expect_err("unknown");
+        assert_eq!(error, "unknown option '--turbo'");
+
+        let error = parse_connect_args(args(&["first", "second"])).expect_err("two queries");
+        assert!(error.contains("unexpected argument 'second'"), "{error}");
+    }
+
+    fn vault_connection(name: &str, host: &str) -> ConnectionEntry {
+        ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: host.to_owned(),
+            port: None,
+            username: None,
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn temp_vault(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pylora-cli-{label}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn dry_run_resolves_jump_host_and_identity_file_from_a_vault() {
+        let root = temp_vault("connect");
+        let repository = VaultRepository::init_plaintext(&root, "team").expect("init vault");
+        let folder = FolderEntry {
+            id: Uuid::new_v4(),
+            name: "prod".to_owned(),
+            parent_id: None,
+            defaults: BTreeMap::from([
+                (
+                    "bastion".to_owned(),
+                    "ops@bastion.example.com:2222".to_owned(),
+                ),
+                ("ssh_key".to_owned(), "~/.ssh/id_ed25519".to_owned()),
+            ]),
+        };
+        repository.save_folder(&folder, None).expect("save folder");
+
+        let mut connection = vault_connection("prod-web", "web.example.com");
+        connection.folder_id = Some(folder.id);
+        connection.username = Some("alice".to_owned());
+        connection.jump_host = Some("{{ var.bastion }}".to_owned());
+        connection.identity_file = Some("{{ var.ssh_key }}".to_owned());
+        repository
+            .save_connection(&connection, None)
+            .expect("save connection");
+
+        let spec = load_launch_spec(&ConnectArgs {
+            vault: Some(root.clone()),
+            dry_run: true,
+            query: "PROD-WEB".to_owned(),
+        })
+        .expect("launch spec");
+
+        assert_eq!(spec.program, "ssh");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-J", "ops@bastion.example.com:2222"]),
+            "missing -J in {:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-i", "~/.ssh/id_ed25519"]),
+            "missing -i in {:?}",
+            spec.args
+        );
+        assert_eq!(
+            spec.args.last().map(String::as_str),
+            Some("alice@web.example.com")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn connect_errors_clearly_for_missing_and_locked_vaults() {
+        let missing = temp_vault("missing");
+        let error = load_launch_spec(&ConnectArgs {
+            vault: Some(missing),
+            dry_run: true,
+            query: "anything".to_owned(),
+        })
+        .expect_err("missing vault");
+        assert!(error.contains("no vault at"), "{error}");
+
+        // A locked vault never touches the entity files.
+        let root = temp_vault("locked");
+        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::write(
+            root.join("vault.json"),
+            r#"{"vault_id":"018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f","name":"team","schema_version":1,"encrypted":true}"#,
+        )
+        .expect("manifest");
+        std::fs::write(root.join("vault.key.json"), "{}").expect("keyring");
+
+        let error = load_launch_spec(&ConnectArgs {
+            vault: Some(root.clone()),
+            dry_run: true,
+            query: "anything".to_owned(),
+        })
+        .expect_err("locked vault");
+        assert!(error.contains("encrypted and locked"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selects_connection_by_id_name_or_unique_host() {
+        let bastion = vault_connection("prod-bastion-1", "bastion.example.com");
+        let shared = vault_connection("shared-a", "shared.example.com");
+        let shared_b = vault_connection("shared-b", "shared.example.com");
+        let connections = vec![bastion.clone(), shared, shared_b];
+
+        assert_eq!(
+            select_connection(&connections, &bastion.id.to_string()).expect("uuid"),
+            &bastion
+        );
+        assert_eq!(
+            select_connection(&connections, "PROD-BASTION-1").expect("name"),
+            &bastion
+        );
+        assert_eq!(
+            select_connection(&connections, "bastion.example.com").expect("host"),
+            &bastion
+        );
+
+        let error = select_connection(&connections, "shared.example.com").expect_err("ambiguous");
+        assert!(error.contains("matches 2 connections"), "{error}");
+        let error = select_connection(&connections, "nope").expect_err("unknown");
+        assert!(error.contains("no connection matches 'nope'"), "{error}");
+    }
+
+    #[test]
+    fn renders_dry_run_argv_without_a_shell() {
+        let spec = LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec![
+                "-J".to_owned(),
+                "ops@bastion:2222".to_owned(),
+                "-i".to_owned(),
+                "/home/alice/.ssh/id ed25519".to_owned(),
+                "--".to_owned(),
+                "alice@example.com".to_owned(),
+            ],
+            env: BTreeMap::new(),
+        };
+        assert_eq!(
+            format_argv(&spec),
+            "ssh -J ops@bastion:2222 -i '/home/alice/.ssh/id ed25519' -- alice@example.com"
+        );
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
     #[test]

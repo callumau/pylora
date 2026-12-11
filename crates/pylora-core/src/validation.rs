@@ -26,6 +26,10 @@ pub enum ValidationError {
     Whitespace { field: &'static str },
     #[error("{field} must not contain control characters")]
     ControlCharacter { field: &'static str },
+    #[error("{field} must be a port between 1 and 65535")]
+    InvalidPort { field: &'static str },
+    #[error("jump host must be comma-separated '[user@]host[:port]' hops")]
+    InvalidJumpHost,
     #[error("{field} must not contain shell metacharacter '{character}'")]
     ShellMetacharacter {
         field: &'static str,
@@ -55,6 +59,91 @@ pub fn validate_hostname(host: &str) -> Result<(), ValidationError> {
 /// shell metacharacters.
 pub fn validate_username(user: &str) -> Result<(), ValidationError> {
     validate_token("username", user, None)
+}
+
+/// Validate an OpenSSH `ProxyJump` target (`-J hop1,hop2`).
+///
+/// Each hop may be `[user@]host[:port]`; the user, host, and port are
+/// validated individually so a shared vault can never inject an option or
+/// shell syntax through a jump host.
+///
+/// # Errors
+///
+/// Rejects empty values, a leading `-`, whitespace, control characters, and
+/// shell metacharacters, plus any hop with an invalid user, host, or port.
+/// An unbracketed IPv6 literal is rejected because a trailing `:port` would be
+/// ambiguous; use `[addr]:port` instead.
+pub fn validate_jump_host(raw: &str) -> Result<(), ValidationError> {
+    validate_token("jump_host", raw, None)?;
+    for hop in raw.split(',') {
+        validate_jump_hop(hop)?;
+    }
+    Ok(())
+}
+
+/// Validate an SSH identity file path passed via `-i`.
+///
+/// A path is handed to `ssh` as a single argv element, so spaces are harmless;
+/// only empty values, a leading `-` (option injection), and control characters
+/// (including NUL) are rejected.
+///
+/// # Errors
+///
+/// Rejects empty values, a leading `-`, and control characters.
+pub fn validate_identity_file(path: &str) -> Result<(), ValidationError> {
+    let field = "identity_file";
+    if path.is_empty() {
+        return Err(ValidationError::Empty { field });
+    }
+    if path.starts_with('-') {
+        return Err(ValidationError::LeadingDash { field });
+    }
+    if path.chars().any(char::is_control) {
+        return Err(ValidationError::ControlCharacter { field });
+    }
+    Ok(())
+}
+
+fn validate_jump_hop(hop: &str) -> Result<(), ValidationError> {
+    let (user, target) = match hop.split_once('@') {
+        Some((user, target)) => (Some(user), target),
+        None => (None, hop),
+    };
+    let (host, port) = split_host_port(target)?;
+    if let Some(user) = user {
+        validate_username(user)?;
+    }
+    if let Some(port) = port {
+        let parsed = port
+            .parse::<u16>()
+            .map_err(|_| ValidationError::InvalidPort { field: "jump_host" })?;
+        if parsed == 0 {
+            return Err(ValidationError::InvalidPort { field: "jump_host" });
+        }
+    }
+    validate_hostname(host)
+}
+
+/// Split `host[:port]`, honouring bracketed IPv6 addresses.
+fn split_host_port(target: &str) -> Result<(&str, Option<&str>), ValidationError> {
+    if let Some(rest) = target.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or(ValidationError::InvalidJumpHost)?;
+        return match tail {
+            "" => Ok((host, None)),
+            _ => tail
+                .strip_prefix(':')
+                .map(|port| (host, Some(port)))
+                .ok_or(ValidationError::InvalidJumpHost),
+        };
+    }
+    match target.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => Ok((host, Some(port))),
+        // An unbracketed IPv6 literal cannot carry an unambiguous port.
+        Some(_) => Err(ValidationError::InvalidJumpHost),
+        None => Ok((target, None)),
+    }
 }
 
 fn validate_token(
@@ -193,6 +282,78 @@ mod tests {
             Err(ValidationError::TooLong {
                 field: "host",
                 max: MAX_HOSTNAME_LEN
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_jump_host_specs() {
+        for jump in [
+            "bastion.example.com",
+            "alice@bastion:2222",
+            "hop1,user@hop2:2200",
+            "ops@bastion.example.com:22,inner.example.com",
+            "[fe80::1]:2222",
+        ] {
+            assert_eq!(validate_jump_host(jump), Ok(()), "jump {jump}");
+        }
+    }
+
+    #[test]
+    fn rejects_injecting_jump_hosts() {
+        for jump in [
+            "",
+            "-oProxyCommand=sh",
+            "host;rm -rf /",
+            "host|cat",
+            "host$(id)",
+            "host`id`",
+            "host\nother",
+            "host other",
+            "host:0",
+            "host:99999",
+            "host:notaport",
+            "-user@host",
+            "user@-host",
+            "hop1,,",
+            "host:22:33",
+        ] {
+            assert!(
+                validate_jump_host(jump).is_err(),
+                "jump {jump:?} should be rejected"
+            );
+        }
+        assert_eq!(
+            validate_jump_host("host:0"),
+            Err(ValidationError::InvalidPort { field: "jump_host" })
+        );
+    }
+
+    #[test]
+    fn accepts_and_rejects_identity_files() {
+        for path in [
+            "~/.ssh/id_ed25519",
+            "/home/alice/.ssh/id_rsa",
+            "keys/with space.pem",
+        ] {
+            assert_eq!(validate_identity_file(path), Ok(()), "path {path}");
+        }
+        assert_eq!(
+            validate_identity_file(""),
+            Err(ValidationError::Empty {
+                field: "identity_file"
+            })
+        );
+        assert_eq!(
+            validate_identity_file("-oFoo"),
+            Err(ValidationError::LeadingDash {
+                field: "identity_file"
+            })
+        );
+        assert_eq!(
+            validate_identity_file("key\0name"),
+            Err(ValidationError::ControlCharacter {
+                field: "identity_file"
             })
         );
     }
