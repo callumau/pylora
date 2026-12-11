@@ -26,7 +26,8 @@ use pylora_logging::{
     format_session_id_now,
 };
 use pylora_secrets::{
-    CompositeSecretProvider, OnePasswordProvider, ProviderStatus, SshAgentProvider,
+    BitwardenProvider, CompositeSecretProvider, KeePassXcProvider, KeychainProvider,
+    OnePasswordProvider, PassProvider, ProviderStatus, SshAgentProvider,
 };
 use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
@@ -400,6 +401,10 @@ pub struct AppState {
     pub probing_connection_id: Option<Uuid>,
     pub onepassword: ProviderStatus,
     pub ssh_agent: ProviderStatus,
+    pub keychain_status: ProviderStatus,
+    pub bitwarden_status: ProviderStatus,
+    pub keepassxc_status: ProviderStatus,
+    pub pass_status: ProviderStatus,
     pub sessions: Vec<SessionLogSummary>,
     pub sessions_error: Option<String>,
     /// Root of the on-disk Git-backed vault this shell is bound to.
@@ -580,6 +585,10 @@ impl AppState {
             probing_connection_id: None,
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
+            keychain_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            bitwarden_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            keepassxc_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            pass_status: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
             sessions_error: None,
             vault_root: vault_root.to_path_buf(),
@@ -649,6 +658,10 @@ impl AppState {
             probing_connection_id: None,
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
+            keychain_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            bitwarden_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            keepassxc_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            pass_status: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
             sessions_error: None,
             vault_root: PathBuf::new(),
@@ -669,7 +682,11 @@ impl AppState {
 
     /// Probe the external secret providers (called once at startup).
     pub fn refresh_providers(&mut self) {
+        self.keychain_status = KeychainProvider::default().status();
         self.onepassword = OnePasswordProvider::default().status();
+        self.bitwarden_status = BitwardenProvider::default().status();
+        self.keepassxc_status = KeePassXcProvider::default().status();
+        self.pass_status = PassProvider::default().status();
         self.ssh_agent = SshAgentProvider::default().status();
     }
 
@@ -1846,46 +1863,80 @@ impl AppState {
 
     /// Live status and tone of one password-manager backend.
     ///
-    /// 1Password and the SSH agent are probed for real; the OS keychain,
-    /// Bitwarden, KeePassXC and `pass` report a neutral "ready" note until
-    /// their CLI probes are wired in after merge.
+    /// `Auto` names the first connected backend, or the first locked one, and
+    /// otherwise reports "not configured" in a neutral tone so an optional
+    /// integration never looks like a hard error.
     #[must_use]
     pub fn password_manager_status(&self, choice: PasswordManagerChoice) -> (String, Tone) {
-        match choice {
-            PasswordManagerChoice::Auto => {
-                if matches!(self.onepassword, ProviderStatus::Connected { .. }) {
-                    ("1Password connected".to_owned(), Tone::Success)
-                } else {
-                    ("OS keychain".to_owned(), Tone::Idle)
-                }
-            }
-            PasswordManagerChoice::OnePassword => (
-                status_label(&self.onepassword),
-                provider_tone(&self.onepassword),
-            ),
-            PasswordManagerChoice::Keychain => ("ready on demand".to_owned(), Tone::Idle),
-            PasswordManagerChoice::Bitwarden
-            | PasswordManagerChoice::KeePassXc
-            | PasswordManagerChoice::Pass => ("probe pending".to_owned(), Tone::Idle),
+        let probe = if choice == PasswordManagerChoice::Auto {
+            self.auto_password_manager().map(|(_, status)| status)
+        } else {
+            self.password_manager_probe(choice)
+        };
+        match probe {
+            Some(status) => (status_label(status), provider_tone(status)),
+            None => ("not configured".to_owned(), Tone::Idle),
         }
     }
 
     /// Vendor-agnostic password-manager pill text.
     ///
-    /// `Auto` never reports a scary error: it names 1Password only when the CLI
-    /// is actually connected, and otherwise falls back to the OS keychain.
+    /// `Auto` never reports a scary error: it names the first connected
+    /// backend, falls back to the first locked one, and otherwise says the
+    /// feature is simply not configured.
     #[must_use]
     pub fn password_manager_label(&self) -> String {
         let choice = self.settings.password_manager;
-        if choice == PasswordManagerChoice::Auto {
-            return if matches!(self.onepassword, ProviderStatus::Connected { .. }) {
-                "Password Mgr: 1Password".to_owned()
-            } else {
-                "Password Mgr: Keychain".to_owned()
-            };
+        let probe = if choice == PasswordManagerChoice::Auto {
+            self.auto_password_manager()
+        } else {
+            self.password_manager_probe(choice)
+                .map(|status| (choice, status))
+        };
+        let Some((backend, status)) = probe else {
+            return "Password Mgr: Not configured".to_owned();
+        };
+        match status {
+            ProviderStatus::Connected { .. } => {
+                format!("Password Mgr: {}", pill_backend_name(backend))
+            }
+            other => format!(
+                "Password Mgr: {} · {}",
+                pill_backend_name(backend),
+                status_label(other)
+            ),
         }
-        let (status, _) = self.password_manager_status(choice);
-        format!("Password Mgr: {} · {status}", choice.label())
+    }
+
+    /// Live probe of one concrete password-manager backend.
+    ///
+    /// `Auto` has no probe of its own; see [`Self::auto_password_manager`].
+    fn password_manager_probe(&self, choice: PasswordManagerChoice) -> Option<&ProviderStatus> {
+        match choice {
+            PasswordManagerChoice::Auto => None,
+            PasswordManagerChoice::Keychain => Some(&self.keychain_status),
+            PasswordManagerChoice::OnePassword => Some(&self.onepassword),
+            PasswordManagerChoice::Bitwarden => Some(&self.bitwarden_status),
+            PasswordManagerChoice::KeePassXc => Some(&self.keepassxc_status),
+            PasswordManagerChoice::Pass => Some(&self.pass_status),
+        }
+    }
+
+    /// `Auto` resolution: the first connected backend, else the first locked
+    /// one, in priority order (Keychain, 1Password, Bitwarden, KeePassXC, pass).
+    fn auto_password_manager(&self) -> Option<(PasswordManagerChoice, &ProviderStatus)> {
+        let mut locked = None;
+        for choice in PasswordManagerChoice::ALL {
+            let Some(status) = self.password_manager_probe(choice) else {
+                continue;
+            };
+            match status {
+                ProviderStatus::Connected { .. } => return Some((choice, status)),
+                ProviderStatus::Locked if locked.is_none() => locked = Some((choice, status)),
+                _ => {}
+            }
+        }
+        locked
     }
 
     /// Password-manager pill tone.
@@ -2905,6 +2956,17 @@ fn default_vault_root() -> PathBuf {
         .join("default")
 }
 
+/// Backend name as shown in the narrow password-manager pill.
+///
+/// Only the OS keychain is shortened; every other backend already has a
+/// compact label.
+fn pill_backend_name(choice: PasswordManagerChoice) -> &'static str {
+    match choice {
+        PasswordManagerChoice::Keychain => "Keychain",
+        other => other.label(),
+    }
+}
+
 fn provider_label(name: &str, status: &ProviderStatus) -> String {
     match status {
         ProviderStatus::Connected { .. } => format!("{name}: connected"),
@@ -2917,10 +2979,10 @@ fn provider_label(name: &str, status: &ProviderStatus) -> String {
 /// Short provider status without the provider name.
 fn status_label(status: &ProviderStatus) -> String {
     match status {
-        ProviderStatus::Connected { .. } => "connected".to_owned(),
-        ProviderStatus::Locked => "locked".to_owned(),
+        ProviderStatus::Connected { .. } => "Connected".to_owned(),
+        ProviderStatus::Locked => "Locked".to_owned(),
         ProviderStatus::CliMissing { binary } => format!("{binary} missing"),
-        ProviderStatus::Unavailable(_) => "unavailable".to_owned(),
+        ProviderStatus::Unavailable(_) => "Unavailable".to_owned(),
     }
 }
 
@@ -4692,48 +4754,78 @@ mod tests {
     }
 
     #[test]
-    fn password_manager_pill_stays_vendor_agnostic_in_auto_mode() {
+    fn password_manager_pill_follows_live_provider_status() {
         let mut state = state();
 
-        // Auto with no connected 1Password falls back to the OS keychain
-        // instead of showing a scary "op missing" error.
+        // Nothing probed yet: Auto stays neutral instead of showing an error.
         state.settings.password_manager = PasswordManagerChoice::Auto;
-        state.onepassword = ProviderStatus::CliMissing {
-            binary: "op".to_owned(),
-        };
-        assert_eq!(state.password_manager_label(), "Password Mgr: Keychain");
+        assert_eq!(
+            state.password_manager_label(),
+            "Password Mgr: Not configured"
+        );
         assert_eq!(state.password_manager_tone(), Tone::Idle);
 
-        // Auto names 1Password only when it is actually connected.
+        // Auto names a connected backend, preferring the keychain.
         state.onepassword = ProviderStatus::Connected {
             detail: "signed in".to_owned(),
         };
         assert_eq!(state.password_manager_label(), "Password Mgr: 1Password");
         assert_eq!(state.password_manager_tone(), Tone::Success);
 
-        // An explicit choice reports its own status, errors included.
-        state.settings.password_manager = PasswordManagerChoice::OnePassword;
+        state.keychain_status = ProviderStatus::Connected {
+            detail: "secret-tool ready".to_owned(),
+        };
+        assert_eq!(state.password_manager_label(), "Password Mgr: Keychain");
+        assert_eq!(state.password_manager_tone(), Tone::Success);
+
+        // With nothing connected, Auto falls back to the first locked backend.
+        state.keychain_status = ProviderStatus::CliMissing {
+            binary: "secret-tool".to_owned(),
+        };
         state.onepassword = ProviderStatus::CliMissing {
             binary: "op".to_owned(),
         };
+        assert_eq!(
+            state.password_manager_label(),
+            "Password Mgr: Not configured"
+        );
+        assert_eq!(state.password_manager_tone(), Tone::Idle);
+        state.keepassxc_status = ProviderStatus::Locked;
+        assert_eq!(
+            state.password_manager_label(),
+            "Password Mgr: KeePassXC · Locked"
+        );
+        assert_eq!(state.password_manager_tone(), Tone::Warning);
+        state.pass_status = ProviderStatus::Connected {
+            detail: "pass store ready".to_owned(),
+        };
+        assert_eq!(state.password_manager_label(), "Password Mgr: pass");
+
+        // An explicit choice reports its own live status, errors included.
+        state.settings.password_manager = PasswordManagerChoice::OnePassword;
         let label = state.password_manager_label();
         assert!(label.starts_with("Password Mgr: 1Password · "), "{label}");
         assert!(label.contains("op missing"), "{label}");
         assert_eq!(state.password_manager_tone(), Tone::Error);
 
-        // Placeholders stay neutral until their probes land after merge.
-        state.settings.password_manager = PasswordManagerChoice::Bitwarden;
-        assert_eq!(
-            state.password_manager_label(),
-            "Password Mgr: Bitwarden · probe pending"
-        );
-        assert_eq!(state.password_manager_tone(), Tone::Idle);
-
+        // Every backend row carries the live probe, plus the SSH agent.
         let rows = state.provider_summaries();
         assert_eq!(rows.len(), PasswordManagerChoice::ALL.len());
         assert_eq!(rows[0].name, "OS Keychain");
         assert_eq!(rows[0].scheme, "keychain://");
-        assert_eq!(rows[0].tone, Tone::Idle);
+        assert_eq!(rows[0].status, "secret-tool missing");
+        assert_eq!(rows[0].tone, Tone::Error);
+        assert_eq!(rows[1].name, "1Password");
+        assert_eq!(rows[1].status, "op missing");
+        assert_eq!(rows[2].name, "Bitwarden");
+        assert_eq!(rows[2].status, "Unavailable");
+        assert_eq!(rows[2].tone, Tone::Error);
+        assert_eq!(rows[3].name, "KeePassXC");
+        assert_eq!(rows[3].status, "Locked");
+        assert_eq!(rows[3].tone, Tone::Warning);
+        assert_eq!(rows[4].name, "pass");
+        assert_eq!(rows[4].status, "Connected");
+        assert_eq!(rows[4].tone, Tone::Success);
         assert_eq!(rows[rows.len() - 1].name, "SSH Agent");
         assert_eq!(rows[rows.len() - 1].scheme, "ssh-agent://");
     }

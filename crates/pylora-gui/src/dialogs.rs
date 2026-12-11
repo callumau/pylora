@@ -11,7 +11,10 @@ use secrecy::SecretString;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use pylora_core::{ConnectionEntry, FolderEntry, ProtocolKind, SecretRef};
+use pylora_core::{
+    ConnectionEntry, FolderEntry, ProtocolKind, SecretRef, validate_identity_file,
+    validate_jump_host,
+};
 
 use crate::state::protocol_label;
 
@@ -25,6 +28,8 @@ pub enum FormField {
     Username,
     Folder,
     SecretRef,
+    JumpHost,
+    IdentityFile,
     Tags,
     Logging,
     Save,
@@ -33,7 +38,7 @@ pub enum FormField {
 
 impl FormField {
     /// Every field, in `Tab` order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Name,
         Self::Protocol,
         Self::Host,
@@ -41,6 +46,8 @@ impl FormField {
         Self::Username,
         Self::Folder,
         Self::SecretRef,
+        Self::JumpHost,
+        Self::IdentityFile,
         Self::Tags,
         Self::Logging,
         Self::Save,
@@ -58,6 +65,8 @@ impl FormField {
             Self::Username => "Username",
             Self::Folder => "Folder",
             Self::SecretRef => "Secret ref",
+            Self::JumpHost => "Jump host",
+            Self::IdentityFile => "Identity file",
             Self::Tags => "Tags",
             Self::Logging => "Logging",
             Self::Save => "Save",
@@ -88,6 +97,10 @@ pub struct ConnectionFormState {
     pub protocol: ProtocolKind,
     pub folder_id: Option<Uuid>,
     pub secret_ref: String,
+    /// OpenSSH `ProxyJump` target (`-J user@bastion:2222`), SSH only.
+    pub jump_host: String,
+    /// SSH identity file (`-i`), SSH only.
+    pub identity_file: String,
     /// Comma-separated tags, split on save.
     pub tags: String,
     pub logging_enabled: bool,
@@ -120,6 +133,8 @@ impl ConnectionFormState {
             protocol: ProtocolKind::Ssh,
             folder_id,
             secret_ref: String::new(),
+            jump_host: String::new(),
+            identity_file: String::new(),
             tags: String::new(),
             logging_enabled: true,
             active_field: FormField::Name,
@@ -146,6 +161,8 @@ impl ConnectionFormState {
                 .as_ref()
                 .map(SecretRef::as_uri)
                 .unwrap_or_default(),
+            jump_host: connection.jump_host.clone().unwrap_or_default(),
+            identity_file: connection.identity_file.clone().unwrap_or_default(),
             tags: connection.tags.join(", "),
             logging_enabled: connection.logging_enabled,
             active_field: FormField::Name,
@@ -227,6 +244,8 @@ impl ConnectionFormState {
             FormField::Port => self.port.push_str(text),
             FormField::Username => self.username.push_str(text),
             FormField::SecretRef => self.secret_ref.push_str(text),
+            FormField::JumpHost => self.jump_host.push_str(text),
+            FormField::IdentityFile => self.identity_file.push_str(text),
             FormField::Tags => self.tags.push_str(text),
             FormField::Protocol | FormField::Folder | FormField::Logging => {}
             FormField::Save | FormField::Cancel => {}
@@ -250,6 +269,12 @@ impl ConnectionFormState {
             }
             FormField::SecretRef => {
                 self.secret_ref.pop();
+            }
+            FormField::JumpHost => {
+                self.jump_host.pop();
+            }
+            FormField::IdentityFile => {
+                self.identity_file.pop();
             }
             FormField::Tags => {
                 self.tags.pop();
@@ -289,6 +314,8 @@ impl ConnectionFormState {
                 },
             ),
             FormField::SecretRef => optional(&self.secret_ref),
+            FormField::JumpHost => hint_or(&self.jump_host, "user@bastion:2222 (optional)"),
+            FormField::IdentityFile => hint_or(&self.identity_file, "~/.ssh/id_ed25519 (optional)"),
             FormField::Tags => optional(&self.tags),
             FormField::Logging => {
                 if self.logging_enabled {
@@ -317,18 +344,32 @@ impl ConnectionFormState {
         tags
     }
 
-    /// Reject empty required fields and out-of-range ports.
+    /// Reject empty required fields, out-of-range ports and unsafe SSH
+    /// transport options.
     ///
     /// # Errors
     ///
-    /// Returns a user-facing message for an empty name or host, or a port that
-    /// is not an integer in `1..=65535`.
+    /// Returns a user-facing message for an empty name or host, a port that
+    /// is not an integer in `1..=65535`, or a jump host / identity file that
+    /// could smuggle an option or shell syntax into `ssh`.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("Name must not be empty".to_owned());
         }
         if self.host.trim().is_empty() {
             return Err("Host must not be empty".to_owned());
+        }
+        let jump_host = self.jump_host.trim();
+        if !jump_host.is_empty()
+            && let Err(error) = validate_jump_host(jump_host)
+        {
+            return Err(format!("Invalid jump host: {error}"));
+        }
+        let identity_file = self.identity_file.trim();
+        if !identity_file.is_empty()
+            && let Err(error) = validate_identity_file(identity_file)
+        {
+            return Err(format!("Invalid identity file: {error}"));
         }
         let port = self.port.trim();
         match port.parse::<u16>() {
@@ -374,9 +415,9 @@ impl ConnectionFormState {
             port: Some(port),
             username: non_empty(self.username.trim()),
             secret_ref,
-            // Not editable in this dialog yet; keep what the vault already holds.
-            jump_host: existing.and_then(|connection| connection.jump_host.clone()),
-            identity_file: existing.and_then(|connection| connection.identity_file.clone()),
+            // SSH-only transport options; blank clears them.
+            jump_host: non_empty(self.jump_host.trim()),
+            identity_file: non_empty(self.identity_file.trim()),
             tags: self.parsed_tags(),
             logging_enabled: self.logging_enabled,
             extra: existing.map_or_else(BTreeMap::new, |connection| connection.extra.clone()),
@@ -471,6 +512,16 @@ fn non_empty(text: &str) -> Option<String> {
         None
     } else {
         Some(text.to_owned())
+    }
+}
+
+/// Typed text, or a placeholder hint that names the expected shape.
+fn hint_or(text: &str, hint: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        hint.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -658,7 +709,7 @@ mod tests {
             updated.extra.get("ssh_security_tier"),
             existing.extra.get("ssh_security_tier")
         );
-        // SSH transport fields the dialog does not edit must survive an edit.
+        // SSH transport options prefilled from the vault survive an edit.
         assert_eq!(updated.jump_host, existing.jump_host);
         assert_eq!(updated.identity_file, existing.identity_file);
 
@@ -667,6 +718,63 @@ mod tests {
             edit.to_connection(Some(&existing))
                 .expect_err("invalid secret")
                 .contains("Invalid secret reference")
+        );
+    }
+
+    #[test]
+    fn jump_host_and_identity_file_round_trip_and_are_validated() {
+        let mut form = filled_form();
+        form.jump_host = " ops@bastion.example.com:2222 ".to_owned();
+        form.identity_file = "~/.ssh/id_ed25519".to_owned();
+        let connection = form.to_connection(None).expect("connection");
+        assert_eq!(
+            connection.jump_host.as_deref(),
+            Some("ops@bastion.example.com:2222")
+        );
+        assert_eq!(
+            connection.identity_file.as_deref(),
+            Some("~/.ssh/id_ed25519")
+        );
+
+        // Editing prefills both fields, and clearing them drops the option.
+        let mut edit = ConnectionFormState::new_edit(&connection);
+        assert_eq!(edit.jump_host, "ops@bastion.example.com:2222");
+        assert_eq!(edit.identity_file, "~/.ssh/id_ed25519");
+        edit.jump_host = "   ".to_owned();
+        edit.identity_file = String::new();
+        let cleared = edit.to_connection(Some(&connection)).expect("cleared");
+        assert!(cleared.jump_host.is_none());
+        assert!(cleared.identity_file.is_none());
+
+        // Option and shell injection never reach `ssh` argv.
+        for jump in ["-oProxyCommand=id", "bastion;rm -rf /", "user@host:0"] {
+            edit.jump_host = jump.to_owned();
+            let error = edit
+                .to_connection(Some(&connection))
+                .expect_err("invalid jump host");
+            assert!(error.contains("Invalid jump host"), "{jump}: {error}");
+        }
+        edit.jump_host.clear();
+        for identity in ["-oBad", "key\0name"] {
+            edit.identity_file = identity.to_owned();
+            let error = edit
+                .to_connection(Some(&connection))
+                .expect_err("invalid identity file");
+            assert!(
+                error.contains("Invalid identity file"),
+                "{identity:?}: {error}"
+            );
+        }
+
+        // Empty rows render the expected shape instead of a blank line.
+        let blank = ConnectionFormState::new_add(None);
+        assert_eq!(
+            blank.value_label(FormField::JumpHost, &[]),
+            "user@bastion:2222 (optional)"
+        );
+        assert_eq!(
+            blank.value_label(FormField::IdentityFile, &[]),
+            "~/.ssh/id_ed25519 (optional)"
         );
     }
 

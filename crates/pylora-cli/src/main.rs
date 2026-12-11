@@ -23,7 +23,10 @@ use pylora_launcher::{
     spawn_launch_spec,
 };
 use pylora_logging::{LogFolderLayout, PtyRecordConfig, SessionLogStore, run_pty_recorded};
-use pylora_secrets::{OnePasswordProvider, ProviderStatus, SshAgentProvider};
+use pylora_secrets::{
+    BitwardenProvider, KeePassXcProvider, KeychainProvider, OnePasswordProvider, PassProvider,
+    ProviderStatus, SshAgentProvider,
+};
 use pylora_vault::{OverlayStore, VaultCatalog, VaultRepository};
 use uuid::Uuid;
 
@@ -171,14 +174,19 @@ fn protocol_name(protocol: &ProtocolKind) -> &str {
 
 /// `pylora status`: probe the external secret providers, never their secrets.
 fn run_status() -> ExitCode {
-    println!(
-        "1Password (op): {}",
-        status_text(&OnePasswordProvider::default().status())
-    );
-    println!(
-        "SSH agent: {}",
-        status_text(&SshAgentProvider::default().status())
-    );
+    for (name, status) in [
+        ("OS keychain", KeychainProvider::default().status()),
+        ("1Password (op)", OnePasswordProvider::default().status()),
+        ("Bitwarden (bw)", BitwardenProvider::default().status()),
+        (
+            "KeePassXC (keepassxc-cli)",
+            KeePassXcProvider::default().status(),
+        ),
+        ("pass", PassProvider::default().status()),
+        ("SSH agent", SshAgentProvider::default().status()),
+    ] {
+        println!("{name}: {}", status_text(&status));
+    }
     ExitCode::SUCCESS
 }
 

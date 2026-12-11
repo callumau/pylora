@@ -1589,7 +1589,7 @@ impl PyloraApp {
                     .gap_2()
                     .child(section_title_with_hint(
                         "Provider status",
-                        "live probes where available",
+                        "live probes — SSH agent included",
                     ))
                     .child(providers)
                     .child(
@@ -2528,7 +2528,20 @@ impl PyloraApp {
                     .display_username(conn)
                     .unwrap_or_else(|| "—".to_owned()),
             ))
-            .child(field_row("Secret", secret))
+            .child(field_row("Secret", secret));
+
+        let locked = self.state.locked;
+        for (label, value) in [
+            ("Jump Host", conn.jump_host.as_deref()),
+            ("Identity File", conn.identity_file.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let shown = if locked { "[locked]" } else { value };
+                details = details.child(field_row(label, shown.to_owned()));
+            }
+        }
+
+        details = details
             .child(field_row("Folder", folder))
             .child(field_row("Tags", conn.tags.join(", ")))
             .child(field_row(
