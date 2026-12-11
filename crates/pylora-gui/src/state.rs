@@ -34,7 +34,10 @@ use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
+use crate::dialogs::{
+    ConnectionFormState, FormField, SecretAttributeKind, SecretPickerInput, SecretPickerItem,
+    SecretPickerState, UnlockDialogState,
+};
 use crate::palette::PaletteAction;
 use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
 use crate::theme::{ThemePalette, ThemePreset};
@@ -395,6 +398,10 @@ pub struct AppState {
     pub locked: bool,
     /// Open add/edit connection modal, if any.
     pub connection_form: Option<ConnectionFormState>,
+    /// Whether the inline SSH identity-file list is expanded.
+    pub key_picker_open: bool,
+    /// SSH private keys found under `~/.ssh` when the key picker opened.
+    pub local_ssh_keys: Vec<String>,
     /// Open vault-password modal, if any.
     pub unlock_dialog: Option<UnlockDialogState>,
     /// Unwrapped VMK held while an encrypted vault is unlocked.
@@ -586,6 +593,8 @@ impl AppState {
             panes: PaneLayout::default(),
             locked,
             connection_form: None,
+            key_picker_open: false,
+            local_ssh_keys: Vec::new(),
             unlock_dialog: None,
             unlocked_key: None,
             status: if locked {
@@ -662,6 +671,8 @@ impl AppState {
             panes: PaneLayout::default(),
             locked: false,
             connection_form: None,
+            key_picker_open: false,
+            local_ssh_keys: Vec::new(),
             unlock_dialog: None,
             unlocked_key: None,
             status: StatusMessage::idle(
@@ -1571,7 +1582,12 @@ impl AppState {
             );
             return;
         }
-        self.connection_form = Some(ConnectionFormState::new_add(self.folder_filter));
+        let mut form = ConnectionFormState::new_add(self.folder_filter);
+        form.secret_picker = SecretPickerState::new(SecretPickerState::scheme_for(
+            self.settings.password_manager,
+        ));
+        self.connection_form = Some(form);
+        self.key_picker_open = false;
         self.status =
             StatusMessage::idle("New connection — Enter saves, Esc cancels, Tab moves focus");
     }
@@ -1582,7 +1598,13 @@ impl AppState {
             self.status = StatusMessage::error("Edit failed: no vault connection selected");
             return;
         };
-        self.connection_form = Some(ConnectionFormState::new_edit(&connection));
+        let mut form = ConnectionFormState::new_edit(&connection);
+        form.secret_picker = SecretPickerState::from_secret_ref(
+            SecretPickerState::scheme_for(self.settings.password_manager),
+            &form.secret_ref,
+        );
+        self.connection_form = Some(form);
+        self.key_picker_open = false;
         self.status = StatusMessage::idle(format!(
             "Editing '{}' — Enter saves, Esc cancels",
             connection.name
@@ -1592,6 +1614,7 @@ impl AppState {
     /// Close the add/edit modal without writing anything.
     pub fn cancel_connection_form(&mut self) {
         self.connection_form = None;
+        self.key_picker_open = false;
         self.status = StatusMessage::idle("Connection edit cancelled");
     }
 
@@ -1632,6 +1655,185 @@ impl AppState {
         }
     }
 
+    /// Toggle the inline secret picker, prefilling it from the current
+    /// reference whenever it opens.
+    pub fn toggle_secret_picker(&mut self) {
+        if self
+            .connection_form
+            .as_ref()
+            .is_some_and(|form| form.secret_picker.open)
+        {
+            self.close_secret_picker();
+        } else {
+            self.open_secret_picker();
+        }
+    }
+
+    /// Open the inline secret picker, prefilled from the current reference.
+    pub fn open_secret_picker(&mut self) {
+        let scheme = SecretPickerState::scheme_for(self.settings.password_manager);
+        let items = self.secret_picker_items();
+        let Some(form) = self.connection_form.as_mut() else {
+            return;
+        };
+        let mut picker = SecretPickerState::from_secret_ref(scheme, &form.secret_ref);
+        picker.items = items;
+        picker.open = true;
+        form.secret_picker = picker;
+        self.status = StatusMessage::idle("Secret picker — Esc closes, Enter uses the reference");
+    }
+
+    /// Close the inline secret picker without touching the reference.
+    pub fn close_secret_picker(&mut self) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker.open = false;
+        }
+    }
+
+    /// Choose a provider pill in the secret picker.
+    pub fn set_secret_picker_scheme(&mut self, scheme: &str) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker.set_scheme(scheme);
+        }
+    }
+
+    /// Focus one input of the secret picker.
+    pub fn focus_secret_picker_input(&mut self, input: SecretPickerInput) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker.focus_input(input);
+        }
+    }
+
+    /// Choose the attribute pill written into the reference URI.
+    pub fn set_secret_picker_attribute(&mut self, kind: SecretAttributeKind) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker.attribute_kind = kind;
+            form.secret_picker.active_input = if kind == SecretAttributeKind::Custom {
+                SecretPickerInput::CustomAttribute
+            } else {
+                SecretPickerInput::ItemName
+            };
+        }
+    }
+
+    /// Fill the picker fields from one discovered item.
+    pub fn apply_secret_picker_item(&mut self, item: &SecretPickerItem) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker.apply_item(item);
+        }
+    }
+
+    /// Refresh the picker's discovered items.
+    pub fn refresh_secret_picker_items(&mut self) {
+        let items = self.secret_picker_items();
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker.items = items;
+            self.status = StatusMessage::idle("Secret picker items refreshed from the vault");
+        }
+    }
+
+    /// Write the picker's live URI into the secret-ref field and close it.
+    pub fn apply_secret_picker(&mut self) {
+        let Some(form) = self.connection_form.as_mut() else {
+            return;
+        };
+        let Some(uri) = form.secret_picker.build_uri() else {
+            form.error = Some("Pick a secret name first — the reference is incomplete".to_owned());
+            return;
+        };
+        form.secret_ref = uri.clone();
+        form.active_field = FormField::SecretRef;
+        form.secret_picker.open = false;
+        form.error = None;
+        self.status = StatusMessage::idle(format!("Secret reference set to {uri}"));
+    }
+
+    /// Existing secret references in this vault, offered as picker items.
+    ///
+    /// The live CLI listing lands with `feat/secret-picker-backend`; until
+    /// then discovery reads the references already stored here so the list
+    /// stays useful while manual entry always works.
+    fn secret_picker_items(&self) -> Vec<SecretPickerItem> {
+        let mut items: Vec<SecretPickerItem> = Vec::new();
+        for reference in self
+            .connections
+            .iter()
+            .filter_map(|connection| connection.secret_ref.as_ref())
+        {
+            let Some(item) = SecretPickerItem::from_reference(reference) else {
+                continue;
+            };
+            if items
+                .iter()
+                .any(|existing| existing.reference_base == item.reference_base)
+            {
+                continue;
+            }
+            items.push(item);
+        }
+        items.sort_by(|a, b| a.reference_base.cmp(&b.reference_base));
+        items
+    }
+
+    /// Toggle the inline SSH identity-file list, scanning `~/.ssh` on open.
+    pub fn toggle_key_picker(&mut self) {
+        if self.key_picker_open {
+            self.key_picker_open = false;
+            return;
+        }
+        self.local_ssh_keys = discover_local_ssh_keys();
+        self.key_picker_open = true;
+        self.status = if self.local_ssh_keys.is_empty() {
+            StatusMessage::warning("No SSH private keys found under ~/.ssh — type the path instead")
+        } else {
+            StatusMessage::idle("Pick an SSH private key from ~/.ssh")
+        };
+    }
+
+    /// Fill the identity-file field from the key picker and close it.
+    pub fn pick_identity_file(&mut self, key: &str) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.identity_file = key.to_owned();
+            form.active_field = FormField::IdentityFile;
+            form.error = None;
+        }
+        self.key_picker_open = false;
+        self.status = StatusMessage::idle(format!("Identity file set to {key}"));
+    }
+
+    /// Insert clipboard text into the focused dialog input.
+    pub fn dialog_paste(&mut self, text: &str) {
+        let cleaned = text
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Some(form) = self.connection_form.as_mut() {
+            if form.secret_picker.open {
+                form.secret_picker.insert_str(&cleaned);
+            } else {
+                form.paste(&cleaned);
+            }
+        } else if let Some(dialog) = self.unlock_dialog.as_mut() {
+            dialog.push_str(&cleaned);
+        }
+    }
+
+    /// Clear the focused dialog input (`Ctrl+U` / `Ctrl+Backspace`).
+    pub fn dialog_clear_active_field(&mut self) {
+        if let Some(form) = self.connection_form.as_mut() {
+            if form.secret_picker.open {
+                form.secret_picker.clear_active();
+            } else {
+                form.clear_active_field();
+            }
+        } else if let Some(dialog) = self.unlock_dialog.as_mut() {
+            dialog.clear();
+        }
+    }
+
     /// Validate the open form, write it through the vault repository, commit
     /// it to Git, then select the saved connection and close the modal.
     pub fn save_connection_form(&mut self) {
@@ -1658,6 +1860,7 @@ impl AppState {
         match self.persist_connection(&connection, &message) {
             Ok(_) => {
                 self.connection_form = None;
+                self.key_picker_open = false;
                 self.selected = Some(connection.id);
                 self.selected_discovered = None;
                 self.show_discovered_folder = false;
@@ -1765,7 +1968,13 @@ impl AppState {
 
     /// Route one keystroke to the open modal.
     pub fn dialog_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
-        if self.connection_form.is_some() {
+        if self
+            .connection_form
+            .as_ref()
+            .is_some_and(|form| form.secret_picker.open)
+        {
+            self.secret_picker_key(key, typed, shift);
+        } else if self.connection_form.is_some() {
             self.form_key(key, typed, shift);
         } else if self.unlock_dialog.is_some() {
             self.unlock_key(key, typed);
@@ -1775,6 +1984,11 @@ impl AppState {
     fn form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         match key {
             "escape" => {
+                if self.key_picker_open {
+                    self.key_picker_open = false;
+                    self.status = StatusMessage::idle("Identity key picker closed");
+                    return;
+                }
                 self.cancel_connection_form();
                 return;
             }
@@ -1814,6 +2028,33 @@ impl AppState {
             _ => {
                 if let Some(text) = typed {
                     form.insert_str(text);
+                }
+            }
+        }
+    }
+
+    /// Route one keystroke to the open secret picker.
+    fn secret_picker_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        match key {
+            "escape" => {
+                self.close_secret_picker();
+                return;
+            }
+            "enter" => {
+                self.apply_secret_picker();
+                return;
+            }
+            _ => {}
+        }
+        let Some(form) = self.connection_form.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => form.secret_picker.cycle_input(!shift),
+            "backspace" => form.secret_picker.backspace(),
+            _ => {
+                if let Some(text) = typed {
+                    form.secret_picker.insert_str(text);
                 }
             }
         }
@@ -2847,6 +3088,45 @@ fn discover_ssh_hosts() -> (Vec<DiscoveredDevice>, Option<String>) {
         Ok(devices) => (devices, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     }
+}
+
+/// SSH private keys under `~/.ssh`, labelled with a `~/.ssh/` prefix.
+fn discover_local_ssh_keys() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    ssh_key_labels(&Path::new(&home).join(".ssh"))
+}
+
+/// Private key file names in `ssh_dir`, sorted and prefixed with `~/.ssh/`.
+fn ssh_key_labels(ssh_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(ssh_dir) else {
+        return Vec::new();
+    };
+    let mut keys = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_ssh_private_key(name))
+        .map(|name| format!("~/.ssh/{name}"))
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys
+}
+
+/// Heuristic for a private key file, excluding public keys and SSH state.
+fn is_ssh_private_key(name: &str) -> bool {
+    !matches!(
+        name,
+        "config"
+            | "known_hosts"
+            | "known_hosts.old"
+            | "authorized_keys"
+            | "authorized_keys2"
+            | "environment"
+            | "rc"
+    ) && !name.ends_with(".pub")
+        && (name.starts_with("id_") || name.ends_with(".pem") || name.ends_with(".key"))
 }
 
 /// Human-readable label for a log folder layout.
@@ -4462,6 +4742,192 @@ mod tests {
             let key = ch.to_string();
             state.dialog_key(&key, Some(&key), false);
         }
+    }
+
+    fn secret_picker(state: &AppState) -> &SecretPickerState {
+        &state
+            .connection_form
+            .as_ref()
+            .expect("connection form")
+            .secret_picker
+    }
+
+    #[test]
+    fn dialog_paste_and_clear_edit_the_focused_dialog_input() {
+        let mut state = state();
+        state.open_add_connection();
+        type_text(&mut state, "prod");
+        state.dialog_paste("nas-2\r\n");
+        assert_eq!(
+            state.connection_form.as_ref().expect("form").name,
+            "prodnas-2"
+        );
+
+        state.dialog_clear_active_field();
+        assert!(
+            state
+                .connection_form
+                .as_ref()
+                .expect("form")
+                .name
+                .is_empty()
+        );
+
+        // The unlock password buffer is pasted into and cleared the same way.
+        state.cancel_connection_form();
+        state.lock_vault();
+        state.open_unlock_dialog();
+        state.dialog_paste("hunter2\n");
+        state.dialog_clear_active_field();
+        assert!(
+            state
+                .unlock_dialog
+                .as_ref()
+                .expect("unlock dialog")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn secret_picker_builds_applies_and_cancels_a_reference() {
+        let mut state = state();
+        state.open_add_connection();
+        assert!(!secret_picker(&state).open);
+
+        state.open_secret_picker();
+        assert!(secret_picker(&state).open);
+        assert_eq!(secret_picker(&state).provider_scheme, "op");
+        // Discovery finds the references already in the seed vault.
+        assert!(
+            secret_picker(&state)
+                .items
+                .iter()
+                .any(|item| item.scheme == "op")
+        );
+
+        state.set_secret_picker_scheme("keychain");
+        state.focus_secret_picker_input(SecretPickerInput::VaultOrGroup);
+        state.dialog_paste("pylora");
+        state.focus_secret_picker_input(SecretPickerInput::ItemName);
+        state.dialog_paste("alice@bastion1");
+        assert_eq!(
+            secret_picker(&state).build_uri().as_deref(),
+            Some("keychain://pylora/alice@bastion1")
+        );
+
+        state.dialog_key("enter", None, false);
+        {
+            let form = state.connection_form.as_ref().expect("form");
+            assert_eq!(form.secret_ref, "keychain://pylora/alice@bastion1");
+            assert!(!form.secret_picker.open);
+            assert_eq!(form.active_field, FormField::SecretRef);
+        }
+
+        // Escape closes only the picker and leaves the form open.
+        state.open_secret_picker();
+        state.dialog_key("escape", None, false);
+        assert!(!secret_picker(&state).open);
+        assert!(state.connection_form.is_some());
+
+        // Incomplete selections report an error instead of writing a URI.
+        state.open_secret_picker();
+        state.focus_secret_picker_input(SecretPickerInput::VaultOrGroup);
+        state.dialog_clear_active_field();
+        state.apply_secret_picker();
+        let form = state.connection_form.as_ref().expect("form");
+        assert!(form.secret_picker.open);
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("incomplete"))
+        );
+        assert_eq!(form.secret_ref, "keychain://pylora/alice@bastion1");
+    }
+
+    #[test]
+    fn secret_picker_routes_typing_tab_and_picker_items() {
+        let mut state = state();
+        state.open_add_connection();
+        state.open_secret_picker();
+        assert_eq!(
+            secret_picker(&state).active_input,
+            SecretPickerInput::VaultOrGroup
+        );
+        state.dialog_key("tab", None, false);
+        assert_eq!(
+            secret_picker(&state).active_input,
+            SecretPickerInput::ItemName
+        );
+        type_text(&mut state, "bastion");
+        state.dialog_key("backspace", None, false);
+        assert_eq!(secret_picker(&state).item_name, "bastio");
+
+        let item = secret_picker(&state)
+            .items
+            .iter()
+            .find(|item| item.scheme == "op")
+            .cloned()
+            .expect("discovered op item");
+        state.apply_secret_picker_item(&item);
+        assert_eq!(secret_picker(&state).item_name, item.name);
+        assert_eq!(
+            secret_picker(&state).vault_or_group,
+            item.vault.unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn identity_key_picker_fills_the_identity_file() {
+        let mut state = state();
+        state.open_add_connection();
+        state.local_ssh_keys = vec![
+            "~/.ssh/deploy.pem".to_owned(),
+            "~/.ssh/id_ed25519".to_owned(),
+        ];
+        state.key_picker_open = true;
+
+        state.pick_identity_file("~/.ssh/deploy.pem");
+        {
+            let form = state.connection_form.as_ref().expect("form");
+            assert_eq!(form.identity_file, "~/.ssh/deploy.pem");
+            assert_eq!(form.active_field, FormField::IdentityFile);
+        }
+        assert!(!state.key_picker_open);
+
+        // Escape closes the key list before it closes the whole form.
+        state.toggle_key_picker();
+        assert!(state.key_picker_open);
+        state.dialog_key("escape", None, false);
+        assert!(!state.key_picker_open);
+        assert!(state.connection_form.is_some());
+        state.dialog_key("escape", None, false);
+        assert!(state.connection_form.is_none());
+    }
+
+    #[test]
+    fn ssh_key_labels_filter_public_keys_and_ssh_state() {
+        let temp = TempDir::new("ssh-keys");
+        for name in [
+            "id_ed25519",
+            "id_ed25519.pub",
+            "deploy.pem",
+            "config",
+            "known_hosts",
+            "authorized_keys",
+            "notes.txt",
+        ] {
+            std::fs::write(temp.join(name), "x").expect("key file");
+        }
+        std::fs::create_dir(temp.join("nested")).expect("nested dir");
+
+        assert_eq!(
+            ssh_key_labels(&temp.path),
+            [
+                "~/.ssh/deploy.pem".to_owned(),
+                "~/.ssh/id_ed25519".to_owned()
+            ]
+        );
+        assert!(ssh_key_labels(&temp.join("missing")).is_empty());
     }
 
     #[test]
