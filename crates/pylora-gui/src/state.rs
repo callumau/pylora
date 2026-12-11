@@ -26,8 +26,7 @@ use pylora_logging::{
     format_session_id_now,
 };
 use pylora_secrets::{
-    CompositeSecretProvider, KeychainProvider, OnePasswordProvider, ProviderStatus,
-    SshAgentProvider,
+    CompositeSecretProvider, OnePasswordProvider, ProviderStatus, SshAgentProvider,
 };
 use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
@@ -2481,10 +2480,7 @@ fn log_layout_arg(layout: LogFolderLayout) -> &'static str {
 /// Vendor-agnostic by construction: each backend registers under its own
 /// scheme, so any `secret_ref` the vault carries resolves the same way.
 fn secret_provider() -> CompositeSecretProvider {
-    CompositeSecretProvider::new()
-        .with(Box::new(OnePasswordProvider::default()))
-        .with(Box::new(KeychainProvider::default()))
-        .with(Box::new(SshAgentProvider::default()))
+    CompositeSecretProvider::with_standard_providers()
 }
 
 /// The `pylora` CLI sitting next to the current executable, if any.
@@ -3952,7 +3948,10 @@ mod tests {
 
     #[test]
     fn secret_provider_dispatches_every_supported_scheme() {
-        assert_eq!(secret_provider().schemes(), ["keychain", "op", "ssh-agent"]);
+        assert_eq!(
+            secret_provider().schemes(),
+            ["bw", "keepassxc", "keychain", "op", "pass", "ssh-agent"]
+        );
         assert!(!format!("{:?}", secret_provider()).contains("password"));
     }
 

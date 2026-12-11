@@ -6,12 +6,12 @@
 //! secrets are read over stdout pipes only.
 
 use std::io::ErrorKind;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 
-use crate::secret_from_stdout;
+use crate::{ProviderStatus, secret_from_stdout};
 
 #[cfg(target_os = "linux")]
 const DEFAULT_BINARY: &str = "secret-tool";
@@ -19,6 +19,12 @@ const DEFAULT_BINARY: &str = "secret-tool";
 const DEFAULT_BINARY: &str = "security";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const DEFAULT_BINARY: &str = "";
+
+const UNSUPPORTED_PLATFORM: &str = "OS keychain CLI unsupported on this platform";
+
+/// Probe credentials that never exist, so a `lookup` stays read-only.
+#[cfg(target_os = "linux")]
+const PROBE_SERVICE: &str = "__pylora_probe__";
 
 /// OS keychain secret provider.
 #[derive(Debug, Clone)]
@@ -53,6 +59,104 @@ impl KeychainProvider {
     #[must_use]
     pub fn binary(&self) -> &str {
         &self.binary
+    }
+
+    /// Probe the OS keychain: missing binary, unsupported platform, locked, or
+    /// connected.
+    ///
+    /// Only a read-only probe runs, with stdin detached; no stored secret is
+    /// ever printed, so nothing sensitive can reach `Debug` or the UI.
+    #[must_use]
+    pub fn status(&self) -> ProviderStatus {
+        if self.binary.is_empty() {
+            return ProviderStatus::Unavailable(UNSUPPORTED_PLATFORM.to_owned());
+        }
+
+        let output = match Command::new(&self.binary)
+            .args(status_args())
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return ProviderStatus::CliMissing {
+                    binary: self.binary.clone(),
+                };
+            }
+            Err(error) => {
+                return ProviderStatus::Unavailable(format!(
+                    "failed to run '{}': {error}",
+                    self.binary
+                ));
+            }
+        };
+
+        judge_status(&self.binary, &output)
+    }
+}
+
+/// Read-only status probe arguments for the platform keychain CLI.
+fn status_args() -> &'static [&'static str] {
+    #[cfg(target_os = "linux")]
+    {
+        // `secret-tool` has no `--version`; a lookup of a probe attribute pair
+        // that never exists exercises the whole Secret Service path instead.
+        &["lookup", "service", PROBE_SERVICE, "account", PROBE_SERVICE]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["default-keychain"]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        &[]
+    }
+}
+
+/// Map a status probe result onto a [`ProviderStatus`] without echoing output.
+fn judge_status(binary: &str, output: &Output) -> ProviderStatus {
+    #[cfg(target_os = "linux")]
+    {
+        if output.status.success() {
+            return ProviderStatus::Connected {
+                detail: "OS Keychain ready".to_owned(),
+            };
+        }
+        // A missing probe entry exits 1 with no stderr: the Secret Service is
+        // reachable, there is just nothing stored under the probe attributes.
+        if output.stderr.is_empty() {
+            return ProviderStatus::Connected {
+                detail: "OS Keychain ready".to_owned(),
+            };
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr.contains("locked") {
+            return ProviderStatus::Locked;
+        }
+        if stderr.contains("autolaunch") || stderr.contains("dbus") {
+            return ProviderStatus::Unavailable(
+                "OS keychain D-Bus Secret Service is unavailable".to_owned(),
+            );
+        }
+        ProviderStatus::Unavailable(format!("'{}' lookup exited with {}", binary, output.status))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if output.status.success() {
+            ProviderStatus::Connected {
+                detail: "macOS Keychain ready".to_owned(),
+            }
+        } else {
+            ProviderStatus::Unavailable(format!(
+                "'{}' default-keychain exited with {}",
+                binary, output.status
+            ))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (binary, output);
+        ProviderStatus::Unavailable(UNSUPPORTED_PLATFORM.to_owned())
     }
 }
 
@@ -129,9 +233,7 @@ fn keychain_args<'a>(service: &'a str, account: &'a str) -> Result<Vec<&'a str>,
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (service, account);
-        Err(CoreError::Adapter(
-            "OS keychain CLI unsupported on this platform".to_owned(),
-        ))
+        Err(CoreError::Adapter(UNSUPPORTED_PLATFORM.to_owned()))
     }
 }
 
@@ -189,6 +291,104 @@ mod tests {
             keychain_parts(&reference).expect("parts"),
             ("pylora", "prod-db")
         );
+    }
+
+    #[test]
+    fn unsupported_platform_reports_unavailable() {
+        assert_eq!(
+            KeychainProvider::with_binary("").status(),
+            ProviderStatus::Unavailable(UNSUPPORTED_PLATFORM.to_owned())
+        );
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn missing_binary_reports_cli_missing() {
+        assert_eq!(
+            KeychainProvider::with_binary("pylora-secret-tool-does-not-exist").status(),
+            ProviderStatus::CliMissing {
+                binary: "pylora-secret-tool-does-not-exist".to_owned()
+            }
+        );
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn status_maps_probe_exit_codes() {
+        use crate::test_support::{TempDir, as_str, mock_cli};
+
+        let temp = TempDir::new("keychain-status");
+        // Not found: exit 1 with empty stderr, the Secret Service is reachable.
+        let ready = mock_cli(temp.path(), "secret-tool-empty", "exit 1\n");
+        assert_eq!(
+            KeychainProvider::with_binary(as_str(&ready)).status(),
+            ProviderStatus::Connected {
+                detail: "OS Keychain ready".to_owned(),
+            }
+        );
+        // Found: exit 0 is equally connected.
+        let found = mock_cli(temp.path(), "secret-tool-found", "exit 0\n");
+        assert_eq!(
+            KeychainProvider::with_binary(as_str(&found)).status(),
+            ProviderStatus::Connected {
+                detail: "OS Keychain ready".to_owned(),
+            }
+        );
+        // Locked keyring.
+        let locked = mock_cli(
+            temp.path(),
+            "secret-tool-locked",
+            "echo 'The keyring is locked' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            KeychainProvider::with_binary(as_str(&locked)).status(),
+            ProviderStatus::Locked
+        );
+        // No D-Bus session / Secret Service.
+        let no_dbus = mock_cli(
+            temp.path(),
+            "secret-tool-nodbus",
+            "echo 'Cannot autolaunch D-Bus without X11 $DISPLAY' >&2\nexit 1\n",
+        );
+        assert!(matches!(
+            KeychainProvider::with_binary(as_str(&no_dbus)).status(),
+            ProviderStatus::Unavailable(_)
+        ));
+        // Any other failure is unavailable, never a false "connected".
+        let broken = mock_cli(
+            temp.path(),
+            "secret-tool-broken",
+            "echo 'boom' >&2\nexit 3\n",
+        );
+        assert!(matches!(
+            KeychainProvider::with_binary(as_str(&broken)).status(),
+            ProviderStatus::Unavailable(_)
+        ));
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn macos_status_maps_default_keychain_probe() {
+        use crate::test_support::{TempDir, as_str, mock_cli};
+
+        let temp = TempDir::new("keychain-status");
+        let ready = mock_cli(
+            temp.path(),
+            "security-ok",
+            "printf '%s\n' '/Users/x/Library/Keychains/login.keychain-db'\n",
+        );
+        assert_eq!(
+            KeychainProvider::with_binary(as_str(&ready)).status(),
+            ProviderStatus::Connected {
+                detail: "macOS Keychain ready".to_owned(),
+            }
+        );
+
+        let broken = mock_cli(temp.path(), "security-broken", "exit 2\n");
+        assert!(matches!(
+            KeychainProvider::with_binary(as_str(&broken)).status(),
+            ProviderStatus::Unavailable(_)
+        ));
     }
 
     #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
