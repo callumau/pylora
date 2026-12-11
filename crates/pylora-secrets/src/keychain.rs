@@ -427,6 +427,7 @@ mod tests {
             }
         }
 
+        crate::test_support::script_test_lock();
         let temp = TempDir::new();
         let script = temp.0.join("keychain-cli");
         fs::write(&script, "#!/bin/sh\nprintf '%s' 'hunter2'\n").expect("write mock script");

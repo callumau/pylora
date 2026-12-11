@@ -1,18 +1,20 @@
 //! Bitwarden provider backed by the `bw` CLI.
 //!
-//! `bw` is invoked as `<bin> get <password|notes> -- <item>` so a reference
-//! component that looks like an option can never become one. The secret comes
-//! back over the stdout pipe in a zeroizing [`SecretString`]; `argv`, env,
-//! `Debug` and error messages never carry it. Vault references are
-//! `bw://<item>` (password) or `bw://<item>/<password|notes>`.
+//! `bw` is invoked as `<bin> get <password|notes|custom-field> -- <item>` (custom
+//! fields go through `<bin> get item -- <item>`) so a reference component that
+//! looks like an option can never become one. The secret comes back over the
+//! stdout pipe in a zeroizing [`SecretString`]; `argv`, env, `Debug` and error
+//! messages never carry it. Vault references are `bw://<item>` (password),
+//! `bw://<item>/<password|notes>`, or `bw://<item>/<custom-field>`.
 
 use std::io::ErrorKind;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
+use secrecy::zeroize::Zeroizing;
 
-use crate::{ProviderStatus, secret_from_stdout};
+use crate::{ProviderStatus, SecretCatalogItem, secret_from_stdout};
 
 const DEFAULT_BINARY: &str = "bw";
 
@@ -88,6 +90,64 @@ impl BitwardenProvider {
             )),
         }
     }
+
+    /// List item names without reading any credential or note.
+    ///
+    /// Runs `<bin> list items` with stdin detached. The command's JSON includes
+    /// passwords and notes, so the raw buffer is zeroized after parsing and
+    /// only each item's top-level `name` is kept in the catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Adapter`] when the CLI is missing, exits non-zero,
+    /// or reports something other than a JSON item array.
+    pub fn list_items(&self) -> Result<Vec<SecretCatalogItem>, CoreError> {
+        let output = self.run(&["list", "items"])?;
+        if !output.status.success() {
+            return Err(CoreError::Adapter(format!(
+                "'{}' list items exited with {}",
+                self.binary, output.status
+            )));
+        }
+
+        let payload = Zeroizing::new(
+            String::from_utf8(output.stdout)
+                .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
+        );
+        let items: Vec<serde_json::Value> = serde_json::from_str(payload.as_str())
+            .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item list".to_owned()))?;
+
+        let mut catalog = Vec::with_capacity(items.len());
+        for item in &items {
+            let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            catalog.push(SecretCatalogItem {
+                scheme: "bw",
+                vault: None,
+                name: name.to_owned(),
+                reference_base: name.to_owned(),
+            });
+        }
+        Ok(catalog)
+    }
+
+    /// Run `bw` with an argv array and detached stdin.
+    fn run(&self, args: &[&str]) -> Result<Output, CoreError> {
+        Command::new(&self.binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })
+    }
 }
 
 impl SecretProvider for BitwardenProvider {
@@ -96,34 +156,43 @@ impl SecretProvider for BitwardenProvider {
     }
 
     fn resolve(&self, secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
-        let (verb, item) = bitwarden_target(secret_ref)?;
-
-        let output = Command::new(&self.binary)
-            .args(["get", verb, "--", item])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+        match bitwarden_target(secret_ref)? {
+            BitwardenTarget::Verb(verb, item) => {
+                let output = self.run(&["get", verb, "--", item])?;
+                if !output.status.success() {
+                    return Err(CoreError::SecretNotFound {
+                        reference: secret_ref.as_uri(),
+                    });
                 }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })?;
-
-        if !output.status.success() {
-            return Err(CoreError::SecretNotFound {
-                reference: secret_ref.as_uri(),
-            });
+                secret_from_stdout(output.stdout)
+            }
+            BitwardenTarget::CustomField(field, item) => {
+                let output = self.run(&["get", "item", "--", item])?;
+                if !output.status.success() {
+                    return Err(CoreError::SecretNotFound {
+                        reference: secret_ref.as_uri(),
+                    });
+                }
+                custom_field_value(output.stdout, field, &secret_ref.as_uri())
+            }
         }
-
-        secret_from_stdout(output.stdout)
     }
 }
 
-/// Map `bw://<item>` / `bw://<item>/<field>` to a `bw get` verb and item name.
+/// What a `bw://` reference asks the CLI for.
+enum BitwardenTarget<'a> {
+    /// `bw get <verb> -- <item>` (password or notes).
+    Verb(&'static str, &'a str),
+    /// `bw get item -- <item>`, then the named custom field is extracted.
+    CustomField(&'a str, &'a str),
+}
+
+/// Map `bw://<item>` / `bw://<item>/<field>` to a `bw get` invocation.
 ///
-/// Only the `password` and `notes` fields are supported; the full `bw get item`
-/// JSON is never parsed, so no other vault data can leak into a session.
-fn bitwarden_target(secret_ref: &SecretRef) -> Result<(&'static str, &str), CoreError> {
+/// `password` and `notes` keep their dedicated CLI verbs; any other non-empty
+/// field name (not option-shaped) is treated as a custom field and looked up in
+/// `bw get item` JSON. No other vault data is ever returned.
+fn bitwarden_target(secret_ref: &SecretRef) -> Result<BitwardenTarget<'_>, CoreError> {
     let SecretRef::Bitwarden(path) = secret_ref else {
         return Err(CoreError::Adapter(format!(
             "Bitwarden provider cannot resolve '{}' references (expected 'bw://<item>')",
@@ -139,15 +208,51 @@ fn bitwarden_target(secret_ref: &SecretRef) -> Result<(&'static str, &str), Core
         return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
     }
 
-    let verb = match field {
-        None | Some("password") => "password",
-        Some("notes") => "notes",
+    match field {
+        None | Some("password") => Ok(BitwardenTarget::Verb("password", item)),
+        Some("notes") => Ok(BitwardenTarget::Verb("notes", item)),
         Some(field) if field.is_empty() || field.starts_with('-') => {
-            return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
+            Err(CoreError::Validation(ValidationError::InvalidSecretRef))
         }
-        Some(_) => return Err(CoreError::Validation(ValidationError::InvalidSecretRef)),
+        Some(field) => Ok(BitwardenTarget::CustomField(field, item)),
+    }
+}
+
+/// Extract one custom field value from `bw get item` JSON.
+///
+/// Only the `fields[]` entry whose `name` matches is read; every other value in
+/// the item (login password, notes) is ignored. The raw stdout buffer is
+/// zeroized on drop and the value is copied straight into a [`SecretString`].
+fn custom_field_value(
+    stdout: Vec<u8>,
+    field: &str,
+    reference: &str,
+) -> Result<SecretString, CoreError> {
+    let payload = Zeroizing::new(
+        String::from_utf8(stdout)
+            .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
+    );
+    let item: serde_json::Value = serde_json::from_str(payload.as_str())
+        .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item".to_owned()))?;
+
+    let value = item
+        .get("fields")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|fields| {
+            fields
+                .iter()
+                .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(field))
+        })
+        .and_then(|entry| entry.get("value"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty());
+
+    let Some(value) = value else {
+        return Err(CoreError::SecretNotFound {
+            reference: reference.to_owned(),
+        });
     };
-    Ok((verb, item))
+    Ok(SecretString::from(value))
 }
 
 /// Read one string field out of a flat JSON object without a parser crate.
@@ -266,13 +371,99 @@ mod tests {
     }
 
     #[test]
+    fn resolves_custom_field_from_item_json_without_exposing_plaintext() {
+        let temp = TempDir::new("bw-custom");
+        let args_file = temp.path().join("argv.txt");
+        let script = mock_cli(
+            temp.path(),
+            "bw-item",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' '{{\"name\":\"my-server\",\"notes\":\"top secret notes\",\"login\":{{\"username\":\"alice\",\"password\":\"login-pass\"}},\"fields\":[{{\"name\":\"username\",\"value\":\"alice\"}},{{\"name\":\"sudo_pass\",\"value\":\"hunter2\"}}]}}'\n",
+                args_file.display()
+            ),
+        );
+        let provider = BitwardenProvider::with_binary(as_str(&script));
+
+        let reference = SecretRef::parse("bw://my-server/sudo_pass").expect("parse ref");
+        let resolved = provider.resolve(&reference).expect("resolve custom field");
+        assert_eq!(resolved.expose_secret(), "hunter2");
+        assert!(!format!("{resolved:?}").contains("hunter2"));
+        assert!(!format!("{provider:?}").contains("hunter2"));
+        assert_eq!(
+            std::fs::read_to_string(&args_file).expect("read argv"),
+            "get\nitem\n--\nmy-server\n"
+        );
+
+        let missing = SecretRef::parse("bw://my-server/no_such_field").expect("parse ref");
+        let error = provider
+            .resolve(&missing)
+            .expect_err("field must be missing");
+        assert!(matches!(error, CoreError::SecretNotFound { .. }));
+        assert!(!error.to_string().contains("hunter2"));
+        assert!(!error.to_string().contains("login-pass"));
+    }
+
+    #[test]
+    fn lists_item_names_without_credentials_or_notes() {
+        let temp = TempDir::new("bw-catalog");
+        let args_file = temp.path().join("argv.txt");
+        let script = mock_cli(
+            temp.path(),
+            "bw-list",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' '[{{\"name\":\"Prod Bastion\",\"notes\":\"hunter2 notes\",\"login\":{{\"username\":\"alice\",\"password\":\"hunter2\"}}}},{{\"name\":\"Work DB\",\"login\":{{\"password\":\"s3cret\"}}}}]'\n",
+                args_file.display()
+            ),
+        );
+        let provider = BitwardenProvider::with_binary(as_str(&script));
+
+        let items = provider.list_items().expect("catalog");
+        assert_eq!(
+            items,
+            vec![
+                SecretCatalogItem {
+                    scheme: "bw",
+                    vault: None,
+                    name: "Prod Bastion".to_owned(),
+                    reference_base: "Prod Bastion".to_owned(),
+                },
+                SecretCatalogItem {
+                    scheme: "bw",
+                    vault: None,
+                    name: "Work DB".to_owned(),
+                    reference_base: "Work DB".to_owned(),
+                },
+            ]
+        );
+        let rendered = format!("{items:?}");
+        assert!(!rendered.contains("hunter2"));
+        assert!(!rendered.contains("s3cret"));
+        assert_eq!(
+            std::fs::read_to_string(&args_file).expect("read argv"),
+            "list\nitems\n"
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_failed_or_unexpected_listing_without_leaking_output() {
+        let temp = TempDir::new("bw-catalog-fail");
+        let failed = mock_cli(temp.path(), "bw-list-fail", "echo 'hunter2' >&2\nexit 1\n");
+        let error = BitwardenProvider::with_binary(as_str(&failed))
+            .list_items()
+            .expect_err("must fail");
+        assert!(matches!(error, CoreError::Adapter(_)));
+        assert!(!error.to_string().contains("hunter2"));
+
+        let garbage = mock_cli(temp.path(), "bw-list-garbage", "printf '%s' 'hunter2'\n");
+        assert!(matches!(
+            BitwardenProvider::with_binary(as_str(&garbage)).list_items(),
+            Err(CoreError::Adapter(_))
+        ));
+    }
+
+    #[test]
     fn rejects_option_shaped_and_unknown_fields() {
-        for raw in [
-            "bw://-item",
-            "bw://prod-db/",
-            "bw://prod-db/-x",
-            "bw://prod-db/username",
-        ] {
+        for raw in ["bw://-item", "bw://prod-db/", "bw://prod-db/-x"] {
             let reference = SecretRef::parse(raw).expect("parse ref");
             assert!(
                 matches!(

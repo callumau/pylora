@@ -4,23 +4,87 @@
 //! never become a flag. Only the first stdout line is the secret (the `pass`
 //! convention: line 1 is the password, later lines are metadata); it is copied
 //! out of a zeroizing buffer into a [`SecretString`] and the rest is dropped
-//! without ever being logged.
+//! without ever being logged. Catalog listings walk the store directory for
+//! `*.gpg` filenames only and never decrypt anything.
 
+use std::fs;
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
-use crate::ProviderStatus;
+use crate::{ProviderStatus, SecretCatalogItem};
 
 const DEFAULT_BINARY: &str = "pass";
+const STORE_DIR_ENV: &str = "PASSWORD_STORE_DIR";
+const ENTRY_SUFFIX: &str = ".gpg";
+
+/// Collect `*.gpg` entries under `dir` as slash-separated relative paths.
+fn collect_pass_entries(
+    dir: &Path,
+    prefix: &str,
+    entries: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let read_dir = match fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(CoreError::Adapter(format!(
+                "failed to read password store '{}': {error}",
+                dir.display()
+            )));
+        }
+    };
+
+    for entry in read_dir {
+        let entry = entry.map_err(|error| {
+            CoreError::Adapter(format!(
+                "failed to read password store '{}': {error}",
+                dir.display()
+            ))
+        })?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        // `file_type` describes the link itself, so symlinks are skipped
+        // instead of followed: no cycles and no escaping the store.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let relative = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            collect_pass_entries(&entry.path(), &relative, entries)?;
+        } else if file_type.is_file()
+            && let Some(stem) = name.strip_suffix(ENTRY_SUFFIX)
+            && !stem.is_empty()
+        {
+            entries.push(if prefix.is_empty() {
+                stem.to_owned()
+            } else {
+                format!("{prefix}/{stem}")
+            });
+        }
+    }
+    Ok(())
+}
 
 /// `pass` secret provider.
 #[derive(Debug, Clone)]
 pub struct PassProvider {
     binary: String,
+    /// Explicit password-store root; `None` resolves the environment default.
+    store_dir: Option<PathBuf>,
 }
 
 impl Default for PassProvider {
@@ -35,6 +99,7 @@ impl PassProvider {
     pub fn new() -> Self {
         Self {
             binary: DEFAULT_BINARY.to_owned(),
+            store_dir: None,
         }
     }
 
@@ -43,6 +108,16 @@ impl PassProvider {
     pub fn with_binary(binary: impl Into<String>) -> Self {
         Self {
             binary: binary.into(),
+            store_dir: None,
+        }
+    }
+
+    /// Use a specific `pass` binary and password-store root.
+    #[must_use]
+    pub fn with_store_dir(binary: impl Into<String>, store_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            store_dir: Some(store_dir.into()),
         }
     }
 
@@ -50,6 +125,49 @@ impl PassProvider {
     #[must_use]
     pub fn binary(&self) -> &str {
         &self.binary
+    }
+
+    /// Password-store root: the explicit override, `$PASSWORD_STORE_DIR`, or
+    /// `$HOME/.password-store`.
+    #[must_use]
+    pub fn store_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.store_dir {
+            return Some(dir.clone());
+        }
+        if let Some(dir) = std::env::var_os(STORE_DIR_ENV) {
+            return Some(PathBuf::from(dir));
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".password-store"))
+    }
+
+    /// List entry metadata from the password store without decrypting anything.
+    ///
+    /// The store directory is walked read-only for `*.gpg` files; the suffix is
+    /// stripped to give the `pass` entry path. Hidden entries (`.git`,
+    /// `.gpg-id`, ...) and symlinks are skipped, so a link cycle cannot loop and
+    /// a link cannot escape the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Adapter`] when a store directory exists but cannot
+    /// be read. A missing store is an empty catalog.
+    pub fn list_items(&self) -> Result<Vec<SecretCatalogItem>, CoreError> {
+        let Some(store) = self.store_dir() else {
+            return Ok(Vec::new());
+        };
+        let mut entries = Vec::new();
+        collect_pass_entries(&store, "", &mut entries)?;
+        entries.sort();
+
+        Ok(entries
+            .into_iter()
+            .map(|entry| SecretCatalogItem {
+                scheme: "pass",
+                vault: entry.rsplit_once('/').map(|(folder, _)| folder.to_owned()),
+                name: entry.clone(),
+                reference_base: entry,
+            })
+            .collect())
     }
 
     /// Probe the CLI: missing binary, or a working `pass version`.
@@ -178,6 +296,68 @@ mod tests {
             PassProvider::with_binary(as_str(&broken)).status(),
             ProviderStatus::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn lists_store_entries_without_decrypting_or_following_symlinks() {
+        let temp = TempDir::new("pass-catalog");
+        let store = temp.path().join("store");
+        for dir in ["work/sub", ".git"] {
+            std::fs::create_dir_all(store.join(dir)).expect("create store dir");
+        }
+        for (path, body) in [
+            ("personal.gpg", "hunter2"),
+            ("work/prod-ssh.gpg", "hunter2"),
+            ("work/sub/deep.gpg", "hunter2"),
+            ("work/notes.txt", "hunter2"),
+            (".hidden.gpg", "hunter2"),
+        ] {
+            std::fs::write(store.join(path), body).expect("write store entry");
+        }
+        std::fs::write(store.join(".git/config"), "hunter2").expect("write git config");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&store, store.join("loop")).expect("create symlink loop");
+
+        let provider = PassProvider::with_store_dir("pass", &store);
+        assert_eq!(provider.binary(), "pass");
+        assert_eq!(provider.store_dir(), Some(store.clone()));
+
+        let items = provider.list_items().expect("catalog");
+        assert_eq!(
+            items,
+            vec![
+                SecretCatalogItem {
+                    scheme: "pass",
+                    vault: None,
+                    name: "personal".to_owned(),
+                    reference_base: "personal".to_owned(),
+                },
+                SecretCatalogItem {
+                    scheme: "pass",
+                    vault: Some("work".to_owned()),
+                    name: "work/prod-ssh".to_owned(),
+                    reference_base: "work/prod-ssh".to_owned(),
+                },
+                SecretCatalogItem {
+                    scheme: "pass",
+                    vault: Some("work/sub".to_owned()),
+                    name: "work/sub/deep".to_owned(),
+                    reference_base: "work/sub/deep".to_owned(),
+                },
+            ]
+        );
+        // Listing only walks filenames; no entry content is ever read.
+        let rendered = format!("{items:?}");
+        assert!(!rendered.contains("hunter2"));
+        assert!(!rendered.contains(".gpg"));
+        assert!(!rendered.contains("loop"));
+    }
+
+    #[test]
+    fn missing_store_directory_lists_nothing() {
+        let temp = TempDir::new("pass-catalog-missing");
+        let provider = PassProvider::with_store_dir("pass", temp.path().join("absent"));
+        assert!(provider.list_items().expect("catalog").is_empty());
     }
 
     #[test]

@@ -34,6 +34,23 @@ pub use onepassword::OnePasswordProvider;
 pub use pass::PassProvider;
 pub use ssh_agent::SshAgentProvider;
 
+/// Non-secret metadata for one item discoverable in a password manager.
+///
+/// Catalog listings never carry secret material: providers return only names
+/// and references, so a picker can render them without touching a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretCatalogItem {
+    /// Provider scheme (`"op"`, `"bw"`, `"pass"`, `"ssh-agent"`, etc.).
+    pub scheme: &'static str,
+    /// Optional vault / folder / group label (e.g. 1Password vault name).
+    pub vault: Option<String>,
+    /// Human-readable item name/title.
+    pub name: String,
+    /// Base path before the attribute suffix (e.g. `"Private/Prod Bastion"` for `op`,
+    /// `"Prod Bastion"` for `bw`, `"work/prod-ssh"` for `pass`).
+    pub reference_base: String,
+}
+
 /// Health of an external secret-provider backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStatus {
