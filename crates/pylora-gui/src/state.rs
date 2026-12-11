@@ -35,12 +35,18 @@ use uuid::Uuid;
 
 use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
 use crate::palette::PaletteAction;
-use crate::settings::{AppSettings, AppearanceSettings};
+use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
 use crate::theme::{ThemePalette, ThemePreset};
 use crate::tour::TourState;
 
 /// Vault files staged for the very first commit of a freshly created vault.
 const SEED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
+
+/// Remote the GUI Git sync buttons fetch from, pull from and push to.
+const GIT_REMOTE: &str = "origin";
+
+/// Commit subject used by the GUI "Commit Changes" action.
+const SYNC_COMMIT_MESSAGE: &str = "chore(vault): sync changes from Pylora";
 
 /// Colour-coded meaning of a status message or provider pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +92,19 @@ impl StatusMessage {
             tone: Tone::Error,
         }
     }
+}
+
+/// One provider row in the Password Manager settings card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSummary {
+    /// Provider name shown in the card.
+    pub name: &'static str,
+    /// Secret-reference URI scheme the provider resolves.
+    pub scheme: &'static str,
+    /// Short human-readable status (never a secret).
+    pub status: String,
+    /// Colour-coded health of the provider.
+    pub tone: Tone,
 }
 
 /// A mounted vault in the navigator.
@@ -255,6 +274,62 @@ impl InspectorTab {
     }
 }
 
+/// Sections of the Settings popup, in left-rail order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    /// Terminal emulator choice.
+    #[default]
+    Terminal,
+    /// Vendor-agnostic password-manager backend.
+    PasswordManager,
+    /// PTY session logging.
+    Logging,
+    /// Vault Git repository and sync actions.
+    GitVault,
+    /// Theme, font and colours (deliberately near the bottom).
+    Appearance,
+    /// Version, licence and the welcome tour.
+    About,
+}
+
+impl SettingsSection {
+    /// Every section, top to bottom in the rail.
+    pub const ALL: [Self; 6] = [
+        Self::Terminal,
+        Self::PasswordManager,
+        Self::Logging,
+        Self::GitVault,
+        Self::Appearance,
+        Self::About,
+    ];
+
+    /// Section heading.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal & Launch",
+            Self::PasswordManager => "Password Manager",
+            Self::Logging => "Session Logging",
+            Self::GitVault => "Git & Vault",
+            Self::Appearance => "Appearance",
+            Self::About => "About & Tour",
+        }
+    }
+
+    /// One-line caption under the section heading.
+    #[must_use]
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Terminal => "Where SSH sessions open",
+            Self::PasswordManager => "Secret references resolved at launch",
+            Self::Logging => "Lossless session transcripts",
+            Self::GitVault => "Pull, commit and push the vault",
+            Self::Appearance => "Themes, fonts and colours",
+            Self::About => "Version, licence and the welcome tour",
+        }
+    }
+}
+
 /// One local-overlay binding with the layer it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayBinding {
@@ -341,8 +416,10 @@ pub struct AppState {
     pub filename_template_editor: Option<String>,
     /// Where `settings` is written, when a config directory is resolvable.
     pub settings_path: Option<PathBuf>,
-    /// Whether the center pane shows the Settings view.
+    /// Whether the Settings popup is open over the workspace.
     pub show_settings: bool,
+    /// Section highlighted in the Settings popup rail.
+    pub settings_section: SettingsSection,
     /// Terminal emulators detected in `PATH` at startup.
     pub available_terminals: Vec<TerminalKind>,
     /// Resolved `<log root>/<vault id>` directory shown in the UI.
@@ -513,6 +590,7 @@ impl AppState {
             settings_path,
             filename_template_editor: None,
             show_settings: false,
+            settings_section: SettingsSection::default(),
             available_terminals: detect_available_terminals(),
             log_dir_display,
             pylora_bin: sibling_pylora_binary(),
@@ -581,6 +659,7 @@ impl AppState {
             settings_path,
             filename_template_editor: None,
             show_settings: false,
+            settings_section: SettingsSection::default(),
             available_terminals: detect_available_terminals(),
             log_dir_display,
             pylora_bin: sibling_pylora_binary(),
@@ -795,6 +874,8 @@ impl AppState {
         match action {
             PaletteAction::ToggleSettings => self.toggle_settings(),
             PaletteAction::RefreshSessions => self.load_sessions(),
+            PaletteAction::GitPull => self.git_pull(),
+            PaletteAction::GitPush => self.git_push(),
             PaletteAction::ClearFilters => self.clear_filters(),
             PaletteAction::CycleProtocolFilter => {
                 let next = self.protocol_filter.next();
@@ -854,9 +935,25 @@ impl AppState {
         self.vaults_expanded = !self.vaults_expanded;
     }
 
-    /// Show or hide the Settings view in the center pane.
+    /// Show or hide the Settings popup.
     pub fn toggle_settings(&mut self) {
         self.show_settings = !self.show_settings;
+    }
+
+    /// Open the Settings popup on one section.
+    pub fn open_settings_section(&mut self, section: SettingsSection) {
+        self.show_settings = true;
+        self.settings_section = section;
+    }
+
+    /// Switch the visible Settings section without closing the popup.
+    pub fn set_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+    }
+
+    /// Close the Settings popup (Escape, backdrop click or Close button).
+    pub fn close_settings(&mut self) {
+        self.show_settings = false;
     }
 
     /// Advance the welcome tour one step.
@@ -1741,22 +1838,105 @@ impl AppState {
         }
     }
 
-    /// 1Password pill text.
-    #[must_use]
-    pub fn onepassword_label(&self) -> String {
-        provider_label("1Password", &self.onepassword)
-    }
-
     /// SSH agent pill text.
     #[must_use]
     pub fn ssh_agent_label(&self) -> String {
         provider_label("SSH Agent", &self.ssh_agent)
     }
 
-    /// 1Password pill tone.
+    /// Live status and tone of one password-manager backend.
+    ///
+    /// 1Password and the SSH agent are probed for real; the OS keychain,
+    /// Bitwarden, KeePassXC and `pass` report a neutral "ready" note until
+    /// their CLI probes are wired in after merge.
     #[must_use]
-    pub fn onepassword_tone(&self) -> Tone {
-        provider_tone(&self.onepassword)
+    pub fn password_manager_status(&self, choice: PasswordManagerChoice) -> (String, Tone) {
+        match choice {
+            PasswordManagerChoice::Auto => {
+                if matches!(self.onepassword, ProviderStatus::Connected { .. }) {
+                    ("1Password connected".to_owned(), Tone::Success)
+                } else {
+                    ("OS keychain".to_owned(), Tone::Idle)
+                }
+            }
+            PasswordManagerChoice::OnePassword => (
+                status_label(&self.onepassword),
+                provider_tone(&self.onepassword),
+            ),
+            PasswordManagerChoice::Keychain => ("ready on demand".to_owned(), Tone::Idle),
+            PasswordManagerChoice::Bitwarden
+            | PasswordManagerChoice::KeePassXc
+            | PasswordManagerChoice::Pass => ("probe pending".to_owned(), Tone::Idle),
+        }
+    }
+
+    /// Vendor-agnostic password-manager pill text.
+    ///
+    /// `Auto` never reports a scary error: it names 1Password only when the CLI
+    /// is actually connected, and otherwise falls back to the OS keychain.
+    #[must_use]
+    pub fn password_manager_label(&self) -> String {
+        let choice = self.settings.password_manager;
+        if choice == PasswordManagerChoice::Auto {
+            return if matches!(self.onepassword, ProviderStatus::Connected { .. }) {
+                "Password Mgr: 1Password".to_owned()
+            } else {
+                "Password Mgr: Keychain".to_owned()
+            };
+        }
+        let (status, _) = self.password_manager_status(choice);
+        format!("Password Mgr: {} · {status}", choice.label())
+    }
+
+    /// Password-manager pill tone.
+    #[must_use]
+    pub fn password_manager_tone(&self) -> Tone {
+        self.password_manager_status(self.settings.password_manager)
+            .1
+    }
+
+    /// One row per selectable password-manager backend plus the SSH agent.
+    #[must_use]
+    pub fn provider_summaries(&self) -> Vec<ProviderSummary> {
+        let mut rows = PasswordManagerChoice::ALL
+            .into_iter()
+            .filter(|choice| *choice != PasswordManagerChoice::Auto)
+            .map(|choice| {
+                let (status, tone) = self.password_manager_status(choice);
+                ProviderSummary {
+                    name: choice.label(),
+                    scheme: choice.scheme(),
+                    status,
+                    tone,
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.push(ProviderSummary {
+            name: "SSH Agent",
+            scheme: "ssh-agent://",
+            status: status_label(&self.ssh_agent),
+            tone: provider_tone(&self.ssh_agent),
+        });
+        rows
+    }
+
+    /// Re-probe the secret providers and report the result in the status bar.
+    pub fn refresh_provider_notice(&mut self) {
+        self.refresh_providers();
+        self.status = StatusMessage::idle(format!(
+            "{} · {}",
+            self.password_manager_label(),
+            self.ssh_agent_label()
+        ));
+    }
+
+    /// Choose the password-manager backend and persist it.
+    pub fn set_password_manager(&mut self, choice: PasswordManagerChoice) {
+        self.settings.password_manager = choice;
+        self.status = match self.persist_settings() {
+            Some(error) => StatusMessage::error(format!("Cannot save settings: {error}")),
+            None => StatusMessage::success(format!("Password manager: {}", choice.label())),
+        };
     }
 
     /// SSH agent pill tone.
@@ -1811,6 +1991,74 @@ impl AppState {
         };
         self.git_history = git.log(20).unwrap_or_default();
         self.git_status = git.status().unwrap_or_default();
+    }
+
+    /// Re-read Git history and status, reporting the result in the status bar.
+    pub fn git_refresh(&mut self) {
+        self.refresh_git();
+        self.status = StatusMessage::success(format!(
+            "Git refreshed — {} changed file(s)",
+            self.git_status.len()
+        ));
+    }
+
+    /// `git fetch` + `git pull --ff-only` from `origin`, then reload the vault.
+    pub fn git_pull(&mut self) {
+        let branch = self.active_vault.branch.clone();
+        let result = (|| -> Result<(), String> {
+            let git = self.git_repo()?;
+            git.fetch(GIT_REMOTE)
+                .map_err(|error| git_sync_error("fetch", &error))?;
+            git.pull_ff_only(GIT_REMOTE, &branch)
+                .map_err(|error| git_sync_error("pull", &error))?;
+            self.reload_catalog()
+        })();
+        match result {
+            Ok(()) => {
+                self.refresh_git();
+                self.status = StatusMessage::success(format!(
+                    "Pulled {GIT_REMOTE}/{branch} — {} connection(s) loaded",
+                    self.connections.len()
+                ));
+            }
+            Err(message) => self.status = StatusMessage::error(message),
+        }
+    }
+
+    /// `git push` the current branch to `origin`.
+    pub fn git_push(&mut self) {
+        let branch = self.active_vault.branch.clone();
+        let result = self.git_repo().and_then(|git| {
+            git.push(GIT_REMOTE, &branch)
+                .map_err(|error| git_sync_error("push", &error))
+        });
+        match result {
+            Ok(_) => {
+                self.refresh_git();
+                self.status = StatusMessage::success(format!("Pushed {GIT_REMOTE}/{branch}"));
+            }
+            Err(message) => self.status = StatusMessage::error(message),
+        }
+    }
+
+    /// Stage every vault change and commit it with Pylora's sync subject.
+    pub fn git_commit_all(&mut self) {
+        if self.git_status.is_empty() {
+            self.status = StatusMessage::idle("Working tree is already clean");
+            return;
+        }
+        let result = self
+            .git_repo()
+            .and_then(|git| commit_vault(&git, &["."], SYNC_COMMIT_MESSAGE));
+        match result {
+            Ok(()) => {
+                self.refresh_git();
+                self.status = StatusMessage::success(format!(
+                    "Committed vault changes: {SYNC_COMMIT_MESSAGE}"
+                ));
+            }
+            Err(message) => self.status = StatusMessage::error(message),
+        }
     }
 
     /// Save one connection, commit it, and reload catalog plus Git state.
@@ -2664,6 +2912,31 @@ fn provider_label(name: &str, status: &ProviderStatus) -> String {
         ProviderStatus::CliMissing { binary } => format!("{name}: {binary} missing"),
         ProviderStatus::Unavailable(_) => format!("{name}: unavailable"),
     }
+}
+
+/// Short provider status without the provider name.
+fn status_label(status: &ProviderStatus) -> String {
+    match status {
+        ProviderStatus::Connected { .. } => "connected".to_owned(),
+        ProviderStatus::Locked => "locked".to_owned(),
+        ProviderStatus::CliMissing { binary } => format!("{binary} missing"),
+        ProviderStatus::Unavailable(_) => "unavailable".to_owned(),
+    }
+}
+
+/// Turn a Git failure into a status message, spelling out a missing remote.
+fn git_sync_error(action: &str, error: &GitError) -> String {
+    let message = error.to_string();
+    let lower = message.to_lowercase();
+    if lower.contains("does not appear to be a git repository")
+        || lower.contains("no remote repository specified")
+        || lower.contains("no such remote")
+    {
+        return format!(
+            "Cannot {action}: no Git remote configured — add one with `git remote add origin <url>`"
+        );
+    }
+    format!("Cannot {action} vault: {message}")
 }
 
 fn provider_tone(status: &ProviderStatus) -> Tone {
@@ -4366,5 +4639,180 @@ mod tests {
         state.lock_vault();
         assert!(state.locked);
         assert!(state.unlocked_key.is_none());
+    }
+
+    #[test]
+    fn settings_sections_are_ordered_with_appearance_near_the_bottom() {
+        assert_eq!(
+            SettingsSection::ALL.map(SettingsSection::label),
+            [
+                "Terminal & Launch",
+                "Password Manager",
+                "Session Logging",
+                "Git & Vault",
+                "Appearance",
+                "About & Tour",
+            ]
+        );
+        assert_eq!(SettingsSection::default(), SettingsSection::Terminal);
+        assert_eq!(SettingsSection::ALL[4], SettingsSection::Appearance);
+        assert_eq!(
+            SettingsSection::About,
+            *SettingsSection::ALL.last().expect("last section")
+        );
+        for section in SettingsSection::ALL {
+            assert!(!section.subtitle().is_empty(), "{}", section.label());
+        }
+    }
+
+    #[test]
+    fn settings_popup_opens_on_a_section_and_closes() {
+        let mut state = state();
+        assert!(!state.show_settings);
+        assert_eq!(state.settings_section, SettingsSection::Terminal);
+
+        state.open_settings_section(SettingsSection::GitVault);
+        assert!(state.show_settings);
+        assert_eq!(state.settings_section, SettingsSection::GitVault);
+
+        state.set_settings_section(SettingsSection::About);
+        assert_eq!(state.settings_section, SettingsSection::About);
+        assert!(
+            state.show_settings,
+            "switching sections keeps the popup open"
+        );
+
+        state.close_settings();
+        assert!(!state.show_settings);
+
+        state.open_settings_section(SettingsSection::PasswordManager);
+        state.toggle_settings();
+        assert!(!state.show_settings);
+        assert_eq!(state.settings_section, SettingsSection::PasswordManager);
+    }
+
+    #[test]
+    fn password_manager_pill_stays_vendor_agnostic_in_auto_mode() {
+        let mut state = state();
+
+        // Auto with no connected 1Password falls back to the OS keychain
+        // instead of showing a scary "op missing" error.
+        state.settings.password_manager = PasswordManagerChoice::Auto;
+        state.onepassword = ProviderStatus::CliMissing {
+            binary: "op".to_owned(),
+        };
+        assert_eq!(state.password_manager_label(), "Password Mgr: Keychain");
+        assert_eq!(state.password_manager_tone(), Tone::Idle);
+
+        // Auto names 1Password only when it is actually connected.
+        state.onepassword = ProviderStatus::Connected {
+            detail: "signed in".to_owned(),
+        };
+        assert_eq!(state.password_manager_label(), "Password Mgr: 1Password");
+        assert_eq!(state.password_manager_tone(), Tone::Success);
+
+        // An explicit choice reports its own status, errors included.
+        state.settings.password_manager = PasswordManagerChoice::OnePassword;
+        state.onepassword = ProviderStatus::CliMissing {
+            binary: "op".to_owned(),
+        };
+        let label = state.password_manager_label();
+        assert!(label.starts_with("Password Mgr: 1Password · "), "{label}");
+        assert!(label.contains("op missing"), "{label}");
+        assert_eq!(state.password_manager_tone(), Tone::Error);
+
+        // Placeholders stay neutral until their probes land after merge.
+        state.settings.password_manager = PasswordManagerChoice::Bitwarden;
+        assert_eq!(
+            state.password_manager_label(),
+            "Password Mgr: Bitwarden · probe pending"
+        );
+        assert_eq!(state.password_manager_tone(), Tone::Idle);
+
+        let rows = state.provider_summaries();
+        assert_eq!(rows.len(), PasswordManagerChoice::ALL.len());
+        assert_eq!(rows[0].name, "OS Keychain");
+        assert_eq!(rows[0].scheme, "keychain://");
+        assert_eq!(rows[0].tone, Tone::Idle);
+        assert_eq!(rows[rows.len() - 1].name, "SSH Agent");
+        assert_eq!(rows[rows.len() - 1].scheme, "ssh-agent://");
+    }
+
+    #[test]
+    fn password_manager_choice_persists_to_the_settings_file() {
+        let temp = TempDir::new("password-manager");
+        let path = temp.join("settings.json");
+        let mut state = state();
+        state.settings_path = Some(path.clone());
+
+        state.set_password_manager(PasswordManagerChoice::KeePassXc);
+        assert_eq!(state.status.tone, Tone::Success);
+        assert_eq!(
+            AppSettings::load_from_path(&path)
+                .expect("persisted settings")
+                .password_manager,
+            PasswordManagerChoice::KeePassXc
+        );
+    }
+
+    #[test]
+    fn git_commit_all_commits_a_dirty_worktree_and_reports_a_clean_one() {
+        let temp = TempDir::new("git-commit-all");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+
+        state.git_refresh();
+        assert_eq!(state.status.tone, Tone::Success);
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        state.git_commit_all();
+        assert_eq!(state.status.tone, Tone::Idle);
+        assert_eq!(state.status.text, "Working tree is already clean");
+
+        // A stray file (e.g. a hand-edited entity) makes the tree dirty.
+        std::fs::write(vault_root.join("notes.md"), "sync me\n").expect("write file");
+        state.git_refresh();
+        assert!(!state.git_status.is_empty(), "{:?}", state.git_status);
+        let history_before = state.git_history.len();
+
+        state.git_commit_all();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            state
+                .status
+                .text
+                .contains("chore(vault): sync changes from Pylora"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "chore(vault): sync changes from Pylora"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+    }
+
+    #[test]
+    fn git_pull_and_push_report_a_missing_remote() {
+        let temp = TempDir::new("git-sync");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(temp.join("vault"), store);
+
+        state.git_pull();
+        assert_eq!(state.status.tone, Tone::Error, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("no Git remote configured"),
+            "{}",
+            state.status.text
+        );
+
+        state.git_push();
+        assert_eq!(state.status.tone, Tone::Error, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("no Git remote configured"),
+            "{}",
+            state.status.text
+        );
     }
 }
