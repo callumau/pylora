@@ -3645,7 +3645,7 @@ impl PyloraApp {
             .clone()
             .unwrap_or_else(|| "pick or type a secret name to build the reference".to_owned());
 
-        div()
+        let mut panel = div()
             .id("form-secret-picker")
             .flex()
             .flex_col()
@@ -3719,79 +3719,86 @@ impl PyloraApp {
                             .child("click an item to fill the fields"),
                     ),
             )
-            .child(list)
-            .child(attributes)
-            .child(
+            .child(list);
+        if let Some(note) = picker.status_note.as_deref() {
+            panel = panel.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(if uri.is_some() {
-                                rgb(theme::green())
-                            } else {
-                                rgb(theme::muted())
-                            })
-                            .child(preview),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("secret-picker-cancel")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(rgb(theme::panel()))
-                                    .text_color(rgb(theme::muted()))
-                                    .border_1()
-                                    .border_color(rgb(theme::border()))
-                                    .hover(|style| style.bg(rgb(theme::surface())))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.state.close_secret_picker();
-                                        cx.notify();
-                                    }))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id("secret-picker-use")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(rgb(theme::accent()))
-                                    .text_color(rgb(theme::canvas()))
-                                    .hover(|style| style.opacity(0.85))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.state.apply_secret_picker();
-                                        cx.notify();
-                                    }))
-                                    .child("Use Secret"),
-                            ),
-                    ),
-            )
+                    .text_xs()
+                    .text_color(rgb(theme::amber()))
+                    .child(note.to_owned()),
+            );
+        }
+        panel.child(attributes).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(if uri.is_some() {
+                            rgb(theme::green())
+                        } else {
+                            rgb(theme::muted())
+                        })
+                        .child(preview),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("secret-picker-cancel")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(rgb(theme::panel()))
+                                .text_color(rgb(theme::muted()))
+                                .border_1()
+                                .border_color(rgb(theme::border()))
+                                .hover(|style| style.bg(rgb(theme::surface())))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.close_secret_picker();
+                                    cx.notify();
+                                }))
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("secret-picker-use")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(rgb(theme::accent()))
+                                .text_color(rgb(theme::canvas()))
+                                .hover(|style| style.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.apply_secret_picker();
+                                    cx.notify();
+                                }))
+                                .child("Use Secret"),
+                        ),
+                ),
+        )
     }
 
     /// One clickable input row of the secret picker, with inline caret.

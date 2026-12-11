@@ -18,8 +18,8 @@ use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
     SshProtocolAdapter, TerminalKind, VncProtocolAdapter, attach_ssh_askpass,
-    detect_available_terminals, enable_rdp_stdin_password, launch_in_terminal, spawn_launch_spec,
-    spawn_vnc_with_secret, spawn_with_stdin_secret,
+    detect_available_terminals, discover_local_ssh_keys, enable_rdp_stdin_password,
+    launch_in_terminal, spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
@@ -27,7 +27,7 @@ use pylora_logging::{
 };
 use pylora_secrets::{
     BitwardenProvider, CompositeSecretProvider, KeePassXcProvider, KeychainProvider,
-    OnePasswordProvider, PassProvider, ProviderStatus, SshAgentProvider,
+    OnePasswordProvider, PassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
 use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
@@ -1670,16 +1670,24 @@ impl AppState {
     }
 
     /// Open the inline secret picker, prefilled from the current reference.
+    ///
+    /// Opening lists the references already stored in this vault; `Refresh`
+    /// also queries the provider's live catalog.
     pub fn open_secret_picker(&mut self) {
-        let scheme = SecretPickerState::scheme_for(self.settings.password_manager);
-        let items = self.secret_picker_items();
-        let Some(form) = self.connection_form.as_mut() else {
+        let Some(secret_ref) = self
+            .connection_form
+            .as_ref()
+            .map(|form| form.secret_ref.clone())
+        else {
             return;
         };
-        let mut picker = SecretPickerState::from_secret_ref(scheme, &form.secret_ref);
-        picker.items = items;
+        let scheme = SecretPickerState::scheme_for(self.settings.password_manager);
+        let mut picker = SecretPickerState::from_secret_ref(scheme, &secret_ref);
+        picker.items = self.vault_secret_picker_items(&picker.provider_scheme);
         picker.open = true;
-        form.secret_picker = picker;
+        if let Some(form) = self.connection_form.as_mut() {
+            form.secret_picker = picker;
+        }
         self.status = StatusMessage::idle("Secret picker — Esc closes, Enter uses the reference");
     }
 
@@ -1690,11 +1698,15 @@ impl AppState {
         }
     }
 
-    /// Choose a provider pill in the secret picker.
+    /// Choose a provider pill and list that provider's items into the picker.
     pub fn set_secret_picker_scheme(&mut self, scheme: &str) {
-        if let Some(form) = self.connection_form.as_mut() {
+        let Some(active_scheme) = self.connection_form.as_mut().map(|form| {
             form.secret_picker.set_scheme(scheme);
-        }
+            form.secret_picker.provider_scheme.clone()
+        }) else {
+            return;
+        };
+        self.load_secret_picker_items(&active_scheme);
     }
 
     /// Focus one input of the secret picker.
@@ -1723,13 +1735,70 @@ impl AppState {
         }
     }
 
-    /// Refresh the picker's discovered items.
+    /// Refresh the picker's items from the live provider catalog.
     pub fn refresh_secret_picker_items(&mut self) {
-        let items = self.secret_picker_items();
+        let Some(scheme) = self
+            .connection_form
+            .as_ref()
+            .map(|form| form.secret_picker.provider_scheme.clone())
+        else {
+            return;
+        };
+        self.load_secret_picker_items(&scheme);
+    }
+
+    /// List `scheme`'s items into the open picker, reporting a failed live
+    /// listing as a non-fatal note shown inside the picker.
+    fn load_secret_picker_items(&mut self, scheme: &str) {
+        let (items, note) = self.secret_picker_items(scheme, true);
+        let count = items.len();
         if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.items = items;
-            self.status = StatusMessage::idle("Secret picker items refreshed from the vault");
+            form.secret_picker.status_note = note.clone();
         }
+        self.status = match note {
+            Some(note) => StatusMessage::warning(note),
+            None => StatusMessage::idle(format!("Secret picker — {count} item(s) for {scheme}")),
+        };
+    }
+
+    /// Picker items for `scheme`: the provider's live catalog when `live` is
+    /// set, merged with the references already stored in this vault.
+    ///
+    /// A failing live listing (missing, locked or signed-out CLI) keeps the
+    /// vault references and returns a notice instead of an error, so manual
+    /// entry always stays available.
+    fn secret_picker_items(
+        &self,
+        scheme: &str,
+        live: bool,
+    ) -> (Vec<SecretPickerItem>, Option<String>) {
+        let mut items = self.vault_secret_picker_items(scheme);
+        let mut note = None;
+        if live {
+            match list_live_secret_items(scheme) {
+                Ok(catalog) => items.extend(catalog.into_iter().map(picker_item_from_catalog)),
+                Err(error) => {
+                    note = Some(format!(
+                        "Could not list live items ({error}) — you can still type a name manually"
+                    ));
+                }
+            }
+        }
+        let mut seen: BTreeSet<(String, Option<String>, String)> = BTreeSet::new();
+        items.retain(|item| seen.insert(picker_item_key(item)));
+        items.sort_by(|a, b| a.reference_base.cmp(&b.reference_base));
+        (items, note)
+    }
+
+    /// References in this vault stored with `scheme`, offered as picker items.
+    fn vault_secret_picker_items(&self, scheme: &str) -> Vec<SecretPickerItem> {
+        self.connections
+            .iter()
+            .filter_map(|connection| connection.secret_ref.as_ref())
+            .filter(|reference| reference.scheme() == scheme)
+            .filter_map(SecretPickerItem::from_reference)
+            .collect()
     }
 
     /// Write the picker's live URI into the secret-ref field and close it.
@@ -1746,33 +1815,6 @@ impl AppState {
         form.secret_picker.open = false;
         form.error = None;
         self.status = StatusMessage::idle(format!("Secret reference set to {uri}"));
-    }
-
-    /// Existing secret references in this vault, offered as picker items.
-    ///
-    /// The live CLI listing lands with `feat/secret-picker-backend`; until
-    /// then discovery reads the references already stored here so the list
-    /// stays useful while manual entry always works.
-    fn secret_picker_items(&self) -> Vec<SecretPickerItem> {
-        let mut items: Vec<SecretPickerItem> = Vec::new();
-        for reference in self
-            .connections
-            .iter()
-            .filter_map(|connection| connection.secret_ref.as_ref())
-        {
-            let Some(item) = SecretPickerItem::from_reference(reference) else {
-                continue;
-            };
-            if items
-                .iter()
-                .any(|existing| existing.reference_base == item.reference_base)
-            {
-                continue;
-            }
-            items.push(item);
-        }
-        items.sort_by(|a, b| a.reference_base.cmp(&b.reference_base));
-        items
     }
 
     /// Toggle the inline SSH identity-file list, scanning `~/.ssh` on open.
@@ -3090,45 +3132,6 @@ fn discover_ssh_hosts() -> (Vec<DiscoveredDevice>, Option<String>) {
     }
 }
 
-/// SSH private keys under `~/.ssh`, labelled with a `~/.ssh/` prefix.
-fn discover_local_ssh_keys() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    ssh_key_labels(&Path::new(&home).join(".ssh"))
-}
-
-/// Private key file names in `ssh_dir`, sorted and prefixed with `~/.ssh/`.
-fn ssh_key_labels(ssh_dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(ssh_dir) else {
-        return Vec::new();
-    };
-    let mut keys = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| is_ssh_private_key(name))
-        .map(|name| format!("~/.ssh/{name}"))
-        .collect::<Vec<_>>();
-    keys.sort();
-    keys
-}
-
-/// Heuristic for a private key file, excluding public keys and SSH state.
-fn is_ssh_private_key(name: &str) -> bool {
-    !matches!(
-        name,
-        "config"
-            | "known_hosts"
-            | "known_hosts.old"
-            | "authorized_keys"
-            | "authorized_keys2"
-            | "environment"
-            | "rc"
-    ) && !name.ends_with(".pub")
-        && (name.starts_with("id_") || name.ends_with(".pem") || name.ends_with(".key"))
-}
-
 /// Human-readable label for a log folder layout.
 #[must_use]
 pub fn log_layout_label(layout: LogFolderLayout) -> &'static str {
@@ -3394,6 +3397,45 @@ fn provider_tone(status: &ProviderStatus) -> Tone {
         ProviderStatus::Locked => Tone::Warning,
         ProviderStatus::CliMissing { .. } | ProviderStatus::Unavailable(_) => Tone::Error,
     }
+}
+
+/// Live catalog entries for `scheme`, for providers with a non-interactive
+/// listing CLI.
+///
+/// The OS keychain, KeePassXC and vault variables expose no listing command,
+/// so their picker items come from the references already stored in the vault.
+fn list_live_secret_items(scheme: &str) -> Result<Vec<SecretCatalogItem>, String> {
+    let listed = match scheme {
+        "op" => OnePasswordProvider::default().list_items(),
+        "bw" => BitwardenProvider::default().list_items(),
+        "pass" => PassProvider::default().list_items(),
+        "ssh-agent" => SshAgentProvider::default().list_items(),
+        _ => return Ok(Vec::new()),
+    };
+    listed.map_err(|error| error.to_string())
+}
+
+/// Map one live catalog entry onto a picker item, rendered as a URI.
+fn picker_item_from_catalog(item: SecretCatalogItem) -> SecretPickerItem {
+    SecretPickerItem {
+        scheme: item.scheme.to_owned(),
+        vault: item.vault,
+        name: item.name,
+        reference_base: format!("{}://{}", item.scheme, item.reference_base),
+    }
+}
+
+/// Dedupe key collapsing a live catalog entry with a stored reference to the
+/// same item; `bw` references may carry a trailing `/attribute` segment.
+fn picker_item_key(item: &SecretPickerItem) -> (String, Option<String>, String) {
+    let name = if item.scheme == "bw" {
+        item.name
+            .split_once('/')
+            .map_or(item.name.as_str(), |(base, _)| base)
+    } else {
+        item.name.as_str()
+    };
+    (item.scheme.clone(), item.vault.clone(), name.to_owned())
 }
 
 /// Render a [`LaunchSpec`] for display only — never executed as a shell string.
@@ -4877,6 +4919,44 @@ mod tests {
     }
 
     #[test]
+    fn secret_picker_items_filter_by_scheme_and_dedupe_live_catalog_entries() {
+        let state = state();
+
+        // Stored references only: no provider CLI is spawned.
+        let (op_items, note) = state.secret_picker_items("op", false);
+        assert!(note.is_none());
+        assert_eq!(op_items.len(), 2);
+        assert!(op_items.iter().all(|item| item.scheme == "op"));
+        assert_eq!(
+            op_items[0].reference_base,
+            "op://acme-infra/prod-bastion/ssh"
+        );
+
+        // Schemes whose backend has no listing CLI stay vault-only.
+        let (keychain_items, note) = state.secret_picker_items("keychain", true);
+        assert!(note.is_none());
+        assert_eq!(keychain_items.len(), 2);
+        assert!(
+            list_live_secret_items("keepassxc")
+                .expect("no CLI listing")
+                .is_empty()
+        );
+
+        // A live catalog entry for a stored item collapses into one row.
+        let catalog_item = picker_item_from_catalog(SecretCatalogItem {
+            scheme: "op",
+            vault: Some("acme-infra".to_owned()),
+            name: "prod-bastion".to_owned(),
+            reference_base: "acme-infra/prod-bastion".to_owned(),
+        });
+        assert_eq!(catalog_item.reference_base, "op://acme-infra/prod-bastion");
+        assert_eq!(
+            picker_item_key(&catalog_item),
+            picker_item_key(&op_items[0])
+        );
+    }
+
+    #[test]
     fn identity_key_picker_fills_the_identity_file() {
         let mut state = state();
         state.open_add_connection();
@@ -4902,32 +4982,6 @@ mod tests {
         assert!(state.connection_form.is_some());
         state.dialog_key("escape", None, false);
         assert!(state.connection_form.is_none());
-    }
-
-    #[test]
-    fn ssh_key_labels_filter_public_keys_and_ssh_state() {
-        let temp = TempDir::new("ssh-keys");
-        for name in [
-            "id_ed25519",
-            "id_ed25519.pub",
-            "deploy.pem",
-            "config",
-            "known_hosts",
-            "authorized_keys",
-            "notes.txt",
-        ] {
-            std::fs::write(temp.join(name), "x").expect("key file");
-        }
-        std::fs::create_dir(temp.join("nested")).expect("nested dir");
-
-        assert_eq!(
-            ssh_key_labels(&temp.path),
-            [
-                "~/.ssh/deploy.pem".to_owned(),
-                "~/.ssh/id_ed25519".to_owned()
-            ]
-        );
-        assert!(ssh_key_labels(&temp.join("missing")).is_empty());
     }
 
     #[test]

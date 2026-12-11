@@ -196,8 +196,8 @@ pub struct SecretPickerItem {
 impl SecretPickerItem {
     /// Discover an item from a reference already stored in the vault.
     ///
-    /// Discovery is a placeholder for the live CLI listing that ships with
-    /// `feat/secret-picker-backend`; manual entry always stays available.
+    /// Live provider catalogs are mapped by the GUI state layer; this keeps
+    /// stored references available even when no provider CLI answers.
     #[must_use]
     pub fn from_reference(reference: &SecretRef) -> Option<Self> {
         let scheme = reference.scheme().to_owned();
@@ -246,6 +246,9 @@ pub struct SecretPickerState {
     pub custom_attribute: String,
     pub active_input: SecretPickerInput,
     pub items: Vec<SecretPickerItem>,
+    /// Non-fatal explanation of an empty or incomplete item list, e.g. a
+    /// locked or missing provider CLI. Manual entry always stays available.
+    pub status_note: Option<String>,
 }
 
 impl SecretPickerState {
@@ -267,6 +270,7 @@ impl SecretPickerState {
             custom_attribute: String::new(),
             active_input,
             items: Vec::new(),
+            status_note: None,
         }
     }
 
@@ -417,6 +421,7 @@ impl SecretPickerState {
     /// Switch provider pill, keeping typed values that still apply.
     pub fn set_scheme(&mut self, scheme: &str) {
         self.provider_scheme = normalize_scheme(scheme);
+        self.status_note = None;
         if !self.attribute_visible() {
             self.attribute_kind = SecretAttributeKind::Password;
             self.custom_attribute.clear();
