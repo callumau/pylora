@@ -6,12 +6,31 @@
 
 use thiserror::Error;
 
+use crate::model::FieldValue;
+
 /// Maximum length of a DNS hostname, per RFC 1035.
 const MAX_HOSTNAME_LEN: usize = 253;
 
 /// Characters that are unsafe in any value handed to a client or shell.
 const SHELL_METACHARACTERS: &[char] =
     &[';', '|', '&', '$', '`', '(', ')', '<', '>', '\\', '\'', '"'];
+
+/// Substrings that mark an identity field name as secret-bearing.
+///
+/// A plaintext [`FieldValue::Text`] under such a name would put a password or
+/// token into Git, so only a [`FieldValue::SecretRef`] may be used there.
+const SECRET_FIELD_KEYWORDS: [&str; 10] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "passphrase",
+    "private_key",
+    "private key",
+    "api_key",
+    "apikey",
+    "credential",
+];
 
 /// Validation failure for a vault field.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -39,6 +58,8 @@ pub enum ValidationError {
     InvalidSecretRef,
     #[error("unsupported secret reference scheme '{0}'")]
     UnsupportedSecretScheme(String),
+    #[error("identity field '{name}' looks secret; store a secret reference, not plaintext text")]
+    PlaintextSecret { name: String },
 }
 
 /// Validate a hostname before it becomes an argument to a protocol client.
@@ -100,6 +121,43 @@ pub fn validate_identity_file(path: &str) -> Result<(), ValidationError> {
     }
     if path.chars().any(char::is_control) {
         return Err(ValidationError::ControlCharacter { field });
+    }
+    Ok(())
+}
+
+/// Validate an identity's custom field before it is written to a shared vault.
+///
+/// Field names must be non-empty and free of control characters. A plaintext
+/// [`FieldValue::Text`] under a secret-bearing name (`password`, `token`,
+/// `api_key`, `credential`, ...) is rejected, so a shared identity can never
+/// carry a plaintext secret; [`FieldValue::SecretRef`] is always allowed.
+///
+/// # Errors
+///
+/// Returns [`ValidationError::Empty`] or [`ValidationError::ControlCharacter`]
+/// for a bad name, and [`ValidationError::PlaintextSecret`] when a plaintext
+/// value uses a secret-bearing name.
+pub fn validate_identity_custom_field(
+    name: &str,
+    value: &FieldValue,
+) -> Result<(), ValidationError> {
+    let field = "custom_field";
+    if name.is_empty() {
+        return Err(ValidationError::Empty { field });
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ValidationError::ControlCharacter { field });
+    }
+    if matches!(value, FieldValue::Text(_)) {
+        let lowered = name.to_ascii_lowercase();
+        if SECRET_FIELD_KEYWORDS
+            .iter()
+            .any(|keyword| lowered.contains(keyword))
+        {
+            return Err(ValidationError::PlaintextSecret {
+                name: name.to_owned(),
+            });
+        }
     }
     Ok(())
 }
@@ -354,6 +412,61 @@ mod tests {
             validate_identity_file("key\0name"),
             Err(ValidationError::ControlCharacter {
                 field: "identity_file"
+            })
+        );
+    }
+
+    #[test]
+    fn identity_custom_fields_reject_plaintext_secrets() {
+        let plaintext = FieldValue::Text("hunter2".to_owned());
+        let secret_ref =
+            FieldValue::SecretRef(crate::SecretRef::OnePassword("Team/Prod/api".to_owned()));
+
+        for name in [
+            "password",
+            "db_passwd",
+            "client_secret",
+            "api_token",
+            "passphrase",
+            "private_key",
+            "private key",
+            "api_key",
+            "apikey",
+            "aws_credential",
+            "API_TOKEN",
+        ] {
+            assert_eq!(
+                validate_identity_custom_field(name, &plaintext),
+                Err(ValidationError::PlaintextSecret {
+                    name: name.to_owned()
+                }),
+                "field {name} must reject plaintext"
+            );
+            assert_eq!(
+                validate_identity_custom_field(name, &secret_ref),
+                Ok(()),
+                "field {name} must accept a secret reference"
+            );
+        }
+
+        for name in ["domain", "region", "username", "port"] {
+            assert_eq!(
+                validate_identity_custom_field(name, &plaintext),
+                Ok(()),
+                "field {name} must accept plaintext"
+            );
+        }
+
+        assert_eq!(
+            validate_identity_custom_field("", &plaintext),
+            Err(ValidationError::Empty {
+                field: "custom_field"
+            })
+        );
+        assert_eq!(
+            validate_identity_custom_field("api\ntoken", &secret_ref),
+            Err(ValidationError::ControlCharacter {
+                field: "custom_field"
             })
         );
     }

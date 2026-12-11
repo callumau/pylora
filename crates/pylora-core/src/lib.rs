@@ -21,6 +21,6 @@ pub use traits::{
     TerminalAdapter,
 };
 pub use validation::{
-    ValidationError, validate_hostname, validate_identity_file, validate_jump_host,
-    validate_username,
+    ValidationError, validate_hostname, validate_identity_custom_field, validate_identity_file,
+    validate_jump_host, validate_username,
 };
