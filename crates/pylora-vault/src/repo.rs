@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use pylora_core::{ConnectionEntry, FolderEntry, VaultManifest};
+use pylora_core::{ConnectionEntry, FolderEntry, IdentityEntry, VaultManifest};
 
 use crate::crypto::{
     Argon2Params, EncryptedFileEnvelope, HybridKemKeypair, HybridWrappedVmk, PasswordWrappedVmk,
@@ -30,6 +30,7 @@ const MANIFEST_FILE: &str = "vault.json";
 const KEYRING_FILE: &str = "vault.key.json";
 const FOLDERS_DIR: &str = "folders";
 const CONNECTIONS_DIR: &str = "connections";
+const IDENTITIES_DIR: &str = "identities";
 
 /// Public VMK wrapping material stored in `vault.key.json` when encrypted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,8 @@ pub struct VaultCatalog {
     pub folders: Vec<FolderEntry>,
     /// Connections sorted by `(name, id)`.
     pub connections: Vec<ConnectionEntry>,
+    /// Shared identities sorted by `(name, id)`.
+    pub identities: Vec<IdentityEntry>,
 }
 
 /// On-disk vault rooted at a Git working tree.
@@ -303,6 +306,92 @@ impl VaultRepository {
         self.save_entity(CONNECTIONS_DIR, connection.id, connection, vmk)
     }
 
+    /// Persist an identity and return its canonical vault-relative path.
+    ///
+    /// Only [`IdentityEntry::for_vault_storage`] is written, so an identity
+    /// with `share_bindings == false` never leaks personal bindings into Git.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultLocked`] when the vault is encrypted and no
+    /// VMK is supplied, and [`VaultError`] on serialization, encryption, or
+    /// filesystem failure.
+    pub fn save_identity(
+        &self,
+        identity: &IdentityEntry,
+        vmk: Option<&VaultMasterKey>,
+    ) -> Result<String, VaultError> {
+        self.save_entity(
+            IDENTITIES_DIR,
+            identity.id,
+            &identity.for_vault_storage(),
+            vmk,
+        )
+    }
+
+    /// Load one identity, or `None` when no file exists for `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultLocked`] when the vault is encrypted and no
+    /// VMK is supplied, [`VaultError::AuthenticationFailed`] when the file was
+    /// swapped or tampered with, and [`VaultError`] on filesystem or
+    /// serialization failure.
+    pub fn load_identity(
+        &self,
+        id: Uuid,
+        vmk: Option<&VaultMasterKey>,
+    ) -> Result<Option<IdentityEntry>, VaultError> {
+        if self.manifest.encrypted && vmk.is_none() {
+            return Err(VaultError::VaultLocked);
+        }
+        let rel = format!("{IDENTITIES_DIR}/{id}.{}", self.extension());
+        if !self.root.join(&rel).is_file() {
+            return Ok(None);
+        }
+        self.load_entity(&rel, vmk).map(Some)
+    }
+
+    /// Load every identity, sorted by `(name, id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultLocked`] when the vault is encrypted and no
+    /// VMK is supplied, [`VaultError::AuthenticationFailed`] when an identity
+    /// file was swapped or tampered with, and [`VaultError`] on filesystem or
+    /// serialization failure.
+    pub fn list_identities(
+        &self,
+        vmk: Option<&VaultMasterKey>,
+    ) -> Result<Vec<IdentityEntry>, VaultError> {
+        if self.manifest.encrypted && vmk.is_none() {
+            return Err(VaultError::VaultLocked);
+        }
+        let mut identities = self.load_dir::<IdentityEntry>(IDENTITIES_DIR, vmk)?;
+        identities.sort_by(|left, right| {
+            (left.name.as_str(), left.id).cmp(&(right.name.as_str(), right.id))
+        });
+        Ok(identities)
+    }
+
+    /// Delete an identity file if present, returning its relative path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Io`] when an existing file cannot be removed.
+    pub fn delete_identity(&self, id: Uuid) -> Result<Option<String>, VaultError> {
+        for extension in [PLAINTEXT_EXT, ENCRYPTED_EXT] {
+            let rel = format!("{IDENTITIES_DIR}/{id}.{extension}");
+            let path = self.root.join(&rel);
+            match fs::remove_file(&path) {
+                Ok(()) => return Ok(Some(rel)),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path, error)),
+            }
+        }
+        Ok(None)
+    }
+
     /// Delete a connection file if present, returning its relative path.
     ///
     /// # Errors
@@ -344,10 +433,16 @@ impl VaultRepository {
             (left.name.as_str(), left.id).cmp(&(right.name.as_str(), right.id))
         });
 
+        let mut identities = self.load_dir::<IdentityEntry>(IDENTITIES_DIR, vmk)?;
+        identities.sort_by(|left, right| {
+            (left.name.as_str(), left.id).cmp(&(right.name.as_str(), right.id))
+        });
+
         Ok(VaultCatalog {
             manifest: self.manifest.clone(),
             folders,
             connections,
+            identities,
         })
     }
 
@@ -370,6 +465,7 @@ impl VaultRepository {
         create_dir(&self.root)?;
         create_dir(&self.root.join(FOLDERS_DIR))?;
         create_dir(&self.root.join(CONNECTIONS_DIR))?;
+        create_dir(&self.root.join(IDENTITIES_DIR))?;
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)?;
         if let Some(keyring) = self.keyring.as_ref() {
             self.write_contents(KEYRING_FILE, &to_canonical_json(keyring)?)?;
@@ -385,12 +481,15 @@ impl VaultRepository {
         for connection in &catalog.connections {
             self.save_connection(connection, Some(vmk))?;
         }
+        for identity in &catalog.identities {
+            self.save_identity(identity, Some(vmk))?;
+        }
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)
     }
 
     /// Delete leftover plaintext entity files after an in-place upgrade.
     fn remove_plaintext_entities(&self) -> Result<(), VaultError> {
-        for dir in [FOLDERS_DIR, CONNECTIONS_DIR] {
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             let dir_path = self.root.join(dir);
             let entries = match fs::read_dir(&dir_path) {
                 Ok(entries) => entries,
@@ -547,7 +646,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::wrap_vmk_for_recipient;
-    use pylora_core::{ProtocolKind, SecretRef};
+    use pylora_core::{FieldValue, IdentityAuthMethod, ProtocolKind, SecretRef};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -600,6 +699,8 @@ mod tests {
             secret_ref: Some(SecretRef::OnePassword("vault/item".to_owned())),
             jump_host: None,
             identity_file: None,
+            auth_method: None,
+            identity_id: None,
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
             extra: BTreeMap::new(),
@@ -608,6 +709,191 @@ mod tests {
 
     fn password(value: &str) -> SecretString {
         SecretString::from(value.to_owned())
+    }
+
+    fn identity(id: Uuid, name: &str, share_bindings: bool) -> IdentityEntry {
+        IdentityEntry {
+            id,
+            name: name.to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings,
+            username: Some(FieldValue::Text("alice".to_owned())),
+            secret_ref: Some(SecretRef::OnePassword("Team/Prod/password".to_owned())),
+            identity_file: Some(FieldValue::Text("~/.ssh/id_ed25519".to_owned())),
+            custom_fields: BTreeMap::from([(
+                "otp".to_owned(),
+                FieldValue::SecretRef(SecretRef::Keychain("pylora/prod-otp".to_owned())),
+            )]),
+        }
+    }
+
+    #[test]
+    fn identities_round_trip_and_private_bindings_stay_out_of_the_vault() {
+        let temp = TempDir::new("identities");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+
+        let shared = identity(Uuid::from_u128(41), "shared-prod", true);
+        let private = identity(Uuid::from_u128(42), "private-lab", false);
+
+        let shared_rel = repository
+            .save_identity(&shared, None)
+            .expect("save shared identity");
+        let private_rel = repository
+            .save_identity(&private, None)
+            .expect("save private identity");
+        assert_eq!(shared_rel, format!("identities/{}.json", shared.id));
+        assert_eq!(private_rel, format!("identities/{}.json", private.id));
+
+        let shared_on_disk = fs::read_to_string(root.join(&shared_rel)).expect("read shared");
+        assert!(shared_on_disk.contains("op://Team/Prod/password"));
+        assert!(shared_on_disk.contains("\"alice\""));
+        assert!(shared_on_disk.contains("keychain://pylora/prod-otp"));
+
+        // A private identity keeps its vault-visible metadata only.
+        let private_on_disk = fs::read_to_string(root.join(&private_rel)).expect("read private");
+        for leaked in [
+            "alice",
+            "op://",
+            "keychain://",
+            "id_ed25519",
+            "secret_ref",
+            "custom_fields",
+        ] {
+            assert!(!private_on_disk.contains(leaked), "leaked {leaked}");
+        }
+        assert!(private_on_disk.contains("private-lab"));
+        assert!(private_on_disk.contains("\"share_bindings\": false"));
+
+        let reopened = VaultRepository::open(&root).expect("open");
+        assert_eq!(
+            reopened
+                .load_identity(shared.id, None)
+                .expect("load shared"),
+            Some(shared.clone())
+        );
+        assert_eq!(
+            reopened
+                .load_identity(private.id, None)
+                .expect("load private"),
+            Some(private.for_vault_storage())
+        );
+        assert_eq!(
+            reopened
+                .load_identity(Uuid::from_u128(99), None)
+                .expect("missing identity"),
+            None
+        );
+
+        // Sorted by `(name, id)`: private-lab precedes shared-prod.
+        assert_eq!(
+            reopened.list_identities(None).expect("list identities"),
+            vec![private.for_vault_storage(), shared.clone()]
+        );
+        assert_eq!(
+            reopened.load_all(None).expect("load all").identities,
+            vec![private.for_vault_storage(), shared]
+        );
+
+        assert_eq!(
+            reopened.delete_identity(private.id).expect("delete"),
+            Some(private_rel)
+        );
+        assert_eq!(
+            reopened.delete_identity(private.id).expect("delete again"),
+            None
+        );
+        assert_eq!(
+            reopened.list_identities(None).expect("relist"),
+            vec![identity(Uuid::from_u128(41), "shared-prod", true)]
+        );
+    }
+
+    #[test]
+    fn encrypted_vault_seals_and_round_trips_an_identity() {
+        let temp = TempDir::new("identity-sealed");
+        let root = temp.path().join("vault");
+        let (repository, vmk) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &password("vault password"),
+            Argon2Params::default(),
+        )
+        .expect("init");
+
+        let shared = identity(Uuid::from_u128(51), "prod-team", true);
+        let rel = repository
+            .save_identity(&shared, Some(&vmk))
+            .expect("save identity");
+        assert_eq!(rel, format!("identities/{}.enc", shared.id));
+        assert!(matches!(
+            repository.save_identity(&shared, None),
+            Err(VaultError::VaultLocked)
+        ));
+
+        let on_disk = fs::read_to_string(root.join(&rel)).expect("read sealed identity");
+        for leaked in ["prod-team", "alice", "op://Team/Prod/password"] {
+            assert!(!on_disk.contains(leaked), "sealed file leaked {leaked}");
+        }
+
+        assert!(matches!(
+            repository.load_identity(shared.id, None),
+            Err(VaultError::VaultLocked)
+        ));
+        assert!(matches!(
+            repository.list_identities(None),
+            Err(VaultError::VaultLocked)
+        ));
+
+        let reopened = VaultRepository::open(&root).expect("open");
+        let unlocked = reopened
+            .unlock_with_password(&password("vault password"))
+            .expect("unlock");
+        assert_eq!(
+            reopened
+                .load_identity(shared.id, Some(&unlocked))
+                .expect("load identity"),
+            Some(shared.clone())
+        );
+        assert_eq!(
+            reopened
+                .load_all(Some(&unlocked))
+                .expect("load all")
+                .identities,
+            vec![shared]
+        );
+    }
+
+    #[test]
+    fn in_place_encryption_upgrade_seals_identities_too() {
+        let temp = TempDir::new("identity-upgrade");
+        let root = temp.path().join("vault");
+        let mut repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+
+        let shared = identity(Uuid::from_u128(61), "prod-team", true);
+        repository
+            .save_identity(&shared, None)
+            .expect("save identity");
+
+        let vault_password = password("upgrade password");
+        repository
+            .enable_password_encryption(&vault_password)
+            .expect("enable encryption");
+
+        assert!(!root.join(format!("identities/{}.json", shared.id)).exists());
+        assert!(root.join(format!("identities/{}.enc", shared.id)).is_file());
+
+        let unlocked = VaultRepository::open(&root)
+            .expect("reopen")
+            .unlock_with_password(&vault_password)
+            .expect("unlock");
+        assert_eq!(
+            repository
+                .load_all(Some(&unlocked))
+                .expect("load all")
+                .identities,
+            vec![shared]
+        );
     }
 
     #[test]
@@ -720,6 +1006,7 @@ mod tests {
                 manifest: reopened.manifest().clone(),
                 folders: vec![fol],
                 connections: vec![conn],
+                identities: Vec::new(),
             }
         );
     }

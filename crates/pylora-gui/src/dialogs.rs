@@ -1006,6 +1006,10 @@ impl ConnectionFormState {
             // SSH-only transport options; blank clears them.
             jump_host: non_empty(self.jump_host.trim()),
             identity_file: non_empty(self.identity_file.trim()),
+            // Shared-identity wiring has no form controls yet; keep whatever the
+            // edited connection already carried instead of clearing it.
+            auth_method: existing.and_then(|connection| connection.auth_method),
+            identity_id: existing.and_then(|connection| connection.identity_id),
             tags: self.parsed_tags(),
             logging_enabled: self.logging_enabled,
             extra: existing.map_or_else(BTreeMap::new, |connection| connection.extra.clone()),
@@ -1149,6 +1153,8 @@ mod tests {
             secret_ref: SecretRef::parse("op://infra/bastion").ok(),
             jump_host: None,
             identity_file: None,
+            auth_method: None,
+            identity_id: None,
             tags: vec!["prod".to_owned(), "bastion".to_owned()],
             logging_enabled: false,
             extra: BTreeMap::new(),

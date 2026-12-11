@@ -89,6 +89,8 @@ fn templated_connection(
         secret_ref: Some(SecretRef::OnePassword(secret_path.to_owned())),
         jump_host: None,
         identity_file: None,
+        auth_method: None,
+        identity_id: None,
         tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         logging_enabled: true,
         extra: BTreeMap::new(),
@@ -186,6 +188,7 @@ fn encrypted_vault_overlay_resolution_and_manifest_signature_round_trip()
             core_id,
             BTreeMap::from([("user".to_owned(), "conn-alice".to_owned())]),
         )]),
+        identity_overrides: BTreeMap::new(),
     };
 
     let store = OverlayStore::new(temp.path().join("overlays"));

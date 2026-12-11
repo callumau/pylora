@@ -65,5 +65,7 @@ pub enum VaultError {
 
 pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
-pub use overlay_store::{LocalOverlay, OverlayStore};
+pub use overlay_store::{
+    IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, resolve_identity,
+};
 pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};

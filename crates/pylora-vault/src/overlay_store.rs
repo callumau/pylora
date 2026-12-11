@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use pylora_core::{FieldValue, IdentityAuthMethod, IdentityEntry, SecretRef};
+
 use crate::{VaultError, to_canonical_json};
 
 const OVERLAY_FILE: &str = "overlay.json";
@@ -36,6 +38,72 @@ pub struct LocalOverlay {
     /// Per-connection overrides, keyed by connection UUID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub connection_overrides: BTreeMap<Uuid, BTreeMap<String, String>>,
+    /// Per-identity binding overrides, keyed by identity UUID.
+    ///
+    /// This is where a team member keeps identity bindings that must never be
+    /// pushed to the shared vault, and where they replace a shared provider
+    /// reference (e.g. a team 1Password item) with a personal one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identity_overrides: BTreeMap<Uuid, IdentityLocalOverride>,
+}
+
+/// One user's private bindings for a shared [`IdentityEntry`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityLocalOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<FieldValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<FieldValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_fields: BTreeMap<String, FieldValue>,
+}
+
+/// An identity's fields after this user's local overlay is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIdentity {
+    pub id: Uuid,
+    pub name: String,
+    pub auth_method: IdentityAuthMethod,
+    pub username: Option<FieldValue>,
+    pub secret_ref: Option<SecretRef>,
+    pub identity_file: Option<FieldValue>,
+    pub custom_fields: BTreeMap<String, FieldValue>,
+    /// Whether this user has any local binding for the identity.
+    pub has_local_override: bool,
+}
+
+/// Overlay `overlay`'s private bindings for `identity` on top of its shared ones.
+///
+/// An identity whose `share_bindings` is `false` has no bindings in the vault
+/// file (see [`IdentityEntry::for_vault_storage`]), so starting from its fields
+/// here means exactly the bindings this user holds locally. Everything the
+/// overlay sets explicitly wins; unset overlay fields keep the shared value.
+#[must_use]
+pub fn resolve_identity(identity: &IdentityEntry, overlay: &LocalOverlay) -> ResolvedIdentity {
+    let mut resolved = ResolvedIdentity {
+        id: identity.id,
+        name: identity.name.clone(),
+        auth_method: identity.auth_method,
+        username: identity.username.clone(),
+        secret_ref: identity.secret_ref.clone(),
+        identity_file: identity.identity_file.clone(),
+        custom_fields: identity.custom_fields.clone(),
+        has_local_override: false,
+    };
+
+    if let Some(local) = overlay.identity_overrides.get(&identity.id) {
+        resolved.has_local_override = true;
+        resolved.username = local.username.clone().or(resolved.username);
+        resolved.secret_ref = local.secret_ref.clone().or(resolved.secret_ref);
+        resolved.identity_file = local.identity_file.clone().or(resolved.identity_file);
+        for (key, value) in &local.custom_fields {
+            resolved.custom_fields.insert(key.clone(), value.clone());
+        }
+    }
+
+    resolved
 }
 
 impl LocalOverlay {
@@ -365,6 +433,7 @@ mod tests {
                 Uuid::from_u128(2),
                 BTreeMap::from([("identity_file".to_owned(), "~/.ssh/id_ed25519".to_owned())]),
             )]),
+            identity_overrides: BTreeMap::new(),
         }
     }
 
@@ -460,6 +529,7 @@ mod tests {
                 connection,
                 BTreeMap::from([("user".to_owned(), "connection".to_owned())]),
             )]),
+            identity_overrides: BTreeMap::new(),
         };
         let shared = BTreeMap::from([("user".to_owned(), "shared".to_owned())]);
 
@@ -543,5 +613,127 @@ mod tests {
         let connections = written.find("\"connection_overrides\"").expect("key");
         let vault = written.find("\"vault_id\"").expect("key");
         assert!(connections < vault);
+    }
+
+    fn shared_identity(id: Uuid) -> IdentityEntry {
+        IdentityEntry {
+            id,
+            name: "prod-team".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("alice".to_owned())),
+            secret_ref: Some(SecretRef::OnePassword("Team/Prod/password".to_owned())),
+            identity_file: Some(FieldValue::Text("~/.ssh/id_ed25519".to_owned())),
+            custom_fields: BTreeMap::from([
+                ("otp".to_owned(), FieldValue::Text("shared".to_owned())),
+                (
+                    "passphrase".to_owned(),
+                    FieldValue::SecretRef(SecretRef::Keychain("pylora/team-key".to_owned())),
+                ),
+            ]),
+        }
+    }
+
+    #[test]
+    fn resolve_identity_without_an_override_keeps_shared_bindings() {
+        let identity = shared_identity(Uuid::from_u128(71));
+        let overlay = LocalOverlay {
+            vault_id: vault_id(),
+            ..LocalOverlay::default()
+        };
+
+        let resolved = resolve_identity(&identity, &overlay);
+        assert_eq!(resolved.id, identity.id);
+        assert_eq!(resolved.name, identity.name);
+        assert_eq!(resolved.auth_method, identity.auth_method);
+        assert_eq!(resolved.username, identity.username);
+        assert_eq!(resolved.secret_ref, identity.secret_ref);
+        assert_eq!(resolved.identity_file, identity.identity_file);
+        assert_eq!(resolved.custom_fields, identity.custom_fields);
+        assert!(!resolved.has_local_override);
+    }
+
+    #[test]
+    fn local_override_replaces_a_shared_provider_reference() {
+        // Alice shares a 1Password-backed identity with the team...
+        let mut identity = shared_identity(Uuid::from_u128(72));
+        identity.name = "team-prod".to_owned();
+
+        // ...while Bob binds only his KeePassXC item locally.
+        let bob_ref = SecretRef::KeePassXc("bob.kdbx#prod".to_owned());
+        let overlay = LocalOverlay {
+            vault_id: vault_id(),
+            identity_overrides: BTreeMap::from([(
+                identity.id,
+                IdentityLocalOverride {
+                    secret_ref: Some(bob_ref.clone()),
+                    custom_fields: BTreeMap::from([
+                        ("otp".to_owned(), FieldValue::Text("bob".to_owned())),
+                        (
+                            "passphrase".to_owned(),
+                            FieldValue::SecretRef(SecretRef::Pass(
+                                "bob/prod-passphrase".to_owned(),
+                            )),
+                        ),
+                    ]),
+                    ..IdentityLocalOverride::default()
+                },
+            )]),
+            ..LocalOverlay::default()
+        };
+
+        let resolved = resolve_identity(&identity, &overlay);
+        assert!(resolved.has_local_override);
+        assert_eq!(resolved.secret_ref, Some(bob_ref));
+        // Unset override fields keep the shared value.
+        assert_eq!(resolved.username, identity.username);
+        assert_eq!(resolved.identity_file, identity.identity_file);
+        // Custom fields merge per key, with the local binding winning.
+        assert_eq!(
+            resolved.custom_fields.get("otp"),
+            Some(&FieldValue::Text("bob".to_owned()))
+        );
+        assert_eq!(
+            resolved.custom_fields.get("passphrase"),
+            Some(&FieldValue::SecretRef(SecretRef::Pass(
+                "bob/prod-passphrase".to_owned()
+            )))
+        );
+        // The shared identity itself is never mutated.
+        assert_eq!(
+            identity.secret_ref,
+            Some(SecretRef::OnePassword("Team/Prod/password".to_owned()))
+        );
+    }
+
+    #[test]
+    fn identity_overrides_round_trip_through_the_overlay_file() {
+        let temp = TempDir::new("identity-overrides");
+        let store = OverlayStore::new(temp.path().join("overlays"));
+        let identity_id = Uuid::from_u128(73);
+
+        let overlay = LocalOverlay {
+            vault_id: vault_id(),
+            identity_overrides: BTreeMap::from([(
+                identity_id,
+                IdentityLocalOverride {
+                    username: Some(FieldValue::Text("bob".to_owned())),
+                    secret_ref: Some(SecretRef::KeePassXc("bob.kdbx#prod".to_owned())),
+                    identity_file: Some(FieldValue::Text("~/.ssh/id_bob".to_owned())),
+                    custom_fields: BTreeMap::new(),
+                },
+            )]),
+            ..LocalOverlay::default()
+        };
+
+        let path = store
+            .save(&temp.path().join("shared-vault"), &overlay)
+            .expect("save");
+        assert_eq!(store.load(vault_id()).expect("load"), Some(overlay));
+
+        let written = fs::read_to_string(&path).expect("read overlay");
+        assert!(written.contains("keepassxc://bob.kdbx#prod"), "{written}");
+        assert!(written.contains("\"identity_overrides\""), "{written}");
+        assert!(!written.contains("op://Team/Prod/password"), "{written}");
     }
 }

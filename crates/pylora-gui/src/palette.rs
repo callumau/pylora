@@ -249,6 +249,8 @@ mod tests {
             secret_ref: None,
             jump_host: None,
             identity_file: None,
+            auth_method: None,
+            identity_id: None,
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             logging_enabled: false,
             extra: BTreeMap::new(),
