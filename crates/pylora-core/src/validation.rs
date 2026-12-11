@@ -105,7 +105,7 @@ pub fn validate_identity_file(path: &str) -> Result<(), ValidationError> {
 }
 
 fn validate_jump_hop(hop: &str) -> Result<(), ValidationError> {
-    let (user, target) = match hop.split_once('@') {
+    let (user, target) = match hop.rsplit_once('@') {
         Some((user, target)) => (Some(user), target),
         None => (None, hop),
     };

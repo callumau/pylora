@@ -261,6 +261,13 @@ impl GitInvocation {
         ]))
     }
 
+    /// `git rev-parse --abbrev-ref HEAD`
+    #[must_use]
+    pub fn abbrev_ref_head(&self) -> Self {
+        self.clone()
+            .with_args(["rev-parse", "--abbrev-ref", "HEAD"].map(str::to_owned))
+    }
+
     /// `git config --local -- <key> <value>`
     ///
     /// # Errors
@@ -503,6 +510,14 @@ mod tests {
         assert_eq!(
             args(&GitInvocation::new().push("origin", "main").expect("push")),
             ["push", "--", "origin", "main"]
+        );
+    }
+
+    #[test]
+    fn abbrev_ref_head_reads_the_branch_name() {
+        assert_eq!(
+            args(&GitInvocation::new().abbrev_ref_head()),
+            ["rev-parse", "--abbrev-ref", "HEAD"]
         );
     }
 

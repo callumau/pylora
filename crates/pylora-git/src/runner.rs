@@ -222,6 +222,23 @@ impl GitRepo {
         self.run(&GitInvocation::new().push(remote, branch)?)
     }
 
+    /// Name of the currently checked-out branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] when `HEAD` is detached (or empty)
+    /// and [`GitError::CommandFailed`] when `git rev-parse` fails.
+    pub fn current_branch(&self) -> Result<String, GitError> {
+        let output = self.run(&GitInvocation::new().abbrev_ref_head())?;
+        let branch = output.stdout.trim();
+        if branch.is_empty() || branch == "HEAD" {
+            return Err(GitError::InvalidArgument(
+                "repository is in detached HEAD state".to_owned(),
+            ));
+        }
+        Ok(branch.to_owned())
+    }
+
     /// Write repository-local configuration.
     ///
     /// # Errors
@@ -408,6 +425,32 @@ mod tests {
         assert_eq!(
             GitRepo::init(temp.path().join("bad"), Some("-b")),
             Err(GitError::InvalidRefName("-b".to_owned()))
+        );
+    }
+
+    #[test]
+    fn current_branch_reports_the_checked_out_branch() {
+        let temp = TempDir::new("branch");
+        let root = temp.path().join("vault");
+        let repo = GitRepo::init(&root, Some("trunk")).expect("init");
+        repo.config_local("user.name", "Pylora Test")
+            .expect("user.name");
+        repo.config_local("user.email", "pylora@example.com")
+            .expect("user.email");
+        repo.config_local("commit.gpgsign", "false")
+            .expect("commit.gpgsign");
+
+        fs::write(root.join("vault.json"), "{}\n").expect("write");
+        repo.add(&["vault.json".to_owned()]).expect("add");
+        repo.commit("vault: initial").expect("commit");
+        assert_eq!(repo.current_branch().expect("branch"), "trunk");
+
+        git(&root, &["checkout", "--detach"]);
+        assert_eq!(
+            repo.current_branch(),
+            Err(GitError::InvalidArgument(
+                "repository is in detached HEAD state".to_owned()
+            ))
         );
     }
 

@@ -1707,10 +1707,13 @@ impl PyloraApp {
 
     /// Colour-coded feedback line for the Git sync actions.
     fn git_status_line(&self) -> Div {
-        div()
-            .text_xs()
-            .text_color(tone_color(self.state.status.tone))
-            .child(self.state.status.text.clone())
+        let mut line = div().text_xs();
+        if let Some(message) = self.state.git_sync_message.as_ref() {
+            line = line
+                .text_color(tone_color(message.tone))
+                .child(message.text.clone());
+        }
+        line
     }
 
     fn welcome_tour_card(&self, cx: &mut Context<Self>) -> Div {
@@ -3520,15 +3523,14 @@ impl Render for PyloraApp {
                     ),
             )
             .child(self.status_bar())
-            .when_some(tour_overlay, |this, overlay| this.child(overlay))
-            .children(if self.palette.open {
-                Some(self.palette_overlay(cx))
-            } else {
-                None
-            });
+            .when_some(tour_overlay, |this, overlay| this.child(overlay));
 
         if let Some(modal) = self.modal(cx) {
             root = root.child(modal);
+        }
+        // Rendered last so the palette always sits above an open Settings modal.
+        if self.palette.open {
+            root = root.child(self.palette_overlay(cx));
         }
         root
     }

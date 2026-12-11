@@ -18,17 +18,21 @@ pub enum PaletteAction {
     CycleProtocolFilter,
     GitPull,
     GitPush,
+    GitCommit,
+    GitRefresh,
 }
 
 impl PaletteAction {
     /// Every built-in action, in palette order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::ToggleSettings,
         Self::RefreshSessions,
         Self::ClearFilters,
         Self::CycleProtocolFilter,
         Self::GitPull,
         Self::GitPush,
+        Self::GitCommit,
+        Self::GitRefresh,
     ];
 
     /// Result-row label.
@@ -41,6 +45,8 @@ impl PaletteAction {
             Self::CycleProtocolFilter => "Toggle Protocol Filter (All / SSH / RDP / VNC)",
             Self::GitPull => "Git Pull",
             Self::GitPush => "Git Push",
+            Self::GitCommit => "Git Commit Changes",
+            Self::GitRefresh => "Git Refresh",
         }
     }
 }
@@ -394,7 +400,7 @@ mod tests {
             .iter()
             .map(|action| PaletteItem::Action(*action))
             .collect::<Vec<_>>();
-        assert_eq!(results.len(), 6);
+        assert_eq!(results.len(), 8);
         assert_eq!(
             results[3].label(),
             "Toggle Protocol Filter (All / SSH / RDP / VNC)"
@@ -402,5 +408,7 @@ mod tests {
         assert_eq!(results[3].badge(), "Action");
         assert_eq!(results[4].label(), "Git Pull");
         assert_eq!(results[5].label(), "Git Push");
+        assert_eq!(results[6].label(), "Git Commit Changes");
+        assert_eq!(results[7].label(), "Git Refresh");
     }
 }

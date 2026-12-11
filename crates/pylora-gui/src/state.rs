@@ -40,8 +40,11 @@ use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
 use crate::theme::{ThemePalette, ThemePreset};
 use crate::tour::TourState;
 
-/// Vault files staged for the very first commit of a freshly created vault.
-const SEED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
+/// Vault-owned paths staged by Git sync actions.
+///
+/// Stray files elsewhere in the working tree are never staged; `"."` is never
+/// used as a pathspec.
+const VAULT_TRACKED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
 
 /// Remote the GUI Git sync buttons fetch from, pull from and push to.
 const GIT_REMOTE: &str = "origin";
@@ -415,6 +418,8 @@ pub struct AppState {
     pub git_history: Vec<CommitSummary>,
     /// Working-tree status records from the vault repository.
     pub git_status: Vec<StatusEntry>,
+    /// Colour-coded feedback from the last Git sync action.
+    pub git_sync_message: Option<StatusMessage>,
     /// Persisted desktop preferences (terminal choice, log layout).
     pub settings: AppSettings,
     /// Filename-template buffer, `Some` while the Settings input is focused.
@@ -498,7 +503,11 @@ impl AppState {
                 .save(vault_root, &overlay)
                 .map_err(|error| format!("cannot write local overlay: {error}"))?;
 
-            commit_vault(&git, &SEED_PATHS, "vault: initialize default vault")?;
+            commit_vault(
+                &git,
+                &VAULT_TRACKED_PATHS,
+                "vault: initialize default vault",
+            )?;
         }
 
         let repository = VaultRepository::open(vault_root)
@@ -546,7 +555,9 @@ impl AppState {
         let active_vault = VaultSummary {
             id: repository.manifest().vault_id,
             name: repository.manifest().name.clone(),
-            branch: "main".to_owned(),
+            branch: git
+                .current_branch()
+                .unwrap_or_else(|_| "detached".to_owned()),
             active: true,
         };
         let (settings, settings_path) = load_settings();
@@ -595,6 +606,7 @@ impl AppState {
             overlay_store: Some(overlay_store.clone()),
             git_history: git.log(20).unwrap_or_default(),
             git_status: git.status().unwrap_or_default(),
+            git_sync_message: None,
             settings,
             settings_path,
             filename_template_editor: None,
@@ -668,6 +680,7 @@ impl AppState {
             overlay_store: None,
             git_history: Vec::new(),
             git_status: Vec::new(),
+            git_sync_message: None,
             settings,
             settings_path,
             filename_template_editor: None,
@@ -893,6 +906,8 @@ impl AppState {
             PaletteAction::RefreshSessions => self.load_sessions(),
             PaletteAction::GitPull => self.git_pull(),
             PaletteAction::GitPush => self.git_push(),
+            PaletteAction::GitCommit => self.git_commit_all(),
+            PaletteAction::GitRefresh => self.git_refresh(),
             PaletteAction::ClearFilters => self.clear_filters(),
             PaletteAction::CycleProtocolFilter => {
                 let next = self.protocol_filter.next();
@@ -954,7 +969,11 @@ impl AppState {
 
     /// Show or hide the Settings popup.
     pub fn toggle_settings(&mut self) {
-        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.close_settings();
+        } else {
+            self.show_settings = true;
+        }
     }
 
     /// Open the Settings popup on one section.
@@ -969,8 +988,12 @@ impl AppState {
     }
 
     /// Close the Settings popup (Escape, backdrop click or Close button).
+    ///
+    /// Any inline editor is dismissed as well, so its key handling can never
+    /// leak past the closed popup.
     pub fn close_settings(&mut self) {
         self.show_settings = false;
+        self.filename_template_editor = None;
     }
 
     /// Advance the welcome tour one step.
@@ -1953,7 +1976,10 @@ impl AppState {
             .into_iter()
             .filter(|choice| *choice != PasswordManagerChoice::Auto)
             .map(|choice| {
-                let (status, tone) = self.password_manager_status(choice);
+                let (status, tone) = match self.password_manager_probe(choice) {
+                    Some(probe) => (provider_detail(probe), provider_tone(probe)),
+                    None => ("not configured".to_owned(), Tone::Idle),
+                };
                 ProviderSummary {
                     name: choice.label(),
                     scheme: choice.scheme(),
@@ -1965,7 +1991,7 @@ impl AppState {
         rows.push(ProviderSummary {
             name: "SSH Agent",
             scheme: "ssh-agent://",
-            status: status_label(&self.ssh_agent),
+            status: provider_detail(&self.ssh_agent),
             tone: provider_tone(&self.ssh_agent),
         });
         rows
@@ -2040,75 +2066,125 @@ impl AppState {
             self.git_status.clear();
             return;
         };
+        self.active_vault.branch = git
+            .current_branch()
+            .unwrap_or_else(|_| "detached".to_owned());
         self.git_history = git.log(20).unwrap_or_default();
         self.git_status = git.status().unwrap_or_default();
+    }
+
+    /// Record the outcome of a Git sync action in its own status line.
+    fn report_git_sync(&mut self, message: StatusMessage) {
+        self.git_sync_message = Some(message.clone());
+        self.status = message;
     }
 
     /// Re-read Git history and status, reporting the result in the status bar.
     pub fn git_refresh(&mut self) {
         self.refresh_git();
-        self.status = StatusMessage::success(format!(
+        self.report_git_sync(StatusMessage::success(format!(
             "Git refreshed — {} changed file(s)",
             self.git_status.len()
-        ));
+        )));
     }
 
     /// `git fetch` + `git pull --ff-only` from `origin`, then reload the vault.
     pub fn git_pull(&mut self) {
-        let branch = self.active_vault.branch.clone();
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<String, String> {
             let git = self.git_repo()?;
+            let branch = git
+                .current_branch()
+                .map_err(|error| git_sync_error("pull", &error))?;
             git.fetch(GIT_REMOTE)
                 .map_err(|error| git_sync_error("fetch", &error))?;
             git.pull_ff_only(GIT_REMOTE, &branch)
                 .map_err(|error| git_sync_error("pull", &error))?;
-            self.reload_catalog()
+            Ok(branch)
         })();
         match result {
-            Ok(()) => {
+            Ok(branch) => {
+                self.active_vault.branch = branch.clone();
                 self.refresh_git();
-                self.status = StatusMessage::success(format!(
-                    "Pulled {GIT_REMOTE}/{branch} — {} connection(s) loaded",
-                    self.connections.len()
-                ));
+                let message = match self.reload_catalog() {
+                    Ok(()) => StatusMessage::success(format!(
+                        "Pulled {GIT_REMOTE}/{branch} — {} connection(s) loaded",
+                        self.connections.len()
+                    )),
+                    Err(_) => StatusMessage::idle(format!(
+                        "Pulled {GIT_REMOTE}/{branch} (unlock vault to reload)"
+                    )),
+                };
+                self.report_git_sync(message);
             }
-            Err(message) => self.status = StatusMessage::error(message),
+            Err(message) => {
+                self.report_git_sync(StatusMessage::error(message));
+            }
         }
     }
 
     /// `git push` the current branch to `origin`.
     pub fn git_push(&mut self) {
-        let branch = self.active_vault.branch.clone();
-        let result = self.git_repo().and_then(|git| {
+        let result = (|| -> Result<String, String> {
+            let git = self.git_repo()?;
+            let branch = git
+                .current_branch()
+                .map_err(|error| git_sync_error("push", &error))?;
             git.push(GIT_REMOTE, &branch)
-                .map_err(|error| git_sync_error("push", &error))
-        });
+                .map_err(|error| git_sync_error("push", &error))?;
+            Ok(branch)
+        })();
         match result {
-            Ok(_) => {
+            Ok(branch) => {
+                self.active_vault.branch = branch.clone();
                 self.refresh_git();
-                self.status = StatusMessage::success(format!("Pushed {GIT_REMOTE}/{branch}"));
+                self.report_git_sync(StatusMessage::success(format!(
+                    "Pushed {GIT_REMOTE}/{branch}"
+                )));
             }
-            Err(message) => self.status = StatusMessage::error(message),
+            Err(message) => {
+                self.report_git_sync(StatusMessage::error(message));
+            }
         }
     }
 
-    /// Stage every vault change and commit it with Pylora's sync subject.
+    /// Stage the vault's own paths and commit them with Pylora's sync subject.
+    ///
+    /// Only [`VAULT_TRACKED_PATHS`] are ever staged, so a stray file in the
+    /// working tree (for example a hand-written `.env`) can never end up in a
+    /// vault commit.
     pub fn git_commit_all(&mut self) {
-        if self.git_status.is_empty() {
-            self.status = StatusMessage::idle("Working tree is already clean");
-            return;
-        }
-        let result = self
-            .git_repo()
-            .and_then(|git| commit_vault(&git, &["."], SYNC_COMMIT_MESSAGE));
-        match result {
-            Ok(()) => {
-                self.refresh_git();
-                self.status = StatusMessage::success(format!(
-                    "Committed vault changes: {SYNC_COMMIT_MESSAGE}"
-                ));
+        let result = (|| -> Result<Option<usize>, String> {
+            let git = self.git_repo()?;
+            let status = git
+                .status()
+                .map_err(|error| format!("Cannot read Git status: {error}"))?;
+            if status.is_empty() {
+                return Ok(None);
             }
-            Err(message) => self.status = StatusMessage::error(message),
+            let paths = vault_status_paths(&status);
+            if paths.is_empty() {
+                return Ok(Some(0));
+            }
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            commit_vault(&git, &paths, SYNC_COMMIT_MESSAGE)?;
+            Ok(Some(paths.len()))
+        })();
+        match result {
+            Ok(None) => {
+                self.report_git_sync(StatusMessage::idle("Working tree is already clean"));
+            }
+            Ok(Some(0)) => {
+                self.report_git_sync(StatusMessage::idle("No vault changes to commit"));
+            }
+            Ok(Some(_)) => {
+                self.refresh_git();
+                self.report_git_sync(StatusMessage::success(format!(
+                    "Committed vault changes: {SYNC_COMMIT_MESSAGE}"
+                )));
+            }
+            Err(message) => {
+                self.report_git_sync(StatusMessage::error(message));
+            }
         }
     }
 
@@ -2882,6 +2958,27 @@ fn split_endpoint(endpoint: &str) -> (Option<String>, String, Option<u16>) {
     }
 }
 
+/// Status paths that belong to the vault's tracked surface.
+///
+/// A status record is kept only when it names a tracked path or lives inside
+/// one, so stray files (`.env`, hand-written notes) are never staged.
+fn vault_status_paths(status: &[StatusEntry]) -> Vec<String> {
+    status
+        .iter()
+        .filter(|entry| is_tracked_vault_path(&entry.path))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+fn is_tracked_vault_path(path: &str) -> bool {
+    VAULT_TRACKED_PATHS.iter().any(|tracked| {
+        path == *tracked
+            || path
+                .strip_prefix(tracked)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Stage `paths` and commit them, retrying once with a repository-local
 /// identity when `git` has no `user.name` / `user.email` configured.
 fn commit_vault(git: &GitRepo, paths: &[&str], message: &str) -> Result<(), String> {
@@ -2999,6 +3096,16 @@ fn git_sync_error(action: &str, error: &GitError) -> String {
         );
     }
     format!("Cannot {action} vault: {message}")
+}
+
+/// Provider status including the actionable detail shown in Settings.
+fn provider_detail(status: &ProviderStatus) -> String {
+    match status {
+        ProviderStatus::Connected { detail } => format!("Connected — {detail}"),
+        ProviderStatus::Locked => "Locked".to_owned(),
+        ProviderStatus::CliMissing { binary } => format!("{binary} missing"),
+        ProviderStatus::Unavailable(reason) => format!("Unavailable — {reason}"),
+    }
 }
 
 fn provider_tone(status: &ProviderStatus) -> Tone {
@@ -3126,6 +3233,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// Test-only Git scaffolding (branch renames, bare remotes, clones) that is
+    /// deliberately outside the crate's safe invocation API.
+    fn git_cli(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
     #[test]
@@ -4747,6 +4871,13 @@ mod tests {
         state.close_settings();
         assert!(!state.show_settings);
 
+        // Dismissing the popup also dismisses the inline filename editor.
+        state.open_settings_section(SettingsSection::Logging);
+        state.start_editing_filename_template();
+        assert!(state.filename_template_editor.is_some());
+        state.close_settings();
+        assert_eq!(state.filename_template_editor, None);
+
         state.open_settings_section(SettingsSection::PasswordManager);
         state.toggle_settings();
         assert!(!state.show_settings);
@@ -4818,16 +4949,17 @@ mod tests {
         assert_eq!(rows[1].name, "1Password");
         assert_eq!(rows[1].status, "op missing");
         assert_eq!(rows[2].name, "Bitwarden");
-        assert_eq!(rows[2].status, "Unavailable");
+        assert_eq!(rows[2].status, "Unavailable — not probed");
         assert_eq!(rows[2].tone, Tone::Error);
         assert_eq!(rows[3].name, "KeePassXC");
         assert_eq!(rows[3].status, "Locked");
         assert_eq!(rows[3].tone, Tone::Warning);
         assert_eq!(rows[4].name, "pass");
-        assert_eq!(rows[4].status, "Connected");
+        assert_eq!(rows[4].status, "Connected — pass store ready");
         assert_eq!(rows[4].tone, Tone::Success);
         assert_eq!(rows[rows.len() - 1].name, "SSH Agent");
         assert_eq!(rows[rows.len() - 1].scheme, "ssh-agent://");
+        assert_eq!(rows[rows.len() - 1].status, "Unavailable — not probed");
     }
 
     #[test]
@@ -4861,8 +4993,8 @@ mod tests {
         assert_eq!(state.status.tone, Tone::Idle);
         assert_eq!(state.status.text, "Working tree is already clean");
 
-        // A stray file (e.g. a hand-edited entity) makes the tree dirty.
-        std::fs::write(vault_root.join("notes.md"), "sync me\n").expect("write file");
+        // A hand-edited vault entity makes the tree dirty.
+        std::fs::write(vault_root.join("folders").join("extra.json"), "{}\n").expect("write");
         state.git_refresh();
         assert!(!state.git_status.is_empty(), "{:?}", state.git_status);
         let history_before = state.git_history.len();
@@ -4883,6 +5015,97 @@ mod tests {
             "chore(vault): sync changes from Pylora"
         );
         assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+    }
+
+    #[test]
+    fn git_commit_all_never_stages_stray_files() {
+        let temp = TempDir::new("git-stray");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+
+        std::fs::write(vault_root.join(".env"), "SECRET=1\n").expect("write stray file");
+        state.git_refresh();
+        assert!(!state.git_status.is_empty(), "{:?}", state.git_status);
+        let history_before = state.git_history.len();
+
+        state.git_commit_all();
+        assert_eq!(state.status.tone, Tone::Idle, "{}", state.status.text);
+        assert_eq!(state.status.text, "No vault changes to commit");
+        assert_eq!(state.git_history.len(), history_before);
+        assert!(
+            state.git_status.iter().any(|entry| entry.path == ".env"),
+            "{:?}",
+            state.git_status
+        );
+    }
+
+    #[test]
+    fn git_sync_uses_the_checked_out_branch() {
+        let temp = TempDir::new("git-branch");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        assert_eq!(state.active_vault.branch, "main");
+
+        // Move off `main` and attach a bare remote on the same branch.
+        let bare = temp.join("origin.git");
+        std::fs::create_dir_all(&bare).expect("bare dir");
+        git_cli(&bare, &["init", "--bare", "--initial-branch", "trunk", "."]);
+        git_cli(&vault_root, &["branch", "-m", "trunk"]);
+        let bare_url = bare.to_str().expect("utf-8 path");
+        git_cli(&vault_root, &["remote", "add", "origin", bare_url]);
+
+        state.git_refresh();
+        assert_eq!(state.active_vault.branch, "trunk");
+
+        let local_gitignore = vault_root.join(".gitignore");
+        let gitignore = std::fs::read_to_string(&local_gitignore).expect("read gitignore");
+        std::fs::write(&local_gitignore, format!("{gitignore}local-sync/\n"))
+            .expect("write gitignore");
+        state.git_commit_all();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+
+        state.git_push();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("origin/trunk"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(
+            git_cli(&bare, &["log", "-1", "--format=%s", "trunk"]).trim(),
+            SYNC_COMMIT_MESSAGE
+        );
+
+        // Advance the remote from a second clone, then fast-forward onto it.
+        let clone = temp.join("clone");
+        let clone_path = clone.to_str().expect("utf-8 path");
+        git_cli(&temp.path, &["clone", bare_url, clone_path]);
+        git_cli(&clone, &["config", "user.name", "Remote User"]);
+        git_cli(&clone, &["config", "user.email", "remote@example.com"]);
+        let remote_gitignore = clone.join(".gitignore");
+        let gitignore = std::fs::read_to_string(&remote_gitignore).expect("read gitignore");
+        std::fs::write(&remote_gitignore, format!("{gitignore}remote-sync/\n"))
+            .expect("write gitignore");
+        git_cli(&clone, &["add", ".gitignore"]);
+        git_cli(&clone, &["commit", "-m", "vault: remote change"]);
+        git_cli(&clone, &["push", "origin", "trunk"]);
+
+        state.git_pull();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("Pulled origin/trunk"),
+            "{}",
+            state.status.text
+        );
+        assert!(
+            std::fs::read_to_string(vault_root.join(".gitignore"))
+                .expect("read gitignore")
+                .contains("remote-sync/"),
+            "fast-forwarded .gitignore"
+        );
+        assert_eq!(state.active_vault.branch, "trunk");
     }
 
     #[test]
