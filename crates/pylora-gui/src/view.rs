@@ -13,14 +13,16 @@ use gpui::{
 };
 
 use crate::dialogs::{
-    ConnectionFormState, FormField, SECRET_SCHEMES, SecretAttributeKind, SecretPickerInput,
-    SecretPickerState, UnlockDialogState, secret_scheme_label,
+    ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
+    IdentityOverrideState, SECRET_SCHEMES, SecretAttributeKind, SecretPickerInput,
+    SecretPickerState, UnlockDialogState, auth_method_label, identity_auth_label,
+    secret_scheme_label,
 };
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
 use crate::state::{
     AppState, InspectorTab, OverlayBinding, ProtocolFilter, SettingsSection, Tone,
-    log_layout_label, protocol_label,
+    log_layout_label, probe_all_providers_blocking, protocol_label,
 };
 use crate::theme::{self, ThemePreset};
 use pylora_logging::LogFolderLayout;
@@ -49,6 +51,8 @@ pub struct PyloraApp {
     palette: CommandPaletteState,
     /// Splitter currently being dragged, if any.
     pane_drag: Option<PaneDrag>,
+    /// Whether the startup provider probe has been dispatched.
+    providers_probed: bool,
     /// Keyboard focus target for the window root.
     ///
     /// `PyloraApp::new()` has no `Context`, so the handle is created on the
@@ -57,19 +61,60 @@ pub struct PyloraApp {
 }
 
 impl PyloraApp {
-    /// Open the on-disk Git-backed vault, probe secret providers, and load
-    /// local sessions.
+    /// Open the on-disk Git-backed vault and load local sessions.
+    ///
+    /// Secret providers are probed on a background executor right after the
+    /// first paint (see [`Self::probe_providers`]), never here: spawning six
+    /// provider CLIs synchronously would block the window from opening.
     #[must_use]
     pub fn new() -> Self {
         let mut state = AppState::load_default();
-        state.refresh_providers();
         state.load_sessions();
         Self {
             state,
             palette: CommandPaletteState::new(),
             pane_drag: None,
+            providers_probed: false,
             focus_handle: OnceCell::new(),
         }
+    }
+
+    /// Dispatch the startup provider probe once, off the UI thread.
+    fn probe_providers(&mut self, cx: &mut Context<Self>) {
+        if self.providers_probed {
+            return;
+        }
+        self.providers_probed = true;
+        cx.spawn(async move |this, cx| {
+            let probes = cx
+                .background_executor()
+                .spawn(async { probe_all_providers_blocking() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                // The startup probe stays silent: the "Ready" status line is
+                // more useful than restating the provider pills.
+                view.state.apply_provider_probes(probes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-probe every secret provider without blocking the window.
+    fn refresh_providers_async(&mut self, cx: &mut Context<Self>) {
+        self.state.provider_probe_started();
+        cx.spawn(async move |this, cx| {
+            let probes = cx
+                .background_executor()
+                .spawn(async { probe_all_providers_blocking() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.apply_provider_probes(probes);
+                view.state.provider_notice();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -121,9 +166,9 @@ impl PyloraApp {
                             self.state.password_manager_tone(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.refresh_providers();
                             this.state
                                 .open_settings_section(SettingsSection::PasswordManager);
+                            this.refresh_providers_async(cx);
                             cx.notify();
                         })),
                     )
@@ -134,7 +179,7 @@ impl PyloraApp {
                             self.state.ssh_agent_tone(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.refresh_provider_notice();
+                            this.refresh_providers_async(cx);
                             cx.notify();
                         })),
                     ),
@@ -198,12 +243,7 @@ impl PyloraApp {
     }
 
     fn lock_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let locked = self.state.locked;
-        let color = if locked {
-            rgb(theme::amber())
-        } else {
-            rgb(theme::green())
-        };
+        let color = tone_color(self.state.vault_lock_tone());
         div()
             .id("pqc-lock")
             .px_2()
@@ -217,18 +257,12 @@ impl PyloraApp {
             .text_color(color)
             .hover(|style| style.opacity(0.85))
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.state.locked {
-                    this.state.open_unlock_dialog();
-                } else {
-                    this.state.toggle_lock();
-                }
+                // Locked: prompt for the password. Encrypted: drop the VMK.
+                // Plaintext: route to the encryption card instead of a dead end.
+                this.state.toggle_lock();
                 cx.notify();
             }))
-            .child(if locked {
-                "Unlock Vault"
-            } else {
-                self.state.vault_lock_label()
-            })
+            .child(self.state.vault_lock_label())
     }
 
     fn provider_pill_button(&self, id: &'static str, label: String, tone: Tone) -> Stateful<Div> {
@@ -1469,6 +1503,7 @@ impl PyloraApp {
         let content = match section {
             SettingsSection::Terminal => self.terminal_settings_card(cx),
             SettingsSection::PasswordManager => self.password_manager_settings_card(cx),
+            SettingsSection::Identities => self.identities_settings_card(cx),
             SettingsSection::Logging => self.logging_settings_card(cx),
             SettingsSection::GitVault => self.git_settings_card(cx),
             SettingsSection::Appearance => self.appearance_settings_card(cx),
@@ -1603,7 +1638,7 @@ impl PyloraApp {
                     .child(
                         settings_pill(("refresh-providers", 0), "Refresh Status", false).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.state.refresh_provider_notice();
+                                this.refresh_providers_async(cx);
                                 cx.notify();
                             }),
                         ),
@@ -1622,29 +1657,625 @@ impl PyloraApp {
             )
     }
 
-    /// Git & Vault: repository facts plus Pull / Push / Commit / Refresh.
+    /// Shared Identities: XPipe-style list with local-only personal bindings.
+    fn identities_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = settings_card("Shared Identities")
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "An identity holds one username, secret reference and key path. Shared ones \
+                 are committed to Git; personal bindings stay in your local overlay.",
+            ))
+            .child(
+                settings_pill(("identity-new", 0), "+ New Identity", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.open_identity_form_add();
+                        cx.notify();
+                    },
+                )),
+            );
+
+        if self.state.identities.is_empty() {
+            card = card.child(empty_state(
+                "No identities yet — create one to share a login across connections.",
+            ));
+        }
+
+        for (index, identity) in self.state.identities.iter().enumerate() {
+            card = card.child(self.identity_row(index, identity, cx));
+        }
+
+        if self.state.identity_override.is_some() {
+            card = card.child(self.identity_override_panel(cx));
+        }
+        if self.state.identity_form.is_some() {
+            card = card.child(self.identity_form_panel(cx));
+        }
+        card
+    }
+
+    /// One identity row: name, auth/share/override badges, and its actions.
+    fn identity_row(
+        &self,
+        index: usize,
+        identity: &pylora_core::IdentityEntry,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = identity.id;
+        let overridden = self.state.has_identity_override(id);
+        let surface: Hsla = rgb(theme::surface()).into();
+
+        let mut badges = div().flex().flex_row().items_center().gap_1().child(badge(
+            identity_auth_label(identity.auth_method),
+            rgb(theme::accent()).into(),
+            surface,
+        ));
+        badges = if identity.share_bindings {
+            badges.child(badge("Shared in Git", rgb(theme::green()).into(), surface))
+        } else {
+            badges.child(badge(
+                "Personal Overlay",
+                rgb(theme::amber()).into(),
+                surface,
+            ))
+        };
+        if overridden {
+            badges = badges.child(badge("Local Override", rgb(theme::green()).into(), surface));
+        }
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_none()
+            .child(
+                settings_pill(("identity-edit", index), "Edit", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.state.open_identity_form_edit(id);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                settings_pill(("identity-override", index), "Override Locally", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.open_identity_override(id);
+                        cx.notify();
+                    }),
+                ),
+            );
+        if overridden {
+            actions = actions.child(
+                settings_pill(("identity-clear-override", index), "Clear Override", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.clear_identity_override(id);
+                        cx.notify();
+                    })),
+            );
+        }
+        actions = actions.child(
+            settings_pill(("identity-delete", index), "Delete", false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.delete_identity(id);
+                    cx.notify();
+                },
+            )),
+        );
+
+        div()
+            .id(("identity", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme::canvas()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(identity.name.clone()),
+                    )
+                    .child(badges),
+            )
+            .child(actions)
+    }
+
+    /// Inline local-override editor: personal bindings, never committed to Git.
+    fn identity_override_panel(&self, cx: &mut Context<Self>) -> Div {
+        let Some(editor) = self.state.identity_override.as_ref() else {
+            return div();
+        };
+        let mut rows = div().flex().flex_col().gap_2();
+        for field in IdentityFormField::OVERRIDE {
+            if matches!(field, IdentityFormField::Save | IdentityFormField::Cancel) {
+                continue;
+            }
+            rows = rows.child(self.identity_override_row(editor, field, cx));
+        }
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_sm()
+            .bg(rgb(theme::surface()))
+            .border_1()
+            .border_color(rgb(theme::green()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::green()))
+                    .child(format!("Local override · {}", editor.name)),
+            )
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "Saved to your 0600 overlay outside the Git vault — teammates never see it.",
+            ))
+            .child(rows);
+        if let Some(error) = editor.error.as_deref() {
+            panel = panel.child(banner(error, rgb(theme::red()).into()));
+        }
+        panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    settings_pill(("identity-override-save", 0), "Save Override", true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.save_identity_override();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    settings_pill(("identity-override-cancel", 0), "Cancel", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.cancel_identity_override();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+    }
+
+    fn identity_override_row(
+        &self,
+        editor: &IdentityOverrideState,
+        field: IdentityFormField,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = editor.active_field == field;
+        let row = div()
+            .id(("identity-override-row", field.index()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(theme::canvas()))
+            .border_1()
+            .border_color(if active {
+                rgb(theme::green())
+            } else {
+                rgb(theme::border())
+            });
+        // The override editor focuses its text rows through the shared
+        // identity editor's field enum.
+        let row = row
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(editor) = this.state.identity_override.as_mut() {
+                    editor.active_field = field;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(if active {
+                        rgb(theme::green())
+                    } else {
+                        rgb(theme::muted())
+                    })
+                    .child(field.label()),
+            );
+        row.child(self.identity_text_value(
+            editor.raw_text(field).unwrap_or_default(),
+            field.placeholder(),
+            active,
+        ))
+    }
+
+    /// Inline new/edit identity editor (shared in Git or personal overlay).
+    fn identity_form_panel(&self, cx: &mut Context<Self>) -> Div {
+        let Some(form) = self.state.identity_form.as_ref() else {
+            return div();
+        };
+        let mut rows = div().flex().flex_col().gap_2();
+        for field in IdentityFormField::ALL {
+            if matches!(field, IdentityFormField::Save | IdentityFormField::Cancel) {
+                continue;
+            }
+            rows = rows.child(self.identity_form_row(form, field, cx));
+        }
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_sm()
+            .bg(rgb(theme::surface()))
+            .border_1()
+            .border_color(rgb(theme::accent()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::accent()))
+                    .child(form.title()),
+            )
+            .child(rows);
+        if let Some(error) = form.error.as_deref() {
+            panel = panel.child(banner(error, rgb(theme::red()).into()));
+        }
+        panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    settings_pill(("identity-form-save", 0), "Save Identity", true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.save_identity_form();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    settings_pill(("identity-form-cancel", 0), "Cancel", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.cancel_identity_form();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::muted()))
+                        .child("Enter saves · Esc cancels · Tab moves focus"),
+                ),
+        )
+    }
+
+    fn identity_form_row(
+        &self,
+        form: &IdentityFormState,
+        field: IdentityFormField,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = form.active_field == field;
+        let row = div()
+            .id(("identity-form-row", field.index()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(theme::canvas()))
+            .border_1()
+            .border_color(if active {
+                rgb(theme::accent())
+            } else {
+                rgb(theme::border())
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.focus_identity_field(field);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(if active {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::muted())
+                    })
+                    .child(field.label()),
+            );
+
+        match field {
+            IdentityFormField::AuthMethod => {
+                let mut pills = div().flex().flex_row().items_center().gap_1().flex_wrap();
+                for (index, method) in [
+                    pylora_core::IdentityAuthMethod::SshKey,
+                    pylora_core::IdentityAuthMethod::Password,
+                    pylora_core::IdentityAuthMethod::SshAgent,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let selected = form.auth_method == method;
+                    pills = pills.child(
+                        settings_pill(
+                            ("identity-auth-method", index),
+                            identity_auth_label(method),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.set_identity_form_auth_method(method);
+                            cx.notify();
+                        })),
+                    );
+                }
+                row.child(pills)
+            }
+            IdentityFormField::Share => {
+                let shared = form.share_bindings;
+                row.child(
+                    div()
+                        .id("identity-share-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            settings_pill(
+                                ("identity-share", 0),
+                                if shared {
+                                    "Enable Share · ON"
+                                } else {
+                                    "Enable Share · OFF"
+                                },
+                                shared,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_identity_form_share();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::muted()))
+                                .child(if shared {
+                                    "Bindings are committed to Git (Shared via Git)"
+                                } else {
+                                    "Bindings stay in your local overlay (Personal Overlay)"
+                                }),
+                        ),
+                )
+            }
+            _ => row.child(self.identity_text_value(
+                form.raw_text(field).unwrap_or_default(),
+                field.placeholder(),
+                active,
+            )),
+        }
+    }
+
+    /// One inline-editor text value with a caret, or its dim placeholder.
+    fn identity_text_value(&self, text: &str, placeholder: &str, active: bool) -> Div {
+        let dim: Hsla = rgb(theme::muted()).into();
+        let dim = dim.alpha(0.45);
+        let mut value = div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .text_xs();
+        if text.is_empty() {
+            if active {
+                value = value.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme::accent()))
+                        .child("▌"),
+                );
+            }
+            value = value.child(div().italic().text_color(dim).child(placeholder.to_owned()));
+        } else {
+            value = value.child(div().text_color(rgb(theme::text())).child(text.to_owned()));
+            if active {
+                value = value.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme::accent()))
+                        .child("▌"),
+                );
+            }
+        }
+        value
+    }
+
+    /// Git & Vault: repository facts, encryption at rest, and sync actions.
     fn git_settings_card(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.state.git_status.len();
-        settings_card("Git & Vault")
-            .child(field_row(
-                "Vault path",
-                self.state.vault_root.display().to_string(),
-            ))
-            .child(field_row("Branch", self.state.active_vault.branch.clone()))
-            .child(field_row(
-                "Working tree",
-                if changes == 0 {
-                    "Clean".to_owned()
-                } else {
-                    format!("{changes} changed file(s)")
-                },
-            ))
-            .child(self.git_action_buttons("settings-git-action", cx))
-            .child(self.git_status_line())
-            .child(div().text_xs().text_color(rgb(theme::muted())).child(
-                "Sync uses the system `git` binary with GIT_TERMINAL_PROMPT=0 and \
+        let encryption = if self.state.vault_encrypted {
+            settings_card("Encryption at rest")
+                .child(field_row(
+                    "Mode",
+                    "Vault password · XChaCha20-Poly1305 per file",
+                ))
+                .child(field_row(
+                    "Key wrapping",
+                    "Argon2id (64 MiB+) → 256-bit VMK in vault.key.json",
+                ))
+                .child(field_row("State", self.state.vault_lock_label()))
+                .child(
+                    settings_pill(
+                        ("vault-lock-toggle", 0),
+                        if self.state.locked {
+                            "Unlock Vault"
+                        } else {
+                            "Lock Vault"
+                        },
+                        self.state.locked,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_lock();
+                        cx.notify();
+                    })),
+                )
+                .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                    "Locking drops the VMK and wipes the decrypted catalog from memory; \
+                     only the password unwraps it again.",
+                ))
+        } else {
+            self.vault_encryption_card(cx)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                settings_card("Git & Vault")
+                    .child(field_row(
+                        "Vault path",
+                        self.state.vault_root.display().to_string(),
+                    ))
+                    .child(field_row("Branch", self.state.active_vault.branch.clone()))
+                    .child(field_row(
+                        "Working tree",
+                        if changes == 0 {
+                            "Clean".to_owned()
+                        } else {
+                            format!("{changes} changed file(s)")
+                        },
+                    ))
+                    .child(self.git_action_buttons("settings-git-action", cx))
+                    .child(self.git_status_line())
+                    .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                        "Sync uses the system `git` binary with GIT_TERMINAL_PROMPT=0 and \
                          fast-forward-only pulls.",
-            ))
+                    )),
+            )
+            .child(encryption)
+    }
+
+    /// "Enable Password Encryption" card for a still-plaintext vault.
+    fn vault_encryption_card(&self, cx: &mut Context<Self>) -> Div {
+        let encryption = &self.state.encryption;
+        let mut card = settings_card("Enable Password Encryption").child(
+            div().text_xs().text_color(rgb(theme::muted())).child(
+                "Seals every connection, folder and identity with XChaCha20-Poly1305 under a \
+                 vault password. Hostnames and topology stop being readable on the Git remote.",
+            ),
+        );
+
+        for (index, field) in [EncryptionField::Password, EncryptionField::Confirm]
+            .into_iter()
+            .enumerate()
+        {
+            let active = encryption.active == Some(field);
+            let empty = encryption.is_empty(field);
+            let shown = encryption.masked(field);
+            card = card.child(
+                div()
+                    .id(("vault-encryption-field", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if active {
+                        rgb(theme::surface())
+                    } else {
+                        rgb(theme::canvas())
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::border())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.focus_encryption_field(field);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(if empty {
+                                rgb(theme::muted())
+                            } else {
+                                rgb(theme::text())
+                            })
+                            .child(shown),
+                    )
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(theme::accent()))
+                                .child("▌"),
+                        )
+                    }),
+            );
+        }
+
+        if let Some(error) = encryption.error.as_deref() {
+            card = card.child(banner(error, rgb(theme::red()).into()));
+        }
+
+        card.child(
+            settings_pill(
+                ("encrypt-vault", 0),
+                "Encrypt Vault",
+                encryption.is_active(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.submit_vault_encryption();
+                cx.notify();
+            })),
+        )
+        .child(div().text_xs().text_color(rgb(theme::muted())).child(
+            "Enter encrypts · Esc clears both fields · the password is zeroized right after \
+             the Argon2id derivation.",
+        ))
     }
 
     /// About: version, licence and the replayable welcome tour.
@@ -2539,7 +3170,30 @@ impl PyloraApp {
                     .display_username(conn)
                     .unwrap_or_else(|| "—".to_owned()),
             ))
+            .child(field_row(
+                "Auth method",
+                conn.auth_method.map_or_else(
+                    || "Default — inferred at launch".to_owned(),
+                    |method| auth_method_label(method).to_owned(),
+                ),
+            ))
             .child(field_row("Secret", secret));
+
+        if let Some(identity_id) = conn.identity_id {
+            let name = self
+                .state
+                .identity_name(identity_id)
+                .map_or_else(|| "missing identity".to_owned(), str::to_owned);
+            let overridden = self.state.has_identity_override(identity_id);
+            details = details.child(field_row(
+                "Shared identity",
+                if overridden {
+                    format!("{name} · local override")
+                } else {
+                    name
+                },
+            ));
+        }
 
         let locked = self.state.locked;
         for (label, value) in [
@@ -2659,10 +3313,11 @@ impl PyloraApp {
                 .child("Edit"),
         );
 
-        details = details.child(
+        let confirming = self.state.pending_delete_id == Some(conn.id);
+        let mut delete_row = div().flex().flex_row().items_center().gap_2().mt_2();
+        delete_row = delete_row.child(
             div()
                 .id("delete-connection")
-                .mt_2()
                 .px_2()
                 .py_1()
                 .rounded_sm()
@@ -2677,8 +3332,34 @@ impl PyloraApp {
                     this.state.delete_selected_connection();
                     cx.notify();
                 }))
-                .child("Delete"),
+                .child(if confirming {
+                    "Confirm Delete"
+                } else {
+                    "Delete"
+                }),
         );
+        if confirming {
+            delete_row = delete_row.child(
+                div()
+                    .id("cancel-delete")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.cancel_pending_delete();
+                        cx.notify();
+                    }))
+                    .child("Cancel"),
+            );
+        }
+        details = details.child(delete_row);
 
         if self.state.locked {
             details = details.child(
@@ -3122,6 +3803,9 @@ impl PyloraApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let active = form.active_field == field;
+        // A shared identity supplies the credential fields at launch time, so
+        // the local username/secret/key rows become informational.
+        let shared_identity = form.auth_method == Some(pylora_core::AuthMethod::SharedIdentity);
         let mut row = div()
             .id(("form-row", field.index()))
             .flex()
@@ -3162,6 +3846,132 @@ impl PyloraApp {
             );
 
         match field {
+            FormField::AuthMethod => {
+                let mut pills = div().flex().flex_row().items_center().gap_1().flex_wrap();
+                for (index, method) in [
+                    pylora_core::AuthMethod::SharedIdentity,
+                    pylora_core::AuthMethod::SshAgent,
+                    pylora_core::AuthMethod::SshKey,
+                    pylora_core::AuthMethod::Password,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let selected = form.auth_method == Some(method);
+                    pills = pills.child(
+                        div()
+                            .id(("form-auth-method", index))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected {
+                                rgb(theme::panel())
+                            } else {
+                                rgb(theme::canvas())
+                            })
+                            .text_color(if selected {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::border())
+                            })
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.set_form_auth_method(Some(method));
+                                cx.notify();
+                            }))
+                            .child(auth_method_label(method)),
+                    );
+                }
+                if form.auth_method.is_none() {
+                    pills = pills.child(
+                        div()
+                            .text_xs()
+                            .italic()
+                            .text_color(rgb(theme::muted()))
+                            .child("Default — inferred from the fields below"),
+                    );
+                }
+                row = row.child(pills);
+            }
+            FormField::Identity => {
+                let shared = form.auth_method == Some(pylora_core::AuthMethod::SharedIdentity);
+                let mut pills = div().flex().flex_row().items_center().gap_1().flex_wrap();
+                for (index, identity) in self.state.identities.iter().enumerate() {
+                    let identity_id = identity.id;
+                    let selected = shared && form.identity_id == Some(identity_id);
+                    pills = pills.child(
+                        div()
+                            .id(("form-identity", index))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected {
+                                rgb(theme::panel())
+                            } else {
+                                rgb(theme::canvas())
+                            })
+                            .text_color(if selected {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::border())
+                            })
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.set_form_identity(identity_id);
+                                cx.notify();
+                            }))
+                            .child(identity.name.clone()),
+                    );
+                }
+                if self.state.identities.is_empty() {
+                    pills = pills.child(
+                        div()
+                            .text_xs()
+                            .italic()
+                            .text_color(rgb(theme::muted()))
+                            .child("No identities yet"),
+                    );
+                }
+                row = row.child(pills).child(
+                    div()
+                        .id("form-manage-identities")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(rgb(theme::panel()))
+                        .text_color(rgb(theme::accent()))
+                        .border_1()
+                        .border_color(rgb(theme::accent()))
+                        .hover(|style| style.bg(rgb(theme::surface())))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.open_identities_settings();
+                            cx.notify();
+                        }))
+                        .child("Manage Identities…"),
+                );
+            }
             FormField::Protocol => {
                 for (index, protocol) in [
                     pylora_core::ProtocolKind::Ssh,
@@ -3323,6 +4133,16 @@ impl PyloraApp {
                 row = row
                     .child(self.form_text_value(form, field))
                     .when(active, |this| this.child(self.form_hint_badge()))
+                    .when(shared_identity, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .italic()
+                                .text_color(rgb(theme::muted()))
+                                .child("identity supplies this"),
+                        )
+                    })
                     .child(
                         div()
                             .id("form-pick-secret")
@@ -3361,6 +4181,16 @@ impl PyloraApp {
                 row = row
                     .child(self.form_text_value(form, field))
                     .when(active, |this| this.child(self.form_hint_badge()))
+                    .when(shared_identity, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .italic()
+                                .text_color(rgb(theme::muted()))
+                                .child("identity supplies this"),
+                        )
+                    })
                     .child(
                         div()
                             .id("form-pick-key")
@@ -3391,6 +4221,16 @@ impl PyloraApp {
                 row = row.child(self.form_text_value(form, field));
                 if active {
                     row = row.child(self.form_hint_badge());
+                }
+                if shared_identity && field == FormField::Username {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .italic()
+                            .text_color(rgb(theme::muted()))
+                            .child("identity supplies this"),
+                    );
                 }
             }
         }
@@ -4184,11 +5024,12 @@ impl PyloraApp {
                     .text_xs()
                     .text_color(rgb(theme::muted()))
                     .child(format!(
-                        "{} connections · {} discovered",
+                        "{} connections · {} identities · {} discovered",
                         self.state.connections.len(),
+                        self.state.identities.len(),
                         self.state.discovered.len()
                     ))
-                    .child("GPUI · Hybrid PQC"),
+                    .child(self.state.vault_mode_label()),
             )
     }
 }
@@ -4208,6 +5049,9 @@ impl Render for PyloraApp {
         theme::set_active_palette(palette);
         window.set_rem_size(px(f32::from(appearance.font_size)));
 
+        // First paint is also where the secret providers start probing: the
+        // window is already laid out, so six provider CLIs never delay it.
+        self.probe_providers(cx);
         let focus_handle = self.focus_handle.get_or_init(|| cx.focus_handle()).clone();
         if !focus_handle.is_focused(window) {
             focus_handle.focus(window);
@@ -4273,6 +5117,35 @@ impl Render for PyloraApp {
                     this.state.filename_template_key(
                         keystroke.key.as_str(),
                         keystroke.key_char.as_deref(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                // Inline Settings editors own typing (and their own clipboard
+                // shortcuts) while they are open.
+                if this.state.settings_editor_active() {
+                    let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+                    if command {
+                        if keystroke.key.eq_ignore_ascii_case("v") {
+                            if let Some(text) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                            {
+                                this.state.settings_editor_paste(&text);
+                            }
+                        } else if keystroke.key.eq_ignore_ascii_case("u")
+                            || keystroke.key == "backspace"
+                        {
+                            this.state.settings_editor_clear();
+                        } else {
+                            return;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    this.state.settings_editor_key(
+                        keystroke.key.as_str(),
+                        keystroke.key_char.as_deref(),
+                        keystroke.modifiers.shift,
                     );
                     cx.notify();
                     return;

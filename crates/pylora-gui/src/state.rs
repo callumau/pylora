@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pylora_core::{
-    ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FolderEntry, LaunchSpec,
-    ProtocolAdapter, ProtocolKind, SecretProvider, SecretRef, TerminalAdapter, VariableLayers,
-    resolve_template,
+    AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
+    FolderEntry, IdentityEntry, LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider,
+    SecretRef, TerminalAdapter, VariableLayers, resolve_template,
 };
 use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 use pylora_launcher::{
@@ -30,13 +30,17 @@ use pylora_secrets::{
     OnePasswordProvider, PassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
 use pylora_vault::crypto::VaultMasterKey;
-use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository};
-use secrecy::SecretString;
+use pylora_vault::{
+    IdentityLocalOverride, LocalOverlay, OverlayStore, VaultError, VaultRepository,
+    resolve_identity,
+};
+use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::dialogs::{
-    ConnectionFormState, FormField, SecretAttributeKind, SecretPickerInput, SecretPickerItem,
-    SecretPickerState, UnlockDialogState,
+    ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
+    IdentityOverrideState, SecretAttributeKind, SecretPickerInput, SecretPickerItem,
+    SecretPickerState, UnlockDialogState, VaultEncryptionState,
 };
 use crate::palette::PaletteAction;
 use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
@@ -47,7 +51,24 @@ use crate::tour::TourState;
 ///
 /// Stray files elsewhere in the working tree are never staged; `"."` is never
 /// used as a pathspec.
-const VAULT_TRACKED_PATHS: [&str; 4] = ["vault.json", ".gitignore", "folders", "connections"];
+const VAULT_TRACKED_PATHS: [&str; 6] = [
+    "vault.json",
+    "vault.key.json",
+    ".gitignore",
+    "folders",
+    "connections",
+    "identities",
+];
+
+/// The subset of [`VAULT_TRACKED_PATHS`] that exists on a freshly initialised
+/// plaintext vault (`vault.key.json` only appears once encryption is enabled).
+const INITIAL_VAULT_PATHS: [&str; 5] = [
+    "vault.json",
+    ".gitignore",
+    "folders",
+    "connections",
+    "identities",
+];
 
 /// Remote the GUI Git sync buttons fetch from, pull from and push to.
 const GIT_REMOTE: &str = "origin";
@@ -112,6 +133,20 @@ pub struct ProviderSummary {
     pub status: String,
     /// Colour-coded health of the provider.
     pub tone: Tone,
+}
+
+/// Snapshot of every secret backend's live status.
+///
+/// Probing spawns provider CLIs, so it runs on a background executor and the
+/// result is applied with [`AppState::apply_provider_probes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderProbes {
+    pub onepassword: ProviderStatus,
+    pub ssh_agent: ProviderStatus,
+    pub keychain: ProviderStatus,
+    pub bitwarden: ProviderStatus,
+    pub keepassxc: ProviderStatus,
+    pub pass: ProviderStatus,
 }
 
 /// A mounted vault in the navigator.
@@ -289,6 +324,8 @@ pub enum SettingsSection {
     Terminal,
     /// Vendor-agnostic password-manager backend.
     PasswordManager,
+    /// Shared identities with local-only personal bindings.
+    Identities,
     /// PTY session logging.
     Logging,
     /// Vault Git repository and sync actions.
@@ -301,9 +338,10 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, top to bottom in the rail.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Terminal,
         Self::PasswordManager,
+        Self::Identities,
         Self::Logging,
         Self::GitVault,
         Self::Appearance,
@@ -316,6 +354,7 @@ impl SettingsSection {
         match self {
             Self::Terminal => "Terminal & Launch",
             Self::PasswordManager => "Password Manager",
+            Self::Identities => "Shared Identities",
             Self::Logging => "Session Logging",
             Self::GitVault => "Git & Vault",
             Self::Appearance => "Appearance",
@@ -329,8 +368,9 @@ impl SettingsSection {
         match self {
             Self::Terminal => "Where SSH sessions open",
             Self::PasswordManager => "Secret references resolved at launch",
+            Self::Identities => "Shared logins with personal bindings",
             Self::Logging => "Lossless session transcripts",
-            Self::GitVault => "Pull, commit and push the vault",
+            Self::GitVault => "Pull, commit, push and encrypt the vault",
             Self::Appearance => "Themes, fonts and colours",
             Self::About => "Version, licence and the welcome tour",
         }
@@ -376,6 +416,8 @@ pub struct AppState {
     pub vaults: Vec<VaultSummary>,
     pub folders: Vec<FolderEntry>,
     pub connections: Vec<ConnectionEntry>,
+    /// Shared identities written to `identities/*.json` (or `.enc`).
+    pub identities: Vec<IdentityEntry>,
     pub overlay: LocalOverlay,
     pub discovered: Vec<DiscoveredDevice>,
     pub discovery_error: Option<String>,
@@ -396,6 +438,16 @@ pub struct AppState {
     /// Resizable navigator and inspector widths.
     pub panes: PaneLayout,
     pub locked: bool,
+    /// Whether the vault on disk is encrypted at rest.
+    pub vault_encrypted: bool,
+    /// Connection whose inline `Delete` button awaits a second click.
+    pub pending_delete_id: Option<Uuid>,
+    /// Inline shared-identity editor (Settings → Identities), if open.
+    pub identity_form: Option<IdentityFormState>,
+    /// Inline local-override editor for one identity, if open.
+    pub identity_override: Option<IdentityOverrideState>,
+    /// Zeroizing buffers of the "Enable Password Encryption" card.
+    pub encryption: VaultEncryptionState,
     /// Open add/edit connection modal, if any.
     pub connection_form: Option<ConnectionFormState>,
     /// Whether the inline SSH identity-file list is expanded.
@@ -512,7 +564,7 @@ impl AppState {
 
             commit_vault(
                 &git,
-                &VAULT_TRACKED_PATHS,
+                &INITIAL_VAULT_PATHS,
                 "vault: initialize default vault",
             )?;
         }
@@ -524,20 +576,27 @@ impl AppState {
         git.ensure_vault_gitignore()
             .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
 
-        let (folders, connections, locked, note) = match repository.load_all(None) {
+        let (folders, connections, identities, locked, note) = match repository.load_all(None) {
             Ok(catalog) => {
                 let note = format!(
                     "Ready — {} connections in {}",
                     catalog.connections.len(),
                     vault_root.display()
                 );
-                (catalog.folders, catalog.connections, false, note)
+                (
+                    catalog.folders,
+                    catalog.connections,
+                    catalog.identities,
+                    false,
+                    note,
+                )
             }
             Err(VaultError::VaultLocked) => {
                 let (folder_ids, connection_ids) = repository
                     .list_entity_ids()
                     .map_err(|error| format!("cannot list locked vault entities: {error}"))?;
                 (
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     true,
@@ -567,6 +626,7 @@ impl AppState {
                 .unwrap_or_else(|_| "detached".to_owned()),
             active: true,
         };
+        let vault_encrypted = repository.manifest().encrypted;
         let (settings, settings_path) = load_settings();
         let tour = TourState::new(!settings.welcome_tour_completed);
         let log_dir_display =
@@ -577,6 +637,7 @@ impl AppState {
             active_vault,
             folders,
             connections,
+            identities,
             overlay,
             discovered: Vec::new(),
             discovery_error: None,
@@ -592,6 +653,11 @@ impl AppState {
             inspector_tab: InspectorTab::Details,
             panes: PaneLayout::default(),
             locked,
+            vault_encrypted,
+            pending_delete_id: None,
+            identity_form: None,
+            identity_override: None,
+            encryption: VaultEncryptionState::new(),
             connection_form: None,
             key_picker_open: false,
             local_ssh_keys: Vec::new(),
@@ -655,6 +721,7 @@ impl AppState {
             active_vault,
             folders,
             connections,
+            identities: Vec::new(),
             overlay,
             discovered,
             discovery_error,
@@ -670,6 +737,11 @@ impl AppState {
             inspector_tab: InspectorTab::Details,
             panes: PaneLayout::default(),
             locked: false,
+            vault_encrypted: false,
+            pending_delete_id: None,
+            identity_form: None,
+            identity_override: None,
+            encryption: VaultEncryptionState::new(),
             connection_form: None,
             key_picker_open: false,
             local_ssh_keys: Vec::new(),
@@ -704,14 +776,14 @@ impl AppState {
         }
     }
 
-    /// Probe the external secret providers (called once at startup).
-    pub fn refresh_providers(&mut self) {
-        self.keychain_status = KeychainProvider::default().status();
-        self.onepassword = OnePasswordProvider::default().status();
-        self.bitwarden_status = BitwardenProvider::default().status();
-        self.keepassxc_status = KeePassXcProvider::default().status();
-        self.pass_status = PassProvider::default().status();
-        self.ssh_agent = SshAgentProvider::default().status();
+    /// Apply a completed background provider probe.
+    pub fn apply_provider_probes(&mut self, probes: ProviderProbes) {
+        self.keychain_status = probes.keychain;
+        self.onepassword = probes.onepassword;
+        self.bitwarden_status = probes.bitwarden;
+        self.keepassxc_status = probes.keepassxc;
+        self.pass_status = probes.pass;
+        self.ssh_agent = probes.ssh_agent;
     }
 
     /// Load this vault's recorded sessions from the local log store.
@@ -867,9 +939,10 @@ impl AppState {
         total
     }
 
-    /// Switch the protocol filter pill.
+    /// Switch the protocol filter pill and keep the selection on a visible row.
     pub fn set_protocol_filter(&mut self, filter: ProtocolFilter) {
         self.protocol_filter = filter;
+        self.sync_selection();
     }
 
     /// Filter to one folder (or `None` for all connections).
@@ -1350,12 +1423,21 @@ impl AppState {
     }
 
     /// Keep the current selection when it is still visible, else pick the first row.
+    ///
+    /// The virtual `Discovered (SSH)` table has its own selection, so it is
+    /// left untouched while that folder is open.
     fn sync_selection(&mut self) {
+        if self.show_discovered_folder {
+            return;
+        }
         let visible = self.visible_connections();
         let next = self
             .selected
             .filter(|id| visible.iter().any(|conn| conn.id == *id))
             .or_else(|| visible.first().map(|conn| conn.id));
+        if self.selected != next {
+            self.pending_delete_id = None;
+        }
         self.selected = next;
         self.selected_discovered = None;
     }
@@ -1373,6 +1455,7 @@ impl AppState {
             if !self.tag_filters.remove(tag) {
                 self.tag_filters.insert(tag.to_owned());
             }
+            self.sync_selection();
             return;
         }
 
@@ -1381,12 +1464,14 @@ impl AppState {
         if !only_this {
             self.tag_filters.insert(tag.to_owned());
         }
+        self.sync_selection();
     }
 
     /// Select a vault connection for the inspector.
     pub fn select_connection(&mut self, id: Uuid) {
         self.selected = Some(id);
         self.selected_discovered = None;
+        self.pending_delete_id = None;
     }
 
     /// Preview a discovered device that is not in the vault yet.
@@ -1394,6 +1479,7 @@ impl AppState {
         if let Some(device) = self.discovered.iter().find(|device| device.id == id) {
             self.selected = None;
             self.selected_discovered = Some(device.id.clone());
+            self.pending_delete_id = None;
             self.status = StatusMessage::idle(format!(
                 "Previewing discovered host '{}' — not yet in vault",
                 device.label
@@ -1531,11 +1617,29 @@ impl AppState {
     }
 
     /// Delete the selected connection from the vault and commit the removal.
+    ///
+    /// The first call only arms `pending_delete_id` and asks for a confirming
+    /// second click, so a stray click can never remove a vault entity.
     pub fn delete_selected_connection(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+
         let Some(connection) = self.selected_connection().cloned() else {
             self.status = StatusMessage::error("Delete failed: no vault connection selected");
             return;
         };
+
+        if self.pending_delete_id != Some(connection.id) {
+            self.pending_delete_id = Some(connection.id);
+            self.status = StatusMessage::warning(format!(
+                "Confirm delete of '{}' — click Delete again to remove it from the vault",
+                connection.name
+            ));
+            return;
+        }
+        self.pending_delete_id = None;
 
         let deleted = (|| -> Result<(), String> {
             let repository = self.repository()?;
@@ -1564,6 +1668,12 @@ impl AppState {
         }
     }
 
+    /// Drop an armed inline delete without touching the vault.
+    pub fn cancel_pending_delete(&mut self) {
+        self.pending_delete_id = None;
+        self.status = StatusMessage::idle("Delete cancelled");
+    }
+
     /// Switch inspector tab.
     pub fn set_inspector_tab(&mut self, tab: InspectorTab) {
         self.inspector_tab = tab;
@@ -1579,9 +1689,7 @@ impl AppState {
     pub fn open_add_connection(&mut self) {
         if self.locked {
             self.open_unlock_dialog();
-            self.status = StatusMessage::error(
-                "Add blocked: vault is locked — unlock it before adding a connection",
-            );
+            self.status = StatusMessage::error("Unlock the vault first");
             return;
         }
         let mut form = ConnectionFormState::new_add(self.folder_filter);
@@ -1596,6 +1704,11 @@ impl AppState {
 
     /// Open the edit modal for the selected connection.
     pub fn open_edit_connection(&mut self) {
+        if self.locked {
+            self.open_unlock_dialog();
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
         let Some(connection) = self.selected_connection().cloned() else {
             self.status = StatusMessage::error("Edit failed: no vault connection selected");
             return;
@@ -1970,6 +2083,596 @@ impl AppState {
         self.status = StatusMessage::error(format!("Save failed: {error}"));
     }
 
+    /// Choose the connection form's auth method; shared identity keeps a binding.
+    pub fn set_form_auth_method(&mut self, method: Option<AuthMethod>) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.active_field = FormField::AuthMethod;
+            form.error = None;
+            form.set_auth_method(method);
+        }
+    }
+
+    /// Bind one shared identity to the connection being edited.
+    pub fn set_form_identity(&mut self, identity_id: Uuid) {
+        if let Some(form) = self.connection_form.as_mut() {
+            form.active_field = FormField::Identity;
+            form.error = None;
+            form.set_identity(identity_id);
+        }
+    }
+
+    /// Left/right arrows on a non-text form row.
+    fn form_adjust(&mut self, forward: bool) {
+        let identity_ids = self
+            .identities
+            .iter()
+            .map(|identity| identity.id)
+            .collect::<Vec<_>>();
+        let folders = self
+            .folders
+            .iter()
+            .map(|folder| folder.id)
+            .collect::<Vec<_>>();
+        let Some(form) = self.connection_form.as_mut() else {
+            return;
+        };
+        match form.active_field {
+            FormField::Identity => form.cycle_identity(forward, &identity_ids),
+            _ => form.adjust(forward, &folders),
+        }
+    }
+
+    /// Identity with `id`, if the catalog holds it.
+    #[must_use]
+    pub fn identity(&self, id: Uuid) -> Option<&IdentityEntry> {
+        self.identities.iter().find(|identity| identity.id == id)
+    }
+
+    /// Name of an identity, for pills and inspector rows.
+    #[must_use]
+    pub fn identity_name(&self, id: Uuid) -> Option<&str> {
+        self.identity(id).map(|identity| identity.name.as_str())
+    }
+
+    /// True when this user holds private bindings for `id` in the overlay.
+    #[must_use]
+    pub fn has_identity_override(&self, id: Uuid) -> bool {
+        self.overlay.identity_overrides.contains_key(&id)
+    }
+
+    /// Open Settings → Identities (the connection modal's "Manage" button).
+    pub fn open_identities_settings(&mut self) {
+        self.connection_form = None;
+        self.key_picker_open = false;
+        self.open_settings_section(SettingsSection::Identities);
+    }
+
+    /// Open the inline editor for a new shared identity.
+    pub fn open_identity_form_add(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        self.identity_override = None;
+        self.identity_form = Some(IdentityFormState::new_add());
+        self.status =
+            StatusMessage::idle("New identity — Enter saves, Esc cancels, Tab moves focus");
+    }
+
+    /// Open the inline editor for an existing identity.
+    pub fn open_identity_form_edit(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(identity) = self.identity(id).cloned() else {
+            self.status = StatusMessage::error("Edit failed: identity not found");
+            return;
+        };
+        let resolved = resolve_identity(&identity, &self.overlay);
+        self.identity_override = None;
+        self.identity_form = Some(IdentityFormState::new_edit(
+            &identity,
+            resolved.username.as_ref(),
+            resolved.secret_ref.as_ref(),
+            resolved.identity_file.as_ref(),
+            resolved.custom_fields.clone(),
+        ));
+        self.status = StatusMessage::idle(format!(
+            "Editing identity '{}' — Enter saves, Esc cancels",
+            identity.name
+        ));
+    }
+
+    /// Close the identity editor without writing anything.
+    pub fn cancel_identity_form(&mut self) {
+        self.identity_form = None;
+        self.status = StatusMessage::idle("Identity edit cancelled");
+    }
+
+    /// Choose an identity editor auth-method pill.
+    pub fn set_identity_form_auth_method(&mut self, method: pylora_core::IdentityAuthMethod) {
+        if let Some(form) = self.identity_form.as_mut() {
+            form.active_field = IdentityFormField::AuthMethod;
+            form.auth_method = method;
+            form.error = None;
+        }
+    }
+
+    /// Flip the editor's `Enable Share` switch.
+    pub fn toggle_identity_form_share(&mut self) {
+        if let Some(form) = self.identity_form.as_mut() {
+            form.active_field = IdentityFormField::Share;
+            form.share_bindings = !form.share_bindings;
+            form.error = None;
+        }
+    }
+
+    /// Focus one row of the identity editor.
+    pub fn focus_identity_field(&mut self, field: IdentityFormField) {
+        if let Some(form) = self.identity_form.as_mut() {
+            form.active_field = field;
+        }
+    }
+
+    /// Validate the identity editor, write it, and commit it to Git.
+    pub fn save_identity_form(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(form) = self.identity_form.clone() else {
+            return;
+        };
+        let existing = form.editing_id.and_then(|id| self.identity(id)).cloned();
+        let identity = match form.to_identity(existing.as_ref()) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.identity_form_error(error);
+                return;
+            }
+        };
+        let message = if form.is_edit() {
+            format!("vault: update identity {}", identity.name)
+        } else {
+            format!("vault: add identity {}", identity.name)
+        };
+
+        match self.persist_identity(&identity, &message) {
+            Ok(()) => {
+                self.identity_form = None;
+                self.status = StatusMessage::success(format!(
+                    "Saved identity '{}'{}",
+                    identity.name,
+                    if identity.share_bindings {
+                        " to the vault and Git"
+                    } else {
+                        " — bindings kept in your local overlay only"
+                    }
+                ));
+            }
+            Err(error) => self.identity_form_error(error),
+        }
+    }
+
+    fn identity_form_error(&mut self, error: String) {
+        if let Some(form) = self.identity_form.as_mut() {
+            form.error = Some(error.clone());
+        }
+        self.status = StatusMessage::error(format!("Save failed: {error}"));
+    }
+
+    /// Delete one identity, its file, and this user's private bindings.
+    pub fn delete_identity(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(name) = self.identity_name(id).map(str::to_owned) else {
+            self.status = StatusMessage::error("Delete failed: identity not found");
+            return;
+        };
+
+        let deleted = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let path = repository
+                .delete_identity(id)
+                .map_err(|error| format!("cannot delete identity: {error}"))?;
+            if let Some(path) = path.as_deref() {
+                let git = self.git_repo()?;
+                commit_vault(&git, &[path], &format!("vault: remove identity {name}"))?;
+            }
+            if self.overlay.identity_overrides.remove(&id).is_some() {
+                self.persist_overlay()?;
+            }
+            Ok(())
+        })();
+
+        match deleted.and_then(|()| self.reload_catalog()) {
+            Ok(()) => {
+                if self
+                    .identity_form
+                    .as_ref()
+                    .is_some_and(|form| form.editing_id == Some(id))
+                {
+                    self.identity_form = None;
+                }
+                if self
+                    .identity_override
+                    .as_ref()
+                    .is_some_and(|editor| editor.identity_id == id)
+                {
+                    self.identity_override = None;
+                }
+                self.refresh_git();
+                self.status = StatusMessage::success(format!(
+                    "Removed identity '{name}' from the vault and committed it to Git"
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Delete failed: {error}"));
+            }
+        }
+    }
+
+    /// Open the inline editor for this user's private identity bindings.
+    pub fn open_identity_override(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(identity) = self.identity(id).cloned() else {
+            self.status = StatusMessage::error("Override failed: identity not found");
+            return;
+        };
+        let resolved = resolve_identity(&identity, &self.overlay);
+        self.identity_form = None;
+        self.identity_override = Some(IdentityOverrideState::new(
+            identity.id,
+            identity.name.clone(),
+            resolved.username.as_ref(),
+            resolved.secret_ref.as_ref(),
+            resolved.identity_file.as_ref(),
+        ));
+        self.status = StatusMessage::idle(format!(
+            "Local override for '{}' — saved to your overlay, never to Git",
+            identity.name
+        ));
+    }
+
+    /// Close the local-override editor without writing anything.
+    pub fn cancel_identity_override(&mut self) {
+        self.identity_override = None;
+        self.status = StatusMessage::idle("Local identity override cancelled");
+    }
+
+    /// Write the local-override editor into this user's overlay file.
+    pub fn save_identity_override(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(editor) = self.identity_override.clone() else {
+            return;
+        };
+        let bindings = match editor.to_bindings() {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                if let Some(editor) = self.identity_override.as_mut() {
+                    editor.error = Some(error.clone());
+                }
+                self.status = StatusMessage::error(format!("Save failed: {error}"));
+                return;
+            }
+        };
+        self.overlay.identity_overrides.insert(
+            editor.identity_id,
+            IdentityLocalOverride {
+                username: bindings.username,
+                secret_ref: bindings.secret_ref,
+                identity_file: bindings.identity_file,
+                custom_fields: BTreeMap::new(),
+            },
+        );
+        match self.persist_overlay() {
+            Ok(()) => {
+                self.identity_override = None;
+                self.status = StatusMessage::success(format!(
+                    "Local override for '{}' saved to your overlay (never in Git)",
+                    editor.name
+                ));
+            }
+            Err(error) => {
+                if let Some(editor) = self.identity_override.as_mut() {
+                    editor.error = Some(error.clone());
+                }
+                self.status = StatusMessage::error(format!("Save failed: {error}"));
+            }
+        }
+    }
+
+    /// Drop this user's private bindings for one identity.
+    pub fn clear_identity_override(&mut self, id: Uuid) {
+        let name = self.identity_name(id).unwrap_or("identity").to_owned();
+        if self.overlay.identity_overrides.remove(&id).is_none() {
+            self.status = StatusMessage::idle(format!("No local override for '{name}'"));
+            return;
+        }
+        match self.persist_overlay() {
+            Ok(()) => {
+                if self
+                    .identity_override
+                    .as_ref()
+                    .is_some_and(|editor| editor.identity_id == id)
+                {
+                    self.identity_override = None;
+                }
+                self.status = StatusMessage::success(format!(
+                    "Local override for '{name}' cleared — the shared bindings apply again"
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Cannot clear override: {error}"));
+            }
+        }
+    }
+
+    /// Paste clipboard text into the open inline Settings editor.
+    pub fn settings_editor_paste(&mut self, text: &str) {
+        let cleaned = text
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Some(form) = self.identity_form.as_mut() {
+            form.insert_str(&cleaned);
+        } else if let Some(editor) = self.identity_override.as_mut() {
+            editor.insert_str(&cleaned);
+        } else {
+            self.encryption.insert_str(&cleaned);
+        }
+    }
+
+    /// Clear the focused inline Settings editor row (`Ctrl+U`).
+    pub fn settings_editor_clear(&mut self) {
+        if let Some(form) = self.identity_form.as_mut() {
+            form.clear_active_field();
+        } else if let Some(editor) = self.identity_override.as_mut() {
+            editor.clear_active_field();
+        } else {
+            self.encryption.reset();
+        }
+    }
+
+    /// Route one keystroke to an inline editor inside the Settings popup.
+    pub fn settings_editor_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        if self.identity_form.is_some() {
+            self.identity_form_key(key, typed, shift);
+        } else if self.identity_override.is_some() {
+            self.identity_override_key(key, typed, shift);
+        } else if self.encryption.is_active() {
+            self.encryption_key(key, typed);
+        }
+    }
+
+    /// True while an inline Settings editor owns typing.
+    #[must_use]
+    pub fn settings_editor_active(&self) -> bool {
+        self.identity_form.is_some()
+            || self.identity_override.is_some()
+            || self.encryption.is_active()
+    }
+
+    fn identity_form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        match key {
+            "escape" => {
+                self.cancel_identity_form();
+                return;
+            }
+            "enter" => {
+                self.save_identity_form();
+                return;
+            }
+            _ => {}
+        }
+        let Some(form) = self.identity_form.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => {
+                if shift {
+                    form.focus_prev();
+                } else {
+                    form.focus_next();
+                }
+            }
+            "backspace" => form.backspace(),
+            "left" => form.adjust(false),
+            "right" => form.adjust(true),
+            "space" => match form.active_field {
+                IdentityFormField::Share => form.share_bindings = !form.share_bindings,
+                IdentityFormField::AuthMethod => form.adjust(true),
+                _ => {
+                    if let Some(text) = typed {
+                        form.insert_str(text);
+                    }
+                }
+            },
+            _ => {
+                if let Some(text) = typed {
+                    form.insert_str(text);
+                }
+            }
+        }
+    }
+
+    fn identity_override_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        match key {
+            "escape" => {
+                self.cancel_identity_override();
+                return;
+            }
+            "enter" => {
+                self.save_identity_override();
+                return;
+            }
+            _ => {}
+        }
+        let Some(editor) = self.identity_override.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => {
+                if shift {
+                    editor.focus_prev();
+                } else {
+                    editor.focus_next();
+                }
+            }
+            "backspace" => editor.backspace(),
+            _ => {
+                if let Some(text) = typed {
+                    editor.insert_str(text);
+                }
+            }
+        }
+    }
+
+    /// Save one identity, commit it to Git, and store personal bindings locally.
+    fn persist_identity(&mut self, identity: &IdentityEntry, message: &str) -> Result<(), String> {
+        let repository = self.repository()?;
+        let path = repository
+            .save_identity(identity, self.unlocked_key.as_ref().map(UnlockedKey::key))
+            .map_err(|error| format!("cannot write identity: {error}"))?;
+        self.persist_identity_bindings(identity)?;
+        let git = self.git_repo()?;
+        commit_vault(&git, &[path.as_str()], message)?;
+        self.reload_catalog()?;
+        self.refresh_git();
+        Ok(())
+    }
+
+    /// Keep personal identity bindings out of Git: only the overlay may hold them.
+    fn persist_identity_bindings(&mut self, identity: &IdentityEntry) -> Result<(), String> {
+        if identity.share_bindings {
+            return Ok(());
+        }
+        self.overlay.identity_overrides.insert(
+            identity.id,
+            IdentityLocalOverride {
+                username: identity.username.clone(),
+                secret_ref: identity.secret_ref.clone(),
+                identity_file: identity.identity_file.clone(),
+                custom_fields: identity.custom_fields.clone(),
+            },
+        );
+        self.persist_overlay()
+    }
+
+    /// Write this user's overlay through its owner-only store.
+    fn persist_overlay(&mut self) -> Result<(), String> {
+        let Some(store) = self.overlay_store.clone() else {
+            return Err("no local overlay store is configured".to_owned());
+        };
+        store
+            .save(&self.vault_root, &self.overlay)
+            .map_err(|error| format!("cannot write local overlay: {error}"))?;
+        Ok(())
+    }
+
+    /// Focus one masked input of the vault-encryption card.
+    pub fn focus_encryption_field(&mut self, field: EncryptionField) {
+        self.encryption.focus(field);
+    }
+
+    fn encryption_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "escape" => {
+                self.encryption.reset();
+                return;
+            }
+            "enter" => {
+                self.submit_vault_encryption();
+                return;
+            }
+            _ => {}
+        }
+        match key {
+            "tab" => {
+                let next = match self.encryption.active {
+                    Some(EncryptionField::Password) => EncryptionField::Confirm,
+                    _ => EncryptionField::Password,
+                };
+                self.encryption.focus(next);
+            }
+            "backspace" => self.encryption.backspace(),
+            _ => {
+                if let Some(text) = typed {
+                    self.encryption.insert_str(text);
+                }
+            }
+        }
+    }
+
+    /// Seal every vault entity with a new password and commit the result.
+    pub fn submit_vault_encryption(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        if self.vault_encrypted {
+            self.encryption.error = Some("This vault is already encrypted".to_owned());
+            self.status = StatusMessage::warning("Vault is already encrypted at rest");
+            return;
+        }
+
+        let password = match self.encryption.take_password() {
+            Ok(password) => password,
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Cannot encrypt vault: {error}"));
+                return;
+            }
+        };
+
+        let sealed = (|| -> Result<(), String> {
+            let mut repository = self.repository()?;
+            repository
+                .enable_password_encryption(&password)
+                .map_err(|error| format!("cannot seal the vault: {error}"))?;
+            let key = repository
+                .unlock_with_password(&password)
+                .map_err(|error| format!("cannot unwrap the new vault key: {error}"))?;
+            self.unlocked_key = Some(UnlockedKey::new(key));
+            self.vault_encrypted = true;
+            let git = self.git_repo()?;
+            commit_vault(
+                &git,
+                &VAULT_TRACKED_PATHS,
+                "vault: enable password encryption",
+            )?;
+            self.reload_catalog()?;
+            self.refresh_git();
+            Ok(())
+        })();
+        // The password never outlives the key derivation: zeroize it now.
+        drop(password);
+
+        match sealed {
+            Ok(()) => {
+                self.encryption.reset();
+                self.status = StatusMessage::success(
+                    "Vault encrypted — every entity is sealed with XChaCha20-Poly1305 and committed",
+                );
+            }
+            Err(error) => {
+                self.encryption.error = Some(error.clone());
+                self.status = StatusMessage::error(format!("Cannot encrypt vault: {error}"));
+            }
+        }
+    }
+
     /// Open the vault-password modal while the vault is locked.
     pub fn open_unlock_dialog(&mut self) {
         if !self.locked {
@@ -2029,7 +2732,7 @@ impl AppState {
         };
 
         self.unlocked_key = Some(UnlockedKey::new(key));
-        match self.reload_catalog() {
+        match self.reload_catalog().and_then(|()| self.reload_overlay()) {
             Ok(()) => {
                 self.locked = false;
                 self.unlock_dialog = None;
@@ -2093,6 +2796,17 @@ impl AppState {
             .iter()
             .map(|folder| folder.id)
             .collect::<Vec<_>>();
+        // The shared-identity row cycles the vault identities, which only the
+        // app state knows about; every other pill row cycles a local value.
+        if matches!(key, "left" | "right")
+            && self
+                .connection_form
+                .as_ref()
+                .is_some_and(|form| form.active_field == FormField::Identity)
+        {
+            self.form_adjust(key == "right");
+            return;
+        }
         let Some(form) = self.connection_form.as_mut() else {
             return;
         };
@@ -2107,13 +2821,10 @@ impl AppState {
             "backspace" => form.backspace(),
             "left" => form.adjust(false, &folders),
             "right" => form.adjust(true, &folders),
-            "space" => {
-                if form.active_field == FormField::Logging {
-                    form.logging_enabled = !form.logging_enabled;
-                } else if let Some(text) = typed {
-                    form.insert_str(text);
-                }
+            "space" if form.active_field == FormField::Logging => {
+                form.logging_enabled = !form.logging_enabled;
             }
+            "space" if form.active_field == FormField::AuthMethod => form.cycle_auth_method(true),
             _ => {
                 if let Some(text) = typed {
                     form.insert_str(text);
@@ -2174,37 +2885,90 @@ impl AppState {
         }
     }
 
-    /// Lock the vault, wiping the unwrapped VMK from memory.
+    /// Lock the vault, wiping the unwrapped VMK and decrypted catalog.
+    ///
+    /// A plaintext vault cannot be locked: there is no key to drop, so locking
+    /// would only hide data behind a password prompt that can never succeed.
+    /// That case routes the user to the encryption card instead.
     pub fn lock_vault(&mut self) {
-        self.locked = true;
-        self.unlocked_key = None;
-        self.unlock_dialog = None;
-        self.status =
-            StatusMessage::idle("Vault locked — host and user fields masked, launches blocked");
-    }
-
-    /// Lock or unlock the vault; locked fields are masked and launches refused.
-    pub fn toggle_lock(&mut self) {
-        if self.locked {
-            self.locked = false;
-        } else {
-            self.lock_vault();
+        if !self.vault_encrypted {
+            self.open_settings_section(SettingsSection::GitVault);
+            self.status = StatusMessage::warning(
+                "Enable password encryption in Settings → Git & Vault before locking",
+            );
             return;
         }
-        self.status = StatusMessage::idle(if self.locked {
-            "Vault locked — host and user fields masked, launches blocked"
-        } else {
-            "Vault unlocked — ML-KEM-1024 + XChaCha20"
-        });
+
+        self.locked = true;
+        // Drop the VMK (zeroizing on drop) and every decrypted copy with it;
+        // `submit_unlock` reloads the catalog from disk after the wipe.
+        self.unlocked_key = None;
+        self.unlock_dialog = None;
+        self.connection_form = None;
+        self.identity_form = None;
+        self.identity_override = None;
+        self.encryption.reset();
+        self.connections.clear();
+        self.folders.clear();
+        self.identities.clear();
+        self.overlay = LocalOverlay {
+            vault_id: self.active_vault.id,
+            ..LocalOverlay::default()
+        };
+        self.sessions.clear();
+        self.git_history.clear();
+        self.git_status.clear();
+        self.selected = None;
+        self.selected_discovered = None;
+        self.pending_delete_id = None;
+        self.key_picker_open = false;
+        self.local_ssh_keys.clear();
+        self.status = StatusMessage::idle(
+            "Vault locked — VMK dropped and the decrypted catalog wiped from memory",
+        );
     }
 
-    /// Header pill text for the current lock state.
+    /// Lock an encrypted vault, or open the unlock prompt when already locked.
+    ///
+    /// Unlocking never happens here: only [`Self::submit_unlock`] may restore a
+    /// VMK, so no code path can flip the lock flag without a real key.
+    pub fn toggle_lock(&mut self) {
+        if self.locked {
+            self.open_unlock_dialog();
+            return;
+        }
+        self.lock_vault();
+    }
+
+    /// Header pill text for the current lock and encryption state.
     #[must_use]
     pub fn vault_lock_label(&self) -> &'static str {
         if self.locked {
-            "Locked"
+            "Locked · Unlock"
+        } else if self.vault_encrypted {
+            "Unlocked · XChaCha20"
         } else {
-            "Unlocked · ML-KEM-1024 + XChaCha20"
+            "Plaintext · Encrypt"
+        }
+    }
+
+    /// Header pill colour: green only for an encrypted, unlocked vault.
+    #[must_use]
+    pub fn vault_lock_tone(&self) -> Tone {
+        if self.vault_encrypted && !self.locked {
+            Tone::Success
+        } else {
+            Tone::Warning
+        }
+    }
+
+    /// Status-bar label naming the vault's at-rest encryption mode.
+    #[must_use]
+    pub fn vault_mode_label(&self) -> &'static str {
+        if self.vault_encrypted {
+            "GPUI · Encrypted Vault"
+        } else {
+            "GPUI · Plaintext Vault"
         }
     }
 
@@ -2327,9 +3091,13 @@ impl AppState {
         rows
     }
 
-    /// Re-probe the secret providers and report the result in the status bar.
-    pub fn refresh_provider_notice(&mut self) {
-        self.refresh_providers();
+    /// Announce that the background provider probe is running.
+    pub fn provider_probe_started(&mut self) {
+        self.status = StatusMessage::idle("Probing secret providers…");
+    }
+
+    /// Report the probed provider statuses in the status bar.
+    pub fn provider_notice(&mut self) {
         self.status = StatusMessage::idle(format!(
             "{} · {}",
             self.password_manager_label(),
@@ -2378,7 +3146,7 @@ impl AppState {
         GitRepo::open(&self.vault_root).map_err(|error| format!("Git unavailable: {error}"))
     }
 
-    /// Reload folders and connections from the vault on disk.
+    /// Reload folders, connections and identities from the vault on disk.
     fn reload_catalog(&mut self) -> Result<(), String> {
         let repository = self.repository()?;
         let catalog = repository
@@ -2386,6 +3154,24 @@ impl AppState {
             .map_err(|error| format!("cannot reload vault: {error}"))?;
         self.folders = catalog.folders;
         self.connections = catalog.connections;
+        self.identities = catalog.identities;
+        self.vault_encrypted = repository.manifest().encrypted;
+        Ok(())
+    }
+
+    /// Reload this user's local overlay from its owner-only store.
+    fn reload_overlay(&mut self) -> Result<(), String> {
+        let Some(store) = self.overlay_store.clone() else {
+            return Ok(());
+        };
+        let overlay = store
+            .load(self.active_vault.id)
+            .map_err(|error| format!("cannot read local overlay: {error}"))?
+            .unwrap_or_else(|| LocalOverlay {
+                vault_id: self.active_vault.id,
+                ..LocalOverlay::default()
+            });
+        self.overlay = overlay;
         Ok(())
     }
 
@@ -2722,28 +3508,154 @@ impl AppState {
             return;
         };
 
-        // Vendor-agnostic auto-login: whichever backend the reference names
-        // (`op://`, `keychain://`, `ssh-agent://`) resolves to one zeroizing
-        // secret, and an unreachable or locked backend stops the launch with a
-        // clear message instead of opening a client that cannot log in.
-        let secret = match conn.secret_ref.as_ref() {
-            Some(secret_ref) => match secret_provider().resolve(secret_ref) {
-                Ok(secret) => Some(secret),
-                Err(error) => {
-                    self.status = StatusMessage::error(format!(
-                        "Launch failed: cannot resolve the {} secret reference: {error}",
-                        secret_ref.scheme()
-                    ));
-                    return;
-                }
-            },
-            None => None,
+        let conn = match self.effective_connection(&conn) {
+            Ok(conn) => conn,
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Launch failed: {error}"));
+                return;
+            }
+        };
+
+        let secret = match self.resolve_launch_secret(&conn) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Launch failed: {error}"));
+                return;
+            }
         };
 
         self.status = match self.launch_with_autologin(&conn, secret) {
             Ok(message) => StatusMessage::success(message),
             Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
         };
+    }
+
+    /// Resolve the auto-login secret a connection's reference names.
+    ///
+    /// Vendor-agnostic: whichever backend the reference points at (`op://`,
+    /// `keychain://`, `bw://`, `var://`) resolves to one zeroizing secret, and
+    /// an unreachable or locked backend stops the launch with a clear message
+    /// instead of opening a client that cannot log in. An agent-held key is
+    /// key-based auth, so it never becomes an `SSH_ASKPASS` password.
+    fn resolve_launch_secret(
+        &self,
+        conn: &ConnectionEntry,
+    ) -> Result<Option<SecretString>, String> {
+        match conn.secret_ref.as_ref() {
+            // An agent-held key is key-based auth: never feed the agent's public
+            // key (or a placeholder) to SSH_ASKPASS as a password.
+            Some(SecretRef::SshAgent(_)) => Ok(None),
+            Some(SecretRef::Variable(name)) => self.resolve_variable_secret(conn, name).map(Some),
+            Some(secret_ref) => secret_provider()
+                .resolve(secret_ref)
+                .map(Some)
+                .map_err(|error| {
+                    format!(
+                        "cannot resolve the {} secret reference: {error}",
+                        secret_ref.scheme()
+                    )
+                }),
+            None => Ok(None),
+        }
+    }
+
+    /// Resolve a shared identity and `var://` bindings into a launchable clone.
+    ///
+    /// A connection with [`AuthMethod::SharedIdentity`] borrows its username,
+    /// secret reference and identity file from the identity, with this user's
+    /// local overlay applied on top, so a team can share one identity while
+    /// every member binds their own credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the identity is missing, a provider
+    /// reference cannot be resolved, or a `var://` binding is unset.
+    fn effective_connection(&self, conn: &ConnectionEntry) -> Result<ConnectionEntry, String> {
+        let mut effective = conn.clone();
+        if conn.auth_method != Some(AuthMethod::SharedIdentity) {
+            return Ok(effective);
+        }
+
+        let Some(identity_id) = conn.identity_id else {
+            return Err(
+                "connection uses a shared identity but none is selected — pick one in Edit"
+                    .to_owned(),
+            );
+        };
+        let Some(identity) = self.identity(identity_id) else {
+            return Err(format!(
+                "the shared identity {identity_id} is no longer in the vault"
+            ));
+        };
+        let resolved = resolve_identity(identity, &self.overlay);
+        let provider = secret_provider();
+
+        if let Some(username) = resolved.username {
+            effective.username = Some(match username {
+                FieldValue::Text(text) => text,
+                FieldValue::SecretRef(reference) => provider
+                    .resolve(&reference)
+                    .map(|secret| secret.expose_secret().to_owned())
+                    .map_err(|error| {
+                        format!(
+                            "cannot resolve the identity username ({}): {error}",
+                            reference.scheme()
+                        )
+                    })?,
+            });
+        }
+
+        if let Some(identity_file) = resolved.identity_file {
+            effective.identity_file = Some(match identity_file {
+                FieldValue::Text(text) => text,
+                FieldValue::SecretRef(reference) => provider
+                    .resolve(&reference)
+                    .map(|secret| secret.expose_secret().to_owned())
+                    .map_err(|error| {
+                        format!(
+                            "cannot resolve the identity key ({}): {error}",
+                            reference.scheme()
+                        )
+                    })?,
+            });
+        }
+
+        if effective.secret_ref.is_none() && resolved.secret_ref.is_some() {
+            effective.secret_ref = resolved.secret_ref;
+        }
+
+        Ok(effective)
+    }
+
+    /// Resolve a `var://name` secret binding through the local variable layers.
+    ///
+    /// The bound value must itself be a provider URI; it is then resolved with
+    /// the same dispatcher as every other reference.
+    fn resolve_variable_secret(
+        &self,
+        conn: &ConnectionEntry,
+        name: &str,
+    ) -> Result<SecretString, String> {
+        let layers = self.variable_layers(conn);
+        let Some(value) = layers.get(name) else {
+            return Err(format!(
+                "cannot resolve the var secret '{name}': no local variable is bound"
+            ));
+        };
+        let reference = SecretRef::parse(value).map_err(|_| {
+            format!("cannot resolve the var secret '{name}': the binding is not a secret reference")
+        })?;
+        if matches!(reference, SecretRef::Variable(_)) {
+            return Err(format!(
+                "cannot resolve the var secret '{name}': the binding points at another var:// reference"
+            ));
+        }
+        secret_provider().resolve(&reference).map_err(|error| {
+            format!(
+                "cannot resolve the var secret '{name}' ({}): {error}",
+                reference.scheme()
+            )
+        })
     }
 
     /// Build the protocol spec, attach auto-login, then open or spawn it.
@@ -3226,6 +4138,23 @@ fn secret_provider() -> CompositeSecretProvider {
     CompositeSecretProvider::with_standard_providers()
 }
 
+/// Probe every secret backend, including the SSH agent.
+///
+/// Every probe spawns a provider CLI, so this blocks and must only run on a
+/// background thread (see `PyloraApp`); the result is applied with
+/// [`AppState::apply_provider_probes`].
+#[must_use]
+pub fn probe_all_providers_blocking() -> ProviderProbes {
+    ProviderProbes {
+        keychain: KeychainProvider::default().status(),
+        onepassword: OnePasswordProvider::default().status(),
+        bitwarden: BitwardenProvider::default().status(),
+        keepassxc: KeePassXcProvider::default().status(),
+        pass: PassProvider::default().status(),
+        ssh_agent: SshAgentProvider::default().status(),
+    }
+}
+
 /// The `pylora` CLI sitting next to the current executable, if any.
 fn sibling_pylora_binary() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -3437,7 +4366,7 @@ fn status_label(status: &ProviderStatus) -> String {
 
 /// Turn a Git failure into a status message, spelling out a missing remote.
 fn git_sync_error(action: &str, error: &GitError) -> String {
-    let message = error.to_string();
+    let message = redact_url_credentials(&error.to_string());
     let lower = message.to_lowercase();
     if lower.contains("does not appear to be a git repository")
         || lower.contains("no remote repository specified")
@@ -3448,6 +4377,37 @@ fn git_sync_error(action: &str, error: &GitError) -> String {
         );
     }
     format!("Cannot {action} vault: {message}")
+}
+
+/// Strip credentials from every URL in `message` (`scheme://user:pass@host`).
+///
+/// Remote URLs reach the status bar inside Git's own stderr, so any userinfo
+/// (`https://alice:<token>@host/...`, `ssh://git@host/...`) is replaced with
+/// `***` before a single character of it is rendered.
+fn redact_url_credentials(message: &str) -> String {
+    let mut redacted = String::with_capacity(message.len());
+    let mut rest = message;
+
+    while let Some(index) = rest.find("://") {
+        let split = index + 3;
+        redacted.push_str(&rest[..split]);
+        let authority = &rest[split..];
+        let end = authority
+            .find(|character: char| character == '/' || character.is_whitespace())
+            .unwrap_or(authority.len());
+        let candidate = &authority[..end];
+        match candidate.rsplit_once('@') {
+            Some((_, host)) => {
+                redacted.push_str("***@");
+                redacted.push_str(host);
+            }
+            None => redacted.push_str(candidate),
+        }
+        rest = &authority[end..];
+    }
+
+    redacted.push_str(rest);
+    redacted
 }
 
 /// Provider status including the actionable detail shown in Settings.
@@ -3930,40 +4890,83 @@ mod tests {
     }
 
     #[test]
-    fn lock_toggle_masks_fields_and_blocks_launches() {
+    fn plaintext_vault_cannot_be_locked_and_routes_to_encryption() {
         let mut state = state();
-        let bastion = connection(&state, "prod-bastion-1").clone();
-        assert!(!state.locked);
-        assert_eq!(state.display_host(&bastion), "bastion1.acme.internal");
+        assert!(!state.vault_encrypted);
+        assert_eq!(state.vault_lock_label(), "Plaintext · Encrypt");
+        assert_eq!(state.vault_lock_tone(), Tone::Warning);
+        assert_eq!(state.vault_mode_label(), "GPUI · Plaintext Vault");
 
         state.toggle_lock();
+
+        assert!(!state.locked, "a plaintext vault has no VMK to drop");
+        assert!(state.show_settings);
+        assert_eq!(state.settings_section, SettingsSection::GitVault);
+        assert_eq!(state.status.tone, Tone::Warning);
+        assert!(
+            state
+                .status
+                .text
+                .contains("Enable password encryption in Settings → Git & Vault"),
+            "{}",
+            state.status.text
+        );
+    }
+
+    #[test]
+    fn lock_toggle_wipes_the_decrypted_catalog_and_never_unlocks_directly() {
+        let mut state = state();
+        state.vault_encrypted = true;
+        state.sessions = vec![SessionLogSummary {
+            session_id: "session".to_owned(),
+            raw_path: None,
+            clean_path: None,
+            cast_path: None,
+            raw_bytes: None,
+            clean_bytes: None,
+        }];
+        let bastion = connection(&state, "prod-bastion-1").clone();
+        assert!(!state.locked);
+        assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
+        assert_eq!(state.vault_lock_tone(), Tone::Success);
+        assert_eq!(state.vault_mode_label(), "GPUI · Encrypted Vault");
+        assert_eq!(state.display_host(&bastion), "bastion1.acme.internal");
+
+        let folders_before = state.folders.len();
+        assert!(folders_before > 0);
+
+        state.toggle_lock();
+
         assert!(state.locked);
-        assert_eq!(state.vault_lock_label(), "Locked");
+        assert_eq!(state.vault_lock_label(), "Locked · Unlock");
+        assert_eq!(state.vault_lock_tone(), Tone::Warning);
+        assert!(state.unlocked_key.is_none());
+        assert!(state.connections.is_empty());
+        assert!(state.folders.is_empty());
+        assert!(state.identities.is_empty());
+        assert!(state.overlay.vault_vars.is_empty());
+        assert!(state.sessions.is_empty());
+        assert!(state.git_history.is_empty());
+        assert!(state.selected.is_none());
+        assert!(state.selected_discovered.is_none());
+        assert!(state.pending_delete_id.is_none());
+        assert!(state.connection_form.is_none());
+
+        // A stale copy still renders masked, and launches are refused.
         assert_eq!(state.display_host(&bastion), "[locked]");
         assert_eq!(
             state.display_username(&bastion).as_deref(),
             Some("[locked]")
         );
         assert!(state.launch_command_preview(&bastion).contains("[locked]"));
-        assert!(
-            state
-                .local_bindings(&bastion)
-                .iter()
-                .all(|binding| binding.value == "[locked]")
-        );
-
         state.launch(bastion.id);
         assert_eq!(state.status.tone, Tone::Error);
         assert!(state.status.text.contains("locked"));
 
+        // The pill can never flip the flag back on its own: it asks for a key.
         state.toggle_lock();
-        assert!(!state.locked);
-        assert_eq!(
-            state.vault_lock_label(),
-            "Unlocked · ML-KEM-1024 + XChaCha20"
-        );
-        assert_eq!(state.display_host(&bastion), "bastion1.acme.internal");
-        assert_eq!(state.display_username(&bastion).as_deref(), Some("alice"));
+        assert!(state.locked);
+        assert!(state.unlock_dialog.is_some());
     }
 
     #[test]
@@ -4037,6 +5040,7 @@ mod tests {
 
         // A locked vault never starts a probe.
         state.probing_connection_id = None;
+        state.vault_encrypted = true;
         state.toggle_lock();
         assert!(state.begin_ssh_probe().is_none());
         assert_eq!(state.status.tone, Tone::Error);
@@ -4268,6 +5272,29 @@ mod tests {
         let history_before = state.git_history.len();
 
         state.select_connection(target.id);
+
+        // The first click only arms the confirmation and changes nothing.
+        state.delete_selected_connection();
+        assert_eq!(state.pending_delete_id, Some(target.id));
+        assert_eq!(state.status.tone, Tone::Warning);
+        assert!(state.status.text.contains("Confirm delete"));
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.git_history.len(), history_before);
+
+        // Selecting another connection disarms it again.
+        let other = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "lab-serial-01")
+            .expect("lab-serial-01")
+            .id;
+        state.select_connection(other);
+        assert_eq!(state.pending_delete_id, None);
+        state.select_connection(target.id);
+        state.delete_selected_connection();
+        assert_eq!(state.pending_delete_id, Some(target.id));
+
+        // The confirming second click deletes it.
         state.delete_selected_connection();
 
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
@@ -4849,6 +5876,7 @@ mod tests {
         );
 
         // A locked vault refuses launches from either table.
+        state.vault_encrypted = true;
         state.toggle_lock();
         state.launch_discovered(0);
         assert_eq!(state.status.tone, Tone::Error);
@@ -4894,6 +5922,7 @@ mod tests {
 
         // The unlock password buffer is pasted into and cleared the same way.
         state.cancel_connection_form();
+        state.vault_encrypted = true;
         state.lock_vault();
         state.open_unlock_dialog();
         state.dialog_paste("hunter2\n");
@@ -5476,9 +6505,10 @@ mod tests {
         let mut state = AppState::load_from_paths(vault_root.clone(), store);
 
         assert!(state.locked);
+        assert!(state.vault_encrypted);
         assert!(state.connections.is_empty());
         assert!(state.unlock_dialog.is_none());
-        assert_eq!(state.vault_lock_label(), "Locked");
+        assert_eq!(state.vault_lock_label(), "Locked · Unlock");
 
         // Writes are refused while locked and pop the password prompt.
         state.selected = None;
@@ -5527,10 +6557,7 @@ mod tests {
         assert!(!state.locked);
         assert!(!state.dialog_open());
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
-        assert_eq!(
-            state.vault_lock_label(),
-            "Unlocked · ML-KEM-1024 + XChaCha20"
-        );
+        assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
         assert_eq!(state.connections.len(), 1);
         assert_eq!(state.connections[0].name, "team-gateway");
         assert_eq!(state.selected, Some(state.connections[0].id));
@@ -5564,10 +6591,13 @@ mod tests {
             "encrypted vaults must write .enc entities"
         );
 
-        // Locking drops the key, so the sealed file can no longer be read.
+        // Locking drops the key and the decrypted catalog, so the sealed file
+        // can no longer be read until the password is typed again.
         state.lock_vault();
         assert!(state.locked);
         assert!(state.unlocked_key.is_none());
+        assert!(state.connections.is_empty());
+        assert!(state.identities.is_empty());
     }
 
     #[test]
@@ -5577,6 +6607,7 @@ mod tests {
             [
                 "Terminal & Launch",
                 "Password Manager",
+                "Shared Identities",
                 "Session Logging",
                 "Git & Vault",
                 "Appearance",
@@ -5584,7 +6615,8 @@ mod tests {
             ]
         );
         assert_eq!(SettingsSection::default(), SettingsSection::Terminal);
-        assert_eq!(SettingsSection::ALL[4], SettingsSection::Appearance);
+        assert_eq!(SettingsSection::ALL[2], SettingsSection::Identities);
+        assert_eq!(SettingsSection::ALL[5], SettingsSection::Appearance);
         assert_eq!(
             SettingsSection::About,
             *SettingsSection::ALL.last().expect("last section")
@@ -5872,5 +6904,447 @@ mod tests {
             "{}",
             state.status.text
         );
+    }
+
+    /// Type one masked vault-encryption input through the Settings router.
+    fn type_encryption(state: &mut AppState, field: EncryptionField, text: &str) {
+        state.focus_encryption_field(field);
+        for character in text.chars() {
+            let key = character.to_string();
+            state.settings_editor_key(&key, Some(&key), false);
+        }
+    }
+
+    /// Save one identity through the inline editor and return its id.
+    fn add_identity(state: &mut AppState, name: &str, share: bool) -> Uuid {
+        state.open_identity_form_add();
+        {
+            let form = state.identity_form.as_mut().expect("identity form");
+            form.name = name.to_owned();
+            form.auth_method = pylora_core::IdentityAuthMethod::Password;
+            form.share_bindings = share;
+            form.username = if share {
+                format!("op://Team/{name}/username")
+            } else {
+                "bob".to_owned()
+            };
+            form.secret_ref = if share {
+                format!("op://Team/{name}/password")
+            } else {
+                "keepassxc://~/vaults/infra.kdbx#bob".to_owned()
+            };
+        }
+        state.save_identity_form();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        state
+            .identities
+            .iter()
+            .find(|identity| identity.name == name)
+            .expect("saved identity")
+            .id
+    }
+
+    #[test]
+    fn enabling_vault_encryption_seals_every_entity_and_commits_it() {
+        let temp = TempDir::new("encrypt");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        let history_before = state.git_history.len();
+        assert!(!state.vault_encrypted);
+        let password = "correct horse battery";
+
+        // Too short: rejected without touching the vault.
+        type_encryption(&mut state, EncryptionField::Password, "short");
+        type_encryption(&mut state, EncryptionField::Confirm, "short");
+        state.submit_vault_encryption();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(!state.vault_encrypted);
+        assert!(
+            state
+                .encryption
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("at least 10 characters"))
+        );
+
+        // Mismatched confirmation: rejected too.
+        state.encryption.reset();
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(
+            &mut state,
+            EncryptionField::Confirm,
+            "correct horse batteru",
+        );
+        state.submit_vault_encryption();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(!state.vault_encrypted);
+        assert!(
+            state
+                .encryption
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("do not match"))
+        );
+        assert!(!vault_root.join("vault.key.json").is_file());
+
+        // A valid pair seals the vault, keeps the VMK, and commits everything.
+        state.encryption.reset();
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(&mut state, EncryptionField::Confirm, password);
+        state.submit_vault_encryption();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.vault_encrypted);
+        assert!(state.unlocked_key.is_some());
+        assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
+        assert!(vault_root.join("vault.key.json").is_file());
+        let sealed = state.connections.first().cloned().expect("connection");
+        assert!(
+            vault_root
+                .join("connections")
+                .join(format!("{}.enc", sealed.id))
+                .is_file()
+        );
+        assert!(
+            !vault_root
+                .join("connections")
+                .join(format!("{}.json", sealed.id))
+                .exists(),
+            "plaintext entities must be gone"
+        );
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: enable password encryption"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        // Both buffers are wiped, so only the placeholder is left.
+        assert!(state.encryption.is_empty(EncryptionField::Password));
+        assert!(state.encryption.is_empty(EncryptionField::Confirm));
+        assert!(!state.encryption.is_active());
+
+        // Locking now works and drops the decrypted catalog.
+        state.lock_vault();
+        assert!(state.locked);
+        assert!(state.connections.is_empty());
+        assert!(state.unlocked_key.is_none());
+
+        // The password unwraps the sealed catalog again.
+        state.open_unlock_dialog();
+        type_text(&mut state, password);
+        state.dialog_key("enter", None, false);
+        assert!(!state.locked, "{}", state.status.text);
+        assert_eq!(state.connections.len(), 6);
+    }
+
+    #[test]
+    fn shared_identity_bindings_go_to_git_and_personal_ones_to_the_overlay() {
+        let temp = TempDir::new("identities");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let history_before = state.git_history.len();
+
+        let shared_id = add_identity(&mut state, "team-admin", true);
+        assert_eq!(state.identities.len(), 1);
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: add identity team-admin"
+        );
+        let shared_path = vault_root
+            .join("identities")
+            .join(format!("{shared_id}.json"));
+        let raw = std::fs::read_to_string(&shared_path).expect("shared identity file");
+        assert!(raw.contains("op://Team/team-admin/password"), "{raw}");
+        assert!(raw.contains("\"share_bindings\": true"), "{raw}");
+
+        // A personal identity keeps its bindings in the 0600 overlay only.
+        let personal_id = add_identity(&mut state, "bob-personal", false);
+        let personal = state
+            .identities
+            .iter()
+            .find(|identity| identity.id == personal_id)
+            .expect("personal identity")
+            .clone();
+        assert!(!personal.share_bindings);
+        assert!(personal.secret_ref.is_none(), "vault copy is stripped");
+        let personal_path = vault_root
+            .join("identities")
+            .join(format!("{personal_id}.json"));
+        let raw = std::fs::read_to_string(&personal_path).expect("personal identity file");
+        assert!(!raw.contains("keepassxc://"), "{raw}");
+        assert!(!raw.contains("\"bob\""), "{raw}");
+
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        let local = overlay
+            .identity_overrides
+            .get(&personal_id)
+            .expect("local identity bindings");
+        assert_eq!(local.username, Some(FieldValue::Text("bob".to_owned())));
+        assert_eq!(
+            local.secret_ref.as_ref().map(SecretRef::as_uri).as_deref(),
+            Some("keepassxc://~/vaults/infra.kdbx#bob")
+        );
+        assert!(
+            state.git_status.is_empty(),
+            "personal bindings never dirty Git: {:?}",
+            state.git_status
+        );
+
+        // Editing re-reads the personal bindings from the overlay.
+        state.open_identity_form_edit(personal_id);
+        {
+            let form = state.identity_form.as_ref().expect("edit form");
+            assert_eq!(form.username, "bob");
+            assert_eq!(form.secret_ref, "keepassxc://~/vaults/infra.kdbx#bob");
+            assert!(!form.share_bindings);
+        }
+        state.cancel_identity_form();
+
+        // Deleting drops the file, the commit, and the local bindings.
+        let delete_before = state.git_history.len();
+        state.delete_identity(personal_id);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.identities.iter().all(|entry| entry.id != personal_id));
+        assert!(!personal_path.exists());
+        assert_eq!(state.git_history.len(), delete_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: remove identity bob-personal"
+        );
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        assert!(!overlay.identity_overrides.contains_key(&personal_id));
+    }
+
+    #[test]
+    fn identity_local_override_stays_in_the_overlay_and_clears_again() {
+        let temp = TempDir::new("identity-override");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store.clone());
+        let identity_id = add_identity(&mut state, "team-admin", true);
+        assert!(!state.has_identity_override(identity_id));
+
+        state.open_identity_override(identity_id);
+        {
+            let editor = state.identity_override.as_mut().expect("override editor");
+            editor.username = "alice".to_owned();
+            editor.secret_ref = "keychain://pylora/alice-team".to_owned();
+            editor.identity_file = "~/.ssh/id_alice".to_owned();
+        }
+        state.save_identity_override();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.identity_override.is_none());
+        assert!(state.has_identity_override(identity_id));
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        let local = overlay
+            .identity_overrides
+            .get(&identity_id)
+            .expect("override bindings");
+        assert_eq!(local.username, Some(FieldValue::Text("alice".to_owned())));
+        assert_eq!(
+            local
+                .identity_file
+                .as_ref()
+                .map(|value| match value {
+                    FieldValue::Text(text) => text.clone(),
+                    FieldValue::SecretRef(reference) => reference.as_uri(),
+                })
+                .as_deref(),
+            Some("~/.ssh/id_alice")
+        );
+
+        state.clear_identity_override(identity_id);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.has_identity_override(identity_id));
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        assert!(!overlay.identity_overrides.contains_key(&identity_id));
+    }
+
+    #[test]
+    fn shared_identity_supplies_username_key_and_secret_reference() {
+        let mut state = state();
+        let identity_id = Uuid::new_v4();
+        state.identities = vec![IdentityEntry {
+            id: identity_id,
+            name: "team-admin".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::SshAgent,
+            share_bindings: true,
+            username: Some(FieldValue::Text("deploy".to_owned())),
+            secret_ref: Some(SecretRef::SshAgent("pylora/team-admin".to_owned())),
+            identity_file: Some(FieldValue::Text("~/.ssh/id_team".to_owned())),
+            custom_fields: BTreeMap::new(),
+        }];
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.auth_method = Some(AuthMethod::SharedIdentity);
+        conn.identity_id = Some(identity_id);
+        conn.username = None;
+        conn.identity_file = None;
+        conn.secret_ref = None;
+
+        let effective = state.effective_connection(&conn).expect("effective");
+        assert_eq!(effective.username.as_deref(), Some("deploy"));
+        assert_eq!(effective.identity_file.as_deref(), Some("~/.ssh/id_team"));
+        assert_eq!(
+            effective
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("ssh-agent://pylora/team-admin")
+        );
+        // An agent-held key is key-based auth: it never becomes a password.
+        assert!(
+            state
+                .resolve_launch_secret(&effective)
+                .expect("agent secret")
+                .is_none()
+        );
+
+        // A connection-level reference always wins over the identity's.
+        conn.secret_ref = Some(SecretRef::SshAgent("pylora/own".to_owned()));
+        assert_eq!(
+            state
+                .effective_connection(&conn)
+                .expect("effective")
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("ssh-agent://pylora/own")
+        );
+
+        // A missing binding fails with a clear message instead of launching.
+        conn.secret_ref = None;
+        conn.identity_id = Some(Uuid::new_v4());
+        assert!(
+            state
+                .effective_connection(&conn)
+                .expect_err("missing identity")
+                .contains("no longer in the vault")
+        );
+        conn.identity_id = None;
+        assert!(
+            state
+                .effective_connection(&conn)
+                .expect_err("no identity selected")
+                .contains("none is selected")
+        );
+    }
+
+    #[test]
+    fn variable_secret_binding_must_point_at_a_provider_uri() {
+        let mut state = state();
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.secret_ref = Some(SecretRef::Variable("prod.password".to_owned()));
+
+        let error = state.resolve_launch_secret(&conn).expect_err("unbound");
+        assert!(
+            error.contains("cannot resolve the var secret 'prod.password'"),
+            "{error}"
+        );
+
+        state
+            .overlay
+            .vault_vars
+            .insert("prod.password".to_owned(), "hunter2".to_owned());
+        let error = state.resolve_launch_secret(&conn).expect_err("not a URI");
+        assert!(error.contains("not a secret reference"), "{error}");
+        assert!(!error.contains("hunter2"), "never echo the bound value");
+    }
+
+    #[test]
+    fn git_errors_redact_remote_credentials() {
+        assert_eq!(
+            redact_url_credentials(
+                "fatal: unable to access https://alice:s3cr3t@example.com/a.git"
+            ),
+            "fatal: unable to access https://***@example.com/a.git"
+        );
+        assert_eq!(
+            redact_url_credentials("ssh://git@example.com/infra.git denied"),
+            "ssh://***@example.com/infra.git denied"
+        );
+        assert_eq!(
+            redact_url_credentials("no credentials in this message"),
+            "no credentials in this message"
+        );
+
+        let error = GitError::CommandFailed {
+            args: vec!["fetch".to_owned(), "origin".to_owned()],
+            exit_code: Some(128),
+            stderr: "fatal: repository 'https://alice:s3cr3t@example.com/a.git' not found"
+                .to_owned(),
+        };
+        let message = git_sync_error("fetch", &error);
+        assert!(!message.contains("s3cr3t"), "{message}");
+        assert!(
+            message.contains("https://***@example.com/a.git"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn filtering_keeps_the_selection_on_a_visible_row() {
+        let mut state = state();
+        let win_jump = connection(&state, "prod-win-jump").id;
+        state.select_connection(win_jump);
+        assert_eq!(state.selected, Some(win_jump));
+
+        // Switching to SSH must move the selection, or Enter would launch a
+        // connection that is no longer on screen.
+        state.set_protocol_filter(ProtocolFilter::Ssh);
+        assert!(
+            state
+                .visible_connections()
+                .iter()
+                .any(|conn| Some(conn.id) == state.selected),
+            "selection {:?} is not visible",
+            state.selected
+        );
+
+        // Tag chips keep the selection visible the same way.
+        state.select_tag("prod", false);
+        assert!(
+            state
+                .visible_connections()
+                .iter()
+                .any(|conn| Some(conn.id) == state.selected)
+        );
+
+        // No match at all clears the selection instead of keeping a hidden one.
+        state.select_tag("does-not-exist", false);
+        assert!(state.visible_connections().is_empty());
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn delete_is_blocked_while_locked() {
+        let mut state = state();
+        state.vault_encrypted = true;
+        let target = state.connections[0].id;
+        state.vault_root = PathBuf::new();
+        state.locked = true;
+        state.selected = Some(target);
+        state.delete_selected_connection();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(state.status.text, "Unlock the vault first");
+        assert_eq!(state.pending_delete_id, None);
     }
 }
