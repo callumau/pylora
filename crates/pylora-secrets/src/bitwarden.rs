@@ -1,11 +1,12 @@
 //! Bitwarden provider backed by the `bw` CLI.
 //!
-//! `bw` is invoked as `<bin> get <password|notes|custom-field> -- <item>` (custom
-//! fields go through `<bin> get item -- <item>`) so a reference component that
-//! looks like an option can never become one. The secret comes back over the
-//! stdout pipe in a zeroizing [`SecretString`]; `argv`, env, `Debug` and error
-//! messages never carry it. Vault references are `bw://<item>` (password),
-//! `bw://<item>/<password|notes>`, or `bw://<item>/<custom-field>`.
+//! `bw` is invoked as `<bin> get <password|username|notes> -- <item>` (custom
+//! fields and SSH private keys go through `<bin> get item -- <item>`) so a
+//! reference component that looks like an option can never become one. The
+//! secret comes back over the stdout pipe in a zeroizing [`SecretString`];
+//! `argv`, env, `Debug` and error messages never carry it. Vault references are
+//! `bw://<item>` (password), `bw://<item>/<password|username|notes|private_key>`,
+//! or `bw://<item>/<custom-field>`.
 
 use std::io::ErrorKind;
 use std::process::{Command, Output, Stdio};
@@ -13,10 +14,48 @@ use std::process::{Command, Output, Stdio};
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
+use serde::Deserialize;
 
 use crate::{ProviderStatus, SecretCatalogItem, secret_from_stdout};
 
 const DEFAULT_BINARY: &str = "bw";
+
+/// Shape of one `bw list items` entry that the catalog needs.
+///
+/// Only the non-secret `name` is deserialized; `serde_json` skips
+/// `login.password`, `notes`, `sshKey` and every other member without
+/// allocating a `String` for them.
+#[derive(Deserialize)]
+struct BwCatalogItem {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Shape of `bw get item` needed to extract one field.
+///
+/// Every parsed secret value is wrapped in [`Zeroizing`], so no copy of a
+/// password, note or key survives on the heap after the lookup.
+#[derive(Deserialize)]
+struct BwItem {
+    #[serde(default)]
+    fields: Vec<BwField>,
+    #[serde(default, rename = "sshKey")]
+    ssh_key: Option<BwSshKey>,
+}
+
+#[derive(Deserialize)]
+struct BwField {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    value: Option<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+struct BwSshKey {
+    #[serde(default, rename = "privateKey")]
+    private_key: Option<Zeroizing<String>>,
+}
 
 /// Bitwarden CLI (`bw`) secret provider.
 #[derive(Debug, Clone)]
@@ -94,8 +133,9 @@ impl BitwardenProvider {
     /// List item names without reading any credential or note.
     ///
     /// Runs `<bin> list items` with stdin detached. The command's JSON includes
-    /// passwords and notes, so the raw buffer is zeroized after parsing and
-    /// only each item's top-level `name` is kept in the catalog.
+    /// passwords and notes: the raw stdout buffer is zeroized in memory and
+    /// only each item's top-level `name` is deserialized, so secret fields are
+    /// skipped rather than copied into the catalog.
     ///
     /// # Errors
     ///
@@ -114,12 +154,12 @@ impl BitwardenProvider {
             String::from_utf8(output.stdout)
                 .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
         );
-        let items: Vec<serde_json::Value> = serde_json::from_str(payload.as_str())
+        let items: Vec<BwCatalogItem> = serde_json::from_str(payload.as_str())
             .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item list".to_owned()))?;
 
         let mut catalog = Vec::with_capacity(items.len());
-        for item in &items {
-            let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+        for item in items {
+            let Some(name) = item.name else {
                 continue;
             };
             if name.is_empty() {
@@ -128,8 +168,8 @@ impl BitwardenProvider {
             catalog.push(SecretCatalogItem {
                 scheme: "bw",
                 vault: None,
-                name: name.to_owned(),
-                reference_base: name.to_owned(),
+                name: name.clone(),
+                reference_base: name,
             });
         }
         Ok(catalog)
@@ -166,6 +206,15 @@ impl SecretProvider for BitwardenProvider {
                 }
                 secret_from_stdout(output.stdout)
             }
+            BitwardenTarget::SshPrivateKey { field, item } => {
+                let output = self.run(&["get", "item", "--", item])?;
+                if !output.status.success() {
+                    return Err(CoreError::SecretNotFound {
+                        reference: secret_ref.as_uri(),
+                    });
+                }
+                ssh_private_key_or_field(output.stdout, field, &secret_ref.as_uri())
+            }
             BitwardenTarget::CustomField(field, item) => {
                 let output = self.run(&["get", "item", "--", item])?;
                 if !output.status.success() {
@@ -181,17 +230,21 @@ impl SecretProvider for BitwardenProvider {
 
 /// What a `bw://` reference asks the CLI for.
 enum BitwardenTarget<'a> {
-    /// `bw get <verb> -- <item>` (password or notes).
+    /// `bw get <verb> -- <item>` (password, username or notes).
     Verb(&'static str, &'a str),
+    /// `bw get item -- <item>`, then `sshKey.privateKey` (or `field`).
+    SshPrivateKey { field: &'a str, item: &'a str },
     /// `bw get item -- <item>`, then the named custom field is extracted.
     CustomField(&'a str, &'a str),
 }
 
 /// Map `bw://<item>` / `bw://<item>/<field>` to a `bw get` invocation.
 ///
-/// `password` and `notes` keep their dedicated CLI verbs; any other non-empty
-/// field name (not option-shaped) is treated as a custom field and looked up in
-/// `bw get item` JSON. No other vault data is ever returned.
+/// `password`, `username` and `notes` keep their dedicated CLI verbs; SSH
+/// private keys read `sshKey.privateKey` from `bw get item` JSON with a custom
+/// field of the same name as fallback; any other non-empty field name (not
+/// option-shaped) is treated as a custom field and looked up in `bw get item`
+/// JSON. No other vault data is ever returned.
 fn bitwarden_target(secret_ref: &SecretRef) -> Result<BitwardenTarget<'_>, CoreError> {
     let SecretRef::Bitwarden(path) = secret_ref else {
         return Err(CoreError::Adapter(format!(
@@ -210,7 +263,11 @@ fn bitwarden_target(secret_ref: &SecretRef) -> Result<BitwardenTarget<'_>, CoreE
 
     match field {
         None | Some("password") => Ok(BitwardenTarget::Verb("password", item)),
+        Some("username") => Ok(BitwardenTarget::Verb("username", item)),
         Some("notes") => Ok(BitwardenTarget::Verb("notes", item)),
+        Some(field @ ("private_key" | "private key")) => {
+            Ok(BitwardenTarget::SshPrivateKey { field, item })
+        }
         Some(field) if field.is_empty() || field.starts_with('-') => {
             Err(CoreError::Validation(ValidationError::InvalidSecretRef))
         }
@@ -218,41 +275,65 @@ fn bitwarden_target(secret_ref: &SecretRef) -> Result<BitwardenTarget<'_>, CoreE
     }
 }
 
+/// Deserialize `bw get item` stdout, zeroizing the raw buffer on drop.
+fn parse_item(stdout: Vec<u8>) -> Result<BwItem, CoreError> {
+    let payload = Zeroizing::new(
+        String::from_utf8(stdout)
+            .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
+    );
+    serde_json::from_str(payload.as_str())
+        .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item".to_owned()))
+}
+
+/// First non-empty `fields[]` value named `field`.
+fn field_value<'a>(item: &'a BwItem, field: &str) -> Option<&'a str> {
+    item.fields
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some(field))
+        .and_then(|entry| entry.value.as_deref())
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 /// Extract one custom field value from `bw get item` JSON.
 ///
-/// Only the `fields[]` entry whose `name` matches is read; every other value in
-/// the item (login password, notes) is ignored. The raw stdout buffer is
-/// zeroized on drop and the value is copied straight into a [`SecretString`].
+/// Only the `fields[]` entry whose `name` matches is returned; every other
+/// value in the item (login password, notes) is skipped or zeroized. The value
+/// is copied straight into a [`SecretString`].
 fn custom_field_value(
     stdout: Vec<u8>,
     field: &str,
     reference: &str,
 ) -> Result<SecretString, CoreError> {
-    let payload = Zeroizing::new(
-        String::from_utf8(stdout)
-            .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
-    );
-    let item: serde_json::Value = serde_json::from_str(payload.as_str())
-        .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item".to_owned()))?;
-
-    let value = item
-        .get("fields")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|fields| {
-            fields
-                .iter()
-                .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(field))
-        })
-        .and_then(|entry| entry.get("value"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty());
-
-    let Some(value) = value else {
+    let item = parse_item(stdout)?;
+    let Some(value) = field_value(&item, field) else {
         return Err(CoreError::SecretNotFound {
             reference: reference.to_owned(),
         });
     };
-    Ok(SecretString::from(value))
+    Ok(SecretString::from(value.to_owned()))
+}
+
+/// Extract `sshKey.privateKey` from `bw get item` JSON, falling back to a
+/// custom field named `field` (e.g. `private_key`).
+fn ssh_private_key_or_field(
+    stdout: Vec<u8>,
+    field: &str,
+    reference: &str,
+) -> Result<SecretString, CoreError> {
+    let item = parse_item(stdout)?;
+    let private_key = item
+        .ssh_key
+        .as_ref()
+        .and_then(|ssh_key| ssh_key.private_key.as_deref())
+        .map(String::as_str)
+        .filter(|value| !value.is_empty());
+    let Some(value) = private_key.or_else(|| field_value(&item, field)) else {
+        return Err(CoreError::SecretNotFound {
+            reference: reference.to_owned(),
+        });
+    };
+    Ok(SecretString::from(value.to_owned()))
 }
 
 /// Read one string field out of a flat JSON object without a parser crate.
@@ -401,6 +482,90 @@ mod tests {
         assert!(matches!(error, CoreError::SecretNotFound { .. }));
         assert!(!error.to_string().contains("hunter2"));
         assert!(!error.to_string().contains("login-pass"));
+    }
+
+    #[test]
+    fn resolves_username_with_the_native_verb() {
+        let temp = TempDir::new("bw-username");
+        let args_file = temp.path().join("argv.txt");
+        let script = mock_cli(
+            temp.path(),
+            "bw-username",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' 'alice'\n",
+                args_file.display()
+            ),
+        );
+        let provider = BitwardenProvider::with_binary(as_str(&script));
+
+        let reference = SecretRef::parse("bw://Prod Server/username").expect("parse ref");
+        let resolved = provider.resolve(&reference).expect("resolve username");
+        assert_eq!(resolved.expose_secret(), "alice");
+        assert!(!format!("{resolved:?}").contains("alice"));
+        assert_eq!(
+            std::fs::read_to_string(&args_file).expect("read argv"),
+            "get\nusername\n--\nProd Server\n"
+        );
+    }
+
+    #[test]
+    fn resolves_ssh_private_key_from_ssh_key_json() {
+        let temp = TempDir::new("bw-ssh-key");
+        let args_file = temp.path().join("argv.txt");
+        let script = mock_cli(
+            temp.path(),
+            "bw-ssh-key",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' '{{\"name\":\"prod-server\",\"login\":{{\"password\":\"hunter2\"}},\"fields\":[{{\"name\":\"private_key\",\"value\":\"custom-key\"}}],\"sshKey\":{{\"privateKey\":\"ssh-key-material\",\"publicKey\":\"ssh-ed25519 AAAA\"}}}}'\n",
+                args_file.display()
+            ),
+        );
+        let provider = BitwardenProvider::with_binary(as_str(&script));
+
+        let reference = SecretRef::parse("bw://prod-server/private_key").expect("parse ref");
+        let resolved = provider.resolve(&reference).expect("resolve private key");
+        assert_eq!(resolved.expose_secret(), "ssh-key-material");
+        assert!(!format!("{resolved:?}").contains("ssh-key-material"));
+        assert!(!format!("{provider:?}").contains("ssh-key-material"));
+        assert_eq!(
+            std::fs::read_to_string(&args_file).expect("read argv"),
+            "get\nitem\n--\nprod-server\n"
+        );
+
+        // The 1Password-style spelling resolves the same key.
+        let reference = SecretRef::parse("bw://prod-server/private key").expect("parse ref");
+        assert_eq!(
+            provider
+                .resolve(&reference)
+                .expect("resolve private key")
+                .expose_secret(),
+            "ssh-key-material"
+        );
+    }
+
+    #[test]
+    fn ssh_private_key_falls_back_to_a_custom_field() {
+        let temp = TempDir::new("bw-ssh-key-fallback");
+        let script = mock_cli(
+            temp.path(),
+            "bw-ssh-key-fallback",
+            "printf '%s' '{\"name\":\"prod-server\",\"fields\":[{\"name\":\"private_key\",\"value\":\"field-key\"}]}'\n",
+        );
+        let provider = BitwardenProvider::with_binary(as_str(&script));
+
+        let reference = SecretRef::parse("bw://prod-server/private_key").expect("parse ref");
+        assert_eq!(
+            provider
+                .resolve(&reference)
+                .expect("resolve private key")
+                .expose_secret(),
+            "field-key"
+        );
+
+        let missing = SecretRef::parse("bw://prod-server/no_such_key").expect("parse ref");
+        let error = provider.resolve(&missing).expect_err("must be missing");
+        assert!(matches!(error, CoreError::SecretNotFound { .. }));
+        assert!(!error.to_string().contains("field-key"));
     }
 
     #[test]

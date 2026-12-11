@@ -177,10 +177,30 @@ impl SecretAttributeKind {
         match segment {
             "password" | "" => (Self::Password, String::new()),
             "username" => (Self::Username, String::new()),
-            "notes" => (Self::Notes, String::new()),
-            "private_key" => (Self::PrivateKey, String::new()),
+            "notes" | "notesPlain" => (Self::Notes, String::new()),
+            "private_key" | "private key" => (Self::PrivateKey, String::new()),
             other => (Self::Custom, other.to_owned()),
         }
+    }
+
+    /// URI attribute segment for `scheme`, `None` when it is incomplete.
+    ///
+    /// Providers name the same concept differently: 1Password uses
+    /// `notesPlain` / `private key`, while Bitwarden uses `notes` /
+    /// `private_key`.
+    #[must_use]
+    pub fn as_segment(&self, scheme: &str, custom: &str) -> Option<String> {
+        let segment = match (scheme, self) {
+            ("bw", Self::Password) | ("op", Self::Password) => "password".to_owned(),
+            ("bw", Self::Username) | ("op", Self::Username) => "username".to_owned(),
+            ("bw", Self::Notes) => "notes".to_owned(),
+            ("op", Self::Notes) => "notesPlain".to_owned(),
+            ("bw", Self::PrivateKey) => "private_key".to_owned(),
+            ("op", Self::PrivateKey) => "private key".to_owned(),
+            (_, Self::Custom) => secret_segment(custom),
+            _ => return None,
+        };
+        (!segment.is_empty()).then_some(segment)
     }
 }
 
@@ -223,6 +243,20 @@ impl SecretPickerItem {
                 || (None, path.to_owned()),
                 |(database, entry)| (Some(database.to_owned()), entry.to_owned()),
             ),
+            "bw" => {
+                // `bw://item[/attribute]`; the stored reference often carries
+                // the attribute, which is not part of the item name.
+                let item = path.split_once('/').map_or(path, |(item, _)| item);
+                (None, item.to_owned())
+            }
+            "pass" => {
+                // Entries inside a folder keep their full path as the name and
+                // report the folder as the vault, matching `list_items`.
+                path.rsplit_once('/').map_or_else(
+                    || (None, path.to_owned()),
+                    |(folder, _)| (Some(folder.to_owned()), path.to_owned()),
+                )
+            }
             _ => (None, path.to_owned()),
         };
         Some(Self {
@@ -494,9 +528,9 @@ impl SecretPickerState {
     /// Fill the vault and item fields from one discovered item.
     pub fn apply_item(&mut self, item: &SecretPickerItem) {
         self.provider_scheme = normalize_scheme(&item.scheme);
-        if let Some(vault) = item.vault.as_deref() {
-            self.vault_or_group = vault.to_owned();
-        }
+        // Assign unconditionally: switching from a vaulted provider to `bw` /
+        // `pass` must not leave the previous vault text behind.
+        self.vault_or_group = item.vault.clone().unwrap_or_default();
         self.item_name = item.name.clone();
         self.active_input = SecretPickerInput::ItemName;
     }
@@ -516,19 +550,6 @@ impl SecretPickerState {
             .collect()
     }
 
-    /// Attribute segment written into the URI, `None` when it is incomplete.
-    #[must_use]
-    pub fn attribute_segment(&self) -> Option<String> {
-        let segment = match self.attribute_kind {
-            SecretAttributeKind::Password => "password".to_owned(),
-            SecretAttributeKind::Username => "username".to_owned(),
-            SecretAttributeKind::Notes => "notes".to_owned(),
-            SecretAttributeKind::PrivateKey => "private_key".to_owned(),
-            SecretAttributeKind::Custom => secret_segment(&self.custom_attribute),
-        };
-        (!segment.is_empty()).then_some(segment)
-    }
-
     /// Build the `scheme://path` URI for the current picker values.
     ///
     /// Returns `None` while the selection is incomplete, and only ever returns
@@ -542,14 +563,20 @@ impl SecretPickerState {
         let vault = secret_segment(&self.vault_or_group);
         let uri = match self.provider_scheme.as_str() {
             "op" => {
-                let attribute = self.attribute_segment()?;
                 if vault.is_empty() {
-                    format!("op://{item}/{attribute}")
-                } else {
-                    format!("op://{vault}/{item}/{attribute}")
+                    return None;
                 }
+                format!(
+                    "op://{vault}/{item}/{}",
+                    self.attribute_kind
+                        .as_segment(&self.provider_scheme, &self.custom_attribute)?
+                )
             }
-            "bw" => format!("bw://{item}/{}", self.attribute_segment()?),
+            "bw" => format!(
+                "bw://{item}/{}",
+                self.attribute_kind
+                    .as_segment(&self.provider_scheme, &self.custom_attribute)?
+            ),
             "keychain" => {
                 if vault.is_empty() {
                     return None;
@@ -581,12 +608,12 @@ fn normalize_scheme(scheme: &str) -> String {
     }
 }
 
-/// Trim a URI segment and replace inner whitespace so the URI stays parseable.
+/// Trim a URI segment and drop whitespace the URI grammar forbids, keeping the
+/// internal ASCII spaces real password-manager item names contain.
 fn secret_segment(text: &str) -> String {
     text.trim()
         .chars()
-        .filter(|ch| !ch.is_control())
-        .map(|ch| if ch.is_whitespace() { '_' } else { ch })
+        .filter(|ch| !(ch.is_control() || (ch.is_whitespace() && *ch != ' ')))
         .collect()
 }
 
@@ -748,10 +775,18 @@ impl ConnectionFormState {
 
     /// Append typed characters to the focused text field.
     pub fn insert_str(&mut self, text: &str) {
+        let text = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if text.is_empty() {
+            return;
+        }
         let field = self.active_field;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.push_str(text);
+            buffer.push_str(&text);
         }
+        self.error = None;
     }
 
     /// Insert pasted text into the focused text field without line breaks.
@@ -1387,10 +1422,34 @@ mod tests {
             Some("op://infra/bastion/password")
         );
 
+        // 1Password needs a vault so the URI always has three segments.
+        picker.vault_or_group.clear();
+        assert!(picker.build_uri().is_none());
+        picker.vault_or_group = "infra".to_owned();
+
         picker.set_scheme("bw");
         assert_eq!(picker.build_uri().as_deref(), Some("bw://bastion/password"));
+        picker.attribute_kind = SecretAttributeKind::Username;
+        assert_eq!(picker.build_uri().as_deref(), Some("bw://bastion/username"));
         picker.attribute_kind = SecretAttributeKind::Notes;
         assert_eq!(picker.build_uri().as_deref(), Some("bw://bastion/notes"));
+        picker.attribute_kind = SecretAttributeKind::PrivateKey;
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("bw://bastion/private_key")
+        );
+
+        picker.set_scheme("op");
+        picker.attribute_kind = SecretAttributeKind::Notes;
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("op://infra/bastion/notesPlain")
+        );
+        picker.attribute_kind = SecretAttributeKind::PrivateKey;
+        assert_eq!(
+            picker.build_uri().as_deref(),
+            Some("op://infra/bastion/private key")
+        );
 
         picker.set_scheme("keychain");
         assert_eq!(
@@ -1416,12 +1475,181 @@ mod tests {
         picker.vault_or_group.clear();
         picker.attribute_kind = SecretAttributeKind::Custom;
         picker.custom_attribute = "sudo password".to_owned();
+        assert!(picker.build_uri().is_none());
+        picker.vault_or_group = "Team Infra".to_owned();
+        picker.item_name = "Prod Server".to_owned();
         assert_eq!(
             picker.build_uri().as_deref(),
-            Some("op://bastion/sudo_password")
+            Some("op://Team Infra/Prod Server/sudo password")
         );
         picker.custom_attribute.clear();
         assert!(picker.build_uri().is_none());
+    }
+
+    #[test]
+    fn secret_picker_round_trips_every_scheme() {
+        struct Case {
+            scheme: &'static str,
+            vault: &'static str,
+            item: &'static str,
+            attribute: SecretAttributeKind,
+            custom: &'static str,
+            uri: &'static str,
+        }
+        let cases = [
+            Case {
+                scheme: "op",
+                vault: "Team Infra",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "op://Team Infra/Prod Server/password",
+            },
+            Case {
+                scheme: "op",
+                vault: "Team Infra",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::Notes,
+                custom: "",
+                uri: "op://Team Infra/Prod Server/notesPlain",
+            },
+            Case {
+                scheme: "op",
+                vault: "Team Infra",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::PrivateKey,
+                custom: "",
+                uri: "op://Team Infra/Prod Server/private key",
+            },
+            Case {
+                scheme: "op",
+                vault: "Team Infra",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::Custom,
+                custom: "sudo password",
+                uri: "op://Team Infra/Prod Server/sudo password",
+            },
+            Case {
+                scheme: "bw",
+                vault: "",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "bw://Prod Server/password",
+            },
+            Case {
+                scheme: "bw",
+                vault: "",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::Username,
+                custom: "",
+                uri: "bw://Prod Server/username",
+            },
+            Case {
+                scheme: "bw",
+                vault: "",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::PrivateKey,
+                custom: "",
+                uri: "bw://Prod Server/private_key",
+            },
+            Case {
+                scheme: "bw",
+                vault: "",
+                item: "Prod Server",
+                attribute: SecretAttributeKind::Custom,
+                custom: "sudo password",
+                uri: "bw://Prod Server/sudo password",
+            },
+            Case {
+                scheme: "keychain",
+                vault: "pylora",
+                item: "alice@bastion1",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "keychain://pylora/alice@bastion1",
+            },
+            Case {
+                scheme: "keepassxc",
+                vault: "~/vaults/infra.kdbx",
+                item: "Bastions/prod bastion",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "keepassxc://~/vaults/infra.kdbx#Bastions/prod bastion",
+            },
+            Case {
+                scheme: "pass",
+                vault: "",
+                item: "work/prod ssh",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "pass://work/prod ssh",
+            },
+            Case {
+                scheme: "ssh-agent",
+                vault: "",
+                item: "pylora/prod bastion",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "ssh-agent://pylora/prod bastion",
+            },
+            Case {
+                scheme: "var",
+                vault: "",
+                item: "prod ssh password",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "var://prod ssh password",
+            },
+        ];
+
+        for case in cases {
+            let mut picker = SecretPickerState::new(case.scheme);
+            picker.vault_or_group = case.vault.to_owned();
+            picker.item_name = case.item.to_owned();
+            picker.attribute_kind = case.attribute;
+            picker.custom_attribute = case.custom.to_owned();
+            assert_eq!(
+                picker.build_uri().as_deref(),
+                Some(case.uri),
+                "{}",
+                case.uri
+            );
+
+            let parsed = SecretRef::parse(case.uri).expect("built URI must parse");
+            assert_eq!(parsed.scheme(), case.scheme);
+            let reparsed = SecretPickerState::from_secret_ref(case.scheme, &parsed.as_uri());
+            assert_eq!(
+                reparsed.build_uri().as_deref(),
+                Some(case.uri),
+                "{}",
+                case.uri
+            );
+        }
+    }
+
+    #[test]
+    fn stored_bitwarden_reference_click_does_not_double_the_attribute() {
+        let reference = SecretRef::parse("bw://prod-db/password").expect("parse ref");
+        let item = SecretPickerItem::from_reference(&reference).expect("picker item");
+        assert_eq!(item.scheme, "bw");
+        assert!(item.vault.is_none());
+        assert_eq!(item.name, "prod-db");
+
+        let mut picker = SecretPickerState::new("bw");
+        picker.vault_or_group = "left-over-vault".to_owned();
+        picker.apply_item(&item);
+        assert!(picker.vault_or_group.is_empty());
+        assert_eq!(picker.build_uri().as_deref(), Some("bw://prod-db/password"));
+    }
+
+    #[test]
+    fn stored_pass_entry_keeps_full_path_and_folder() {
+        let reference = SecretRef::parse("pass://work/sub/prod-ssh").expect("parse ref");
+        let item = SecretPickerItem::from_reference(&reference).expect("picker item");
+        assert_eq!(item.scheme, "pass");
+        assert_eq!(item.vault.as_deref(), Some("work/sub"));
+        assert_eq!(item.name, "work/sub/prod-ssh");
     }
 
     #[test]
@@ -1468,6 +1696,12 @@ mod tests {
         assert_eq!(picker.provider_scheme, "op");
         assert_eq!(picker.vault_or_group, "acme-infra");
         assert_eq!(picker.item_name, "prod-bastion");
+
+        // Switching to a vault-less provider must clear the stale vault text.
+        picker.apply_item(&picker.items[1].clone());
+        assert_eq!(picker.provider_scheme, "bw");
+        assert!(picker.vault_or_group.is_empty());
+        assert_eq!(picker.item_name, "prod-db");
     }
 
     #[test]

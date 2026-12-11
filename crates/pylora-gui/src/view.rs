@@ -3068,13 +3068,6 @@ impl PyloraApp {
             .justify_center()
             .p_6()
             .bg(scrim.alpha(0.86))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.state.cancel_connection_form();
-                    cx.notify();
-                }),
-            )
             .child(
                 div()
                     .id("connection-form-modal")
@@ -4133,24 +4126,26 @@ impl Render for PyloraApp {
                 if this.state.dialog_open() {
                     let command = keystroke.modifiers.control || keystroke.modifiers.platform;
                     if command {
-                        match keystroke.key.as_str() {
-                            "v" => {
-                                if let Some(text) =
-                                    cx.read_from_clipboard().and_then(|item| item.text())
-                                {
-                                    let cleaned = text
-                                        .chars()
-                                        .filter(|ch| !matches!(ch, '\r' | '\n'))
-                                        .collect::<String>();
-                                    if !cleaned.is_empty() {
-                                        this.state.dialog_paste(&cleaned);
-                                    }
+                        if keystroke.key.eq_ignore_ascii_case("v") {
+                            if let Some(text) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                            {
+                                let cleaned = text
+                                    .chars()
+                                    .filter(|ch| !matches!(ch, '\r' | '\n'))
+                                    .collect::<String>();
+                                if !cleaned.is_empty() {
+                                    this.state.dialog_paste(&cleaned);
                                 }
                             }
-                            "u" | "backspace" => this.state.dialog_clear_active_field(),
+                        } else if keystroke.key.eq_ignore_ascii_case("u")
+                            || keystroke.key == "backspace"
+                        {
+                            this.state.dialog_clear_active_field();
+                        } else {
                             // Other chords stay inert: never type a literal letter
                             // while Ctrl or Cmd is held.
-                            _ => return,
+                            return;
                         }
                         cx.notify();
                         return;

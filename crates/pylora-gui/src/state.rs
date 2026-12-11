@@ -1773,7 +1773,7 @@ impl AppState {
         scheme: &str,
         live: bool,
     ) -> (Vec<SecretPickerItem>, Option<String>) {
-        let mut items = self.vault_secret_picker_items(scheme);
+        let mut items = Vec::new();
         let mut note = None;
         if live {
             match list_live_secret_items(scheme) {
@@ -1785,6 +1785,9 @@ impl AppState {
                 }
             }
         }
+        // Live catalog entries come first so the dedupe below keeps the clean
+        // parsed item instead of a stored reference with an attribute suffix.
+        items.extend(self.vault_secret_picker_items(scheme));
         let mut seen: BTreeSet<(String, Option<String>, String)> = BTreeSet::new();
         items.retain(|item| seen.insert(picker_item_key(item)));
         items.sort_by(|a, b| a.reference_base.cmp(&b.reference_base));
@@ -4884,6 +4887,32 @@ mod tests {
                 .is_some_and(|error| error.contains("incomplete"))
         );
         assert_eq!(form.secret_ref, "keychain://pylora/alice@bastion1");
+    }
+
+    #[test]
+    fn stored_bitwarden_reference_row_keeps_its_attribute() {
+        let mut state = state();
+        for conn in &mut state.connections {
+            if conn.name == "prod-bastion-1" {
+                conn.secret_ref =
+                    Some(SecretRef::parse("bw://prod-db/password").expect("parse ref"));
+            }
+        }
+        state.open_add_connection();
+        let items = state.secret_picker_items("bw", false).0;
+        assert_eq!(items.len(), 1, "stored reference becomes one row");
+        assert_eq!(items[0].name, "prod-db");
+        assert_eq!(items[0].reference_base, "bw://prod-db/password");
+
+        let form = state.connection_form.as_mut().expect("form");
+        form.secret_picker.set_scheme("bw");
+        form.secret_picker.items = items;
+
+        let item = secret_picker(&state).items[0].clone();
+        state.apply_secret_picker_item(&item);
+        state.apply_secret_picker();
+        let form = state.connection_form.as_ref().expect("form");
+        assert_eq!(form.secret_ref, "bw://prod-db/password");
     }
 
     #[test]
