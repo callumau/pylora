@@ -22,7 +22,7 @@ pub enum ProtocolKind {
 
 /// URI reference to a secret held by an external provider.
 ///
-/// Only the four vetted schemes can be constructed, and deserialization goes
+/// Only the vetted schemes can be constructed, and deserialization goes
 /// through [`SecretRef::parse`], so a plaintext password can never sneak into a
 /// vault file as a "secret reference".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub enum SecretRef {
     OnePassword(String),
     Keychain(String),
     SshAgent(String),
+    Bitwarden(String),
+    KeePassXc(String),
+    Pass(String),
     Variable(String),
 }
 
@@ -41,7 +44,7 @@ impl SecretRef {
     /// Returns [`ValidationError::InvalidSecretRef`] for an empty path or a
     /// path containing whitespace/control characters, and
     /// [`ValidationError::UnsupportedSecretScheme`] for any scheme other than
-    /// `op`, `keychain`, `ssh-agent`, or `var`.
+    /// `op`, `keychain`, `ssh-agent`, `bw`, `keepassxc`, `pass`, or `var`.
     pub fn parse(raw: &str) -> Result<Self, ValidationError> {
         let (scheme, path) = raw
             .split_once("://")
@@ -54,18 +57,25 @@ impl SecretRef {
             "op" => Ok(Self::OnePassword(path.to_owned())),
             "keychain" => Ok(Self::Keychain(path.to_owned())),
             "ssh-agent" => Ok(Self::SshAgent(path.to_owned())),
+            "bw" => Ok(Self::Bitwarden(path.to_owned())),
+            "keepassxc" => Ok(Self::KeePassXc(path.to_owned())),
+            "pass" => Ok(Self::Pass(path.to_owned())),
             "var" => Ok(Self::Variable(path.to_owned())),
             other => Err(ValidationError::UnsupportedSecretScheme(other.to_owned())),
         }
     }
 
-    /// Provider scheme (`op`, `keychain`, `ssh-agent`, `var`).
+    /// Provider scheme (`op`, `keychain`, `ssh-agent`, `bw`, `keepassxc`,
+    /// `pass`, `var`).
     #[must_use]
     pub fn scheme(&self) -> &'static str {
         match self {
             Self::OnePassword(_) => "op",
             Self::Keychain(_) => "keychain",
             Self::SshAgent(_) => "ssh-agent",
+            Self::Bitwarden(_) => "bw",
+            Self::KeePassXc(_) => "keepassxc",
+            Self::Pass(_) => "pass",
             Self::Variable(_) => "var",
         }
     }
@@ -77,6 +87,9 @@ impl SecretRef {
             Self::OnePassword(path)
             | Self::Keychain(path)
             | Self::SshAgent(path)
+            | Self::Bitwarden(path)
+            | Self::KeePassXc(path)
+            | Self::Pass(path)
             | Self::Variable(path) => path,
         }
     }
@@ -169,6 +182,18 @@ mod tests {
             Ok(SecretRef::SshAgent("pylora/prod".to_owned()))
         );
         assert_eq!(
+            SecretRef::parse("bw://prod-db/password"),
+            Ok(SecretRef::Bitwarden("prod-db/password".to_owned()))
+        );
+        assert_eq!(
+            SecretRef::parse("keepassxc:///vaults/team.kdbx#prod-db"),
+            Ok(SecretRef::KeePassXc("/vaults/team.kdbx#prod-db".to_owned()))
+        );
+        assert_eq!(
+            SecretRef::parse("pass://infra/prod-db"),
+            Ok(SecretRef::Pass("infra/prod-db".to_owned()))
+        );
+        assert_eq!(
             SecretRef::parse("var://user.prod_ssh_user"),
             Ok(SecretRef::Variable("user.prod_ssh_user".to_owned()))
         );
@@ -196,6 +221,22 @@ mod tests {
             SecretRef::parse("op://vault/item\nnewline"),
             Err(ValidationError::InvalidSecretRef)
         );
+        assert_eq!(
+            SecretRef::parse("bw://"),
+            Err(ValidationError::InvalidSecretRef)
+        );
+        assert_eq!(
+            SecretRef::parse("keepassxc://"),
+            Err(ValidationError::InvalidSecretRef)
+        );
+        assert_eq!(
+            SecretRef::parse("pass://"),
+            Err(ValidationError::InvalidSecretRef)
+        );
+        assert_eq!(
+            SecretRef::parse("pass://infra/prod db"),
+            Err(ValidationError::InvalidSecretRef)
+        );
     }
 
     #[test]
@@ -205,6 +246,25 @@ mod tests {
         assert_eq!(reference.scheme(), "op");
         assert_eq!(reference.path(), "vault/item");
         assert_eq!(SecretRef::parse(&reference.as_uri()), Ok(reference));
+    }
+
+    #[test]
+    fn password_manager_references_round_trip() {
+        for (raw, scheme, path) in [
+            ("bw://prod-db", "bw", "prod-db"),
+            ("bw://prod-db/notes", "bw", "prod-db/notes"),
+            (
+                "keepassxc:///vaults/team.kdbx#prod-db",
+                "keepassxc",
+                "/vaults/team.kdbx#prod-db",
+            ),
+            ("pass://infra/prod-db", "pass", "infra/prod-db"),
+        ] {
+            let reference = SecretRef::parse(raw).expect("parse ref");
+            assert_eq!(reference.scheme(), scheme, "{raw}");
+            assert_eq!(reference.path(), path, "{raw}");
+            assert_eq!(reference.as_uri(), raw, "{raw}");
+        }
     }
 
     #[test]

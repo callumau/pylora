@@ -12,6 +12,11 @@ use std::fmt;
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 
+use crate::{
+    BitwardenProvider, KeePassXcProvider, KeychainProvider, OnePasswordProvider, PassProvider,
+    SshAgentProvider,
+};
+
 /// Routes each [`SecretRef`] to the provider registered for its scheme.
 #[derive(Default)]
 pub struct CompositeSecretProvider {
@@ -23,6 +28,19 @@ impl CompositeSecretProvider {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Dispatcher over every built-in backend: 1Password, Bitwarden,
+    /// KeePassXC, `pass`, the OS keychain, and the SSH agent.
+    #[must_use]
+    pub fn with_standard_providers() -> Self {
+        Self::new()
+            .with(Box::new(OnePasswordProvider::default()))
+            .with(Box::new(BitwardenProvider::default()))
+            .with(Box::new(KeePassXcProvider::default()))
+            .with(Box::new(PassProvider::default()))
+            .with(Box::new(KeychainProvider::default()))
+            .with(Box::new(SshAgentProvider::default()))
     }
 
     /// Builder form of [`Self::register`].
@@ -103,6 +121,16 @@ mod tests {
             scheme,
             secret: SecretString::from(secret.to_owned()),
         })
+    }
+
+    #[test]
+    fn standard_providers_cover_every_scheme() {
+        let composite = CompositeSecretProvider::with_standard_providers();
+        assert_eq!(
+            composite.schemes(),
+            ["bw", "keepassxc", "keychain", "op", "pass", "ssh-agent"]
+        );
+        assert!(!format!("{composite:?}").contains("password"));
     }
 
     #[test]

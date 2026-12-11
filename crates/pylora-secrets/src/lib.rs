@@ -2,17 +2,22 @@
 //!
 //! Pylora has no password database: providers resolve
 //! [`pylora_core::SecretRef`] URIs to zeroizing [`SecretString`] handles from
-//! 1Password, an OS keychain, or the SSH agent. Plaintext is never logged,
-//! formatted, or serialized.
+//! 1Password, Bitwarden, KeePassXC, `pass`, the OS keychain, or the SSH agent.
+//! Plaintext is never logged, formatted, or serialized.
 //!
 //! Every provider spawns its backing CLI through `Command` argv arrays with
 //! stdin detached; no shell is involved, and secret values only ever travel
 //! through pipes, never through `argv` or the environment.
 
+mod bitwarden;
 mod composite;
+mod keepassxc;
 mod keychain;
 mod onepassword;
+mod pass;
 mod ssh_agent;
+#[cfg(all(test, unix))]
+mod test_support;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -21,9 +26,12 @@ use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
+pub use bitwarden::BitwardenProvider;
 pub use composite::CompositeSecretProvider;
+pub use keepassxc::KeePassXcProvider;
 pub use keychain::KeychainProvider;
 pub use onepassword::OnePasswordProvider;
+pub use pass::PassProvider;
 pub use ssh_agent::SshAgentProvider;
 
 /// Health of an external secret-provider backend.
@@ -145,6 +153,9 @@ mod tests {
         assert_eq!(OnePasswordProvider::default().scheme(), "op");
         assert_eq!(KeychainProvider::default().scheme(), "keychain");
         assert_eq!(SshAgentProvider::default().scheme(), "ssh-agent");
+        assert_eq!(BitwardenProvider::default().scheme(), "bw");
+        assert_eq!(KeePassXcProvider::default().scheme(), "keepassxc");
+        assert_eq!(PassProvider::default().scheme(), "pass");
         assert_eq!(CompositeSecretProvider::new().scheme(), "composite");
         assert_eq!(MemoryMockProvider::new().scheme(), "memory");
     }
