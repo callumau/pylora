@@ -34,6 +34,68 @@ fn default_font_size() -> u16 {
     13
 }
 
+/// Vendor-agnostic password-manager preference shown in the header pill.
+///
+/// Nothing here stores a secret: the choice only selects which external
+/// backend resolves `secret_ref` URIs at launch time. `Auto` prefers 1Password
+/// when it is connected and falls back to the OS keychain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasswordManagerChoice {
+    /// Prefer 1Password, fall back to the OS keychain.
+    #[default]
+    Auto,
+    /// macOS Keychain, Windows Credential Manager, Linux Secret Service.
+    Keychain,
+    /// 1Password CLI (`op://`).
+    OnePassword,
+    /// Bitwarden CLI (`bw://`).
+    Bitwarden,
+    /// KeePassXC CLI (`keepassxc://`).
+    #[serde(rename = "keepassxc")]
+    KeePassXc,
+    /// `pass` store (`pass://`).
+    Pass,
+}
+
+impl PasswordManagerChoice {
+    /// Every choice pill, left to right.
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Keychain,
+        Self::OnePassword,
+        Self::Bitwarden,
+        Self::KeePassXc,
+        Self::Pass,
+    ];
+
+    /// Pill and status label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Keychain => "OS Keychain",
+            Self::OnePassword => "1Password",
+            Self::Bitwarden => "Bitwarden",
+            Self::KeePassXc => "KeePassXC",
+            Self::Pass => "pass",
+        }
+    }
+
+    /// Secret-reference URI scheme this backend resolves.
+    #[must_use]
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Keychain => "keychain://",
+            Self::OnePassword => "op://",
+            Self::Bitwarden => "bw://",
+            Self::KeePassXc => "keepassxc://",
+            Self::Pass => "pass://",
+        }
+    }
+}
+
 /// Appearance preferences: theme preset, font, and custom colour overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppearanceSettings {
@@ -75,6 +137,9 @@ pub struct AppSettings {
     /// Session-logging preferences (artifact switches, layout).
     #[serde(default)]
     pub logging: LogSettings,
+    /// Preferred external password-manager backend (`Auto` by default).
+    #[serde(default)]
+    pub password_manager: PasswordManagerChoice,
     /// Terminal emulator binary chosen by the user; `None` auto-detects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_terminal: Option<String>,
@@ -247,6 +312,7 @@ mod tests {
                 enable_cast: true,
                 ..LogSettings::default()
             },
+            password_manager: PasswordManagerChoice::Bitwarden,
             preferred_terminal: Some("ghostty".to_owned()),
             welcome_tour_completed: true,
             appearance: AppearanceSettings {
@@ -293,6 +359,33 @@ mod tests {
         assert_eq!(settings.appearance.theme, ThemePreset::PyloraDark);
         assert_eq!(settings.appearance.font_size, 13);
         assert_eq!(settings.appearance.font_family, None);
+        assert_eq!(settings.password_manager, PasswordManagerChoice::Auto);
+    }
+
+    #[test]
+    fn password_manager_choices_round_trip_as_kebab_case() {
+        for (choice, json) in [
+            (PasswordManagerChoice::Auto, "\"auto\""),
+            (PasswordManagerChoice::Keychain, "\"keychain\""),
+            (PasswordManagerChoice::OnePassword, "\"one-password\""),
+            (PasswordManagerChoice::Bitwarden, "\"bitwarden\""),
+            (PasswordManagerChoice::KeePassXc, "\"keepassxc\""),
+            (PasswordManagerChoice::Pass, "\"pass\""),
+        ] {
+            let settings = AppSettings {
+                password_manager: choice,
+                ..AppSettings::default()
+            };
+            let encoded = to_canonical_json(&settings).expect("serialize settings");
+            assert!(
+                encoded.contains(&format!("\"password_manager\": {json}")),
+                "{encoded}"
+            );
+            let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded.password_manager, choice);
+        }
+        assert_eq!(PasswordManagerChoice::ALL.len(), 6);
+        assert_eq!(PasswordManagerChoice::KeePassXc.scheme(), "keepassxc://");
     }
 
     #[test]

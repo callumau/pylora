@@ -14,9 +14,10 @@ use gpui::{
 
 use crate::dialogs::{ConnectionFormState, FormField, UnlockDialogState};
 use crate::palette::{CommandPaletteState, PaletteItem};
-use crate::settings::FONT_FAMILIES;
+use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
 use crate::state::{
-    AppState, InspectorTab, OverlayBinding, ProtocolFilter, Tone, log_layout_label, protocol_label,
+    AppState, InspectorTab, OverlayBinding, ProtocolFilter, SettingsSection, Tone,
+    log_layout_label, protocol_label,
 };
 use crate::theme::{self, ThemePreset};
 use pylora_logging::LogFolderLayout;
@@ -110,15 +111,29 @@ impl PyloraApp {
                     .child(self.palette_button(cx))
                     .child(self.settings_button(cx))
                     .child(self.lock_pill(cx))
-                    .child(self.provider_pill(
-                        self.state.onepassword_label(),
-                        self.state.onepassword_tone(),
-                    ))
                     .child(
-                        self.provider_pill(
+                        self.provider_pill_button(
+                            "password-manager-pill",
+                            self.state.password_manager_label(),
+                            self.state.password_manager_tone(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.refresh_providers();
+                            this.state
+                                .open_settings_section(SettingsSection::PasswordManager);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.provider_pill_button(
+                            "ssh-agent-pill",
                             self.state.ssh_agent_label(),
                             self.state.ssh_agent_tone(),
-                        ),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.refresh_provider_notice();
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -213,17 +228,20 @@ impl PyloraApp {
             })
     }
 
-    fn provider_pill(&self, label: String, tone: Tone) -> Div {
+    fn provider_pill_button(&self, id: &'static str, label: String, tone: Tone) -> Stateful<Div> {
         let color = tone_color(tone);
         div()
+            .id(id)
             .px_2()
             .py_0p5()
             .rounded_sm()
+            .cursor_pointer()
             .bg(rgb(theme::surface()))
             .border_1()
             .border_color(color)
             .text_xs()
             .text_color(color)
+            .hover(|style| style.opacity(0.85))
             .child(label)
     }
 
@@ -1315,18 +1333,151 @@ impl PyloraApp {
             )
     }
 
-    fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Centered Settings popup: left category rail, right scrolling content.
+    fn settings_modal(&self, cx: &mut Context<Self>) -> Div {
         div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .bg(rgb(theme::canvas()))
-            .p_6()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.72))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_settings();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-modal")
+                    .w(px(760.))
+                    .h(px(540.))
+                    .flex()
+                    .flex_row()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(theme::panel()))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.settings_rail(cx))
+                    .child(self.settings_pane(cx)),
+            )
+    }
+
+    /// Left rail: title plus one quick-click button per [`SettingsSection`].
+    fn settings_rail(&self, cx: &mut Context<Self>) -> Div {
+        let mut rail = div()
+            .w(px(190.))
+            .flex_none()
+            .h_full()
+            .px_2()
+            .py_3()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_1()
+            .bg(rgb(theme::canvas()))
+            .border_r_1()
+            .border_color(rgb(theme::border()))
+            .child(
+                div()
+                    .px_1()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::text()))
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::muted()))
+                            .child("Preferences · never in Git"),
+                    ),
+            );
+
+        for (index, section) in SettingsSection::ALL.into_iter().enumerate() {
+            let active = self.state.settings_section == section;
+            rail = rail.child(
+                div()
+                    .id(("settings-section", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if active {
+                        rgb(theme::surface())
+                    } else {
+                        rgb(theme::canvas())
+                    })
+                    .hover(|style| style.bg(rgb(theme::surface())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.set_settings_section(section);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h(px(14.))
+                            .flex_none()
+                            .rounded_sm()
+                            .bg(if active {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::canvas())
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .child(section.label()),
+                    ),
+            );
+        }
+        rail
+    }
+
+    /// Right pane: section heading, Close button and only that section's cards.
+    fn settings_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let section = self.state.settings_section;
+        let content = match section {
+            SettingsSection::Terminal => self.terminal_settings_card(cx),
+            SettingsSection::PasswordManager => self.password_manager_settings_card(cx),
+            SettingsSection::Logging => self.logging_settings_card(cx),
+            SettingsSection::GitVault => self.git_settings_card(cx),
+            SettingsSection::Appearance => self.appearance_settings_card(cx),
+            SettingsSection::About => self.about_settings_card(cx),
+        };
+
+        div()
+            .id("settings-pane")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .bg(rgb(theme::panel()))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -1344,25 +1495,222 @@ impl PyloraApp {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::text()))
-                                    .child("Settings"),
+                                    .child(section.label()),
                             )
-                            .child(div().text_xs().text_color(rgb(theme::muted())).child(
-                                "Preferences stay outside every Git vault — 0700 dir · 0600 file.",
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(section.subtitle()),
+                            ),
                     )
                     .child(
-                        settings_pill(("close-settings", 0), "Close", false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.state.toggle_settings();
+                        settings_pill(("close-settings", 0), "Close (Esc)", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.close_settings();
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
-            .child(self.terminal_settings_card(cx))
-            .child(self.appearance_settings_card(cx))
-            .child(self.logging_settings_card(cx))
+            .child(content)
+    }
+
+    /// Password Manager: backend pills, live provider status, URI hints.
+    fn password_manager_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let choice = self.state.settings.password_manager;
+        let mut pills = div().flex().flex_row().flex_wrap().items_center().gap_2();
+        for (index, option) in PasswordManagerChoice::ALL.into_iter().enumerate() {
+            pills = pills.child(
+                settings_pill(
+                    ("password-manager-choice", index),
+                    option.label(),
+                    choice == option,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.set_password_manager(option);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut providers = div().flex().flex_col().gap_1();
+        for (index, provider) in self.state.provider_summaries().into_iter().enumerate() {
+            providers = providers.child(
+                div()
+                    .id(("provider-status", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::surface()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::text()))
+                                    .child(provider.name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(provider.scheme),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(tone_color(provider.tone))
+                            .child(provider.status),
+                    ),
+            );
+        }
+
+        settings_card("Password Manager")
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "Pylora keeps no password database: vault files store secret references that \
+                         are resolved by the chosen backend at launch time.",
+            ))
+            .child(pills)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_title_with_hint(
+                        "Provider status",
+                        "live probes where available",
+                    ))
+                    .child(providers)
+                    .child(
+                        settings_pill(("refresh-providers", 0), "Refresh Status", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.refresh_provider_notice();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(section_title("Secret URI schemes"))
+                    .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                        "keychain:// · op:// · bw:// · keepassxc:// · pass:// · \
+                                 ssh-agent://",
+                    )),
+            )
+    }
+
+    /// Git & Vault: repository facts plus Pull / Push / Commit / Refresh.
+    fn git_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        let changes = self.state.git_status.len();
+        settings_card("Git & Vault")
+            .child(field_row(
+                "Vault path",
+                self.state.vault_root.display().to_string(),
+            ))
+            .child(field_row("Branch", self.state.active_vault.branch.clone()))
+            .child(field_row(
+                "Working tree",
+                if changes == 0 {
+                    "Clean".to_owned()
+                } else {
+                    format!("{changes} changed file(s)")
+                },
+            ))
+            .child(self.git_action_buttons("settings-git-action", cx))
+            .child(self.git_status_line())
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "Sync uses the system `git` binary with GIT_TERMINAL_PROMPT=0 and \
+                         fast-forward-only pulls.",
+            ))
+    }
+
+    /// About: version, licence and the replayable welcome tour.
+    fn about_settings_card(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                settings_card("About Pylora")
+                    .child(field_row("Version", env!("CARGO_PKG_VERSION")))
+                    .child(field_row(
+                        "Licence",
+                        "GNU General Public License v3.0 (GPLv3)",
+                    ))
+                    .child(field_row(
+                        "Vault",
+                        self.state.vault_root.display().to_string(),
+                    ))
+                    .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                        "Local-first, Git-driven connections with hybrid post-quantum \
+                         encryption at rest.",
+                    )),
+            )
             .child(self.welcome_tour_card(cx))
+    }
+
+    /// Pull / Push / Commit / Refresh buttons shared by Settings and the inspector.
+    fn git_action_buttons(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+        let dirty = !self.state.git_status.is_empty();
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                settings_pill((id, 0), "Pull (ff-only)", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.git_pull();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                settings_pill((id, 1), "Push", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.git_push();
+                    cx.notify();
+                })),
+            )
+            .child(
+                settings_pill((id, 2), "Commit Changes", dirty).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.git_commit_all();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                settings_pill((id, 3), "Refresh Git", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.git_refresh();
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    /// Colour-coded feedback line for the Git sync actions.
+    fn git_status_line(&self) -> Div {
+        div()
+            .text_xs()
+            .text_color(tone_color(self.state.status.tone))
+            .child(self.state.status.text.clone())
     }
 
     fn welcome_tour_card(&self, cx: &mut Context<Self>) -> Div {
@@ -2073,7 +2421,7 @@ impl PyloraApp {
                 content = content.child(self.logs_content(cx));
             }
             InspectorTab::Git => {
-                content = content.child(self.git_content());
+                content = content.child(self.git_content(cx));
             }
         }
 
@@ -2405,7 +2753,7 @@ impl PyloraApp {
         content
     }
 
-    fn git_content(&self) -> Div {
+    fn git_content(&self, cx: &mut Context<Self>) -> Div {
         let root = self.state.vault_root.display().to_string();
         let mut content = div()
             .flex()
@@ -2422,7 +2770,9 @@ impl PyloraApp {
                 } else {
                     format!("{} changed file(s)", self.state.git_status.len())
                 },
-            ));
+            ))
+            .child(self.git_action_buttons("git-action", cx))
+            .child(self.git_status_line());
 
         for (index, entry) in self.state.git_status.iter().take(8).enumerate() {
             content = content.child(
@@ -2610,10 +2960,12 @@ impl PyloraApp {
         if let Some(form) = self.state.connection_form.as_ref() {
             return Some(self.connection_form_modal(form, cx).into_any_element());
         }
+        if let Some(dialog) = self.state.unlock_dialog.as_ref() {
+            return Some(self.unlock_modal(dialog, cx).into_any_element());
+        }
         self.state
-            .unlock_dialog
-            .as_ref()
-            .map(|dialog| self.unlock_modal(dialog, cx).into_any_element())
+            .show_settings
+            .then(|| self.settings_modal(cx).into_any_element())
     }
 
     fn connection_form_modal(&self, form: &ConnectionFormState, cx: &mut Context<Self>) -> Div {
@@ -3079,6 +3431,21 @@ impl Render for PyloraApp {
                     }
                     return;
                 }
+                // `Ctrl+,` / `Cmd+,` toggles the Settings popup.
+                if command && (keystroke.key == "," || keystroke.key.eq_ignore_ascii_case("comma"))
+                {
+                    this.state.toggle_settings();
+                    cx.notify();
+                    return;
+                }
+                // The Settings popup owns Escape; other keys stay inert behind it.
+                if this.state.show_settings {
+                    if keystroke.key.as_str() == "escape" {
+                        this.state.close_settings();
+                        cx.notify();
+                    }
+                    return;
+                }
                 // Leave chords to future shortcuts; plain keys drive the table.
                 if keystroke.modifiers.control
                     || keystroke.modifiers.alt
@@ -3111,11 +3478,7 @@ impl Render for PyloraApp {
                     .min_h(px(0.))
                     .child(self.navigator(cx))
                     .child(self.splitter(PaneEdge::Sidebar, cx))
-                    .child(if self.state.show_settings {
-                        self.settings_view(cx).into_any_element()
-                    } else {
-                        self.table(cx).into_any_element()
-                    })
+                    .child(self.table(cx))
                     .child(self.splitter(PaneEdge::Inspector, cx))
                     .child(self.inspector(cx))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
