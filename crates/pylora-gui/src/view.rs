@@ -3207,37 +3207,83 @@ impl PyloraApp {
                 }
             }
             FormField::Folder => {
-                row = row
-                    .child(
+                let mut pills = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .flex_1();
+                let root_selected = form.folder_id.is_none();
+                pills = pills.child(
+                    div()
+                        .id("form-folder-root")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if root_selected {
+                            rgb(theme::panel())
+                        } else {
+                            rgb(theme::canvas())
+                        })
+                        .text_color(if root_selected {
+                            rgb(theme::accent())
+                        } else {
+                            rgb(theme::muted())
+                        })
+                        .border_1()
+                        .border_color(if root_selected {
+                            rgb(theme::accent())
+                        } else {
+                            rgb(theme::border())
+                        })
+                        .hover(|style| style.opacity(0.85))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.set_form_folder(None);
+                            cx.notify();
+                        }))
+                        .child("Root"),
+                );
+                for (index, folder) in self.state.folders.iter().enumerate() {
+                    let folder_id = folder.id;
+                    let selected = form.folder_id == Some(folder_id);
+                    pills = pills.child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_xs()
-                            .text_color(rgb(theme::text()))
-                            .child(form.value_label(field, &self.state.folders)),
-                    )
-                    .child(
-                        div()
-                            .id("form-folder-next")
+                            .id(("form-folder", index))
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
                             .cursor_pointer()
                             .text_xs()
-                            .bg(rgb(theme::canvas()))
-                            .text_color(rgb(theme::muted()))
+                            .bg(if selected {
+                                rgb(theme::panel())
+                            } else {
+                                rgb(theme::canvas())
+                            })
+                            .text_color(if selected {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::muted())
+                            })
                             .border_1()
-                            .border_color(rgb(theme::border()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .border_color(if selected {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::border())
+                            })
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.state.cycle_form_folder(true);
+                                this.state.set_form_folder(Some(folder_id));
                                 cx.notify();
                             }))
-                            .child("next ›"),
+                            .child(folder.name.clone()),
                     );
+                }
+                row = row.child(pills);
             }
             FormField::Logging => {
                 let on = form.logging_enabled;
@@ -3300,7 +3346,7 @@ impl PyloraApp {
                                     .as_ref()
                                     .is_some_and(|form| form.secret_picker.open)
                                 {
-                                    this.state.refresh_secret_picker_items();
+                                    this.trigger_secret_picker_load(cx);
                                 }
                                 cx.notify();
                             }))
@@ -3356,6 +3402,10 @@ impl PyloraApp {
     fn form_text_value(&self, form: &ConnectionFormState, field: FormField) -> Div {
         let active = form.active_field == field;
         let text = form.raw_text(field).unwrap_or_default();
+        // Empty rows use a much dimmer, italic hint so a placeholder can never
+        // be mistaken for a typed-in value.
+        let dim: Hsla = rgb(theme::muted()).into();
+        let dim = dim.alpha(0.45);
         let mut value = div()
             .flex_1()
             .min_w(px(0.))
@@ -3378,9 +3428,23 @@ impl PyloraApp {
             }
             value = value.child(
                 div()
-                    .text_color(rgb(theme::muted()))
+                    .italic()
+                    .text_color(dim)
                     .child(ConnectionFormState::placeholder(field)),
             );
+            if !active && optional_form_field(field) {
+                value = value.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(dim)
+                        .text_color(dim)
+                        .child("empty"),
+                );
+            }
         } else {
             value = value.child(div().text_color(rgb(theme::text())).child(text.to_owned()));
             if active {
@@ -3459,6 +3523,34 @@ impl PyloraApp {
         list
     }
 
+    /// Kick off a live secret-catalog load without blocking the modal.
+    ///
+    /// The state immediately publishes the vault's stored references and marks
+    /// the picker as loading; the provider CLI runs on the background executor
+    /// and its result is applied by [`AppState::finish_secret_picker_load`].
+    fn trigger_secret_picker_load(&mut self, cx: &mut Context<Self>) {
+        let Some((scheme, generation)) = self.state.begin_secret_picker_load() else {
+            cx.notify();
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let scheme_for_bg = scheme.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { crate::state::fetch_live_secret_items_blocking(&scheme_for_bg) },
+                )
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.state
+                    .finish_secret_picker_load(&scheme, generation, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Inline secret-reference picker shown inside the connection modal.
     fn secret_picker_panel(
         &self,
@@ -3499,6 +3591,7 @@ impl PyloraApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.set_secret_picker_scheme(scheme);
+                        this.trigger_secret_picker_load(cx);
                         cx.notify();
                     }))
                     .child(secret_scheme_label(scheme)),
@@ -3697,15 +3790,28 @@ impl PyloraApp {
                                     .hover(|style| style.bg(rgb(theme::surface())))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.state.refresh_secret_picker_items();
+                                        this.trigger_secret_picker_load(cx);
                                         cx.notify();
                                     }))
-                                    .child("Refresh"),
+                                    .child(if picker.loading {
+                                        "Loading…"
+                                    } else {
+                                        "Refresh"
+                                    }),
                             ),
                     ),
             )
             .child(pills)
             .child(inputs)
+            .when(picker.loading, |this| {
+                this.child(banner(
+                    &format!(
+                        "Loading items from {}… (you can still type a name manually)",
+                        secret_scheme_label(&picker.provider_scheme)
+                    ),
+                    rgb(theme::accent()).into(),
+                ))
+            })
             .child(
                 div()
                     .flex()
@@ -3853,6 +3959,9 @@ impl PyloraApp {
                     .child(label.to_owned()),
             );
         if value.is_empty() {
+            // A dim, italic hint can never be mistaken for a filled-in value.
+            let dim: Hsla = rgb(theme::muted()).into();
+            let dim = dim.alpha(0.45);
             if active {
                 field = field.child(
                     div()
@@ -3870,7 +3979,8 @@ impl PyloraApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_xs()
-                    .text_color(rgb(theme::muted()))
+                    .italic()
+                    .text_color(dim)
                     .child(placeholder.to_owned()),
             );
         } else {
@@ -4411,6 +4521,18 @@ fn badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
         .text_color(fg)
         .text_xs()
         .child(label.into())
+}
+
+/// Optional text fields render an `empty` badge when left blank.
+fn optional_form_field(field: FormField) -> bool {
+    matches!(
+        field,
+        FormField::Username
+            | FormField::SecretRef
+            | FormField::JumpHost
+            | FormField::IdentityFile
+            | FormField::Tags
+    )
 }
 
 fn banner(text: &str, color: Hsla) -> Div {

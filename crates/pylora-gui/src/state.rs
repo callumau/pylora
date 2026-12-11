@@ -1634,16 +1634,11 @@ impl AppState {
         }
     }
 
-    /// Cycle the form folder through Root and every vault folder.
-    pub fn cycle_form_folder(&mut self, forward: bool) {
-        let folders = self
-            .folders
-            .iter()
-            .map(|folder| folder.id)
-            .collect::<Vec<_>>();
+    /// Choose the form folder (`None` = Root).
+    pub fn set_form_folder(&mut self, folder_id: Option<Uuid>) {
         if let Some(form) = self.connection_form.as_mut() {
             form.active_field = FormField::Folder;
-            form.cycle_folder(forward, &folders);
+            form.folder_id = folder_id;
         }
     }
 
@@ -1699,14 +1694,14 @@ impl AppState {
     }
 
     /// Choose a provider pill and list that provider's items into the picker.
+    ///
+    /// The live catalog is never listed here: callers follow this with
+    /// [`Self::begin_secret_picker_load`] and drive the actual listing on a
+    /// background thread so the modal never freezes.
     pub fn set_secret_picker_scheme(&mut self, scheme: &str) {
-        let Some(active_scheme) = self.connection_form.as_mut().map(|form| {
+        if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.set_scheme(scheme);
-            form.secret_picker.provider_scheme.clone()
-        }) else {
-            return;
-        };
-        self.load_secret_picker_items(&active_scheme);
+        }
     }
 
     /// Focus one input of the secret picker.
@@ -1735,63 +1730,110 @@ impl AppState {
         }
     }
 
-    /// Refresh the picker's items from the live provider catalog.
-    pub fn refresh_secret_picker_items(&mut self) {
-        let Some(scheme) = self
-            .connection_form
-            .as_ref()
-            .map(|form| form.secret_picker.provider_scheme.clone())
-        else {
-            return;
+    /// Start a live picker load, returning the scheme and generation a
+    /// background thread must finish.
+    ///
+    /// The vault's stored references are listed immediately so the picker is
+    /// never blank, then `Some((scheme, generation))` asks the caller to fetch
+    /// the provider's live catalog and hand it to
+    /// [`Self::finish_secret_picker_load`]. Schemes without a listing CLI
+    /// finish synchronously and return `None`.
+    #[must_use]
+    pub fn begin_secret_picker_load(&mut self) -> Option<(String, u64)> {
+        let scheme = {
+            let form = self.connection_form.as_ref()?;
+            if !form.secret_picker.open {
+                return None;
+            }
+            form.secret_picker.provider_scheme.clone()
         };
-        self.load_secret_picker_items(&scheme);
+        let fallback = self.vault_secret_picker_items(&scheme);
+
+        let form = self.connection_form.as_mut()?;
+        let picker = &mut form.secret_picker;
+        picker.loading = true;
+        picker.status_note = None;
+        picker.load_generation = picker.load_generation.wrapping_add(1);
+        picker.items = fallback;
+        let generation = picker.load_generation;
+        if has_live_secret_catalog(&scheme) {
+            Some((scheme, generation))
+        } else {
+            picker.loading = false;
+            None
+        }
     }
 
-    /// List `scheme`'s items into the open picker, reporting a failed live
-    /// listing as a non-fatal note shown inside the picker.
-    fn load_secret_picker_items(&mut self, scheme: &str) {
-        let (items, note) = self.secret_picker_items(scheme, true);
-        let count = items.len();
-        if let Some(form) = self.connection_form.as_mut() {
-            form.secret_picker.items = items;
-            form.secret_picker.status_note = note.clone();
+    /// Apply a background catalog result, discarding results whose picker was
+    /// closed, switched provider, or superseded by a newer load.
+    pub fn finish_secret_picker_load(
+        &mut self,
+        scheme: &str,
+        generation: u64,
+        result: Result<Vec<SecretCatalogItem>, CoreError>,
+    ) {
+        let current = {
+            let Some(form) = self.connection_form.as_ref() else {
+                return;
+            };
+            let picker = &form.secret_picker;
+            (
+                picker.open,
+                picker.provider_scheme.clone(),
+                picker.load_generation,
+            )
+        };
+        let (open, current_scheme, current_generation) = current;
+        if !open || current_scheme != scheme || current_generation != generation {
+            return;
         }
+
+        let (live_items, note) = match result {
+            Ok(catalog) => (
+                catalog
+                    .into_iter()
+                    .map(picker_item_from_catalog)
+                    .collect::<Vec<_>>(),
+                None,
+            ),
+            Err(error) => (
+                Vec::new(),
+                Some(format!(
+                    "Could not list live items ({error}) — you can still type a name manually"
+                )),
+            ),
+        };
+        let items = self.merge_secret_picker_items(scheme, live_items);
+        let count = items.len();
+
+        let Some(form) = self.connection_form.as_mut() else {
+            return;
+        };
+        form.secret_picker.loading = false;
+        form.secret_picker.items = items;
+        form.secret_picker.status_note = note.clone();
+
         self.status = match note {
             Some(note) => StatusMessage::warning(note),
             None => StatusMessage::idle(format!("Secret picker — {count} item(s) for {scheme}")),
         };
     }
 
-    /// Picker items for `scheme`: the provider's live catalog when `live` is
-    /// set, merged with the references already stored in this vault.
-    ///
-    /// A failing live listing (missing, locked or signed-out CLI) keeps the
-    /// vault references and returns a notice instead of an error, so manual
-    /// entry always stays available.
-    fn secret_picker_items(
+    /// Merge the provider's live catalog ahead of this vault's stored
+    /// references, collapsing duplicates and sorting by reference.
+    fn merge_secret_picker_items(
         &self,
         scheme: &str,
-        live: bool,
-    ) -> (Vec<SecretPickerItem>, Option<String>) {
-        let mut items = Vec::new();
-        let mut note = None;
-        if live {
-            match list_live_secret_items(scheme) {
-                Ok(catalog) => items.extend(catalog.into_iter().map(picker_item_from_catalog)),
-                Err(error) => {
-                    note = Some(format!(
-                        "Could not list live items ({error}) — you can still type a name manually"
-                    ));
-                }
-            }
-        }
+        live: Vec<SecretPickerItem>,
+    ) -> Vec<SecretPickerItem> {
+        let mut items = live;
         // Live catalog entries come first so the dedupe below keeps the clean
         // parsed item instead of a stored reference with an attribute suffix.
         items.extend(self.vault_secret_picker_items(scheme));
         let mut seen: BTreeSet<(String, Option<String>, String)> = BTreeSet::new();
         items.retain(|item| seen.insert(picker_item_key(item)));
         items.sort_by(|a, b| a.reference_base.cmp(&b.reference_base));
-        (items, note)
+        items
     }
 
     /// References in this vault stored with `scheme`, offered as picker items.
@@ -2718,7 +2760,14 @@ impl AppState {
             ProtocolKind::Ssh => {
                 let mut spec = SshProtocolAdapter.build_launch_spec(conn, &layers)?;
                 spec = self.wrap_with_session_recording(conn, spec);
-                if let (Some(secret), Some(pylora_bin)) = (secret, self.pylora_bin.as_deref()) {
+                if let Some(secret) = secret {
+                    let pylora_bin = self.pylora_bin.as_deref().ok_or_else(|| {
+                        CoreError::Adapter(
+                            "SSH password auto-login requires the 'pylora' CLI helper binary — \
+                             build it with `cargo build -p pylora-cli`"
+                                .to_owned(),
+                        )
+                    })?;
                     // The handle is detached: SSH asks for the secret after this
                     // call returns, so the server keeps serving in the background.
                     let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
@@ -3402,20 +3451,28 @@ fn provider_tone(status: &ProviderStatus) -> Tone {
     }
 }
 
-/// Live catalog entries for `scheme`, for providers with a non-interactive
-/// listing CLI.
+/// Whether `scheme` has a CLI that can list a live catalog.
+fn has_live_secret_catalog(scheme: &str) -> bool {
+    matches!(scheme, "op" | "bw" | "pass" | "ssh-agent")
+}
+
+/// List `scheme`'s live provider catalog.
 ///
-/// The OS keychain, KeePassXC and vault variables expose no listing command,
-/// so their picker items come from the references already stored in the vault.
-fn list_live_secret_items(scheme: &str) -> Result<Vec<SecretCatalogItem>, String> {
-    let listed = match scheme {
+/// This blocks on the provider CLI and must only run on a background thread
+/// (see [`AppState::begin_secret_picker_load`]).
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when the provider CLI is missing, locked or signed
+/// out; the picker keeps its vault references in that case.
+pub fn fetch_live_secret_items_blocking(scheme: &str) -> Result<Vec<SecretCatalogItem>, CoreError> {
+    match scheme {
         "op" => OnePasswordProvider::default().list_items(),
         "bw" => BitwardenProvider::default().list_items(),
         "pass" => PassProvider::default().list_items(),
         "ssh-agent" => SshAgentProvider::default().list_items(),
-        _ => return Ok(Vec::new()),
-    };
-    listed.map_err(|error| error.to_string())
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Map one live catalog entry onto a picker item, rendered as a URI.
@@ -4899,7 +4956,7 @@ mod tests {
             }
         }
         state.open_add_connection();
-        let items = state.secret_picker_items("bw", false).0;
+        let items = state.merge_secret_picker_items("bw", Vec::new());
         assert_eq!(items.len(), 1, "stored reference becomes one row");
         assert_eq!(items[0].name, "prod-db");
         assert_eq!(items[0].reference_base, "bw://prod-db/password");
@@ -4952,8 +5009,7 @@ mod tests {
         let state = state();
 
         // Stored references only: no provider CLI is spawned.
-        let (op_items, note) = state.secret_picker_items("op", false);
-        assert!(note.is_none());
+        let op_items = state.merge_secret_picker_items("op", Vec::new());
         assert_eq!(op_items.len(), 2);
         assert!(op_items.iter().all(|item| item.scheme == "op"));
         assert_eq!(
@@ -4962,11 +5018,10 @@ mod tests {
         );
 
         // Schemes whose backend has no listing CLI stay vault-only.
-        let (keychain_items, note) = state.secret_picker_items("keychain", true);
-        assert!(note.is_none());
+        let keychain_items = state.merge_secret_picker_items("keychain", Vec::new());
         assert_eq!(keychain_items.len(), 2);
         assert!(
-            list_live_secret_items("keepassxc")
+            fetch_live_secret_items_blocking("keepassxc")
                 .expect("no CLI listing")
                 .is_empty()
         );
@@ -4983,6 +5038,126 @@ mod tests {
             picker_item_key(&catalog_item),
             picker_item_key(&op_items[0])
         );
+        assert_eq!(
+            state
+                .merge_secret_picker_items("op", vec![catalog_item.clone()])
+                .len(),
+            op_items.len()
+        );
+    }
+
+    #[test]
+    fn async_secret_picker_load_streams_live_items_and_discards_stale_results() {
+        let mut state = state();
+        state.open_add_connection();
+        // Closed picker: nothing to load.
+        assert!(state.begin_secret_picker_load().is_none());
+
+        state.open_secret_picker();
+        assert!(!secret_picker(&state).loading);
+        let (scheme, generation) = state.begin_secret_picker_load().expect("live op load");
+        assert_eq!(scheme, "op");
+        assert!(secret_picker(&state).loading);
+        // Vault references are available immediately as a fallback.
+        assert!(
+            secret_picker(&state)
+                .items
+                .iter()
+                .any(|item| item.scheme == "op")
+        );
+
+        // A newer load, a different provider, or a closed picker discard the
+        // result instead of overwriting fresher state.
+        state.finish_secret_picker_load("op", generation + 1, Ok(Vec::new()));
+        assert!(secret_picker(&state).loading);
+        state.finish_secret_picker_load("bw", generation, Ok(Vec::new()));
+        assert!(secret_picker(&state).loading);
+
+        // The matching generation merges live items ahead of vault references.
+        let catalog = vec![SecretCatalogItem {
+            scheme: "op",
+            vault: Some("acme-infra".to_owned()),
+            name: "staging-bastion".to_owned(),
+            reference_base: "acme-infra/staging-bastion".to_owned(),
+        }];
+        state.finish_secret_picker_load("op", generation, Ok(catalog));
+        assert!(!secret_picker(&state).loading);
+        assert!(secret_picker(&state).status_note.is_none());
+        assert!(
+            secret_picker(&state)
+                .items
+                .iter()
+                .any(|item| item.reference_base == "op://acme-infra/staging-bastion")
+        );
+
+        // A failed live listing keeps the vault references and shows a note.
+        let (_, generation) = state.begin_secret_picker_load().expect("reload");
+        state.finish_secret_picker_load(
+            "op",
+            generation,
+            Err(CoreError::Adapter("op locked".to_owned())),
+        );
+        assert!(!secret_picker(&state).loading);
+        assert!(
+            secret_picker(&state)
+                .status_note
+                .as_deref()
+                .is_some_and(|note| note.contains("op locked"))
+        );
+        assert!(
+            secret_picker(&state)
+                .items
+                .iter()
+                .any(|item| item.scheme == "op")
+        );
+
+        // Schemes without a listing CLI finish synchronously.
+        state.set_secret_picker_scheme("keychain");
+        assert_eq!(secret_picker(&state).provider_scheme, "keychain");
+        assert!(state.begin_secret_picker_load().is_none());
+        assert!(!secret_picker(&state).loading);
+        assert!(
+            secret_picker(&state)
+                .items
+                .iter()
+                .all(|item| item.scheme == "keychain")
+        );
+    }
+
+    #[test]
+    fn form_folder_pills_select_root_and_each_folder() {
+        let mut state = state();
+        let production = folder_id(&state, "Production");
+        state.open_add_connection();
+        assert_eq!(
+            state.connection_form.as_ref().expect("form").folder_id,
+            None
+        );
+
+        state.set_form_folder(Some(production));
+        let form = state.connection_form.as_ref().expect("form");
+        assert_eq!(form.folder_id, Some(production));
+        assert_eq!(form.active_field, FormField::Folder);
+
+        state.set_form_folder(None);
+        assert_eq!(
+            state.connection_form.as_ref().expect("form").folder_id,
+            None
+        );
+    }
+
+    #[test]
+    fn ssh_autologin_without_the_pylora_binary_reports_a_clear_error() {
+        let mut state = state();
+        state.pylora_bin = None;
+        let bastion = connection(&state, "prod-bastion-1").clone();
+
+        let error = state
+            .launch_with_autologin(&bastion, Some(SecretString::from("hunter2".to_owned())))
+            .expect_err("a resolved secret needs the pylora helper");
+        let message = error.to_string();
+        assert!(message.contains("pylora"), "{message}");
+        assert!(message.contains("cargo build -p pylora-cli"), "{message}");
     }
 
     #[test]

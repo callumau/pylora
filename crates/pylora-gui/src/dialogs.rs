@@ -283,6 +283,10 @@ pub struct SecretPickerState {
     /// Non-fatal explanation of an empty or incomplete item list, e.g. a
     /// locked or missing provider CLI. Manual entry always stays available.
     pub status_note: Option<String>,
+    /// True while the live provider catalog loads on a background thread.
+    pub loading: bool,
+    /// Monotonic id of the in-flight live load; stale results are discarded.
+    pub load_generation: u64,
 }
 
 impl SecretPickerState {
@@ -305,6 +309,8 @@ impl SecretPickerState {
             active_input,
             items: Vec::new(),
             status_note: None,
+            loading: false,
+            load_generation: 0,
         }
     }
 
@@ -830,14 +836,14 @@ impl ConnectionFormState {
     #[must_use]
     pub fn placeholder(field: FormField) -> &'static str {
         match field {
-            FormField::Name => "prod-bastion-1",
-            FormField::Host => "bastion1.acme.internal",
-            FormField::Port => "22",
-            FormField::Username => "alice",
-            FormField::SecretRef => "op://infra/bastion/password",
-            FormField::JumpHost => "user@bastion:2222 (optional)",
-            FormField::IdentityFile => "~/.ssh/id_ed25519 (optional)",
-            FormField::Tags => "prod, bastion",
+            FormField::Name => "e.g. prod-bastion-1",
+            FormField::Host => "e.g. bastion1.acme.internal",
+            FormField::Port => "e.g. 22",
+            FormField::Username => "e.g. alice",
+            FormField::SecretRef => "e.g. op://Vault/Item/password",
+            FormField::JumpHost => "e.g. user@bastion:2222",
+            FormField::IdentityFile => "e.g. ~/.ssh/id_ed25519",
+            FormField::Tags => "e.g. prod, eu-west",
             FormField::Protocol | FormField::Folder | FormField::Logging => "",
             FormField::Save | FormField::Cancel => "",
         }
@@ -1400,7 +1406,7 @@ mod tests {
         assert_eq!(form.raw_text(FormField::Save), None);
         assert_eq!(
             ConnectionFormState::placeholder(FormField::SecretRef),
-            "op://infra/bastion/password"
+            "e.g. op://Vault/Item/password"
         );
         assert_eq!(ConnectionFormState::placeholder(FormField::Protocol), "");
 
