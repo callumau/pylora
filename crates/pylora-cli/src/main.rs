@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use pylora_core::{
@@ -19,8 +19,8 @@ use pylora_core::{
     VariableLayers,
 };
 use pylora_launcher::{
-    RdpProtocolAdapter, SshConfigDiscovery, SshProtocolAdapter, VncProtocolAdapter,
-    spawn_launch_spec,
+    ASKPASS_HANDOFF_FLAG, RdpProtocolAdapter, SshConfigDiscovery, SshProtocolAdapter,
+    VncProtocolAdapter, spawn_launch_spec,
 };
 use pylora_logging::{LogFolderLayout, PtyRecordConfig, SessionLogStore, run_pty_recorded};
 use pylora_secrets::{
@@ -29,9 +29,6 @@ use pylora_secrets::{
 };
 use pylora_vault::{OverlayStore, VaultCatalog, VaultRepository};
 use uuid::Uuid;
-
-#[cfg(unix)]
-use std::path::Path;
 
 #[cfg(unix)]
 use secrecy::ExposeSecret;
@@ -65,12 +62,14 @@ Usage:
   pylora status                     Probe the external secret providers
   pylora record --vault-root <path> --vault-id <uuid> --session-id <id>
                 [--layout <year-month|flat>] [--log-dir <path>] [--cast] [--no-redact]
-                [--no-raw] [--no-clean]
+                [--no-raw] [--no-clean] [--askpass-handoff <path>]
                 -- <cmd> [args...]
                                     Record a command's output into session logs
-  pylora exec [--hold-on-error] -- <cmd> [args...]
+  pylora exec [--hold-on-error] [--askpass-handoff <path>] -- <cmd> [args...]
                                     Run a command in this TTY, optionally keeping the
-                                    tab open on failure so its output can be copied
+                                    tab open on failure so its output can be copied;
+                                    --askpass-handoff consumes a one-shot SSH_ASKPASS
+                                    handoff file (never the secret itself)
   pylora connect [--vault <path>] [--dry-run] <query>
   pylora launch  [--vault <path>] [--dry-run] <query>
                                     Launch the vault connection matching <query> (a
@@ -255,6 +254,7 @@ struct RecordArgs {
     store_raw: bool,
     store_clean: bool,
     no_redact: bool,
+    askpass_handoff: Option<PathBuf>,
     command: Vec<String>,
 }
 
@@ -293,6 +293,7 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
     let mut no_raw = false;
     let mut no_clean = false;
     let mut no_redact = false;
+    let mut askpass_handoff = None;
     let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -318,6 +319,9 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
             "--no-raw" => no_raw = true,
             "--no-clean" => no_clean = true,
             "--no-redact" => no_redact = true,
+            "--askpass-handoff" => {
+                askpass_handoff = Some(PathBuf::from(take_value(&mut args, ASKPASS_HANDOFF_FLAG)?));
+            }
             "--" => {
                 command.extend(args);
                 break;
@@ -350,6 +354,7 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
         store_raw: !no_raw,
         store_clean: !no_clean,
         no_redact,
+        askpass_handoff,
         command,
     })
 }
@@ -373,6 +378,7 @@ fn parse_log_layout(raw: &str) -> Result<LogFolderLayout, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExecArgs {
     hold_on_error: bool,
+    askpass_handoff: Option<PathBuf>,
     command: Vec<String>,
 }
 
@@ -387,8 +393,20 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
     };
 
     let program = &parsed.command[0];
+    // Consume the one-shot handoff before spawning: the file is wiped and
+    // unlinked, and only this child sees the askpass variables.
+    let askpass_env = match askpass_handoff_env(parsed.askpass_handoff.as_deref()) {
+        Ok(env) => env,
+        Err(message) => {
+            eprintln!("pylora exec: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Inherited stdio, no shell and no pipes: the child owns the real TTY.
-    let status = match Command::new(program).args(&parsed.command[1..]).status() {
+    let mut command = Command::new(program);
+    command.args(&parsed.command[1..]).envs(&askpass_env);
+    let status = match command.status() {
         Ok(status) => status,
         Err(error) => {
             eprintln!("pylora exec: failed to spawn '{program}': {error}");
@@ -413,11 +431,15 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
 /// command.
 fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, String> {
     let mut hold_on_error = false;
+    let mut askpass_handoff = None;
     let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--hold-on-error" => hold_on_error = true,
+            "--askpass-handoff" => {
+                askpass_handoff = Some(PathBuf::from(take_value(&mut args, ASKPASS_HANDOFF_FLAG)?));
+            }
             "--" => {
                 command.extend(args);
                 break;
@@ -437,6 +459,7 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
 
     Ok(ExecArgs {
         hold_on_error,
+        askpass_handoff,
         command,
     })
 }
@@ -694,6 +717,10 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 
 /// Run the recorded command inside a PTY, echoing its output while capturing it.
 fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
+    // Consume the one-shot handoff first: it is wiped and unlinked, and only the
+    // recorded child ever sees the askpass variables.
+    let extra_env = askpass_handoff_env(args.askpass_handoff.as_deref())?;
+
     let store = match &args.log_dir {
         Some(dir) => SessionLogStore::new(dir),
         None => SessionLogStore::default_xdg().map_err(|error| error.to_string())?,
@@ -721,6 +748,7 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
         args: args.command[1..].to_vec(),
         cols,
         rows,
+        extra_env,
     };
     let outcome = run_pty_recorded(&config, writer, true).map_err(|error| error.to_string())?;
 
@@ -735,6 +763,41 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     }
 
     Ok(recorded_exit_code(outcome.exit_code))
+}
+
+/// Environment for the child named by a `--askpass-handoff` file.
+///
+/// The handoff holds only the helper path, socket path and one-time token; the
+/// wrapper wipes and unlinks it before returning, so the token is never left on
+/// disk and the variables reach the spawned client only.
+///
+/// # Errors
+///
+/// Returns a short message when the handoff cannot be read, is malformed, or is
+/// passed on a platform without the Unix-socket handoff.
+#[cfg(unix)]
+fn askpass_handoff_env(path: Option<&Path>) -> Result<BTreeMap<String, String>, String> {
+    match path {
+        Some(path) => {
+            pylora_launcher::read_and_unlink_handoff_file(path).map_err(|error| error.to_string())
+        }
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// `--askpass-handoff` needs the Unix-socket askpass handoff.
+///
+/// # Errors
+///
+/// Always returns a message when a handoff path was given.
+#[cfg(not(unix))]
+fn askpass_handoff_env(path: Option<&Path>) -> Result<BTreeMap<String, String>, String> {
+    match path {
+        Some(_) => Err(format!(
+            "{ASKPASS_HANDOFF_FLAG} is only supported on Unix platforms"
+        )),
+        None => Ok(BTreeMap::new()),
+    }
 }
 
 /// Terminal size: the real TTY size first, then `COLUMNS` / `LINES`, then 80x24.
@@ -1039,6 +1102,85 @@ mod tests {
 
         let error = parse_exec_args(args(&["stray", "--", "true"])).expect_err("stray");
         assert!(error.contains("unexpected argument 'stray'"), "{error}");
+    }
+
+    #[test]
+    fn parses_record_askpass_handoff_before_the_separator() {
+        let parsed = parse_record_args(args(&[
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--askpass-handoff",
+            "/run/user/1000/pa-0123456789ab/h",
+            "--",
+            "ssh",
+            "--",
+            "alice@example.com",
+        ]))
+        .expect("parse");
+
+        assert_eq!(
+            parsed.askpass_handoff,
+            Some(PathBuf::from("/run/user/1000/pa-0123456789ab/h"))
+        );
+        // The handoff flag is consumed; the child argv stays verbatim.
+        assert_eq!(
+            parsed.command,
+            ["ssh", "--", "alice@example.com"].map(str::to_owned)
+        );
+
+        let plain = parse_record_args(args(&[
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--",
+            "true",
+        ]))
+        .expect("parse");
+        assert!(plain.askpass_handoff.is_none());
+
+        let error = parse_record_args(args(&["--vault-root", "/tmp/vault", "--askpass-handoff"]))
+            .expect_err("dangling handoff flag");
+        assert_eq!(error, "missing value for --askpass-handoff");
+    }
+
+    #[test]
+    fn parses_exec_askpass_handoff_before_the_separator() {
+        let parsed = parse_exec_args(args(&[
+            "--hold-on-error",
+            "--askpass-handoff",
+            "/run/user/1000/pa-0123456789ab/h",
+            "--",
+            "ssh",
+            "--askpass-handoff",
+            "--",
+            "alice@example.com",
+        ]))
+        .expect("parse");
+
+        assert!(parsed.hold_on_error);
+        assert_eq!(
+            parsed.askpass_handoff,
+            Some(PathBuf::from("/run/user/1000/pa-0123456789ab/h"))
+        );
+        // Anything after the first `--` belongs to the child, including a flag
+        // that looks like ours.
+        assert_eq!(
+            parsed.command,
+            ["ssh", "--askpass-handoff", "--", "alice@example.com"].map(str::to_owned)
+        );
+
+        let plain = parse_exec_args(args(&["--", "true"])).expect("parse");
+        assert!(plain.askpass_handoff.is_none());
+
+        let error = parse_exec_args(args(&["--askpass-handoff"])).expect_err("dangling flag");
+        assert_eq!(error, "missing value for --askpass-handoff");
     }
 
     #[test]

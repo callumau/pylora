@@ -9,6 +9,7 @@
 //! optionally echoed to this process's stdout so the external terminal renders
 //! them natively.
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 
 #[cfg(unix)]
@@ -34,6 +35,10 @@ pub struct PtyRecordConfig {
     pub cols: u16,
     /// Initial PTY height in rows (`0` means [`DEFAULT_ROWS`]).
     pub rows: u16,
+    /// Extra environment for the child only (e.g. a one-shot `SSH_ASKPASS`
+    /// handoff). Never carries a secret: the handoff holds a socket path and a
+    /// one-time token, and the password stays in memory.
+    pub extra_env: BTreeMap<String, String>,
 }
 
 /// Result of one recorded PTY session.
@@ -102,6 +107,10 @@ pub fn run_pty_recorded(
     // argv only: a program plus arguments, never a shell command line.
     let mut command = CommandBuilder::new(&config.program);
     command.args(&config.args);
+    // Applied to the recorded child only, never to this process.
+    for (key, value) in &config.extra_env {
+        command.env(key, value);
+    }
     // Ghostty's single-instance daemon sets `TERM=xterm-ghostty` on spawned
     // tabs, which remote servers often lack terminfo for. Normalize to the
     // portable `xterm-256color` inside the recorded PTY.
@@ -343,6 +352,7 @@ mod tests {
             args: vec!["-c".to_owned(), script.to_owned()],
             cols: 80,
             rows: 24,
+            extra_env: BTreeMap::new(),
         }
     }
 
@@ -474,6 +484,7 @@ mod tests {
             args: vec!["-c".to_owned(), "printf 'sized\\n'".to_owned()],
             cols: 0,
             rows: 0,
+            extra_env: BTreeMap::new(),
         };
         let outcome = run_pty_recorded(&config, writer, false).expect("record");
 
@@ -483,6 +494,28 @@ mod tests {
             serde_json::from_str(cast.lines().next().expect("header")).expect("parse header");
         assert_eq!(header["width"], 80);
         assert_eq!(header["height"], 24);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_pty_child_receives_extra_env_only() {
+        let temp = TempDir::new("extra-env");
+        let writer = session_writer(&temp, "pty-extra-env", false, 80, 24);
+
+        let mut config = sh("printf '%s\\n' \"$PYLORA_TEST_HANDOFF_TOKEN\"");
+        config.extra_env.insert(
+            "PYLORA_TEST_HANDOFF_TOKEN".to_owned(),
+            "one-time-token".to_owned(),
+        );
+        let outcome = run_pty_recorded(&config, writer, false).expect("record");
+        assert_eq!(outcome.exit_code, 0);
+
+        let clean = fs::read_to_string(outcome.paths.clean_path.as_deref().expect("clean path"))
+            .expect("read clean");
+        assert_eq!(
+            clean.lines().next().unwrap_or_default().trim(),
+            "one-time-token"
+        );
     }
 
     #[cfg(unix)]
@@ -507,6 +540,7 @@ mod tests {
             args: Vec::new(),
             cols: 80,
             rows: 24,
+            extra_env: BTreeMap::new(),
         };
         assert!(matches!(
             run_pty_recorded(&config, writer, false),
