@@ -129,6 +129,88 @@ impl<'de> Deserialize<'de> for SecretRef {
     }
 }
 
+/// How a connection authenticates.
+///
+/// `SharedIdentity` defers every credential binding to a vault
+/// [`IdentityEntry`], so a team can share one identity across connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMethod {
+    #[default]
+    SshAgent,
+    SshKey,
+    Password,
+    SharedIdentity,
+}
+
+/// How a vault [`IdentityEntry`] authenticates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdentityAuthMethod {
+    #[default]
+    SshKey,
+    Password,
+    SshAgent,
+}
+
+/// One identity field: non-secret text, or a reference to a secret provider.
+///
+/// A plaintext password can never be stored here as text without being
+/// explicit about it, and secret-bearing fields always carry a [`SecretRef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
+pub enum FieldValue {
+    /// Non-secret value such as a username or an identity file path.
+    Text(String),
+    /// Password-manager-backed value such as `op://Team/Prod/username`.
+    SecretRef(SecretRef),
+}
+
+/// One shared identity in the vault (`identities/<id>.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdentityEntry {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub auth_method: IdentityAuthMethod,
+    /// Whether this identity's bindings may be pushed to a shared Git vault.
+    /// When `false` they stay in the local overlay only.
+    #[serde(default)]
+    pub share_bindings: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<FieldValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<FieldValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_fields: BTreeMap<String, FieldValue>,
+}
+
+impl IdentityEntry {
+    /// This identity as it may be written to a Git-tracked vault file.
+    ///
+    /// A private identity (`share_bindings == false`) keeps its name and auth
+    /// method in Git for team visibility, but every personal binding is
+    /// stripped so it can only ever live in the local overlay.
+    #[must_use]
+    pub fn for_vault_storage(&self) -> Self {
+        if self.share_bindings {
+            return self.clone();
+        }
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            auth_method: self.auth_method,
+            share_bindings: self.share_bindings,
+            username: None,
+            secret_ref: None,
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        }
+    }
+}
+
 /// One connection in the vault (`connections/<id>.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionEntry {
@@ -150,6 +232,12 @@ pub struct ConnectionEntry {
     /// SSH private key path passed via `-i`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
+    /// Authentication method, or `None` for the adapter's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<AuthMethod>,
+    /// Shared [`IdentityEntry`] this connection binds to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -340,6 +428,8 @@ mod tests {
             secret_ref: Some(SecretRef::OnePassword("vault/item".to_owned())),
             jump_host: None,
             identity_file: None,
+            auth_method: None,
+            identity_id: None,
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
             extra: BTreeMap::new(),
@@ -368,5 +458,157 @@ mod tests {
                 protocol
             );
         }
+    }
+
+    fn shared_identity() -> IdentityEntry {
+        IdentityEntry {
+            id: Uuid::nil(),
+            name: "prod-team".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("alice".to_owned())),
+            secret_ref: Some(SecretRef::OnePassword("Team/Prod/password".to_owned())),
+            identity_file: Some(FieldValue::Text("~/.ssh/id_ed25519".to_owned())),
+            custom_fields: BTreeMap::from([(
+                "passphrase".to_owned(),
+                FieldValue::SecretRef(SecretRef::Keychain("pylora/team-key".to_owned())),
+            )]),
+        }
+    }
+
+    #[test]
+    fn identity_round_trips_with_secret_references_only() {
+        let identity = shared_identity();
+        let json = serde_json::to_string(&identity).expect("serialize identity");
+
+        assert!(json.contains("op://Team/Prod/password"));
+        assert!(json.contains("keychain://pylora/team-key"));
+        assert!(json.contains("{\"kind\":\"text\",\"value\":\"alice\"}"));
+        assert!(!json.contains("hunter2"));
+        assert_eq!(
+            serde_json::from_str::<IdentityEntry>(&json).expect("round trip"),
+            identity
+        );
+    }
+
+    #[test]
+    fn private_identity_strips_personal_bindings_for_vault_storage() {
+        let mut identity = shared_identity();
+        identity.share_bindings = false;
+
+        let stored = identity.for_vault_storage();
+        assert_eq!(stored.id, identity.id);
+        assert_eq!(stored.name, identity.name);
+        assert_eq!(stored.auth_method, identity.auth_method);
+        assert!(!stored.share_bindings);
+        assert_eq!(stored.username, None);
+        assert_eq!(stored.secret_ref, None);
+        assert_eq!(stored.identity_file, None);
+        assert!(stored.custom_fields.is_empty());
+
+        let json = serde_json::to_string(&stored).expect("serialize identity");
+        assert!(!json.contains("alice"), "{json}");
+        assert!(!json.contains("op://"), "{json}");
+        assert!(!json.contains("keychain://"), "{json}");
+        assert!(!json.contains("id_ed25519"), "{json}");
+
+        // A shared identity keeps every binding it was given.
+        assert_eq!(shared_identity().for_vault_storage(), shared_identity());
+    }
+
+    #[test]
+    fn auth_methods_use_kebab_case_and_defaults() {
+        assert_eq!(AuthMethod::default(), AuthMethod::SshAgent);
+        assert_eq!(IdentityAuthMethod::default(), IdentityAuthMethod::SshKey);
+
+        for (method, wire) in [
+            (AuthMethod::SshAgent, "ssh-agent"),
+            (AuthMethod::SshKey, "ssh-key"),
+            (AuthMethod::Password, "password"),
+            (AuthMethod::SharedIdentity, "shared-identity"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&method).expect("serialize auth method"),
+                format!("\"{wire}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<AuthMethod>(&format!("\"{wire}\"")).expect("deserialize"),
+                method
+            );
+        }
+
+        for (method, wire) in [
+            (IdentityAuthMethod::SshKey, "ssh-key"),
+            (IdentityAuthMethod::Password, "password"),
+            (IdentityAuthMethod::SshAgent, "ssh-agent"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&method).expect("serialize identity auth method"),
+                format!("\"{wire}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<IdentityAuthMethod>(&format!("\"{wire}\""))
+                    .expect("deserialize"),
+                method
+            );
+        }
+    }
+
+    #[test]
+    fn connections_written_before_shared_identities_still_load() {
+        let legacy = serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "prod",
+            "protocol": "ssh",
+            "host": "example.com",
+            "port": 22,
+            "username": "alice",
+            "tags": ["prod"],
+            "logging_enabled": false,
+        });
+
+        let connection: ConnectionEntry =
+            serde_json::from_value(legacy).expect("deserialize legacy connection");
+        assert_eq!(connection.auth_method, None);
+        assert_eq!(connection.identity_id, None);
+
+        // And absent fields never show up in canonical output.
+        let json = serde_json::to_string(&connection).expect("serialize connection");
+        assert!(!json.contains("auth_method"), "{json}");
+        assert!(!json.contains("identity_id"), "{json}");
+    }
+
+    #[test]
+    fn shared_identity_connection_links_round_trip() {
+        let identity = shared_identity();
+        let mut connection = ConnectionEntry {
+            id: Uuid::nil(),
+            name: "prod".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: "example.com".to_owned(),
+            port: Some(22),
+            username: None,
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            auth_method: Some(AuthMethod::SharedIdentity),
+            identity_id: Some(identity.id),
+            tags: Vec::new(),
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        };
+
+        let json = serde_json::to_string(&connection).expect("serialize connection");
+        assert!(json.contains("\"shared-identity\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ConnectionEntry>(&json).expect("round trip"),
+            connection
+        );
+
+        connection.auth_method = None;
+        connection.identity_id = None;
+        let json = serde_json::to_string(&connection).expect("serialize connection");
+        assert!(!json.contains("shared-identity"), "{json}");
     }
 }

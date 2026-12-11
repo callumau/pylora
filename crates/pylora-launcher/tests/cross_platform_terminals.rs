@@ -65,6 +65,8 @@ fn ancient_ssh_spec() -> LaunchSpec {
         secret_ref: Some(SecretRef::OnePassword("infra/core-sw-01/ssh".to_owned())),
         jump_host: None,
         identity_file: None,
+        auth_method: None,
+        identity_id: None,
         tags: vec!["network".to_owned()],
         logging_enabled: true,
         extra: BTreeMap::new(),

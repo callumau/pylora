@@ -94,6 +94,8 @@ fn canary_connection(id: Uuid, folder_id: Uuid) -> ConnectionEntry {
         )),
         jump_host: None,
         identity_file: None,
+        auth_method: None,
+        identity_id: None,
         tags: vec!["canary-tag".to_owned()],
         logging_enabled: true,
         extra: BTreeMap::new(),

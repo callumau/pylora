@@ -11,7 +11,10 @@ pub mod overlay;
 pub mod traits;
 pub mod validation;
 
-pub use model::{ConnectionEntry, FolderEntry, ProtocolKind, SecretRef, VaultManifest};
+pub use model::{
+    AuthMethod, ConnectionEntry, FieldValue, FolderEntry, IdentityAuthMethod, IdentityEntry,
+    ProtocolKind, SecretRef, VaultManifest,
+};
 pub use overlay::{OverlayError, VariableLayers, resolve_template};
 pub use traits::{
     CoreError, DeviceDiscovery, DiscoveredDevice, LaunchSpec, ProtocolAdapter, SecretProvider,

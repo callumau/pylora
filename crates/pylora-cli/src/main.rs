@@ -36,6 +36,24 @@ use std::path::Path;
 #[cfg(unix)]
 use secrecy::ExposeSecret;
 
+/// Subcommands the CLI itself owns.
+///
+/// Anything else as the first argument is OpenSSH's password prompt when the
+/// askpass environment points at this binary (see [`is_askpass_prompt_invocation`]).
+const KNOWN_SUBCOMMANDS: [&str; 11] = [
+    "-V",
+    "--version",
+    "info",
+    "discover",
+    "status",
+    "record",
+    "exec",
+    "connect",
+    "launch",
+    "-h",
+    "--help",
+];
+
 const USAGE: &str = "\
 Pylora — Git-driven remote connection manager (headless CLI)
 
@@ -60,15 +78,20 @@ Usage:
                                     print its argv with --dry-run
   pylora --help                     Show this help";
 
-#[cfg(unix)]
 const ASKPASS_SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
-#[cfg(unix)]
 const ASKPASS_TOKEN_ENV: &str = "PYLORA_ASKPASS_TOKEN";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
+    let first = args.next();
 
-    match args.next().as_deref() {
+    // OpenSSH invokes `$SSH_ASKPASS "<prompt>"` — never `pylora askpass` — so a
+    // prompt-shaped first argument under our askpass environment is the helper.
+    if is_askpass_prompt_invocation(first.as_deref(), askpass_env_present()) {
+        return run_askpass();
+    }
+
+    match first.as_deref() {
         Some("-V" | "--version") => {
             println!("pylora {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -79,7 +102,6 @@ fn main() -> ExitCode {
             println!("Logging: lossless raw PTY capture plus VT100 clean transcript");
             ExitCode::SUCCESS
         }
-        Some("askpass") => run_askpass(),
         Some("discover") => run_discover(),
         Some("status") => run_status(),
         Some("record") => run_record(args),
@@ -94,6 +116,27 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Whether this process was started as the self-invoked `SSH_ASKPASS` helper.
+///
+/// OpenSSH runs `$SSH_ASKPASS "alice@prod's password: "`, so the prompt is the
+/// first and only argument. `pylora askpass` is still accepted, while every real
+/// subcommand keeps working even when it inherits our askpass environment (for
+/// example `pylora record` wrapping the `ssh` process it was configured for).
+fn is_askpass_prompt_invocation(first_arg: Option<&str>, has_askpass_env: bool) -> bool {
+    let Some(first_arg) = first_arg else {
+        return false;
+    };
+    if first_arg == "askpass" {
+        return true;
+    }
+    has_askpass_env && !KNOWN_SUBCOMMANDS.contains(&first_arg)
+}
+
+/// Whether our askpass handoff environment is present in this process.
+fn askpass_env_present() -> bool {
+    std::env::var_os(ASKPASS_SOCKET_ENV).is_some() || std::env::var_os(ASKPASS_TOKEN_ENV).is_some()
 }
 
 /// `pylora askpass`: fetch the secret from the parent's local socket and write
@@ -1045,6 +1088,8 @@ mod tests {
             secret_ref: None,
             jump_host: None,
             identity_file: None,
+            auth_method: None,
+            identity_id: None,
             tags: Vec::new(),
             logging_enabled: false,
             extra: BTreeMap::new(),
@@ -1230,6 +1275,38 @@ mod tests {
             )),
             "unavailable (SSH_AUTH_SOCK is not set)"
         );
+    }
+
+    #[test]
+    fn openssh_prompt_arguments_dispatch_to_the_askpass_helper() {
+        // OpenSSH runs `$SSH_ASKPASS "alice@prod's password: "`.
+        assert!(is_askpass_prompt_invocation(
+            Some("alice@prod's password: "),
+            true
+        ));
+        assert!(is_askpass_prompt_invocation(Some("askpass"), false));
+        assert!(is_askpass_prompt_invocation(Some("askpass"), true));
+
+        // A prompt is only a prompt while our askpass environment is present.
+        assert!(!is_askpass_prompt_invocation(
+            Some("alice@prod's password: "),
+            false
+        ));
+        assert!(!is_askpass_prompt_invocation(None, true));
+    }
+
+    #[test]
+    fn real_subcommands_win_over_an_inherited_askpass_environment() {
+        for subcommand in KNOWN_SUBCOMMANDS {
+            assert!(
+                !is_askpass_prompt_invocation(Some(subcommand), true),
+                "'{subcommand}' must stay a subcommand"
+            );
+        }
+        // In particular, wrapping ssh in the logger must keep working while
+        // the askpass variables are exported.
+        assert!(!is_askpass_prompt_invocation(Some("record"), true));
+        assert!(!is_askpass_prompt_invocation(Some("exec"), true));
     }
 
     #[cfg(unix)]
