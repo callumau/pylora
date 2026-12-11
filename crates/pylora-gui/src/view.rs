@@ -1701,6 +1701,7 @@ impl PyloraApp {
     ) -> Stateful<Div> {
         let id = identity.id;
         let overridden = self.state.has_identity_override(id);
+        let confirming = self.state.pending_delete_identity_id == Some(id);
         let surface: Hsla = rgb(theme::surface()).into();
 
         let mut badges = div().flex().flex_row().items_center().gap_1().child(badge(
@@ -1753,13 +1754,34 @@ impl PyloraApp {
             );
         }
         actions = actions.child(
-            settings_pill(("identity-delete", index), "Delete", false).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.state.delete_identity(id);
-                    cx.notify();
+            settings_pill(
+                ("identity-delete", index),
+                if confirming {
+                    "Confirm Delete"
+                } else {
+                    "Delete"
                 },
-            )),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.state.pending_delete_identity_id == Some(id) {
+                    this.state.delete_identity(id);
+                } else {
+                    this.state.request_delete_identity(id);
+                }
+                cx.notify();
+            })),
         );
+        if confirming {
+            actions = actions.child(
+                settings_pill(("identity-delete-cancel", index), "Cancel", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.cancel_delete_identity();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
 
         div()
             .id(("identity", index))

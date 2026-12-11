@@ -442,6 +442,8 @@ pub struct AppState {
     pub vault_encrypted: bool,
     /// Connection whose inline `Delete` button awaits a second click.
     pub pending_delete_id: Option<Uuid>,
+    /// Identity whose inline `Delete` button awaits a second click.
+    pub pending_delete_identity_id: Option<Uuid>,
     /// Inline shared-identity editor (Settings → Identities), if open.
     pub identity_form: Option<IdentityFormState>,
     /// Inline local-override editor for one identity, if open.
@@ -655,6 +657,7 @@ impl AppState {
             locked,
             vault_encrypted,
             pending_delete_id: None,
+            pending_delete_identity_id: None,
             identity_form: None,
             identity_override: None,
             encryption: VaultEncryptionState::new(),
@@ -739,6 +742,7 @@ impl AppState {
             locked: false,
             vault_encrypted: false,
             pending_delete_id: None,
+            pending_delete_identity_id: None,
             identity_form: None,
             identity_override: None,
             encryption: VaultEncryptionState::new(),
@@ -1074,10 +1078,15 @@ impl AppState {
     /// Close the Settings popup (Escape, backdrop click or Close button).
     ///
     /// Any inline editor is dismissed as well, so its key handling can never
-    /// leak past the closed popup.
+    /// leak past the closed popup — and the vault-password buffers are wiped
+    /// instead of lingering in the heap behind a closed card.
     pub fn close_settings(&mut self) {
         self.show_settings = false;
         self.filename_template_editor = None;
+        self.identity_form = None;
+        self.identity_override = None;
+        self.encryption.reset();
+        self.pending_delete_identity_id = None;
     }
 
     /// Advance the welcome tour one step.
@@ -2169,15 +2178,29 @@ impl AppState {
             self.status = StatusMessage::error("Edit failed: identity not found");
             return;
         };
-        let resolved = resolve_identity(&identity, &self.overlay);
+        // A shared identity is edited strictly from its Git-tracked fields.
+        // Merging this user's overlay here would write Bob's personal secret
+        // manager reference into the team-visible vault file.
+        let form = if identity.share_bindings {
+            IdentityFormState::new_edit(
+                &identity,
+                identity.username.as_ref(),
+                identity.secret_ref.as_ref(),
+                identity.identity_file.as_ref(),
+                identity.custom_fields.clone(),
+            )
+        } else {
+            let resolved = resolve_identity(&identity, &self.overlay);
+            IdentityFormState::new_edit(
+                &identity,
+                resolved.username.as_ref(),
+                resolved.secret_ref.as_ref(),
+                resolved.identity_file.as_ref(),
+                resolved.custom_fields.clone(),
+            )
+        };
         self.identity_override = None;
-        self.identity_form = Some(IdentityFormState::new_edit(
-            &identity,
-            resolved.username.as_ref(),
-            resolved.secret_ref.as_ref(),
-            resolved.identity_file.as_ref(),
-            resolved.custom_fields.clone(),
-        ));
+        self.identity_form = Some(form);
         self.status = StatusMessage::idle(format!(
             "Editing identity '{}' — Enter saves, Esc cancels",
             identity.name
@@ -2262,6 +2285,27 @@ impl AppState {
         self.status = StatusMessage::error(format!("Save failed: {error}"));
     }
 
+    /// Arm the two-click delete for one identity.
+    ///
+    /// The first click only arms [`Self::pending_delete_identity_id`], so a
+    /// stray click can never remove a vault entity.
+    pub fn request_delete_identity(&mut self, id: Uuid) {
+        let Some(name) = self.identity_name(id).map(str::to_owned) else {
+            self.status = StatusMessage::error("Delete failed: identity not found");
+            return;
+        };
+        self.pending_delete_identity_id = Some(id);
+        self.status = StatusMessage::warning(format!(
+            "Confirm delete of '{name}' — click Confirm Delete to remove it from the vault"
+        ));
+    }
+
+    /// Disarm a pending identity delete without touching the vault.
+    pub fn cancel_delete_identity(&mut self) {
+        self.pending_delete_identity_id = None;
+        self.status = StatusMessage::idle("Delete cancelled");
+    }
+
     /// Delete one identity, its file, and this user's private bindings.
     pub fn delete_identity(&mut self, id: Uuid) {
         if self.locked {
@@ -2272,6 +2316,7 @@ impl AppState {
             self.status = StatusMessage::error("Delete failed: identity not found");
             return;
         };
+        self.pending_delete_identity_id = None;
 
         let deleted = (|| -> Result<(), String> {
             let repository = self.repository()?;
@@ -2365,13 +2410,21 @@ impl AppState {
                 return;
             }
         };
+        // The editor only owns username, secret reference and key path, so any
+        // `custom_fields` this user already bound must survive the save.
+        let custom_fields = self
+            .overlay
+            .identity_overrides
+            .get(&editor.identity_id)
+            .map(|local| local.custom_fields.clone())
+            .unwrap_or_default();
         self.overlay.identity_overrides.insert(
             editor.identity_id,
             IdentityLocalOverride {
                 username: bindings.username,
                 secret_ref: bindings.secret_ref,
                 identity_file: bindings.identity_file,
-                custom_fields: BTreeMap::new(),
+                custom_fields,
             },
         );
         match self.persist_overlay() {
@@ -2647,11 +2700,16 @@ impl AppState {
             self.unlocked_key = Some(UnlockedKey::new(key));
             self.vault_encrypted = true;
             let git = self.git_repo()?;
-            commit_vault(
-                &git,
-                &VAULT_TRACKED_PATHS,
-                "vault: enable password encryption",
-            )?;
+            let status = git
+                .status()
+                .map_err(|error| format!("Cannot read Git status: {error}"))?;
+            let candidates = VAULT_TRACKED_PATHS.map(str::to_owned);
+            let paths = self.stageable_vault_paths(&candidates, &status);
+            if paths.is_empty() {
+                return Ok(());
+            }
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            commit_vault(&git, &paths, "vault: enable password encryption")?;
             self.reload_catalog()?;
             self.refresh_git();
             Ok(())
@@ -2921,6 +2979,7 @@ impl AppState {
         self.selected = None;
         self.selected_discovered = None;
         self.pending_delete_id = None;
+        self.pending_delete_identity_id = None;
         self.key_picker_open = false;
         self.local_ssh_keys.clear();
         self.status = StatusMessage::idle(
@@ -3135,6 +3194,29 @@ impl AppState {
             .and_then(|id| self.discovered.iter().find(|device| device.id == id))
     }
 
+    /// Vault paths that `git add --` can actually stage.
+    ///
+    /// [`VAULT_TRACKED_PATHS`] names paths that may not exist yet: a vault
+    /// created before shared identities shipped has no `identities/`
+    /// directory, and `vault.key.json` only appears once encryption is
+    /// enabled. Staging a missing pathspec aborts the whole `git add` with
+    /// "pathspec ... did not match any files", so missing paths are dropped.
+    /// A tracked deletion stays stageable even though the file is gone, and
+    /// `git status` reports it as tracked, so it is kept.
+    fn stageable_vault_paths(&self, candidates: &[String], status: &[StatusEntry]) -> Vec<String> {
+        candidates
+            .iter()
+            .filter(|path| {
+                let path = path.as_str();
+                self.vault_root.join(path).exists()
+                    || status
+                        .iter()
+                        .any(|entry| entry.index_status != '?' && entry.path == path)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Vault repository handle for the bound root.
     fn repository(&self) -> Result<VaultRepository, String> {
         VaultRepository::open(&self.vault_root)
@@ -3277,7 +3359,11 @@ impl AppState {
             if status.is_empty() {
                 return Ok(None);
             }
-            let paths = vault_status_paths(&status);
+            let candidates = vault_status_paths(&status);
+            if candidates.is_empty() {
+                return Ok(Some(0));
+            }
+            let paths = self.stageable_vault_paths(&candidates, &status);
             if paths.is_empty() {
                 return Ok(Some(0));
             }
@@ -7039,6 +7125,43 @@ mod tests {
     }
 
     #[test]
+    fn enabling_encryption_stages_a_vault_without_an_identities_directory() {
+        let temp = TempDir::new("encrypt-pre-existing");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+
+        // A vault created before `identities/` shipped has no such directory;
+        // staging it anyway made `git add --` fail with a pathspec error.
+        std::fs::remove_dir_all(vault_root.join("identities")).expect("remove identities");
+        assert!(!vault_root.join("identities").exists());
+        let history_before = state.git_history.len();
+
+        let password = "correct horse battery";
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(&mut state, EncryptionField::Confirm, password);
+        state.submit_vault_encryption();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.vault_encrypted);
+        assert!(vault_root.join("vault.json").is_file());
+        assert!(vault_root.join("vault.key.json").is_file());
+        let sealed = state.connections.first().cloned().expect("connection");
+        assert!(
+            vault_root
+                .join("connections")
+                .join(format!("{}.enc", sealed.id))
+                .is_file()
+        );
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: enable password encryption"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+    }
+
+    #[test]
     fn shared_identity_bindings_go_to_git_and_personal_ones_to_the_overlay() {
         let temp = TempDir::new("identities");
         let vault_root = temp.join("vault");
@@ -7175,6 +7298,146 @@ mod tests {
             .expect("overlay")
             .expect("overlay file");
         assert!(!overlay.identity_overrides.contains_key(&identity_id));
+    }
+
+    #[test]
+    fn saving_an_identity_override_keeps_its_custom_fields() {
+        let temp = TempDir::new("identity-override-custom-fields");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store.clone());
+        let identity_id = add_identity(&mut state, "team-admin", true);
+
+        state.overlay.identity_overrides.insert(
+            identity_id,
+            IdentityLocalOverride {
+                username: None,
+                secret_ref: None,
+                identity_file: None,
+                custom_fields: BTreeMap::from([(
+                    "prod_user".to_owned(),
+                    FieldValue::Text("alice".to_owned()),
+                )]),
+            },
+        );
+
+        state.open_identity_override(identity_id);
+        {
+            let editor = state.identity_override.as_mut().expect("override editor");
+            editor.secret_ref = "keychain://pylora/alice-team".to_owned();
+        }
+        state.save_identity_override();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        let local = overlay
+            .identity_overrides
+            .get(&identity_id)
+            .expect("override bindings");
+        assert_eq!(
+            local.custom_fields.get("prod_user"),
+            Some(&FieldValue::Text("alice".to_owned())),
+            "the override editor must not drop custom fields it does not edit"
+        );
+        assert_eq!(
+            local.secret_ref.as_ref().map(SecretRef::as_uri).as_deref(),
+            Some("keychain://pylora/alice-team")
+        );
+    }
+
+    #[test]
+    fn editing_a_shared_identity_never_merges_the_local_overlay() {
+        let temp = TempDir::new("identity-shared-edit");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let shared_id = add_identity(&mut state, "team-admin", true);
+        let shared_path = vault_root
+            .join("identities")
+            .join(format!("{shared_id}.json"));
+
+        // Bob binds the same shared identity to his own password manager item.
+        state.overlay.identity_overrides.insert(
+            shared_id,
+            IdentityLocalOverride {
+                username: Some(FieldValue::Text("bob".to_owned())),
+                secret_ref: Some(
+                    SecretRef::parse("keepassxc://~/bob.kdbx#prod").expect("local ref"),
+                ),
+                identity_file: None,
+                custom_fields: BTreeMap::new(),
+            },
+        );
+        state.persist_overlay().expect("save overlay");
+
+        // Editing the shared identity prefills from the Git-tracked fields only.
+        state.open_identity_form_edit(shared_id);
+        {
+            let form = state.identity_form.as_ref().expect("edit form");
+            assert_eq!(form.secret_ref, "op://Team/team-admin/password");
+            assert_eq!(form.username, "op://Team/team-admin/username");
+            assert!(form.share_bindings);
+        }
+        state.save_identity_form();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+
+        let raw = std::fs::read_to_string(&shared_path).expect("shared identity file");
+        assert!(raw.contains("op://Team/team-admin/password"), "{raw}");
+        assert!(
+            !raw.contains("keepassxc://"),
+            "a personal overlay binding leaked into Git: {raw}"
+        );
+        assert!(!raw.contains("bob"), "{raw}");
+
+        // Bob's personal binding is untouched by the shared edit.
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        let local = overlay
+            .identity_overrides
+            .get(&shared_id)
+            .expect("local override");
+        assert_eq!(
+            local.secret_ref.as_ref().map(SecretRef::as_uri).as_deref(),
+            Some("keepassxc://~/bob.kdbx#prod")
+        );
+    }
+
+    #[test]
+    fn closing_settings_dismisses_every_inline_editor() {
+        let mut state = state();
+        state.open_settings_section(SettingsSection::Identities);
+        state.start_editing_filename_template();
+        state.identity_form = Some(IdentityFormState::new_add());
+        state.identity_override = Some(IdentityOverrideState::new(
+            Uuid::new_v4(),
+            "team-admin".to_owned(),
+            None,
+            None,
+            None,
+        ));
+        type_encryption(
+            &mut state,
+            EncryptionField::Password,
+            "correct horse battery",
+        );
+        state.pending_delete_identity_id = Some(Uuid::new_v4());
+        assert!(state.settings_editor_active());
+
+        state.close_settings();
+
+        assert!(!state.show_settings);
+        assert_eq!(state.filename_template_editor, None);
+        assert!(state.identity_form.is_none());
+        assert!(state.identity_override.is_none());
+        assert!(state.encryption.is_empty(EncryptionField::Password));
+        assert!(!state.encryption.is_active());
+        assert_eq!(state.pending_delete_identity_id, None);
+        assert!(!state.settings_editor_active());
     }
 
     #[test]

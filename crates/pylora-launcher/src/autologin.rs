@@ -425,8 +425,43 @@ fn wipe_and_unlink(path: &Path) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::sync::Mutex;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    /// Serializes mock-script write + exec in this test binary.
+    ///
+    /// On Linux a `fork` in another test thread inherits a just-opened write
+    /// handle to a script, which makes executing it fail with
+    /// `Text file busy (os error 26)`.
+    #[cfg(unix)]
+    static VNC_SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Distinguishes the mock directories of tests running in one process.
+    #[cfg(unix)]
+    static VNC_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    fn vnc_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        VNC_SCRIPT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A fresh mock directory unique to this test run.
+    #[cfg(unix)]
+    fn unique_vnc_dir(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "pylora-test-vnc-{label}-{}-{}",
+            std::process::id(),
+            VNC_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("stub dir");
+        path
+    }
 
     fn secret(value: &str) -> SecretString {
         SecretString::from(value.to_owned())
@@ -559,9 +594,8 @@ mod tests {
     fn obfuscates_the_vnc_password_file_then_removes_it() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("pylora-test-vncviewer-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("stub dir");
+        let _serial = vnc_test_lock();
+        let dir = unique_vnc_dir("viewer");
         let viewer = dir.join("vncviewer");
         let vncpasswd = dir.join("vncpasswd");
         let captured = dir.join("captured");
@@ -609,11 +643,8 @@ mod tests {
     fn reports_a_missing_vncpasswd_helper() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "pylora-test-vnc-no-vncpasswd-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("stub dir");
+        let _serial = vnc_test_lock();
+        let dir = unique_vnc_dir("no-vncpasswd");
         let viewer = dir.join("vncviewer");
         fs::write(&viewer, "#!/bin/sh\nexit 0\n").expect("viewer stub");
         fs::set_permissions(&viewer, fs::Permissions::from_mode(0o700)).expect("chmod viewer");

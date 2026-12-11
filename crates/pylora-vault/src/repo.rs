@@ -490,18 +490,23 @@ impl VaultRepository {
     }
 
     /// Tighten an existing vault on disk to owner-only permissions.
+    ///
+    /// Migration is best-effort: a read-only mount or a root-squashed share
+    /// refuses the chmod, and that must never stop the vault from opening.
+    /// Writes stay strictly `0600` (see [`write_private_file`]).
     fn restrict_permissions(&self) -> Result<(), VaultError> {
-        restrict_dir(&self.root)?;
+        migrate_permissions(&self.root, 0o700)?;
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             let path = self.root.join(dir);
             if path.is_dir() {
-                restrict_dir(&path)?;
+                migrate_permissions(&path, 0o700)?;
+                restrict_entity_files(&path)?;
             }
         }
         for file in [MANIFEST_FILE, KEYRING_FILE] {
             let path = self.root.join(file);
             if path.is_file() {
-                restrict_file(&path)?;
+                migrate_permissions(&path, 0o600)?;
             }
         }
         Ok(())
@@ -700,19 +705,6 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), VaultError> {
 }
 
 #[cfg(unix)]
-fn restrict_dir(path: &Path) -> Result<(), VaultError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| io_error(path, error))
-}
-
-#[cfg(not(unix))]
-fn restrict_dir(_path: &Path) -> Result<(), VaultError> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn restrict_file(path: &Path) -> Result<(), VaultError> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -722,6 +714,50 @@ fn restrict_file(path: &Path) -> Result<(), VaultError> {
 
 #[cfg(not(unix))]
 fn restrict_file(_path: &Path) -> Result<(), VaultError> {
+    Ok(())
+}
+
+/// Whether a chmod failure only means this mount cannot be tightened.
+///
+/// `EPERM` covers a root-squashed network share and `EROFS` a read-only
+/// mount; neither may block opening a vault.
+#[cfg(unix)]
+fn is_immutable_mount(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Tighten one existing path during the open-time permission migration.
+#[cfg(unix)]
+fn migrate_permissions(path: &Path, mode: u32) -> Result<(), VaultError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        Ok(()) => Ok(()),
+        Err(error) if is_immutable_mount(&error) => Ok(()),
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+#[cfg(not(unix))]
+fn migrate_permissions(_path: &Path, _mode: u32) -> Result<(), VaultError> {
+    Ok(())
+}
+
+/// Tighten every regular file inside one entity directory (`folders/`,
+/// `connections/`, `identities/`) so vaults written before entity files were
+/// `0600` are migrated on open.
+fn restrict_entity_files(dir: &Path) -> Result<(), VaultError> {
+    let entries = fs::read_dir(dir).map_err(|error| io_error(dir, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error(dir, error))?;
+        let path = entry.path();
+        if path.is_file() {
+            migrate_permissions(&path, 0o600)?;
+        }
+    }
     Ok(())
 }
 
@@ -1333,6 +1369,15 @@ mod tests {
                 Some(&vmk),
             )
             .expect("save connection");
+        let folder_rel = repository
+            .save_folder(&folder(Uuid::from_u128(86), "prod"), Some(&vmk))
+            .expect("save folder");
+        let identity_rel = repository
+            .save_identity(
+                &identity(Uuid::from_u128(87), "prod-team", true),
+                Some(&vmk),
+            )
+            .expect("save identity");
 
         // Simulate a vault written before owner-only permissions were enforced.
         let loosen = |path: &Path, mode: u32| {
@@ -1345,7 +1390,13 @@ mod tests {
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             loosen(&root.join(dir), 0o755);
         }
-        for file in [MANIFEST_FILE, KEYRING_FILE, connection_rel.as_str()] {
+        for file in [
+            MANIFEST_FILE,
+            KEYRING_FILE,
+            connection_rel.as_str(),
+            folder_rel.as_str(),
+            identity_rel.as_str(),
+        ] {
             loosen(&root.join(file), 0o644);
         }
 
@@ -1355,7 +1406,13 @@ mod tests {
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             assert_eq!(mode_of(&root.join(dir)), 0o700, "directory {dir}");
         }
-        for file in [MANIFEST_FILE, KEYRING_FILE] {
+        for file in [
+            MANIFEST_FILE,
+            KEYRING_FILE,
+            connection_rel.as_str(),
+            folder_rel.as_str(),
+            identity_rel.as_str(),
+        ] {
             assert_eq!(mode_of(&root.join(file)), 0o600, "file {file}");
         }
     }

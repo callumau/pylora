@@ -366,12 +366,27 @@ fn ran_successfully(spec: &LaunchSpec) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Whether `inner` may be handed to a terminal's new-tab IPC.
+///
+/// The IPC paths (`ghostty +new-tab`, `wezterm cli spawn`) run the command
+/// inside an *already running* terminal process, so the child inherits that
+/// process's environment instead of the one attached to `inner`. An
+/// `SSH_ASKPASS` handoff (`PYLORA_ASKPASS_SOCK`, `PYLORA_ASKPASS_TOKEN`,
+/// `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`) would be dropped and the login would
+/// hang on a prompt, so those launches spawn a fresh window instead, where
+/// `Command::envs` carries the whole spec environment.
+#[must_use]
+fn should_use_new_tab_ipc(inner: &LaunchSpec) -> bool {
+    !inner.env.contains_key("PYLORA_ASKPASS_SOCK") && !inner.env.contains_key("SSH_ASKPASS")
+}
+
 /// Launch `inner` in an external terminal, auto-detecting one when `preferred`
 /// is `None`.
 ///
 /// A sibling `pylora` CLI wraps the command in `exec --hold-on-error`, so a
 /// failed login stays visible for copying. Terminals that can open a tab in a
-/// running instance do so, then the existing window is focused best-effort.
+/// running instance do so, then the existing window is focused best-effort,
+/// except when an `SSH_ASKPASS` handoff must keep its environment.
 ///
 /// # Errors
 ///
@@ -399,15 +414,26 @@ pub fn launch_in_terminal(
 
     match kind {
         TerminalKind::Ghostty => {
-            if ran_successfully(&GhosttyAdapter.wrap_new_tab(&effective, title)?) {
+            let ipc = should_use_new_tab_ipc(&effective);
+            if ipc && ran_successfully(&GhosttyAdapter.wrap_new_tab(&effective, title)?) {
                 focus_terminal_window(kind);
                 return Ok("Opened new tab in Ghostty".to_owned());
             }
-            spawn_launch_spec(&GhosttyAdapter.wrap_single_instance(&effective, title)?)?;
+            let spec = if ipc {
+                GhosttyAdapter.wrap_single_instance(&effective, title)?
+            } else {
+                // An askpass handoff must not travel through Ghostty's
+                // single-instance IPC either: only a direct spawn carries
+                // `Command::envs(&spec.env)` to the child.
+                GhosttyAdapter.wrap_command(&effective, title)?
+            };
+            spawn_launch_spec(&spec)?;
             Ok("Launched Ghostty window".to_owned())
         }
         TerminalKind::WezTerm => {
-            if ran_successfully(&kind.wrap_new_tab(&effective, title)?) {
+            if should_use_new_tab_ipc(&effective)
+                && ran_successfully(&kind.wrap_new_tab(&effective, title)?)
+            {
                 focus_terminal_window(kind);
                 return Ok("Opened new tab in WezTerm".to_owned());
             }
@@ -451,6 +477,23 @@ mod tests {
         let spec = kind.wrap_command(&inner, title).expect("wrapped");
         assert_eq!(spec.env, inner.env, "inner env preserved for {kind:?}");
         (spec.program, spec.args)
+    }
+
+    #[test]
+    fn askpass_handoffs_never_take_the_terminal_new_tab_ipc() {
+        // A plain launch may reuse a running terminal's tab.
+        assert!(should_use_new_tab_ipc(&inner_spec()));
+
+        // An askpass handoff must spawn a fresh window: the IPC paths drop the
+        // child environment, so SSH would lose its askpass socket and token.
+        for key in ["PYLORA_ASKPASS_SOCK", "SSH_ASKPASS"] {
+            let mut inner = inner_spec();
+            inner.env.insert(key.to_owned(), "value".to_owned());
+            assert!(
+                !should_use_new_tab_ipc(&inner),
+                "askpass env {key} must bypass the new-tab IPC"
+            );
+        }
     }
 
     #[test]

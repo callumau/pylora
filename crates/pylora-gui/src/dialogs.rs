@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use secrecy::SecretString;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use pylora_core::{
     AuthMethod, ConnectionEntry, FieldValue, FolderEntry, IdentityAuthMethod, IdentityEntry,
@@ -1685,9 +1685,12 @@ impl VaultEncryptionState {
     }
 
     /// Clear both buffers and leave the card idle.
+    ///
+    /// `String::clear` only resets the length, leaving the typed password in
+    /// the heap; `Zeroize` overwrites those bytes first.
     pub fn reset(&mut self) {
-        self.password.clear();
-        self.confirm.clear();
+        Zeroize::zeroize(&mut *self.password);
+        Zeroize::zeroize(&mut *self.confirm);
         self.active = None;
         self.error = None;
     }
@@ -1713,7 +1716,7 @@ impl VaultEncryptionState {
             return Err(message);
         }
         let password = std::mem::take(&mut *self.password);
-        self.confirm.clear();
+        Zeroize::zeroize(&mut *self.confirm);
         self.active = None;
         self.error = None;
         Ok(SecretString::from(password))
@@ -1782,7 +1785,7 @@ impl UnlockDialogState {
 
     /// Clear the typed password buffer (Ctrl+U).
     pub fn clear(&mut self) {
-        self.password.clear();
+        Zeroize::zeroize(&mut *self.password);
         self.error = None;
     }
 
