@@ -21,6 +21,9 @@ use secrecy::{ExposeSecret, SecretString};
 /// FreeRDP argv flag that reads the password from piped stdin.
 pub const RDP_FROM_STDIN_ARG: &str = "/from-stdin";
 
+/// `pylora exec` / `pylora record` flag naming a one-shot askpass handoff file.
+pub const ASKPASS_HANDOFF_FLAG: &str = "--askpass-handoff";
+
 /// vncviewer argv flag pointing at a password file.
 const VNC_PASSWORD_FILE_FLAG: &str = "-passwd";
 
@@ -142,14 +145,22 @@ impl AskpassHandle {
 
 /// Attach a one-shot `SSH_ASKPASS` handoff for `secret` to `spec`.
 ///
-/// `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force` and the server's socket/token
-/// variables are added to `spec.env`; the secret itself only ever travels over
-/// the private Unix socket when OpenSSH invokes `pylora askpass`.
+/// The socket and its one-time token reach `ssh` through the wrapper's argv, not
+/// through `spec.env`: a spec already running under `pylora record` / `pylora
+/// exec` gets `--askpass-handoff <file>` inserted before its `--` terminator,
+/// and a raw client is wrapped in `pylora exec --hold-on-error`. The wrapper
+/// consumes the `0600` file, wipes and unlinks it, and attaches
+/// `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force` and the socket/token variables to
+/// `ssh` only. Keeping the variables out of `spec.env` lets every terminal reuse
+/// an existing window (`ghostty +new-tab`, `wezterm cli spawn`), because those
+/// IPC paths run the command inside the terminal daemon and drop our
+/// environment. The secret itself only ever travels over the private Unix
+/// socket when OpenSSH invokes `pylora askpass`.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Adapter`] when the server socket cannot be created or
-/// `pylora_bin` is not a UTF-8 path.
+/// Returns [`CoreError::Adapter`] when the server socket or the handoff file
+/// cannot be created, or when `pylora_bin` is not a UTF-8 path.
 #[cfg(unix)]
 pub fn attach_ssh_askpass(
     spec: &mut LaunchSpec,
@@ -157,7 +168,8 @@ pub fn attach_ssh_askpass(
     pylora_bin: &Path,
 ) -> Result<AskpassHandle, CoreError> {
     let mut server = crate::askpass::AskpassServer::new(secret)?;
-    spec.env.extend(server.env(pylora_bin)?);
+    let handoff = server.write_handoff_file(pylora_bin)?;
+    attach_handoff_arg(spec, pylora_bin, &handoff)?;
 
     let thread = std::thread::spawn(move || {
         // A handoff nobody asks for must not keep its socket — and the secret in
@@ -173,6 +185,70 @@ pub fn attach_ssh_askpass(
     Ok(AskpassHandle {
         thread: Some(thread),
     })
+}
+
+/// Hand the one-shot handoff path to the `pylora` wrapper that will consume it.
+///
+/// An existing `pylora record` / `pylora exec` spec gets the flag right before
+/// its first `--`, so the child argv stays verbatim. Anything else (a raw `ssh`
+/// spec, e.g. when session logging is off) is wrapped in `pylora exec
+/// --hold-on-error`, which keeps a failed login visible and consumes the same
+/// handoff file.
+#[cfg(unix)]
+fn attach_handoff_arg(
+    spec: &mut LaunchSpec,
+    pylora_bin: &Path,
+    handoff: &Path,
+) -> Result<(), CoreError> {
+    let handoff = handoff.to_str().ok_or_else(|| {
+        CoreError::Adapter(format!(
+            "askpass handoff path '{}' is not valid UTF-8",
+            handoff.display()
+        ))
+    })?;
+
+    if is_pylora_wrapper(spec) {
+        let Some(terminator) = spec.args.iter().position(|arg| arg == "--") else {
+            return Err(CoreError::Adapter(format!(
+                "'{}' wrapper argv has no '--' terminator",
+                spec.program
+            )));
+        };
+        spec.args.insert(terminator, handoff.to_owned());
+        spec.args
+            .insert(terminator, ASKPASS_HANDOFF_FLAG.to_owned());
+        return Ok(());
+    }
+
+    let mut args = vec![
+        "exec".to_owned(),
+        "--hold-on-error".to_owned(),
+        ASKPASS_HANDOFF_FLAG.to_owned(),
+        handoff.to_owned(),
+        "--".to_owned(),
+        spec.program.clone(),
+    ];
+    args.extend(spec.args.iter().cloned());
+
+    spec.program = pylora_bin.display().to_string();
+    spec.args = args;
+    Ok(())
+}
+
+/// Whether `spec` already runs a `pylora record` / `pylora exec` wrapper.
+///
+/// Such a wrapper consumes the handoff itself and already keeps a failed session
+/// on screen, so it must be neither wrapped again nor handed askpass variables.
+pub(crate) fn is_pylora_wrapper(spec: &LaunchSpec) -> bool {
+    let binary = Path::new(&spec.program)
+        .file_stem()
+        .and_then(|stem| stem.to_str());
+    binary == Some("pylora")
+        && matches!(
+            spec.args.first().map(String::as_str),
+            Some("exec" | "record")
+        )
+        && spec.args.iter().any(|arg| arg == "--")
 }
 
 /// SSH askpass needs a Unix local socket, which this platform does not provide.
@@ -550,35 +626,152 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn assert_no_askpass_env(spec: &LaunchSpec) {
+        for key in [
+            "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+            "PYLORA_ASKPASS_SOCK",
+            "PYLORA_ASKPASS_TOKEN",
+        ] {
+            assert!(
+                !spec.env.contains_key(key),
+                "{key} must travel in the handoff file, not the environment: {:?}",
+                spec.env
+            );
+        }
+        assert!(!format!("{spec:?}").contains("hunter2"));
+    }
+
+    /// Follow an `--askpass-handoff <path>` argument in `spec.args`.
+    #[cfg(unix)]
+    fn handoff_path(spec: &LaunchSpec) -> PathBuf {
+        let index = spec
+            .args
+            .iter()
+            .position(|arg| arg == ASKPASS_HANDOFF_FLAG)
+            .unwrap_or_else(|| panic!("missing {ASKPASS_HANDOFF_FLAG} in {:?}", spec.args));
+        let next = spec.args.get(index + 1).expect("handoff path value");
+        assert_ne!(next, "--", "the handoff flag needs a path value");
+        PathBuf::from(next)
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn attaches_one_shot_askpass_env_and_serves_the_secret_once() {
-        let mut spec = spec("ssh", &["--", "alice@example.com"]);
+    fn inserts_a_handoff_before_the_record_terminator() {
+        let mut record = spec(
+            "/opt/pylora/pylora",
+            &[
+                "record",
+                "--vault-root",
+                "/tmp/vault",
+                "--",
+                "ssh",
+                "--",
+                "alice@example.com",
+            ],
+        );
+        let before = record.args.clone();
         let handle = attach_ssh_askpass(
-            &mut spec,
+            &mut record,
             secret("hunter2"),
             Path::new("/opt/pylora/pylora"),
         )
         .expect("attach askpass");
 
+        let handoff = handoff_path(&record);
+        assert!(handoff.is_file(), "handoff file must exist");
+        assert_no_askpass_env(&record);
+        // Only the flag pair was inserted, right before the first `--`.
+        let index = record
+            .args
+            .iter()
+            .position(|arg| arg == ASKPASS_HANDOFF_FLAG)
+            .expect("flag index");
+        assert_eq!(record.args[index + 2], "--");
+        let mut expected = before.clone();
+        expected.insert(3, ASKPASS_HANDOFF_FLAG.to_owned());
+        expected.insert(4, handoff.display().to_string());
+        assert_eq!(record.args, expected);
+
+        // The handoff carries the socket and token, and reaches the secret.
+        let env = crate::askpass::read_and_unlink_handoff_file(&handoff).expect("handoff");
         assert_eq!(
-            spec.env.get("SSH_ASKPASS").map(String::as_str),
+            env.get("SSH_ASKPASS").map(String::as_str),
             Some("/opt/pylora/pylora")
         );
-        assert_eq!(
-            spec.env.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
-            Some("force")
-        );
-        assert!(!spec.env.values().any(|value| value.contains("hunter2")));
-        assert!(!format!("{spec:?}").contains("hunter2"));
-
-        let socket = PathBuf::from(spec.env.get("PYLORA_ASKPASS_SOCK").expect("socket"));
-        let token = spec.env.get("PYLORA_ASKPASS_TOKEN").expect("token").clone();
-        let fetched = crate::fetch_askpass_secret(&socket, &token).expect("fetch");
+        let socket = PathBuf::from(env.get("PYLORA_ASKPASS_SOCK").expect("socket"));
+        let token = env.get("PYLORA_ASKPASS_TOKEN").expect("token");
+        let fetched = crate::fetch_askpass_secret(&socket, token).expect("fetch");
         assert_eq!(fetched.expose_secret(), "hunter2");
         handle.wait().expect("handoff finished");
 
         // One-shot: a second helper cannot reach the socket any more.
-        assert!(crate::fetch_askpass_secret(&socket, &token).is_err());
+        assert!(crate::fetch_askpass_secret(&socket, token).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wraps_a_raw_ssh_spec_in_pylora_exec_with_a_handoff() {
+        let mut raw = spec("ssh", &["--", "alice@example.com"]);
+        raw.env
+            .insert("TERM".to_owned(), "xterm-256color".to_owned());
+        let _handle =
+            attach_ssh_askpass(&mut raw, secret("hunter2"), Path::new("/opt/pylora/pylora"))
+                .expect("attach askpass");
+
+        let handoff = handoff_path(&raw);
+        assert_eq!(raw.program, "/opt/pylora/pylora");
+        assert_eq!(raw.args[0], "exec");
+        assert_eq!(raw.args[1], "--hold-on-error");
+        assert_eq!(raw.args[2], ASKPASS_HANDOFF_FLAG);
+        assert_eq!(raw.args[3], handoff.display().to_string());
+        assert_eq!(raw.args[4], "--");
+        assert_eq!(
+            raw.args[5..].to_vec(),
+            ["ssh", "--", "alice@example.com"].map(str::to_owned)
+        );
+        assert!(handoff.is_file());
+        assert_no_askpass_env(&raw);
+        // The inner client keeps its own environment.
+        assert_eq!(
+            raw.env.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exec_wrapper_gets_the_handoff_without_another_wrapper() {
+        let mut wrapped = spec(
+            "/opt/pylora/pylora",
+            &[
+                "exec",
+                "--hold-on-error",
+                "--",
+                "ssh",
+                "--",
+                "alice@example.com",
+            ],
+        );
+        let _handle = attach_ssh_askpass(
+            &mut wrapped,
+            secret("hunter2"),
+            Path::new("/opt/pylora/pylora"),
+        )
+        .expect("attach askpass");
+
+        let handoff = handoff_path(&wrapped);
+        assert_eq!(wrapped.program, "/opt/pylora/pylora");
+        assert_eq!(wrapped.args[0], "exec");
+        assert_eq!(wrapped.args[1], "--hold-on-error");
+        assert_eq!(wrapped.args[2], ASKPASS_HANDOFF_FLAG);
+        assert_eq!(wrapped.args[3], handoff.display().to_string());
+        assert_eq!(wrapped.args[4], "--");
+        assert_eq!(
+            wrapped.args[5..].to_vec(),
+            ["ssh", "--", "alice@example.com"].map(str::to_owned)
+        );
+        assert_no_askpass_env(&wrapped);
     }
 
     #[test]

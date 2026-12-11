@@ -7,6 +7,15 @@
 //! `SSH_ASKPASS` / `PYLORA_ASKPASS_SOCK` / `PYLORA_ASKPASS_TOKEN`. The helper
 //! presents the token, receives the [`SecretString`] once, and the socket is
 //! unlinked immediately afterwards.
+//!
+//! A launch that reuses an existing terminal window (`ghostty +new-tab`,
+//! `wezterm cli spawn`) cannot carry that environment, because the command runs
+//! inside the terminal's daemon instead of under our `Command::envs`. For those
+//! launchers the same socket and token travel in a one-shot `0600` handoff file
+//! named on the `pylora exec` / `pylora record` argv: the wrapper reads the
+//! three lines, wipes and unlinks the file *before* spawning `ssh`, and attaches
+//! the variables to that child only. The secret itself is still only ever in
+//! memory.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,7 +29,7 @@ use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 // Kept deliberately short: macOS `std::env::temp_dir()` is already ~49 bytes
@@ -28,7 +37,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 // must fit in `sun_path` (104 bytes on macOS), so the suffix below stays tiny
 // (`pa-0123456789ab/s`, 17 bytes).
 const SOCKET_FILE: &str = "s";
+const HANDOFF_FILE: &str = "h";
 const DIR_PREFIX: &str = "pa";
+
+// The runtime directory plus `pa-<12 hex>/s` must stay well inside `sun_path`.
+#[cfg(target_os = "linux")]
+const MAX_RUNTIME_DIR_LEN: usize = 64;
 const TOKEN_ENV: &str = "PYLORA_ASKPASS_TOKEN";
 const SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
 const ASKPASS_REQUIRE_ENV: &str = "SSH_ASKPASS_REQUIRE";
@@ -103,7 +117,7 @@ impl AskpassServer {
         // stays in `token` for authentication, so shortening the path costs no
         // meaningful entropy (the socket itself is already `0600` in a `0700`
         // directory).
-        let dir = std::env::temp_dir().join(format!("{DIR_PREFIX}-{}", &token.as_str()[..12]));
+        let dir = askpass_base_dir().join(format!("{DIR_PREFIX}-{}", &token.as_str()[..12]));
         create_private_dir(&dir)?;
 
         let socket_path = dir.join(SOCKET_FILE);
@@ -163,6 +177,54 @@ impl AskpassServer {
         ]))
     }
 
+    /// Write the one-shot handoff file a `pylora exec` / `pylora record` wrapper
+    /// consumes.
+    ///
+    /// The `0600` file holds only the helper path, the socket path and the
+    /// one-time token — never the secret — so a launch that cannot inherit our
+    /// environment (terminal new-tab IPC) can still reach the socket. The file
+    /// lives in the private server directory, which is itself removed when the
+    /// server is dropped or has served its secret, so an unconsumed handoff is
+    /// reaped with the socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Adapter`] when a path is not valid UTF-8, contains
+    /// control characters, or the file cannot be created or written.
+    pub fn write_handoff_file(&self, askpass_exe: impl AsRef<Path>) -> Result<PathBuf, CoreError> {
+        let exe = utf8_path(askpass_exe.as_ref())?;
+        let socket = utf8_path(&self.socket_path)?;
+        validate_handoff_field("askpass executable", &exe)?;
+        validate_handoff_field("askpass socket", &socket)?;
+
+        let path = self.dir.join(HANDOFF_FILE);
+        let payload = Zeroizing::new(format!("{exe}\n{socket}\n{}\n", self.token.as_str()));
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| {
+                CoreError::Adapter(format!(
+                    "failed to create askpass handoff file '{}': {error}",
+                    path.display()
+                ))
+            })?;
+        let written = file
+            .write_all(payload.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&path);
+            return Err(CoreError::Adapter(format!(
+                "failed to write askpass handoff file '{}': {error}",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
     /// Accept one client, serve the secret on a matching token, then shut down.
     ///
     /// # Errors
@@ -210,9 +272,13 @@ impl AskpassServer {
     }
 
     /// Unlink the socket and drop the private directory.
+    ///
+    /// `remove_dir_all` also reaps a handoff file nobody consumed, so a launch
+    /// that never reached its wrapper leaves no token behind once the server is
+    /// reaped.
     fn cleanup(&mut self) {
         let _ = fs::remove_file(&self.socket_path);
-        let _ = fs::remove_dir(&self.dir);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -220,6 +286,58 @@ impl Drop for AskpassServer {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+/// Consume a handoff written by [`AskpassServer::write_handoff_file`].
+///
+/// The file is wiped and unlinked **before** it is parsed, so the one-time token
+/// never outlives the read even if parsing fails. The returned map is exactly the
+/// environment `ssh` needs: `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force`,
+/// `PYLORA_ASKPASS_SOCK` and `PYLORA_ASKPASS_TOKEN`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Adapter`] when the file cannot be read or unlinked,
+/// is not UTF-8, does not contain exactly three non-empty lines, or a line
+/// carries control characters.
+pub fn read_and_unlink_handoff_file(path: &Path) -> Result<BTreeMap<String, String>, CoreError> {
+    let contents = Zeroizing::new(fs::read(path).map_err(|error| {
+        CoreError::Adapter(format!(
+            "failed to read askpass handoff file '{}': {error}",
+            path.display()
+        ))
+    })?);
+
+    // One-shot: wipe and unlink first, parse second. A leftover handoff file
+    // would leave a usable socket token on disk.
+    wipe_and_unlink_handoff(path, contents.len())?;
+
+    let text = std::str::from_utf8(contents.as_slice()).map_err(|_| {
+        CoreError::Adapter(format!(
+            "askpass handoff file '{}' is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let mut lines = text.split('\n');
+    let (Some(exe), Some(socket), Some(token), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(CoreError::Adapter(format!(
+            "askpass handoff file '{}' must contain exactly three lines",
+            path.display()
+        )));
+    };
+    validate_handoff_field("askpass executable", exe)?;
+    validate_handoff_field("askpass socket", socket)?;
+    validate_handoff_field("askpass token", token)?;
+
+    Ok(BTreeMap::from([
+        (ASKPASS_ENV.to_owned(), exe.to_owned()),
+        (ASKPASS_REQUIRE_ENV.to_owned(), "force".to_owned()),
+        (SOCKET_ENV.to_owned(), socket.to_owned()),
+        (TOKEN_ENV.to_owned(), token.to_owned()),
+    ]))
 }
 
 /// Fetch the secret from a running [`AskpassServer`] as the helper would.
@@ -261,6 +379,50 @@ pub fn fetch_askpass_secret(socket_path: &Path, token: &str) -> Result<SecretStr
         ));
     }
     Ok(SecretString::from(value))
+}
+
+/// Base directory for askpass sockets and handoff files.
+///
+/// On Linux `XDG_RUNTIME_DIR` is a per-user, RAM-backed `0700` tmpfs, so the
+/// socket and the handoff file never touch persistent storage. It is only used
+/// when it is an absolute, existing directory short enough to keep the socket
+/// path inside `sun_path`. Everywhere else the system temp directory is used.
+fn askpass_base_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && dir.is_absolute()
+        && dir.is_dir()
+        && dir.as_os_str().len() <= MAX_RUNTIME_DIR_LEN
+    {
+        return dir;
+    }
+    std::env::temp_dir()
+}
+
+/// Reject an empty field or one that would break the three-line handoff format.
+fn validate_handoff_field(name: &str, value: &str) -> Result<(), CoreError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(CoreError::Adapter(format!(
+            "askpass handoff {name} is empty or contains control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Overwrite `path` with zeros (best effort), then unlink it.
+fn wipe_and_unlink_handoff(path: &Path, len: usize) -> Result<(), CoreError> {
+    if len > 0 {
+        let zeros = Zeroizing::new(vec![0_u8; len]);
+        if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+            let _ = file.write_all(&zeros).and_then(|()| file.sync_all());
+        }
+    }
+    fs::remove_file(path).map_err(|error| {
+        CoreError::Adapter(format!(
+            "failed to unlink askpass handoff file '{}': {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Create a `0700` directory, refusing to reuse an existing one.
@@ -322,8 +484,8 @@ mod tests {
             path.display()
         );
         let suffix = path
-            .strip_prefix(std::env::temp_dir())
-            .expect("socket under temp dir");
+            .strip_prefix(askpass_base_dir())
+            .expect("socket under the askpass base dir");
         assert!(
             suffix.as_os_str().len() <= 20,
             "suffix: {}",
@@ -419,5 +581,77 @@ mod tests {
         let server = AskpassServer::new(secret("hunter2")).expect("server");
         let rendered = format!("{server:?}");
         assert!(!rendered.contains("hunter2"));
+    }
+
+    #[test]
+    fn handoff_file_is_owner_only_and_consumed_once() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let path = server
+            .write_handoff_file("/usr/local/bin/pylora")
+            .expect("handoff file");
+
+        // Inside the private server directory, owner-only, and named `h`.
+        assert_eq!(path.parent(), server.socket_path().parent());
+        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("h"));
+        let mode = fs::metadata(&path)
+            .expect("handoff metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let written = fs::read(&path).expect("handoff bytes");
+        assert!(!written.windows(7).any(|window| window == b"hunter2"));
+
+        let env = read_and_unlink_handoff_file(&path).expect("read handoff");
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("SSH_ASKPASS".to_owned(), "/usr/local/bin/pylora".to_owned()),
+                ("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned()),
+                (
+                    "PYLORA_ASKPASS_SOCK".to_owned(),
+                    server
+                        .socket_path()
+                        .to_str()
+                        .expect("utf-8 socket path")
+                        .to_owned(),
+                ),
+                (
+                    "PYLORA_ASKPASS_TOKEN".to_owned(),
+                    server.token().as_str().to_owned(),
+                ),
+            ])
+        );
+        // Consumed: the token is gone from disk and a second read fails.
+        assert!(!path.exists(), "handoff file must be unlinked immediately");
+        assert!(read_and_unlink_handoff_file(&path).is_err());
+    }
+
+    #[test]
+    fn handoff_file_with_a_malformed_payload_is_wiped_and_rejected() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let path = server.dir.join(HANDOFF_FILE);
+        fs::write(&path, "only-one-line\n").expect("write malformed handoff");
+
+        let error = read_and_unlink_handoff_file(&path).expect_err("malformed handoff");
+        assert!(matches!(error, CoreError::Adapter(_)));
+        assert!(!path.exists(), "rejected handoff must still be unlinked");
+    }
+
+    #[test]
+    fn dropping_an_unconsumed_server_reaps_the_handoff_file() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let handoff = server
+            .write_handoff_file("/usr/local/bin/pylora")
+            .expect("handoff file");
+        let dir = server.socket_path().parent().expect("dir").to_path_buf();
+        assert!(handoff.exists());
+
+        drop(server);
+        assert!(
+            !handoff.exists(),
+            "handoff file must be reaped with the dir"
+        );
+        assert!(!dir.exists());
     }
 }

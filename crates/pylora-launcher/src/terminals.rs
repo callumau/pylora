@@ -370,11 +370,12 @@ fn ran_successfully(spec: &LaunchSpec) -> bool {
 ///
 /// The IPC paths (`ghostty +new-tab`, `wezterm cli spawn`) run the command
 /// inside an *already running* terminal process, so the child inherits that
-/// process's environment instead of the one attached to `inner`. An
-/// `SSH_ASKPASS` handoff (`PYLORA_ASKPASS_SOCK`, `PYLORA_ASKPASS_TOKEN`,
-/// `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`) would be dropped and the login would
-/// hang on a prompt, so those launches spawn a fresh window instead, where
-/// `Command::envs` carries the whole spec environment.
+/// process's environment instead of the one attached to `inner`. An askpass
+/// handoff carried in `spec.env` would be dropped and the login would hang on a
+/// prompt, so those launches spawn a fresh window instead. Pylora's own handoff
+/// no longer uses the environment (it travels in the wrapper's argv), which is
+/// why askpass launches may reuse a running window; the checks below stay as a
+/// defence against any other caller attaching the variables directly.
 #[must_use]
 fn should_use_new_tab_ipc(inner: &LaunchSpec) -> bool {
     !inner.env.contains_key("PYLORA_ASKPASS_SOCK") && !inner.env.contains_key("SSH_ASKPASS")
@@ -484,8 +485,8 @@ mod tests {
         // A plain launch may reuse a running terminal's tab.
         assert!(should_use_new_tab_ipc(&inner_spec()));
 
-        // An askpass handoff must spawn a fresh window: the IPC paths drop the
-        // child environment, so SSH would lose its askpass socket and token.
+        // Askpass variables in the environment must never take the IPC path: it
+        // drops the child environment, so SSH would lose its askpass socket.
         for key in ["PYLORA_ASKPASS_SOCK", "SSH_ASKPASS"] {
             let mut inner = inner_spec();
             inner.env.insert(key.to_owned(), "value".to_owned());
@@ -494,6 +495,44 @@ mod tests {
                 "askpass env {key} must bypass the new-tab IPC"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_handoff_wrappers_reuse_the_new_tab_ipc() {
+        use std::path::Path;
+
+        use secrecy::SecretString;
+
+        // A raw ssh spec is wrapped in `pylora exec` with a handoff file, so the
+        // askpass material is in argv and the new-tab IPC can be reused.
+        let mut spec = inner_spec();
+        let _handle = crate::attach_ssh_askpass(
+            &mut spec,
+            SecretString::from("hunter2".to_owned()),
+            Path::new("/opt/pylora/pylora"),
+        )
+        .expect("attach askpass");
+        assert!(should_use_new_tab_ipc(&spec));
+        assert_eq!(spec.args.first().map(String::as_str), Some("exec"));
+
+        // `hold-on-error` must not nest a second wrapper around it.
+        let held = wrap_with_hold_on_error(&spec, Path::new("/opt/pylora/pylora"));
+        assert_eq!(held, spec);
+
+        // The same holds for an existing recorded-session wrapper.
+        let record = LaunchSpec {
+            program: "/opt/pylora/pylora".to_owned(),
+            args: ["record", "--vault-root", "/tmp/vault", "--", "ssh"]
+                .map(str::to_owned)
+                .to_vec(),
+            env: inner_spec().env,
+        };
+        assert!(should_use_new_tab_ipc(&record));
+        assert_eq!(
+            wrap_with_hold_on_error(&record, Path::new("/opt/pylora/pylora")),
+            record
+        );
     }
 
     #[test]

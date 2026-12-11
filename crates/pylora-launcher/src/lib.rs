@@ -14,7 +14,7 @@ pub mod terminals;
 mod vnc;
 
 #[cfg(unix)]
-mod askpass;
+pub mod askpass;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,8 +28,8 @@ use pylora_core::{
 };
 
 pub use autologin::{
-    AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass, enable_rdp_stdin_password,
-    spawn_vnc_with_secret, spawn_with_stdin_secret,
+    ASKPASS_HANDOFF_FLAG, AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass,
+    enable_rdp_stdin_password, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 pub use discovery::{
     SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, discover_local_ssh_keys, discover_ssh_keys_in,
@@ -44,7 +44,9 @@ pub use terminals::{TerminalKind, detect_available_terminals, launch_in_terminal
 pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
 
 #[cfg(unix)]
-pub use askpass::{AskpassServer, AskpassToken, fetch_askpass_secret};
+pub use askpass::{
+    AskpassServer, AskpassToken, fetch_askpass_secret, read_and_unlink_handoff_file,
+};
 
 /// Preferred SSH key-exchange algorithms, most post-quantum first.
 pub const SSH_KEX_ALGORITHMS: &str =
@@ -285,7 +287,16 @@ impl GhosttyAdapter {
 
 /// Wrap `inner` in `pylora exec --hold-on-error` so a failing command leaves its
 /// output on screen until the user presses Enter.
+///
+/// A spec that already runs under `pylora record` / `pylora exec` is returned
+/// unchanged: those wrappers already keep a failed session visible (and may
+/// carry a one-shot askpass handoff argument), so wrapping again would only nest
+/// them.
 pub fn wrap_with_hold_on_error(inner: &LaunchSpec, pylora_bin: &Path) -> LaunchSpec {
+    if crate::autologin::is_pylora_wrapper(inner) {
+        return inner.clone();
+    }
+
     let mut args = vec![
         "exec".to_owned(),
         "--hold-on-error".to_owned(),
