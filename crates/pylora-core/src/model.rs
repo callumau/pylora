@@ -122,6 +122,12 @@ pub struct ConnectionEntry {
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<SecretRef>,
+    /// SSH `ProxyJump` target (`[user@]host[:port]`, comma-separated hops).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<String>,
+    /// SSH private key path passed via `-i`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -233,6 +239,8 @@ mod tests {
             port: Some(22),
             username: Some("alice".to_owned()),
             secret_ref: Some(SecretRef::OnePassword("vault/item".to_owned())),
+            jump_host: None,
+            identity_file: None,
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
             extra: BTreeMap::new(),

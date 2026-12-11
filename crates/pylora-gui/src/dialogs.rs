@@ -374,6 +374,9 @@ impl ConnectionFormState {
             port: Some(port),
             username: non_empty(self.username.trim()),
             secret_ref,
+            // Not editable in this dialog yet; keep what the vault already holds.
+            jump_host: existing.and_then(|connection| connection.jump_host.clone()),
+            identity_file: existing.and_then(|connection| connection.identity_file.clone()),
             tags: self.parsed_tags(),
             logging_enabled: self.logging_enabled,
             extra: existing.map_or_else(BTreeMap::new, |connection| connection.extra.clone()),
@@ -499,6 +502,8 @@ mod tests {
             port: Some(2222),
             username: Some("alice".to_owned()),
             secret_ref: SecretRef::parse("op://infra/bastion").ok(),
+            jump_host: None,
+            identity_file: None,
             tags: vec!["prod".to_owned(), "bastion".to_owned()],
             logging_enabled: false,
             extra: BTreeMap::new(),
@@ -641,6 +646,8 @@ mod tests {
             "ssh_security_tier".to_owned(),
             serde_json::Value::String("strict".to_owned()),
         );
+        existing.jump_host = Some("ops@bastion.example.com:2222".to_owned());
+        existing.identity_file = Some("~/.ssh/id_ed25519".to_owned());
         let mut edit = ConnectionFormState::new_edit(&existing);
         edit.protocol = ProtocolKind::Rdp;
         edit.port = "3389".to_owned();
@@ -651,6 +658,9 @@ mod tests {
             updated.extra.get("ssh_security_tier"),
             existing.extra.get("ssh_security_tier")
         );
+        // SSH transport fields the dialog does not edit must survive an edit.
+        assert_eq!(updated.jump_host, existing.jump_host);
+        assert_eq!(updated.identity_file, existing.identity_file);
 
         edit.secret_ref = "plaintext-password".to_owned();
         assert!(

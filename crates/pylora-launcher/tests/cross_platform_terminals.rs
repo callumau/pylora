@@ -63,6 +63,8 @@ fn ancient_ssh_spec() -> LaunchSpec {
         port: Some(22),
         username: Some("netops".to_owned()),
         secret_ref: Some(SecretRef::OnePassword("infra/core-sw-01/ssh".to_owned())),
+        jump_host: None,
+        identity_file: None,
         tags: vec!["network".to_owned()],
         logging_enabled: true,
         extra: BTreeMap::new(),

@@ -92,6 +92,8 @@ fn canary_connection(id: Uuid, folder_id: Uuid) -> ConnectionEntry {
         secret_ref: Some(SecretRef::OnePassword(
             "CanaryVault/prod-db/password".to_owned(),
         )),
+        jump_host: None,
+        identity_file: None,
         tags: vec!["canary-tag".to_owned()],
         logging_enabled: true,
         extra: BTreeMap::new(),

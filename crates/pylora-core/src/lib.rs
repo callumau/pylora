@@ -17,4 +17,7 @@ pub use traits::{
     CoreError, DeviceDiscovery, DiscoveredDevice, LaunchSpec, ProtocolAdapter, SecretProvider,
     TerminalAdapter,
 };
-pub use validation::{ValidationError, validate_hostname, validate_username};
+pub use validation::{
+    ValidationError, validate_hostname, validate_identity_file, validate_jump_host,
+    validate_username,
+};

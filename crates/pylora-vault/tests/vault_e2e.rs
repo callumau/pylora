@@ -87,6 +87,8 @@ fn templated_connection(
         port: Some(22),
         username: Some("{{ user }}".to_owned()),
         secret_ref: Some(SecretRef::OnePassword(secret_path.to_owned())),
+        jump_host: None,
+        identity_file: None,
         tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         logging_enabled: true,
         extra: BTreeMap::new(),

@@ -42,7 +42,8 @@ impl VariableLayers {
 }
 
 /// Replace every `{{ key }}` placeholder (keys are trimmed) with its resolved
-/// value.
+/// value. A key may carry the documented `var.` namespace prefix
+/// (`{{ var.bastion }}` resolves the `bastion` binding).
 ///
 /// # Errors
 ///
@@ -65,6 +66,7 @@ pub fn resolve_template(input: &str, layers: &VariableLayers) -> Result<String, 
         }
         let value = layers
             .get(key)
+            .or_else(|| key.strip_prefix("var.").and_then(|name| layers.get(name)))
             .ok_or_else(|| OverlayError::UnresolvedVariable(key.to_owned()))?;
         resolved.push_str(value);
         rest = &after_open[end + 2..];
@@ -124,6 +126,28 @@ mod tests {
         assert_eq!(
             resolve_template("{{user}}{{user}}", &layers).expect("resolve"),
             "connectionconnection"
+        );
+    }
+
+    #[test]
+    fn resolves_jump_host_and_identity_file_templates() {
+        let layers = VariableLayers {
+            local_connection_overrides: BTreeMap::from([
+                (
+                    "bastion".to_owned(),
+                    "ops@bastion.example.com:2222".to_owned(),
+                ),
+                ("ssh_key".to_owned(), "~/.ssh/id_ed25519".to_owned()),
+            ]),
+            ..VariableLayers::default()
+        };
+        assert_eq!(
+            resolve_template("{{ var.bastion }}", &layers).expect("jump host"),
+            "ops@bastion.example.com:2222"
+        );
+        assert_eq!(
+            resolve_template("{{ var.ssh_key }}", &layers).expect("identity file"),
+            "~/.ssh/id_ed25519"
         );
     }
 

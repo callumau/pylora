@@ -93,6 +93,8 @@ mod tests {
             port,
             username: None,
             secret_ref: None,
+            jump_host: None,
+            identity_file: None,
             tags: Vec::new(),
             logging_enabled: false,
             extra: BTreeMap::new(),
