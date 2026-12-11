@@ -7,7 +7,7 @@
 //! poison the discovery list.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use pylora_core::{
@@ -18,11 +18,108 @@ use pylora_core::{
 /// Discovery source name reported on every device.
 pub const SOURCE: &str = "ssh-config";
 
+/// Display prefix for keys discovered in the user's `~/.ssh`.
+const SSH_KEY_DISPLAY_PREFIX: &str = "~/.ssh";
+
+/// Bytes read from a candidate file when sniffing for a PEM/OpenSSH header.
+const KEY_HEADER_PROBE_BYTES: usize = 64;
+
+/// Header that starts every PEM/OpenSSH private key file.
+const KEY_HEADER: &[u8] = b"-----BEGIN ";
+
 /// Default SSH port when a `Host` block does not set `Port`.
 const DEFAULT_SSH_PORT: u16 = 22;
 
 /// Wildcard/negation characters that make a `Host` pattern a rule, not a host.
 const WILDCARD_CHARS: [char; 3] = ['*', '?', '!'];
+
+/// Discover SSH private-key candidates in the user's `~/.ssh`.
+///
+/// Uses `$HOME/.ssh` on Unix and `%USERPROFILE%\.ssh` on Windows; a missing home
+/// or directory is an empty list. Paths are returned for display only, e.g.
+/// `~/.ssh/id_ed25519`.
+#[must_use]
+pub fn discover_local_ssh_keys() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return Vec::new();
+    };
+    discover_ssh_keys_in(&PathBuf::from(home).join(".ssh"), SSH_KEY_DISPLAY_PREFIX)
+}
+
+/// Discover regular files in `dir` that look like SSH private keys.
+///
+/// The result is sorted for deterministic ordering. Directories, symlinks,
+/// public halves (`*.pub`), known-hosts/authorized-keys/SSH config files and
+/// hidden dotfiles are skipped. A file is kept when its name starts with `id_`,
+/// ends with `.pem`/`.key`, or starts with a PEM/OpenSSH `-----BEGIN ` header
+/// (only the first 64 bytes are read, never the whole key). Paths are rendered
+/// as `{display_prefix}/{file_name}`.
+#[must_use]
+pub fn discover_ssh_keys_in(dir: &Path, display_prefix: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut keys = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || is_ignored_key_name(name) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        if !looks_like_ssh_key(name, &entry.path()) {
+            continue;
+        }
+        keys.push(format!("{display_prefix}/{name}"));
+    }
+    keys.sort();
+    keys
+}
+
+/// Names that live in `~/.ssh` but are never a private key.
+fn is_ignored_key_name(name: &str) -> bool {
+    name.ends_with(".pub")
+        || name.ends_with(".bak")
+        || name.ends_with(".old")
+        || name.starts_with("known_hosts")
+        || name.starts_with("authorized_keys")
+        || name.starts_with("config")
+        || matches!(name, "environment" | "rc")
+}
+
+/// Whether `name`/`path` looks like a private key.
+///
+/// Filename heuristics win without opening the file; otherwise only the first
+/// [`KEY_HEADER_PROBE_BYTES`] bytes are read to check for a key header.
+fn looks_like_ssh_key(name: &str, path: &Path) -> bool {
+    if name.starts_with("id_") || name.ends_with(".pem") || name.ends_with(".key") {
+        return true;
+    }
+    key_header(path).starts_with(KEY_HEADER)
+}
+
+/// First [`KEY_HEADER_PROBE_BYTES`] bytes of `path`, or an empty buffer.
+fn key_header(path: &Path) -> Vec<u8> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut prefix = vec![0_u8; KEY_HEADER_PROBE_BYTES];
+    match file.read(&mut prefix) {
+        Ok(read) => {
+            prefix.truncate(read);
+            prefix
+        }
+        Err(_) => Vec::new(),
+    }
+}
 
 /// Parses `~/.ssh/config` `Host` blocks into candidate connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +334,32 @@ Host plain-alias
     User deploy
 ";
 
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Minimal RAII temporary directory (no extra crates).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "pylora-ssh-discovery-{}-{nanos}-{}",
+                std::process::id(),
+                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn parses_host_blocks_and_resolves_fields() {
         let devices = parse_ssh_config(SAMPLE);
@@ -293,32 +416,53 @@ Host plain-alias
     }
 
     #[test]
+    fn discovers_private_keys_and_skips_public_and_config_files() {
+        let temp = TempDir::new();
+        let ssh_dir = temp.0.join(".ssh");
+        fs::create_dir_all(ssh_dir.join("id_dir")).expect("create nested dir");
+
+        for (name, body) in [
+            ("id_ed25519", "private"),
+            ("id_rsa.pub", "public"),
+            ("id_ed25519.pub", "public"),
+            ("known_hosts", "hosts"),
+            ("known_hosts.old", "hosts"),
+            ("authorized_keys", "keys"),
+            ("config", "Host x\n"),
+            ("config.d", "dir-ish file"),
+            ("environment", "env"),
+            ("rc", "rc"),
+            ("deploy.pem", "private"),
+            ("deploy.key", "private"),
+            ("notes.txt", "plain notes"),
+            (".hidden_key", "-----BEGIN OPENSSH PRIVATE KEY-----\n"),
+            ("custom", "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n"),
+        ] {
+            fs::write(ssh_dir.join(name), body).expect("write ssh file");
+        }
+
+        assert_eq!(
+            discover_ssh_keys_in(&ssh_dir, SSH_KEY_DISPLAY_PREFIX),
+            [
+                "~/.ssh/custom",
+                "~/.ssh/deploy.key",
+                "~/.ssh/deploy.pem",
+                "~/.ssh/id_ed25519",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_ssh_directory_discovers_no_keys() {
+        let path = std::env::temp_dir().join("pylora-ssh-keys-does-not-exist");
+        assert_eq!(
+            discover_ssh_keys_in(&path, SSH_KEY_DISPLAY_PREFIX),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn reads_config_from_disk_through_the_trait() {
-        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-        struct TempDir(PathBuf);
-
-        impl TempDir {
-            fn new() -> Self {
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_nanos());
-                let path = std::env::temp_dir().join(format!(
-                    "pylora-ssh-config-{}-{nanos}-{}",
-                    std::process::id(),
-                    TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::create_dir_all(&path).expect("create temp dir");
-                Self(path)
-            }
-        }
-
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
         let temp = TempDir::new();
         let config = temp.0.join("config");
         fs::write(&config, "Host work\n  HostName work.example.com\n").expect("write config");

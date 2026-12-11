@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, secret_from_stdout};
+use crate::{ProviderStatus, SecretCatalogItem, secret_from_stdout};
 
 const DEFAULT_BINARY: &str = "op";
 
@@ -96,6 +96,63 @@ impl OnePasswordProvider {
             ))
         }
     }
+
+    /// List item metadata (title, vault name) without reading any secret.
+    ///
+    /// Runs `<bin> item list --format=json` with stdin detached. Only `title`
+    /// and `vault.name` are kept: the command never returns field values, and
+    /// nothing from stderr is echoed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Adapter`] when the CLI is missing, exits non-zero,
+    /// or reports something other than a JSON item array.
+    pub fn list_items(&self) -> Result<Vec<SecretCatalogItem>, CoreError> {
+        let output = Command::new(&self.binary)
+            .args(["item", "list", "--format=json"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })?;
+
+        if !output.status.success() {
+            return Err(CoreError::Adapter(format!(
+                "'{}' item list exited with {}",
+                self.binary, output.status
+            )));
+        }
+
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+            .map_err(|_| CoreError::Adapter("'op' returned an unexpected item list".to_owned()))?;
+
+        let mut catalog = Vec::with_capacity(items.len());
+        for item in &items {
+            let Some(title) = item.get("title").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(vault) = item
+                .get("vault")
+                .and_then(|vault| vault.get("name"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            if title.is_empty() || vault.is_empty() {
+                continue;
+            }
+            catalog.push(SecretCatalogItem {
+                scheme: "op",
+                vault: Some(vault.to_owned()),
+                name: title.to_owned(),
+                reference_base: format!("{vault}/{title}"),
+            });
+        }
+        Ok(catalog)
+    }
 }
 
 impl SecretProvider for OnePasswordProvider {
@@ -175,9 +232,12 @@ mod tests {
     }
 
     /// Write an executable mock `op` script into `dir`.
+    ///
+    /// Holds the script test lock so the write cannot race a concurrent exec.
     fn mock_op(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
+        crate::test_support::script_test_lock();
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write mock script");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod mock script");
@@ -223,6 +283,53 @@ mod tests {
         assert!(matches!(
             OnePasswordProvider::with_binary(as_str(&ok)).status(),
             ProviderStatus::Connected { .. }
+        ));
+    }
+
+    #[test]
+    fn lists_item_metadata_with_exact_argv_and_no_secret_values() {
+        let temp = TempDir::new("catalog");
+        let args_file = temp.path().join("argv.txt");
+        let script = mock_op(
+            temp.path(),
+            "op-list",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s' '[{{\"id\":\"a1\",\"title\":\"Prod Server\",\"vault\":{{\"id\":\"v1\",\"name\":\"Team Infra\"}}}},{{\"id\":\"a2\",\"title\":\"Hidden\"}}]'\n",
+                args_file.display()
+            ),
+        );
+        let provider = OnePasswordProvider::with_binary(as_str(&script));
+
+        let items = provider.list_items().expect("catalog");
+        assert_eq!(
+            items,
+            vec![SecretCatalogItem {
+                scheme: "op",
+                vault: Some("Team Infra".to_owned()),
+                name: "Prod Server".to_owned(),
+                reference_base: "Team Infra/Prod Server".to_owned(),
+            }]
+        );
+        assert_eq!(
+            fs::read_to_string(&args_file).expect("read argv"),
+            "item\nlist\n--format=json\n"
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_failed_or_unexpected_listing_without_leaking_output() {
+        let temp = TempDir::new("catalog-fail");
+        let failed = mock_op(temp.path(), "op-list-fail", "echo 'hunter2' >&2\nexit 1\n");
+        let error = OnePasswordProvider::with_binary(as_str(&failed))
+            .list_items()
+            .expect_err("must fail");
+        assert!(matches!(error, CoreError::Adapter(_)));
+        assert!(!error.to_string().contains("hunter2"));
+
+        let garbage = mock_op(temp.path(), "op-list-garbage", "printf '%s' 'hunter2'\n");
+        assert!(matches!(
+            OnePasswordProvider::with_binary(as_str(&garbage)).list_items(),
+            Err(CoreError::Adapter(_))
         ));
     }
 

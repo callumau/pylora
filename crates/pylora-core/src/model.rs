@@ -41,15 +41,24 @@ impl SecretRef {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidSecretRef`] for an empty path or a
-    /// path containing whitespace/control characters, and
+    /// Returns [`ValidationError::InvalidSecretRef`] for an empty path, a path
+    /// with leading/trailing whitespace, or a path containing control
+    /// characters or non-space whitespace (`\t`, `\r`, `\n`, ...), and
     /// [`ValidationError::UnsupportedSecretScheme`] for any scheme other than
     /// `op`, `keychain`, `ssh-agent`, `bw`, `keepassxc`, `pass`, or `var`.
+    ///
+    /// Internal ASCII spaces are allowed because real password-manager item
+    /// names contain them (`op://Team Infra/Prod Server/password`).
     pub fn parse(raw: &str) -> Result<Self, ValidationError> {
         let (scheme, path) = raw
             .split_once("://")
             .ok_or(ValidationError::InvalidSecretRef)?;
-        if path.is_empty() || path.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        if path.is_empty()
+            || path.trim() != path
+            || path
+                .chars()
+                .any(|ch| ch.is_control() || (ch.is_whitespace() && ch != ' '))
+        {
             return Err(ValidationError::InvalidSecretRef);
         }
 
@@ -220,10 +229,6 @@ mod tests {
             Err(ValidationError::InvalidSecretRef)
         );
         assert_eq!(
-            SecretRef::parse("op://vault/item with spaces"),
-            Err(ValidationError::InvalidSecretRef)
-        );
-        assert_eq!(
             SecretRef::parse("op://vault/item\nnewline"),
             Err(ValidationError::InvalidSecretRef)
         );
@@ -239,10 +244,44 @@ mod tests {
             SecretRef::parse("pass://"),
             Err(ValidationError::InvalidSecretRef)
         );
+    }
+
+    #[test]
+    fn accepts_internal_spaces_in_item_names() {
         assert_eq!(
-            SecretRef::parse("pass://infra/prod db"),
-            Err(ValidationError::InvalidSecretRef)
+            SecretRef::parse("op://Team Infra/Prod Server/password"),
+            Ok(SecretRef::OnePassword(
+                "Team Infra/Prod Server/password".to_owned()
+            ))
         );
+        assert_eq!(
+            SecretRef::parse("bw://Prod SSH/password"),
+            Ok(SecretRef::Bitwarden("Prod SSH/password".to_owned()))
+        );
+        assert_eq!(
+            SecretRef::parse("pass://work/prod ssh"),
+            Ok(SecretRef::Pass("work/prod ssh".to_owned()))
+        );
+    }
+
+    #[test]
+    fn rejects_control_and_non_space_whitespace() {
+        for raw in [
+            "op:// vault/item",
+            "op://vault/item ",
+            "op://vault/item\twith tab",
+            "op://vault/item\nwith newline",
+            "op://vault/item\rwith return",
+            "op://vault/item\u{7f}del",
+            "op://vault\u{a0}item",
+            "bw://Prod\u{a0}Bastion/password",
+        ] {
+            assert_eq!(
+                SecretRef::parse(raw),
+                Err(ValidationError::InvalidSecretRef),
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

@@ -30,7 +30,10 @@ pub use autologin::{
     AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass, enable_rdp_stdin_password,
     spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
-pub use discovery::{SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, parse_ssh_config};
+pub use discovery::{
+    SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, discover_local_ssh_keys, discover_ssh_keys_in,
+    parse_ssh_config,
+};
 pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
 pub use ssh_probe::{
     SshCryptoProfile, SshProbeResult, SshSecurityTier, probe_ssh_algorithms,
