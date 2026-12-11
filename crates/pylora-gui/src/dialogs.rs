@@ -12,8 +12,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use pylora_core::{
-    ConnectionEntry, FolderEntry, ProtocolKind, SecretRef, validate_identity_file,
-    validate_jump_host,
+    AuthMethod, ConnectionEntry, FieldValue, FolderEntry, IdentityAuthMethod, IdentityEntry,
+    ProtocolKind, SecretRef, validate_hostname, validate_identity_file, validate_jump_host,
+    validate_username,
 };
 
 use crate::settings::PasswordManagerChoice;
@@ -27,6 +28,8 @@ pub enum FormField {
     Host,
     Port,
     Username,
+    AuthMethod,
+    Identity,
     Folder,
     SecretRef,
     JumpHost,
@@ -39,12 +42,14 @@ pub enum FormField {
 
 impl FormField {
     /// Every field, in `Tab` order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Name,
         Self::Protocol,
         Self::Host,
         Self::Port,
         Self::Username,
+        Self::AuthMethod,
+        Self::Identity,
         Self::Folder,
         Self::SecretRef,
         Self::JumpHost,
@@ -64,6 +69,8 @@ impl FormField {
             Self::Host => "Host",
             Self::Port => "Port",
             Self::Username => "Username",
+            Self::AuthMethod => "Auth method",
+            Self::Identity => "Shared identity",
             Self::Folder => "Folder",
             Self::SecretRef => "Secret ref",
             Self::JumpHost => "Jump host",
@@ -82,6 +89,27 @@ impl FormField {
             .iter()
             .position(|field| *field == self)
             .unwrap_or_default()
+    }
+}
+
+/// Human label of a connection auth-method pill.
+#[must_use]
+pub fn auth_method_label(method: AuthMethod) -> &'static str {
+    match method {
+        AuthMethod::SshAgent => "SSH Agent",
+        AuthMethod::SshKey => "SSH Key",
+        AuthMethod::Password => "Password",
+        AuthMethod::SharedIdentity => "Shared Identity",
+    }
+}
+
+/// Human label of a shared identity's auth-method badge.
+#[must_use]
+pub fn identity_auth_label(method: IdentityAuthMethod) -> &'static str {
+    match method {
+        IdentityAuthMethod::SshKey => "SSH Key",
+        IdentityAuthMethod::Password => "Password",
+        IdentityAuthMethod::SshAgent => "SSH Agent",
     }
 }
 
@@ -633,6 +661,10 @@ pub struct ConnectionFormState {
     /// Port as typed, parsed and range-checked on save.
     pub port: String,
     pub username: String,
+    /// Explicit auth method, `None` while the form leaves it to detection.
+    pub auth_method: Option<AuthMethod>,
+    /// Shared identity bound to the connection (`AuthMethod::SharedIdentity`).
+    pub identity_id: Option<Uuid>,
     pub protocol: ProtocolKind,
     pub folder_id: Option<Uuid>,
     pub secret_ref: String,
@@ -671,6 +703,8 @@ impl ConnectionFormState {
             host: String::new(),
             port: Self::default_port(&ProtocolKind::Ssh).to_owned(),
             username: String::new(),
+            auth_method: None,
+            identity_id: None,
             protocol: ProtocolKind::Ssh,
             folder_id,
             secret_ref: String::new(),
@@ -696,6 +730,8 @@ impl ConnectionFormState {
                 |port| port.to_string(),
             ),
             username: connection.username.clone().unwrap_or_default(),
+            auth_method: connection.auth_method,
+            identity_id: connection.identity_id,
             protocol: connection.protocol.clone(),
             folder_id: connection.folder_id,
             secret_ref: connection
@@ -845,6 +881,7 @@ impl ConnectionFormState {
             FormField::IdentityFile => "e.g. ~/.ssh/id_ed25519",
             FormField::Tags => "e.g. prod, eu-west",
             FormField::Protocol | FormField::Folder | FormField::Logging => "",
+            FormField::AuthMethod | FormField::Identity => "",
             FormField::Save | FormField::Cancel => "",
         }
     }
@@ -860,6 +897,7 @@ impl ConnectionFormState {
             FormField::IdentityFile => Some(&self.identity_file),
             FormField::Tags => Some(&self.tags),
             FormField::Protocol | FormField::Folder | FormField::Logging => None,
+            FormField::AuthMethod | FormField::Identity => None,
             FormField::Save | FormField::Cancel => None,
         }
     }
@@ -875,7 +913,60 @@ impl ConnectionFormState {
             FormField::IdentityFile => Some(&mut self.identity_file),
             FormField::Tags => Some(&mut self.tags),
             FormField::Protocol | FormField::Folder | FormField::Logging => None,
+            FormField::AuthMethod | FormField::Identity => None,
             FormField::Save | FormField::Cancel => None,
+        }
+    }
+
+    /// Choose the auth method; leaving shared identity clears the binding.
+    pub fn set_auth_method(&mut self, method: Option<AuthMethod>) {
+        self.auth_method = method;
+        if method != Some(AuthMethod::SharedIdentity) {
+            self.identity_id = None;
+        }
+    }
+
+    /// Bind one shared identity, which implies the shared-identity method.
+    pub fn set_identity(&mut self, identity_id: Uuid) {
+        self.identity_id = Some(identity_id);
+        self.auth_method = Some(AuthMethod::SharedIdentity);
+    }
+
+    /// Step through the auth methods (and back to "Default").
+    pub fn cycle_auth_method(&mut self, forward: bool) {
+        let order = [
+            None,
+            Some(AuthMethod::SshAgent),
+            Some(AuthMethod::SshKey),
+            Some(AuthMethod::Password),
+            Some(AuthMethod::SharedIdentity),
+        ];
+        let current = order
+            .iter()
+            .position(|method| *method == self.auth_method)
+            .unwrap_or_default();
+        let next = if forward {
+            (current + 1) % order.len()
+        } else {
+            (current + order.len() - 1) % order.len()
+        };
+        self.set_auth_method(order[next]);
+    }
+
+    /// Step through the shared identities bound to the form.
+    pub fn cycle_identity(&mut self, forward: bool, identities: &[Uuid]) {
+        let current = self
+            .identity_id
+            .and_then(|id| identities.iter().position(|candidate| *candidate == id));
+        let next = match (current, forward) {
+            (None, true) => identities.first().copied(),
+            (None, false) => identities.last().copied(),
+            (Some(index), true) => identities.get(index + 1).copied(),
+            (Some(index), false) => index.checked_sub(1).map(|previous| identities[previous]),
+        };
+        match next {
+            Some(id) => self.set_identity(id),
+            None => self.identity_id = None,
         }
     }
 
@@ -885,6 +976,7 @@ impl ConnectionFormState {
             FormField::Protocol => self.cycle_protocol(forward),
             FormField::Folder => self.cycle_folder(forward, folders),
             FormField::Logging => self.logging_enabled = !self.logging_enabled,
+            FormField::AuthMethod => self.cycle_auth_method(forward),
             _ => {}
         }
     }
@@ -898,6 +990,14 @@ impl ConnectionFormState {
             FormField::Host => self.host.clone(),
             FormField::Port => self.port.clone(),
             FormField::Username => optional(&self.username),
+            FormField::AuthMethod => self.auth_method.map_or_else(
+                || "Default (inferred from the fields below)".to_owned(),
+                |method| auth_method_label(method).to_owned(),
+            ),
+            FormField::Identity => self.identity_id.map_or_else(
+                || "— (pick a shared identity)".to_owned(),
+                |id| id.to_string(),
+            ),
             FormField::Folder => self.folder_id.map_or_else(
                 || "Root (no folder)".to_owned(),
                 |id| {
@@ -950,8 +1050,26 @@ impl ConnectionFormState {
         if self.name.trim().is_empty() {
             return Err("Name must not be empty".to_owned());
         }
-        if self.host.trim().is_empty() {
+        let host = self.host.trim();
+        if host.is_empty() {
             return Err("Host must not be empty".to_owned());
+        }
+        // Vault templates (`{{ var.host }}`) are resolved at launch time, so
+        // only literal values can be checked against the injection rules here.
+        if !host.contains("{{")
+            && let Err(error) = validate_hostname(host)
+        {
+            return Err(format!("Invalid host: {error}"));
+        }
+        let username = self.username.trim();
+        if !username.is_empty()
+            && !username.contains("{{")
+            && let Err(error) = validate_username(username)
+        {
+            return Err(format!("Invalid username: {error}"));
+        }
+        if self.auth_method == Some(AuthMethod::SharedIdentity) && self.identity_id.is_none() {
+            return Err("Pick a shared identity or choose another auth method".to_owned());
         }
         let jump_host = self.jump_host.trim();
         if !jump_host.is_empty()
@@ -1012,14 +1130,619 @@ impl ConnectionFormState {
             // SSH-only transport options; blank clears them.
             jump_host: non_empty(self.jump_host.trim()),
             identity_file: non_empty(self.identity_file.trim()),
-            // Shared-identity wiring has no form controls yet; keep whatever the
-            // edited connection already carried instead of clearing it.
-            auth_method: existing.and_then(|connection| connection.auth_method),
-            identity_id: existing.and_then(|connection| connection.identity_id),
+            auth_method: self.auth_method,
+            identity_id: self.identity_id,
             tags: self.parsed_tags(),
             logging_enabled: self.logging_enabled,
             extra: existing.map_or_else(BTreeMap::new, |connection| connection.extra.clone()),
         })
+    }
+}
+
+/// Parse one identity form field into a [`FieldValue`].
+///
+/// Anything carrying a `scheme://` prefix must be a vetted secret reference;
+/// everything else is stored as plain (non-secret) text.
+fn field_value(raw: &str) -> Result<Option<FieldValue>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains("://") {
+        let reference = SecretRef::parse(trimmed)
+            .map_err(|error| format!("Invalid secret reference: {error}"))?;
+        return Ok(Some(FieldValue::SecretRef(reference)));
+    }
+    Ok(Some(FieldValue::Text(trimmed.to_owned())))
+}
+
+/// Render one identity field back into editable text.
+fn field_value_text(value: &FieldValue) -> String {
+    match value {
+        FieldValue::Text(text) => text.clone(),
+        FieldValue::SecretRef(reference) => reference.as_uri(),
+    }
+}
+
+/// Focusable rows of the shared-identity editor, in `Tab` order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityFormField {
+    Name,
+    AuthMethod,
+    Share,
+    Username,
+    SecretRef,
+    IdentityFile,
+    Save,
+    Cancel,
+}
+
+impl IdentityFormField {
+    /// Every field, in `Tab` order.
+    pub const ALL: [Self; 8] = [
+        Self::Name,
+        Self::AuthMethod,
+        Self::Share,
+        Self::Username,
+        Self::SecretRef,
+        Self::IdentityFile,
+        Self::Save,
+        Self::Cancel,
+    ];
+
+    /// Inline editor rows for a local identity override.
+    pub const OVERRIDE: [Self; 5] = [
+        Self::Username,
+        Self::SecretRef,
+        Self::IdentityFile,
+        Self::Save,
+        Self::Cancel,
+    ];
+
+    /// Row label shown in the editor.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::AuthMethod => "Auth method",
+            Self::Share => "Share",
+            Self::Username => "Username",
+            Self::SecretRef => "Secret ref",
+            Self::IdentityFile => "Identity file",
+            Self::Save => "Save",
+            Self::Cancel => "Cancel",
+        }
+    }
+
+    /// Stable index used for GPUI element ids.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or_default()
+    }
+
+    /// Placeholder shown while a text row is still empty.
+    #[must_use]
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::Name => "e.g. team-admin",
+            Self::Username => "text or op://, bw://, keychain://, pass://",
+            Self::SecretRef => "e.g. op://Team/Identity/password",
+            Self::IdentityFile => "e.g. op://Team/Identity/private key",
+            Self::AuthMethod | Self::Share | Self::Save | Self::Cancel => "",
+        }
+    }
+}
+
+/// Typed state of the inline shared-identity editor.
+#[derive(Debug, Clone)]
+pub struct IdentityFormState {
+    /// Identity being edited, or `None` when creating one.
+    pub editing_id: Option<Uuid>,
+    pub name: String,
+    pub auth_method: IdentityAuthMethod,
+    /// `true` keeps the bindings in Git; `false` keeps them local-only.
+    pub share_bindings: bool,
+    pub username: String,
+    pub secret_ref: String,
+    pub identity_file: String,
+    /// Extra vault-managed fields carried over untouched by the editor.
+    pub custom_fields: BTreeMap<String, FieldValue>,
+    pub active_field: IdentityFormField,
+    /// Validation or persistence failure shown inside the editor.
+    pub error: Option<String>,
+}
+
+impl IdentityFormState {
+    /// Empty editor for a new identity shared through Git.
+    #[must_use]
+    pub fn new_add() -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            auth_method: IdentityAuthMethod::SshKey,
+            share_bindings: true,
+            username: String::new(),
+            secret_ref: String::new(),
+            identity_file: String::new(),
+            custom_fields: BTreeMap::new(),
+            active_field: IdentityFormField::Name,
+            error: None,
+        }
+    }
+
+    /// Editor prefilled from an identity's resolved bindings.
+    #[must_use]
+    pub fn new_edit(
+        identity: &IdentityEntry,
+        username: Option<&FieldValue>,
+        secret_ref: Option<&SecretRef>,
+        identity_file: Option<&FieldValue>,
+        custom_fields: BTreeMap<String, FieldValue>,
+    ) -> Self {
+        Self {
+            editing_id: Some(identity.id),
+            name: identity.name.clone(),
+            auth_method: identity.auth_method,
+            share_bindings: identity.share_bindings,
+            username: username.map(field_value_text).unwrap_or_default(),
+            secret_ref: secret_ref.map(SecretRef::as_uri).unwrap_or_default(),
+            identity_file: identity_file.map(field_value_text).unwrap_or_default(),
+            custom_fields,
+            active_field: IdentityFormField::Name,
+            error: None,
+        }
+    }
+
+    /// True when the editor updates an existing identity.
+    #[must_use]
+    pub fn is_edit(&self) -> bool {
+        self.editing_id.is_some()
+    }
+
+    /// Editor heading.
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        if self.is_edit() {
+            "Edit Identity"
+        } else {
+            "New Identity"
+        }
+    }
+
+    /// Move focus to the next row, wrapping at the end.
+    pub fn focus_next(&mut self) {
+        let index = self.active_field.index();
+        self.active_field = IdentityFormField::ALL[(index + 1) % IdentityFormField::ALL.len()];
+    }
+
+    /// Move focus to the previous row, wrapping at the start.
+    pub fn focus_prev(&mut self) {
+        let index = self.active_field.index();
+        self.active_field = IdentityFormField::ALL
+            [(index + IdentityFormField::ALL.len() - 1) % IdentityFormField::ALL.len()];
+    }
+
+    /// Append typed characters to the focused text row.
+    pub fn insert_str(&mut self, text: &str) {
+        let cleaned = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.push_str(&cleaned);
+        }
+        self.error = None;
+    }
+
+    /// Delete the last typed character of the focused text row.
+    pub fn backspace(&mut self) {
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.pop();
+        }
+        self.error = None;
+    }
+
+    /// Clear the focused text row (`Ctrl+U`).
+    pub fn clear_active_field(&mut self) {
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.clear();
+        }
+        self.error = None;
+    }
+
+    /// Raw typed text of a text row; `None` for pill and action rows.
+    #[must_use]
+    pub fn raw_text(&self, field: IdentityFormField) -> Option<&str> {
+        self.field_text(field).map(String::as_str)
+    }
+
+    /// Left/right arrows: pill rows cycle their value.
+    pub fn adjust(&mut self, forward: bool) {
+        match self.active_field {
+            IdentityFormField::AuthMethod => {
+                self.auth_method = match (self.auth_method, forward) {
+                    (IdentityAuthMethod::SshKey, true) => IdentityAuthMethod::Password,
+                    (IdentityAuthMethod::Password, true) => IdentityAuthMethod::SshAgent,
+                    (IdentityAuthMethod::SshAgent, true) => IdentityAuthMethod::SshKey,
+                    (IdentityAuthMethod::SshKey, false) => IdentityAuthMethod::SshAgent,
+                    (IdentityAuthMethod::Password, false) => IdentityAuthMethod::SshKey,
+                    (IdentityAuthMethod::SshAgent, false) => IdentityAuthMethod::Password,
+                };
+            }
+            IdentityFormField::Share => self.share_bindings = !self.share_bindings,
+            _ => {}
+        }
+    }
+
+    fn field_text(&self, field: IdentityFormField) -> Option<&String> {
+        match field {
+            IdentityFormField::Name => Some(&self.name),
+            IdentityFormField::Username => Some(&self.username),
+            IdentityFormField::SecretRef => Some(&self.secret_ref),
+            IdentityFormField::IdentityFile => Some(&self.identity_file),
+            IdentityFormField::AuthMethod
+            | IdentityFormField::Share
+            | IdentityFormField::Save
+            | IdentityFormField::Cancel => None,
+        }
+    }
+
+    fn field_text_mut(&mut self, field: IdentityFormField) -> Option<&mut String> {
+        match field {
+            IdentityFormField::Name => Some(&mut self.name),
+            IdentityFormField::Username => Some(&mut self.username),
+            IdentityFormField::SecretRef => Some(&mut self.secret_ref),
+            IdentityFormField::IdentityFile => Some(&mut self.identity_file),
+            IdentityFormField::AuthMethod
+            | IdentityFormField::Share
+            | IdentityFormField::Save
+            | IdentityFormField::Cancel => None,
+        }
+    }
+
+    /// Validate and materialise the editor as a vault identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for an empty name, an unparsable secret
+    /// reference, or an unsafe identity-file path.
+    pub fn to_identity(&self, existing: Option<&IdentityEntry>) -> Result<IdentityEntry, String> {
+        if self.name.trim().is_empty() {
+            return Err("Name must not be empty".to_owned());
+        }
+        let identity_file = field_value(&self.identity_file)?;
+        if let Some(FieldValue::Text(path)) = &identity_file
+            && let Err(error) = validate_identity_file(path)
+        {
+            return Err(format!("Invalid identity file: {error}"));
+        }
+        let secret_ref = match self.secret_ref.trim() {
+            "" => None,
+            raw => Some(
+                SecretRef::parse(raw)
+                    .map_err(|error| format!("Invalid secret reference: {error}"))?,
+            ),
+        };
+
+        Ok(IdentityEntry {
+            id: existing.map_or_else(Uuid::new_v4, |identity| identity.id),
+            name: self.name.trim().to_owned(),
+            auth_method: self.auth_method,
+            share_bindings: self.share_bindings,
+            username: field_value(&self.username)?,
+            secret_ref,
+            identity_file,
+            custom_fields: self.custom_fields.clone(),
+        })
+    }
+}
+
+/// The personal bindings one local identity override can set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityBindings {
+    pub username: Option<FieldValue>,
+    pub secret_ref: Option<SecretRef>,
+    pub identity_file: Option<FieldValue>,
+}
+
+/// Typed state of the inline local-override editor for one identity.
+#[derive(Debug, Clone)]
+pub struct IdentityOverrideState {
+    /// Identity these private bindings belong to.
+    pub identity_id: Uuid,
+    /// Identity name, shown as the editor heading.
+    pub name: String,
+    pub username: String,
+    pub secret_ref: String,
+    pub identity_file: String,
+    pub active_field: IdentityFormField,
+    /// Validation or persistence failure shown inside the editor.
+    pub error: Option<String>,
+}
+
+impl IdentityOverrideState {
+    /// Editor prefilled from this user's already-resolved bindings.
+    #[must_use]
+    pub fn new(
+        identity_id: Uuid,
+        name: String,
+        username: Option<&FieldValue>,
+        secret_ref: Option<&SecretRef>,
+        identity_file: Option<&FieldValue>,
+    ) -> Self {
+        Self {
+            identity_id,
+            name,
+            username: username.map(field_value_text).unwrap_or_default(),
+            secret_ref: secret_ref.map(SecretRef::as_uri).unwrap_or_default(),
+            identity_file: identity_file.map(field_value_text).unwrap_or_default(),
+            active_field: IdentityFormField::Username,
+            error: None,
+        }
+    }
+
+    /// Move focus to the next override row, wrapping at the end.
+    pub fn focus_next(&mut self) {
+        let rows = IdentityFormField::OVERRIDE;
+        let index = rows
+            .iter()
+            .position(|field| *field == self.active_field)
+            .unwrap_or_default();
+        self.active_field = rows[(index + 1) % rows.len()];
+    }
+
+    /// Move focus to the previous override row, wrapping at the start.
+    pub fn focus_prev(&mut self) {
+        let rows = IdentityFormField::OVERRIDE;
+        let index = rows
+            .iter()
+            .position(|field| *field == self.active_field)
+            .unwrap_or_default();
+        self.active_field = rows[(index + rows.len() - 1) % rows.len()];
+    }
+
+    /// Append typed characters to the focused row.
+    pub fn insert_str(&mut self, text: &str) {
+        let cleaned = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.push_str(&cleaned);
+        }
+        self.error = None;
+    }
+
+    /// Delete the last typed character of the focused row.
+    pub fn backspace(&mut self) {
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.pop();
+        }
+        self.error = None;
+    }
+
+    /// Clear the focused row (`Ctrl+U`).
+    pub fn clear_active_field(&mut self) {
+        let field = self.active_field;
+        if let Some(buffer) = self.field_text_mut(field) {
+            buffer.clear();
+        }
+        self.error = None;
+    }
+
+    /// Raw typed text of a row; `None` for the action rows.
+    #[must_use]
+    pub fn raw_text(&self, field: IdentityFormField) -> Option<&str> {
+        match field {
+            IdentityFormField::Username => Some(&self.username),
+            IdentityFormField::SecretRef => Some(&self.secret_ref),
+            IdentityFormField::IdentityFile => Some(&self.identity_file),
+            _ => None,
+        }
+    }
+
+    /// Validate and materialise the private bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for an unparsable secret reference or an
+    /// unsafe identity-file path.
+    pub fn to_bindings(&self) -> Result<IdentityBindings, String> {
+        let identity_file = field_value(&self.identity_file)?;
+        if let Some(FieldValue::Text(path)) = &identity_file
+            && let Err(error) = validate_identity_file(path)
+        {
+            return Err(format!("Invalid identity file: {error}"));
+        }
+        let secret_ref = match self.secret_ref.trim() {
+            "" => None,
+            raw => Some(
+                SecretRef::parse(raw)
+                    .map_err(|error| format!("Invalid secret reference: {error}"))?,
+            ),
+        };
+        Ok(IdentityBindings {
+            username: field_value(&self.username)?,
+            secret_ref,
+            identity_file,
+        })
+    }
+
+    fn field_text_mut(&mut self, field: IdentityFormField) -> Option<&mut String> {
+        match field {
+            IdentityFormField::Username => Some(&mut self.username),
+            IdentityFormField::SecretRef => Some(&mut self.secret_ref),
+            IdentityFormField::IdentityFile => Some(&mut self.identity_file),
+            _ => None,
+        }
+    }
+}
+
+/// Focused input of the "Enable Password Encryption" card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptionField {
+    Password,
+    Confirm,
+}
+
+/// Zeroizing buffers of the vault password-encryption card.
+///
+/// Both buffers are [`Zeroizing`] strings, and `Debug` prints only their length
+/// so the typed password can never reach a log line.
+#[derive(Clone, Default)]
+pub struct VaultEncryptionState {
+    password: Zeroizing<String>,
+    confirm: Zeroizing<String>,
+    /// Input that currently owns typing, `None` when the card is idle.
+    pub active: Option<EncryptionField>,
+    /// Validation or persistence failure shown inside the card.
+    pub error: Option<String>,
+}
+
+impl VaultEncryptionState {
+    /// Shortest vault password the card accepts.
+    pub const MIN_PASSWORD_LEN: usize = 10;
+
+    /// Empty, idle card.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Focus one masked input.
+    pub fn focus(&mut self, field: EncryptionField) {
+        self.active = Some(field);
+        self.error = None;
+    }
+
+    /// True while one input owns typing.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// True while one input still has to be typed into.
+    #[must_use]
+    pub fn is_empty(&self, field: EncryptionField) -> bool {
+        self.buffer(field).is_empty()
+    }
+
+    /// Masked rendering of one input (`••••`), or its hint while empty.
+    #[must_use]
+    pub fn masked(&self, field: EncryptionField) -> String {
+        let buffer = self.buffer(field);
+        if buffer.is_empty() {
+            return match field {
+                EncryptionField::Password => format!(
+                    "New vault password (min {} characters)",
+                    Self::MIN_PASSWORD_LEN
+                ),
+                EncryptionField::Confirm => "Confirm password".to_owned(),
+            };
+        }
+        "•".repeat(buffer.chars().count())
+    }
+
+    /// Append typed characters to the focused input.
+    pub fn insert_str(&mut self, text: &str) {
+        let Some(field) = self.active else {
+            return;
+        };
+        let cleaned = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        let buffer = self.buffer_mut(field);
+        buffer.push_str(&cleaned);
+        self.error = None;
+    }
+
+    /// Delete the last typed character of the focused input.
+    pub fn backspace(&mut self) {
+        let Some(field) = self.active else {
+            return;
+        };
+        let buffer = self.buffer_mut(field);
+        buffer.pop();
+        self.error = None;
+    }
+
+    /// Clear both buffers and leave the card idle.
+    pub fn reset(&mut self) {
+        self.password.clear();
+        self.confirm.clear();
+        self.active = None;
+        self.error = None;
+    }
+
+    /// Validate the pair and hand the password to the vault, wiping the buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the password is shorter than
+    /// [`Self::MIN_PASSWORD_LEN`] or the two inputs do not match.
+    pub fn take_password(&mut self) -> Result<SecretString, String> {
+        if self.password.chars().count() < Self::MIN_PASSWORD_LEN {
+            let message = format!(
+                "Vault password must be at least {} characters",
+                Self::MIN_PASSWORD_LEN
+            );
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        if *self.password != *self.confirm {
+            let message = "Passwords do not match".to_owned();
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        let password = std::mem::take(&mut *self.password);
+        self.confirm.clear();
+        self.active = None;
+        self.error = None;
+        Ok(SecretString::from(password))
+    }
+
+    fn buffer(&self, field: EncryptionField) -> &Zeroizing<String> {
+        match field {
+            EncryptionField::Password => &self.password,
+            EncryptionField::Confirm => &self.confirm,
+        }
+    }
+
+    fn buffer_mut(&mut self, field: EncryptionField) -> &mut Zeroizing<String> {
+        match field {
+            EncryptionField::Password => &mut self.password,
+            EncryptionField::Confirm => &mut self.confirm,
+        }
+    }
+}
+
+impl std::fmt::Debug for VaultEncryptionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VaultEncryptionState")
+            .field("password", &"[REDACTED]")
+            .field("confirm", &"[REDACTED]")
+            .field("active", &self.active)
+            .field("error", &self.error)
+            .finish()
     }
 }
 
@@ -1047,7 +1770,8 @@ impl UnlockDialogState {
 
     /// Append typed characters, clearing any previous error.
     pub fn push_str(&mut self, text: &str) {
-        self.password.push_str(text);
+        self.password
+            .extend(text.chars().filter(|ch| !ch.is_control()));
         self.error = None;
     }
 
@@ -1742,5 +2466,269 @@ mod tests {
 
         picker.set_scheme("pass");
         assert_eq!(picker.active_input, SecretPickerInput::ItemName);
+    }
+
+    #[test]
+    fn auth_method_pills_bind_a_shared_identity() {
+        let mut form = ConnectionFormState::new_add(None);
+        assert_eq!(form.auth_method, None);
+        form.focus_next();
+        form.focus_next();
+        form.focus_next();
+        form.focus_next();
+        form.focus_next();
+        assert_eq!(form.active_field, FormField::AuthMethod);
+
+        form.cycle_auth_method(true);
+        assert_eq!(form.auth_method, Some(AuthMethod::SshAgent));
+        form.cycle_auth_method(true);
+        assert_eq!(form.auth_method, Some(AuthMethod::SshKey));
+        form.cycle_auth_method(true);
+        assert_eq!(form.auth_method, Some(AuthMethod::Password));
+        form.cycle_auth_method(true);
+        assert_eq!(form.auth_method, Some(AuthMethod::SharedIdentity));
+        form.cycle_auth_method(true);
+        assert_eq!(form.auth_method, None);
+
+        let identity = Uuid::new_v4();
+        form.set_identity(identity);
+        assert_eq!(form.auth_method, Some(AuthMethod::SharedIdentity));
+        assert_eq!(form.identity_id, Some(identity));
+        form.set_auth_method(Some(AuthMethod::Password));
+        assert_eq!(form.identity_id, None, "leaving shared identity clears it");
+
+        // A shared identity without a binding never saves.
+        form.set_auth_method(Some(AuthMethod::SharedIdentity));
+        form.name = "prod-nas".to_owned();
+        form.host = "nas.example.com".to_owned();
+        assert_eq!(
+            form.validate(),
+            Err("Pick a shared identity or choose another auth method".to_owned())
+        );
+        form.set_identity(identity);
+        assert!(form.validate().is_ok());
+
+        let connection = form.to_connection(None).expect("connection");
+        assert_eq!(connection.auth_method, Some(AuthMethod::SharedIdentity));
+        assert_eq!(connection.identity_id, Some(identity));
+        // Cycling the identity row walks every vault identity.
+        form.active_field = FormField::Identity;
+        let identities = [identity, Uuid::new_v4()];
+        form.cycle_identity(true, &identities);
+        assert_eq!(form.identity_id, Some(identities[1]));
+        form.cycle_identity(true, &identities);
+        assert_eq!(form.identity_id, None);
+        form.cycle_identity(false, &identities);
+        assert_eq!(form.identity_id, Some(identities[1]));
+    }
+
+    #[test]
+    fn validation_rejects_injection_and_allows_vault_templates() {
+        let mut form = filled_form();
+        form.username = "ops".to_owned();
+        assert!(form.validate().is_ok());
+
+        for host in ["-oProxyCommand=id", "nas;rm -rf /", "nas lab", "host\0name"] {
+            form.host = host.to_owned();
+            let error = form.validate().expect_err("unsafe host");
+            assert!(error.starts_with("Invalid host:"), "{host:?}: {error}");
+        }
+        form.host = "nas.lab.example.com".to_owned();
+        for username in ["-oProxyCommand=id", "ops user", "root$(id)"] {
+            form.username = username.to_owned();
+            let error = form.validate().expect_err("unsafe username");
+            assert!(
+                error.starts_with("Invalid username:"),
+                "{username:?}: {error}"
+            );
+        }
+
+        // Vault templates resolve at launch, so they stay valid as typed.
+        form.username = "{{ user }}".to_owned();
+        form.host = "{{ ip }}".to_owned();
+        assert!(form.validate().is_ok());
+    }
+
+    #[test]
+    fn unlock_dialog_strips_control_characters() {
+        let mut dialog = UnlockDialogState::new();
+        dialog.push_str("hunt\u{7}er\t2\r\n");
+        assert_eq!(dialog.masked(), "•••••••");
+        assert_eq!(dialog.secret(), "hunter2");
+    }
+
+    #[test]
+    fn vault_encryption_state_enforces_length_and_match_then_wipes() {
+        let mut state = VaultEncryptionState::new();
+        assert!(state.take_password().is_err());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Vault password must be at least 10 characters")
+        );
+        assert!(state.is_empty(EncryptionField::Password));
+
+        state.focus(EncryptionField::Password);
+        state.insert_str("correct horse battery");
+        assert_eq!(state.masked(EncryptionField::Password), "•".repeat(21));
+        assert!(
+            state
+                .masked(EncryptionField::Confirm)
+                .contains("Confirm password"),
+            "empty input keeps its hint"
+        );
+        state.focus(EncryptionField::Confirm);
+        state.insert_str("wrong");
+        assert_eq!(
+            state.take_password().err(),
+            Some("Passwords do not match".to_owned())
+        );
+        // The typed password is kept so the user only has to fix the confirm.
+        assert!(!state.is_empty(EncryptionField::Password));
+        assert!(!format!("{state:?}").contains("correct horse"));
+
+        state.reset();
+        state.focus(EncryptionField::Password);
+        state.insert_str("correct horse battery");
+        state.focus(EncryptionField::Confirm);
+        state.insert_str("correct horse battery");
+        let password = state.take_password().expect("password");
+        assert_eq!(password.expose_secret(), "correct horse battery");
+        assert!(state.is_empty(EncryptionField::Password));
+        assert!(state.is_empty(EncryptionField::Confirm));
+        assert!(!state.is_active());
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn identity_form_round_trips_shared_and_personal_bindings() {
+        let mut form = IdentityFormState::new_add();
+        assert_eq!(form.title(), "New Identity");
+        assert!(form.share_bindings, "new identities are shared by default");
+        assert_eq!(
+            form.to_identity(None),
+            Err("Name must not be empty".to_owned())
+        );
+
+        form.name = "team-admin".to_owned();
+        form.auth_method = IdentityAuthMethod::SshKey;
+        form.username = "op://Team/Admin/username".to_owned();
+        form.secret_ref = "op://Team/Admin/password".to_owned();
+        form.identity_file = "op://Team/Admin/private key".to_owned();
+        let shared = form.to_identity(None).expect("shared identity");
+        assert!(shared.share_bindings);
+        assert_eq!(
+            shared.username,
+            Some(FieldValue::SecretRef(
+                SecretRef::parse("op://Team/Admin/username").expect("parse")
+            ))
+        );
+        assert_eq!(
+            shared.secret_ref.as_ref().map(SecretRef::as_uri).as_deref(),
+            Some("op://Team/Admin/password")
+        );
+
+        // Personal identities keep plain bindings and round-trip through the editor.
+        form.share_bindings = false;
+        form.username = "alice".to_owned();
+        form.secret_ref = "keepassxc://~/vaults/infra.kdbx#alice".to_owned();
+        form.identity_file = "~/.ssh/id_alice".to_owned();
+        let personal = form.to_identity(None).expect("personal identity");
+        assert!(!personal.share_bindings);
+        assert_eq!(
+            personal.username,
+            Some(FieldValue::Text("alice".to_owned()))
+        );
+        let reopened = IdentityFormState::new_edit(
+            &personal,
+            personal.username.as_ref(),
+            personal.secret_ref.as_ref(),
+            personal.identity_file.as_ref(),
+            personal.custom_fields.clone(),
+        );
+        assert_eq!(reopened.title(), "Edit Identity");
+        assert_eq!(reopened.username, "alice");
+        assert_eq!(reopened.secret_ref, "keepassxc://~/vaults/infra.kdbx#alice");
+        assert_eq!(reopened.identity_file, "~/.ssh/id_alice");
+        assert!(!reopened.share_bindings);
+
+        // Unsafe references and key paths never reach the vault.
+        form.secret_ref = "plaintext password".to_owned();
+        assert!(
+            form.to_identity(None)
+                .expect_err("invalid secret")
+                .contains("Invalid secret reference")
+        );
+        form.secret_ref.clear();
+        form.identity_file = "-oBad".to_owned();
+        assert!(
+            form.to_identity(None)
+                .expect_err("invalid key")
+                .contains("Invalid identity file")
+        );
+
+        // The auth-method pill row cycles and the share row flips.
+        form.active_field = IdentityFormField::AuthMethod;
+        form.adjust(true);
+        assert_eq!(form.auth_method, IdentityAuthMethod::Password);
+        form.adjust(true);
+        assert_eq!(form.auth_method, IdentityAuthMethod::SshAgent);
+        form.adjust(false);
+        assert_eq!(form.auth_method, IdentityAuthMethod::Password);
+        form.active_field = IdentityFormField::Share;
+        form.adjust(true);
+        assert!(form.share_bindings);
+    }
+
+    #[test]
+    fn identity_override_editor_parses_private_bindings() {
+        let mut editor = IdentityOverrideState::new(
+            Uuid::new_v4(),
+            "team-admin".to_owned(),
+            Some(&FieldValue::Text("shared-user".to_owned())),
+            Some(&SecretRef::parse("op://Team/Admin/password").expect("parse")),
+            Some(&FieldValue::Text("~/.ssh/id_shared".to_owned())),
+        );
+        assert_eq!(editor.username, "shared-user");
+        assert_eq!(editor.secret_ref, "op://Team/Admin/password");
+        assert_eq!(editor.identity_file, "~/.ssh/id_shared");
+        assert_eq!(editor.active_field, IdentityFormField::Username);
+
+        editor.focus_next();
+        assert_eq!(editor.active_field, IdentityFormField::SecretRef);
+        editor.clear_active_field();
+        editor.insert_str("keepassxc://~/vaults/infra.kdbx#alice");
+        let bindings = editor.to_bindings().expect("bindings");
+        assert_eq!(
+            bindings.username,
+            Some(FieldValue::Text("shared-user".to_owned()))
+        );
+        assert_eq!(
+            bindings
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("keepassxc://~/vaults/infra.kdbx#alice")
+        );
+        assert_eq!(
+            bindings.identity_file,
+            Some(FieldValue::Text("~/.ssh/id_shared".to_owned()))
+        );
+
+        editor.secret_ref = "not a reference".to_owned();
+        assert!(
+            editor
+                .to_bindings()
+                .expect_err("invalid reference")
+                .contains("Invalid secret reference")
+        );
+        editor.secret_ref.clear();
+        editor.identity_file = "-oBad".to_owned();
+        assert!(
+            editor
+                .to_bindings()
+                .expect_err("invalid key")
+                .contains("Invalid identity file")
+        );
     }
 }
