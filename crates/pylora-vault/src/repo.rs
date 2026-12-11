@@ -9,15 +9,18 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use pylora_core::{ConnectionEntry, FolderEntry, IdentityEntry, VaultManifest};
+use pylora_core::{
+    ConnectionEntry, FolderEntry, IdentityEntry, VaultManifest, validate_identity_custom_field,
+};
 
 use crate::crypto::{
     Argon2Params, EncryptedFileEnvelope, HybridKemKeypair, HybridWrappedVmk, PasswordWrappedVmk,
@@ -170,23 +173,30 @@ impl VaultRepository {
         self.manifest.encrypted = true;
         self.keyring = Some(keyring);
         if let Err(error) = self.seal_catalog(&catalog, &vmk) {
-            // Roll back to the plaintext manifest still on disk; stray keyring
-            // and `.enc` files carry no plaintext and are ignored in that mode.
+            // Roll back to the plaintext manifest still on disk and delete every
+            // encryption artifact, so the vault stays a valid plaintext vault
+            // instead of tripping the downgrade guard on the next open.
             self.manifest.encrypted = false;
             self.keyring = None;
             let _ = fs::remove_file(self.root.join(KEYRING_FILE));
+            let _ = self.remove_entity_files(ENCRYPTED_EXT);
             return Err(error);
         }
 
-        self.remove_plaintext_entities()
+        self.remove_entity_files(PLAINTEXT_EXT)
     }
 
     /// Open an existing vault without unlocking it.
     ///
+    /// Opening also migrates an existing vault on disk to owner-only
+    /// permissions (`0700` directories / `0600` files on Unix).
+    ///
     /// # Errors
     ///
     /// Returns [`VaultError::Io`] when `vault.json` cannot be read,
-    /// [`VaultError::Serialize`] when it is malformed, and
+    /// [`VaultError::Serialize`] when it is malformed,
+    /// [`VaultError::EncryptionDowngrade`] when `vault.json` claims the vault is
+    /// plaintext while encrypted artifacts exist, and
     /// [`VaultError::MissingKeyring`] when an encrypted vault has no
     /// `vault.key.json`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
@@ -195,6 +205,14 @@ impl VaultRepository {
         let contents =
             fs::read_to_string(&manifest_path).map_err(|error| io_error(&manifest_path, error))?;
         let manifest: VaultManifest = serde_json::from_str(&contents)?;
+
+        // A plaintext manifest next to encrypted artifacts is a downgrade
+        // attack: refuse it instead of silently reading injected plaintext.
+        if !manifest.encrypted
+            && (root.join(KEYRING_FILE).is_file() || dir_has_extension(&root, ENCRYPTED_EXT)?)
+        {
+            return Err(VaultError::EncryptionDowngrade);
+        }
 
         let keyring = if manifest.encrypted {
             let keyring_path = root.join(KEYRING_FILE);
@@ -208,11 +226,13 @@ impl VaultRepository {
             None
         };
 
-        Ok(Self {
+        let repository = Self {
             root,
             manifest,
             keyring,
-        })
+        };
+        repository.restrict_permissions()?;
+        Ok(repository)
     }
 
     /// Vault root directory.
@@ -310,17 +330,25 @@ impl VaultRepository {
     ///
     /// Only [`IdentityEntry::for_vault_storage`] is written, so an identity
     /// with `share_bindings == false` never leaks personal bindings into Git.
+    /// A shared identity's custom fields are validated first: a plaintext
+    /// text value under a secret-bearing name (e.g. `api_token`) is rejected.
     ///
     /// # Errors
     ///
     /// Returns [`VaultError::VaultLocked`] when the vault is encrypted and no
-    /// VMK is supplied, and [`VaultError`] on serialization, encryption, or
-    /// filesystem failure.
+    /// VMK is supplied, [`VaultError::Validation`] when a shared identity's
+    /// custom field would leak a plaintext secret, and [`VaultError`] on
+    /// serialization, encryption, or filesystem failure.
     pub fn save_identity(
         &self,
         identity: &IdentityEntry,
         vmk: Option<&VaultMasterKey>,
     ) -> Result<String, VaultError> {
+        if identity.share_bindings {
+            for (name, value) in &identity.custom_fields {
+                validate_identity_custom_field(name, value)?;
+            }
+        }
         self.save_entity(
             IDENTITIES_DIR,
             identity.id,
@@ -461,11 +489,29 @@ impl VaultRepository {
         ))
     }
 
+    /// Tighten an existing vault on disk to owner-only permissions.
+    fn restrict_permissions(&self) -> Result<(), VaultError> {
+        restrict_dir(&self.root)?;
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+            let path = self.root.join(dir);
+            if path.is_dir() {
+                restrict_dir(&path)?;
+            }
+        }
+        for file in [MANIFEST_FILE, KEYRING_FILE] {
+            let path = self.root.join(file);
+            if path.is_file() {
+                restrict_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     fn create_layout(&self) -> Result<(), VaultError> {
-        create_dir(&self.root)?;
-        create_dir(&self.root.join(FOLDERS_DIR))?;
-        create_dir(&self.root.join(CONNECTIONS_DIR))?;
-        create_dir(&self.root.join(IDENTITIES_DIR))?;
+        create_private_dir(&self.root)?;
+        create_private_dir(&self.root.join(FOLDERS_DIR))?;
+        create_private_dir(&self.root.join(CONNECTIONS_DIR))?;
+        create_private_dir(&self.root.join(IDENTITIES_DIR))?;
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)?;
         if let Some(keyring) = self.keyring.as_ref() {
             self.write_contents(KEYRING_FILE, &to_canonical_json(keyring)?)?;
@@ -487,8 +533,8 @@ impl VaultRepository {
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)
     }
 
-    /// Delete leftover plaintext entity files after an in-place upgrade.
-    fn remove_plaintext_entities(&self) -> Result<(), VaultError> {
+    /// Delete every entity file with `extension` in the entity directories.
+    fn remove_entity_files(&self, extension: &str) -> Result<(), VaultError> {
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             let dir_path = self.root.join(dir);
             let entries = match fs::read_dir(&dir_path) {
@@ -499,7 +545,7 @@ impl VaultRepository {
             for entry in entries {
                 let entry = entry.map_err(|error| io_error(&dir_path, error))?;
                 let path = entry.path();
-                if path.extension().and_then(OsStr::to_str) != Some(PLAINTEXT_EXT) {
+                if path.extension().and_then(OsStr::to_str) != Some(extension) {
                     continue;
                 }
                 fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
@@ -518,7 +564,8 @@ impl VaultRepository {
         let rel = format!("{dir}/{id}.{}", self.extension());
         let contents = if self.manifest.encrypted {
             let vmk = vmk.ok_or(VaultError::VaultLocked)?;
-            let plaintext = to_canonical_json(entity)?;
+            // Zeroize the serialized plaintext as soon as the envelope is sealed.
+            let plaintext = Zeroizing::new(to_canonical_json(entity)?);
             let envelope = seal_file(
                 vmk,
                 self.manifest.vault_id,
@@ -551,6 +598,16 @@ impl VaultRepository {
         for entry in entries {
             let entry = entry.map_err(|error| io_error(&dir_path, error))?;
             let path = entry.path();
+            // A plaintext entity inside an encrypted vault is injected data;
+            // never silently ignore it.
+            if self.manifest.encrypted
+                && path.is_file()
+                && path.extension().and_then(OsStr::to_str) == Some(PLAINTEXT_EXT)
+            {
+                return Err(VaultError::PlaintextInEncryptedVault(
+                    path.display().to_string(),
+                ));
+            }
             if path.extension().and_then(OsStr::to_str) != Some(wanted) {
                 continue;
             }
@@ -588,9 +645,9 @@ impl VaultRepository {
     fn write_contents(&self, rel: &str, contents: &str) -> Result<(), VaultError> {
         let path = self.root.join(rel);
         if let Some(parent) = path.parent() {
-            create_dir(parent)?;
+            create_private_dir(parent)?;
         }
-        fs::write(&path, contents.as_bytes()).map_err(|error| io_error(&path, error))
+        write_private_file(&path, contents.as_bytes())
     }
 
     /// Entity file extension for the current vault mode.
@@ -606,8 +663,86 @@ impl VaultRepository {
 const PLAINTEXT_EXT: &str = "json";
 const ENCRYPTED_EXT: &str = "enc";
 
-fn create_dir(path: &Path) -> Result<(), VaultError> {
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> Result<(), VaultError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| io_error(path, error))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_error(path, error))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> Result<(), VaultError> {
     fs::create_dir_all(path).map_err(|error| io_error(path, error))
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), VaultError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| io_error(path, error))?;
+    file.write_all(contents)
+        .map_err(|error| io_error(path, error))?;
+    drop(file);
+    // `OpenOptions::mode` only applies on creation; fix up files that already
+    // existed with looser permissions.
+    restrict_file(path)
+}
+
+#[cfg(unix)]
+fn restrict_dir(path: &Path) -> Result<(), VaultError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_error(path, error))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir(_path: &Path) -> Result<(), VaultError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file(path: &Path) -> Result<(), VaultError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| io_error(path, error))
+}
+
+#[cfg(not(unix))]
+fn restrict_file(_path: &Path) -> Result<(), VaultError> {
+    Ok(())
+}
+
+/// Whether any entity directory below `root` holds a `*.<extension>` file.
+fn dir_has_extension(root: &Path, extension: &str) -> Result<bool, VaultError> {
+    for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+        let dir_path = root.join(dir);
+        let entries = match fs::read_dir(&dir_path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(&dir_path, error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(&dir_path, error))?;
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(OsStr::to_str) == Some(extension) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> VaultError {
@@ -646,7 +781,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::wrap_vmk_for_recipient;
-    use pylora_core::{FieldValue, IdentityAuthMethod, ProtocolKind, SecretRef};
+    use pylora_core::{FieldValue, IdentityAuthMethod, ProtocolKind, SecretRef, ValidationError};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1134,5 +1269,224 @@ mod tests {
             reopened.unlock_with_recipient(&stranger),
             Err(VaultError::MissingKeyring)
         ));
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::metadata(path)
+            .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_directories_and_entity_files_are_owner_only() {
+        let temp = TempDir::new("permissions");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Personal").expect("init");
+
+        let fol = folder(Uuid::from_u128(81), "prod");
+        let conn = connection(Uuid::from_u128(82), "web", "web.example.internal");
+        let ident = identity(Uuid::from_u128(83), "prod-team", true);
+        let folder_rel = repository.save_folder(&fol, None).expect("save folder");
+        let connection_rel = repository
+            .save_connection(&conn, None)
+            .expect("save connection");
+        let identity_rel = repository
+            .save_identity(&ident, None)
+            .expect("save identity");
+
+        assert_eq!(mode_of(&root), 0o700, "vault root");
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+            assert_eq!(mode_of(&root.join(dir)), 0o700, "directory {dir}");
+        }
+        for rel in [
+            MANIFEST_FILE.to_owned(),
+            folder_rel,
+            connection_rel,
+            identity_rel,
+        ] {
+            assert_eq!(mode_of(&root.join(&rel)), 0o600, "file {rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_migrates_an_existing_vault_to_owner_only_permissions() {
+        let temp = TempDir::new("permissions-migrate");
+        let root = temp.path().join("vault");
+        let vault_password = password("vault password");
+        let (repository, vmk) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &vault_password,
+            Argon2Params::default(),
+        )
+        .expect("init");
+        let connection_rel = repository
+            .save_connection(
+                &connection(Uuid::from_u128(84), "web", "web.internal"),
+                Some(&vmk),
+            )
+            .expect("save connection");
+
+        // Simulate a vault written before owner-only permissions were enforced.
+        let loosen = |path: &Path, mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+        };
+        loosen(&root, 0o755);
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+            loosen(&root.join(dir), 0o755);
+        }
+        for file in [MANIFEST_FILE, KEYRING_FILE, connection_rel.as_str()] {
+            loosen(&root.join(file), 0o644);
+        }
+
+        VaultRepository::open(&root).expect("reopen");
+
+        assert_eq!(mode_of(&root), 0o700, "vault root");
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+            assert_eq!(mode_of(&root.join(dir)), 0o700, "directory {dir}");
+        }
+        for file in [MANIFEST_FILE, KEYRING_FILE] {
+            assert_eq!(mode_of(&root.join(file)), 0o600, "file {file}");
+        }
+    }
+
+    #[test]
+    fn flipping_encrypted_false_on_an_encrypted_vault_is_rejected() {
+        let temp = TempDir::new("downgrade");
+        let root = temp.path().join("vault");
+        let (repository, vmk) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &password("vault password"),
+            Argon2Params::default(),
+        )
+        .expect("init");
+        repository
+            .save_connection(
+                &connection(Uuid::from_u128(85), "web", "web.internal"),
+                Some(&vmk),
+            )
+            .expect("save connection");
+
+        // Keep the real encrypted artifacts but claim the vault is plaintext.
+        let mut downgraded = repository.manifest().clone();
+        downgraded.encrypted = false;
+        fs::write(
+            root.join(MANIFEST_FILE),
+            to_canonical_json(&downgraded).expect("serialize downgraded manifest"),
+        )
+        .expect("write manifest");
+
+        let error = VaultRepository::open(&root).expect_err("downgrade must be rejected");
+        assert!(matches!(error, VaultError::EncryptionDowngrade));
+        assert!(
+            error.to_string().contains("encryption downgrade detected"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn stray_plaintext_entity_in_an_encrypted_vault_is_rejected() {
+        let temp = TempDir::new("plaintext-injection");
+        let root = temp.path().join("vault");
+        let vault_password = password("vault password");
+        let (repository, vmk) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &vault_password,
+            Argon2Params::default(),
+        )
+        .expect("init");
+        repository
+            .save_connection(
+                &connection(Uuid::from_u128(86), "web", "web.internal"),
+                Some(&vmk),
+            )
+            .expect("save connection");
+
+        // An attacker drops a plaintext entity into the sealed vault.
+        fs::write(
+            root.join(CONNECTIONS_DIR).join("evil.json"),
+            "{\"id\":\"00000000-0000-0000-0000-000000000000\"}",
+        )
+        .expect("inject plaintext entity");
+
+        let reopened = VaultRepository::open(&root).expect("open");
+        let unlocked = reopened
+            .unlock_with_password(&vault_password)
+            .expect("unlock");
+        let error = reopened
+            .load_all(Some(&unlocked))
+            .expect_err("plaintext entity must be rejected");
+        assert!(matches!(error, VaultError::PlaintextInEncryptedVault(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("plaintext entity file found in encrypted vault"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn shared_identity_rejects_plaintext_secret_custom_fields() {
+        let temp = TempDir::new("identity-secret-field");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+
+        let mut shared = identity(Uuid::from_u128(87), "prod-team", true);
+        shared.custom_fields.insert(
+            "api_token".to_owned(),
+            FieldValue::Text("ghp_plaintextsecret".to_owned()),
+        );
+        let error = repository
+            .save_identity(&shared, None)
+            .expect_err("plaintext secret custom field must be rejected");
+        assert!(matches!(
+            error,
+            VaultError::Validation(ValidationError::PlaintextSecret { .. })
+        ));
+        assert!(
+            !root.join(format!("identities/{}.json", shared.id)).exists(),
+            "a rejected identity must never reach disk"
+        );
+
+        // A secret reference and a non-secret text field stay allowed.
+        shared.custom_fields.insert(
+            "api_token".to_owned(),
+            FieldValue::SecretRef(SecretRef::OnePassword("Team/Prod/api-token".to_owned())),
+        );
+        shared.custom_fields.insert(
+            "region".to_owned(),
+            FieldValue::Text("eu-central-1".to_owned()),
+        );
+        let rel = repository
+            .save_identity(&shared, None)
+            .expect("save shared identity");
+        let on_disk = fs::read_to_string(root.join(&rel)).expect("read identity");
+        assert!(on_disk.contains("op://Team/Prod/api-token"));
+        assert!(on_disk.contains("eu-central-1"));
+        assert!(!on_disk.contains("ghp_plaintextsecret"));
+
+        // A private identity's bindings never reach the vault file at all.
+        let mut private = identity(Uuid::from_u128(88), "private-lab", false);
+        private.custom_fields.insert(
+            "api_token".to_owned(),
+            FieldValue::Text("local-only-token".to_owned()),
+        );
+        let private_rel = repository
+            .save_identity(&private, None)
+            .expect("save private identity");
+        let private_on_disk = fs::read_to_string(root.join(&private_rel)).expect("read private");
+        assert!(!private_on_disk.contains("local-only-token"));
     }
 }

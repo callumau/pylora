@@ -82,8 +82,7 @@ impl GitRepo {
     pub fn init(root: impl Into<PathBuf>, initial_branch: Option<&str>) -> Result<Self, GitError> {
         let root = root.into();
         if !root.is_dir() {
-            fs::create_dir_all(&root)
-                .map_err(|error| GitError::Io(format!("{}: {error}", root.display())))?;
+            create_private_dir(&root)?;
         }
 
         let repo = Self::open(root)?;
@@ -339,6 +338,25 @@ fn is_unborn_branch(error: &GitError) -> bool {
     )
 }
 
+/// Create a repository root that only its owner can traverse.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> Result<(), GitError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> Result<(), GitError> {
+    fs::create_dir_all(path).map_err(|error| GitError::Io(format!("{}: {error}", path.display())))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -426,6 +444,18 @@ mod tests {
             GitRepo::init(temp.path().join("bad"), Some("-b")),
             Err(GitError::InvalidRefName("-b".to_owned()))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_creates_an_owner_only_repository_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("init-mode");
+        let root = temp.path().join("vault");
+        GitRepo::init(&root, Some("main")).expect("init");
+        let mode = fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

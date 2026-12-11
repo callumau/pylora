@@ -61,6 +61,14 @@ pub enum VaultError {
     EmptyPassword,
     #[error("vault keyring is missing or has no matching wrap block")]
     MissingKeyring,
+    #[error(
+        "encryption downgrade detected: encrypted vault artifacts exist while vault.json has encrypted=false"
+    )]
+    EncryptionDowngrade,
+    #[error("plaintext entity file found in encrypted vault: {0}")]
+    PlaintextInEncryptedVault(String),
+    #[error("vault entity validation failed: {0}")]
+    Validation(#[from] pylora_core::ValidationError),
 }
 
 pub use aad::build_file_aad;
