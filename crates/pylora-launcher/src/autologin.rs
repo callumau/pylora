@@ -5,7 +5,8 @@
 //! `ssh-agent://`, ...) and leaves through a channel the client already
 //! supports: a piped stdin, a one-shot `SSH_ASKPASS` socket, or a `0600`
 //! password file for TigerVNC. Plaintext never enters `argv`, the environment,
-//! or a long-lived file.
+//! or a long-lived file, and the VNC file holds only `vncpasswd`-obfuscated
+//! bytes.
 
 use std::fs;
 use std::io::Write;
@@ -23,15 +24,19 @@ pub const RDP_FROM_STDIN_ARG: &str = "/from-stdin";
 /// vncviewer argv flag pointing at a password file.
 const VNC_PASSWORD_FILE_FLAG: &str = "-passwd";
 
+/// TigerVNC helper that turns a plaintext password into the 8-byte obfuscated
+/// format `vncviewer -passwd` expects.
+const VNCPASSWD_BINARY: &str = "vncpasswd";
+
 /// Temp-file prefix kept short so the path stays well inside platform limits.
 const VNC_PASSWD_PREFIX: &str = "pylora-vnc-";
 
 /// How long a VNC password file survives after the viewer was spawned.
-const VNC_PASSWD_LIFETIME: Duration = Duration::from_secs(2);
+const VNC_PASSWD_LIFETIME: Duration = Duration::from_millis(500);
 
 /// How long an unused askpass handoff stays reachable before it is reaped.
 #[cfg(unix)]
-const ASKPASS_LIFETIME: Duration = Duration::from_secs(120);
+const ASKPASS_LIFETIME: Duration = Duration::from_secs(30);
 
 /// Tell an RDP client to read the password from piped stdin (once).
 pub fn enable_rdp_stdin_password(spec: &mut LaunchSpec) {
@@ -46,10 +51,15 @@ pub fn enable_rdp_stdin_password(spec: &mut LaunchSpec) {
 /// receives the newline-terminated secret without it ever reaching `argv`, the
 /// environment, or disk. The child sees EOF as soon as the secret is written.
 ///
+/// `/from-stdin` is only safe with an explicit `/u:` target: FreeRDP prompts
+/// for the username first when it is missing, so piped stdin would be consumed
+/// as the username and the password would never reach the authentication step.
+///
 /// # Errors
 ///
-/// Returns [`CoreError::Adapter`] for an empty program, a spawn failure, or a
-/// failed stdin handoff (the child is then killed).
+/// Returns [`CoreError::Adapter`] for an empty program, an unsafe
+/// `/from-stdin` handoff without `/u:`, a spawn failure, or a failed stdin
+/// handoff (the child is then killed).
 pub fn spawn_with_stdin_secret(
     spec: &LaunchSpec,
     secret: &SecretString,
@@ -57,6 +67,14 @@ pub fn spawn_with_stdin_secret(
     if spec.program.is_empty() {
         return Err(CoreError::Adapter(
             "launch spec has no program to spawn".to_owned(),
+        ));
+    }
+    if spec.args.iter().any(|arg| arg == RDP_FROM_STDIN_ARG)
+        && !spec.args.iter().any(|arg| arg.starts_with("/u:"))
+    {
+        return Err(CoreError::Adapter(
+            "RDP password auto-login requires a username (/u:) so stdin is never read as the username"
+                .to_owned(),
         ));
     }
 
@@ -174,15 +192,86 @@ pub fn attach_ssh_askpass(
     ))
 }
 
-/// Spawn a TigerVNC viewer with `secret` in a freshly written `0600` file.
+/// Turn `secret` into the 8-byte obfuscated password `vncviewer -passwd` reads.
 ///
+/// The plaintext only ever travels over `vncpasswd -f` stdin; the returned
+/// buffer is what a `0600` password file may contain, so raw plaintext never
+/// touches disk.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Adapter`] when `vncpasswd_bin` is not installed, exits
+/// unsuccessfully, or produces no obfuscated bytes.
+pub fn obfuscate_vnc_password(
+    secret: &SecretString,
+    vncpasswd_bin: &str,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let mut child = Command::new(vncpasswd_bin)
+        .arg("-f")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            CoreError::Adapter(format!(
+                "'{vncpasswd_bin}' is required to obfuscate a VNC password but could not be \
+                 started: {error}"
+            ))
+        })?;
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CoreError::Adapter(format!(
+            "failed to open a stdin pipe for '{vncpasswd_bin}'"
+        )));
+    };
+
+    let mut payload = Zeroizing::new(secret.expose_secret().as_bytes().to_vec());
+    payload.push(b'\n');
+    let handed = stdin.write_all(&payload).and_then(|()| stdin.flush());
+    // EOF marks the password complete; the zeroizing payload is wiped on drop.
+    drop(stdin);
+    drop(payload);
+
+    if let Err(error) = handed {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CoreError::Adapter(format!(
+            "failed to hand the VNC password to '{vncpasswd_bin}' over stdin: {error}"
+        )));
+    }
+
+    let output = child.wait_with_output().map_err(|error| {
+        CoreError::Adapter(format!("failed to read '{vncpasswd_bin}' output: {error}"))
+    })?;
+    if !output.status.success() {
+        return Err(CoreError::Adapter(format!(
+            "'{vncpasswd_bin}' failed with {}; install TigerVNC's vncpasswd to use VNC \
+             password auto-login",
+            output.status
+        )));
+    }
+    if output.stdout.is_empty() {
+        return Err(CoreError::Adapter(format!(
+            "'{vncpasswd_bin}' produced no obfuscated password bytes"
+        )));
+    }
+    Ok(Zeroizing::new(output.stdout))
+}
+
+/// Spawn a TigerVNC viewer with the obfuscated password in a `0600` file.
+///
+/// The password is obfuscated with `vncpasswd -f` first, because TigerVNC
+/// expects that format and reads raw plaintext as a wrong password.
 /// `-passwd <file>` is prepended to the validated viewer argv, and the file is
-/// wiped and unlinked shortly after the spawn so no plaintext stays on disk.
+/// wiped and unlinked shortly after the spawn.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::Adapter`] when the client has no password-file handoff,
-/// the temp file cannot be written, or the spawn fails.
+/// `vncpasswd` is unavailable, the temp file cannot be written, or the spawn
+/// fails.
 pub fn spawn_vnc_with_secret(spec: &LaunchSpec, secret: &SecretString) -> Result<Child, CoreError> {
     if !accepts_password_file(&spec.program) {
         return Err(CoreError::Adapter(format!(
@@ -191,7 +280,16 @@ pub fn spawn_vnc_with_secret(spec: &LaunchSpec, secret: &SecretString) -> Result
         )));
     }
 
-    let path = write_private_secret_file(secret)?;
+    let vncpasswd_bin = vncpasswd_binary(&spec.program);
+    let Some(vncpasswd_bin) = vncpasswd_bin.to_str() else {
+        return Err(CoreError::Adapter(format!(
+            "vncpasswd path '{}' is not valid UTF-8",
+            vncpasswd_bin.display()
+        )));
+    };
+    let obfuscated = obfuscate_vnc_password(secret, vncpasswd_bin)?;
+
+    let path = write_private_secret_file(&obfuscated)?;
     let Some(file_arg) = path.to_str().map(str::to_owned) else {
         wipe_and_unlink(&path);
         return Err(CoreError::Adapter(format!(
@@ -221,6 +319,19 @@ pub fn spawn_vnc_with_secret(spec: &LaunchSpec, secret: &SecretString) -> Result
     }
 }
 
+/// Locate the `vncpasswd` that belongs to the viewer.
+///
+/// A viewer given by path (e.g. `/usr/bin/vncviewer`) uses the `vncpasswd`
+/// installed next to it, so a bundled TigerVNC never mixes helper versions; a
+/// bare viewer name is resolved from `PATH` like the viewer itself.
+fn vncpasswd_binary(program: &str) -> PathBuf {
+    let path = Path::new(program);
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(VNCPASSWD_BINARY),
+        _ => PathBuf::from(VNCPASSWD_BINARY),
+    }
+}
+
 /// True for TigerVNC-family viewers, the only clients whose password file
 /// (`-passwd`) is used here.
 fn accepts_password_file(program: &str) -> bool {
@@ -234,8 +345,9 @@ fn accepts_password_file(program: &str) -> bool {
     stem.contains("vncviewer") || stem.contains("tigervnc")
 }
 
-/// Write `secret` to a new `0600` file under the system temp directory.
-fn write_private_secret_file(secret: &SecretString) -> Result<PathBuf, CoreError> {
+/// Write already-obfuscated password bytes to a new `0600` file under the
+/// system temp directory.
+fn write_private_secret_file(payload: &[u8]) -> Result<PathBuf, CoreError> {
     let path = std::env::temp_dir().join(format!(
         "{VNC_PASSWD_PREFIX}{}-{}.passwd",
         std::process::id(),
@@ -243,8 +355,7 @@ fn write_private_secret_file(secret: &SecretString) -> Result<PathBuf, CoreError
     ));
 
     let mut file = create_private_file(&path)?;
-    let payload = Zeroizing::new(secret.expose_secret().as_bytes().to_vec());
-    let written = file.write_all(&payload).and_then(|()| file.sync_all());
+    let written = file.write_all(payload).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
         wipe_and_unlink(&path);
@@ -347,7 +458,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn keeps_the_secret_out_of_argv_and_the_environment() {
-        let mut original = spec("pylora-does-not-exist", &["/v:example.com:3389"]);
+        let mut original = spec(
+            "pylora-does-not-exist",
+            &["/v:example.com:3389", "/u:alice"],
+        );
         enable_rdp_stdin_password(&mut original);
         let before = original.clone();
 
@@ -358,6 +472,33 @@ mod tests {
         assert_eq!(original, before);
         assert!(!original.args.iter().any(|arg| arg.contains("hunter2")));
         assert!(original.env.is_empty());
+    }
+
+    #[test]
+    fn rejects_rdp_stdin_password_without_a_username() {
+        let spec = spec("xfreerdp3", &["/v:example.com:3389", RDP_FROM_STDIN_ARG]);
+        let error = spawn_with_stdin_secret(&spec, &secret("hunter2")).expect_err("no username");
+        assert!(
+            matches!(&error, CoreError::Adapter(message) if message.contains("/u:")),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("hunter2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_rdp_stdin_password_with_a_username() {
+        let spec = spec(
+            "sh",
+            &[
+                "-c",
+                r#"read line; [ "$line" = "hunter2" ]"#,
+                RDP_FROM_STDIN_ARG,
+                "/u:alice",
+            ],
+        );
+        let mut child = spawn_with_stdin_secret(&spec, &secret("hunter2")).expect("spawn");
+        assert!(child.wait().expect("wait").success());
     }
 
     #[test]
@@ -415,18 +556,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn writes_a_private_password_file_for_vncviewer_then_removes_it() {
+    fn obfuscates_the_vnc_password_file_then_removes_it() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir =
             std::env::temp_dir().join(format!("pylora-test-vncviewer-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("stub dir");
-        let stub = dir.join("vncviewer");
+        let viewer = dir.join("vncviewer");
+        let vncpasswd = dir.join("vncpasswd");
         let captured = dir.join("captured");
-        fs::write(&stub, "#!/bin/sh\ncp \"$2\" \"$PYLORA_TEST_CAPTURE\"\n").expect("stub");
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).expect("chmod stub");
+        fs::write(&viewer, "#!/bin/sh\ncp \"$2\" \"$PYLORA_TEST_CAPTURE\"\n").expect("viewer stub");
+        // Mock `vncpasswd -f`: accepts the plaintext on stdin (proving the
+        // handoff works) and answers with fixed obfuscated bytes.
+        fs::write(
+            &vncpasswd,
+            "#!/bin/sh\nread -r password\n[ \"$password\" = \"hunter2\" ] || exit 1\nprintf 'OBFUSC8'\n",
+        )
+        .expect("vncpasswd stub");
+        fs::set_permissions(&viewer, fs::Permissions::from_mode(0o700)).expect("chmod viewer");
+        fs::set_permissions(&vncpasswd, fs::Permissions::from_mode(0o700)).expect("chmod helper");
 
-        let mut spec = spec(&stub.display().to_string(), &["--", "example.com:5900"]);
+        let mut spec = spec(&viewer.display().to_string(), &["--", "example.com:5900"]);
         spec.env.insert(
             "PYLORA_TEST_CAPTURE".to_owned(),
             captured.display().to_string(),
@@ -434,7 +584,9 @@ mod tests {
 
         let mut child = spawn_vnc_with_secret(&spec, &secret("hunter2")).expect("spawn");
         assert!(child.wait().expect("wait").success());
-        assert_eq!(fs::read_to_string(&captured).expect("captured"), "hunter2");
+        let written = fs::read(&captured).expect("captured");
+        assert_eq!(written, b"OBFUSC8");
+        assert!(!written.windows(7).any(|window| window == b"hunter2"));
 
         let mut leftover = vnc_password_files();
         for _ in 0..100 {
@@ -448,6 +600,31 @@ mod tests {
             leftover.is_empty(),
             "password file left behind: {leftover:?}"
         );
+
+        fs::remove_dir_all(&dir).expect("cleanup stub dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_a_missing_vncpasswd_helper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pylora-test-vnc-no-vncpasswd-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("stub dir");
+        let viewer = dir.join("vncviewer");
+        fs::write(&viewer, "#!/bin/sh\nexit 0\n").expect("viewer stub");
+        fs::set_permissions(&viewer, fs::Permissions::from_mode(0o700)).expect("chmod viewer");
+
+        let spec = spec(&viewer.display().to_string(), &["--", "example.com:5900"]);
+        let error = spawn_vnc_with_secret(&spec, &secret("hunter2")).expect_err("no vncpasswd");
+        assert!(
+            matches!(&error, CoreError::Adapter(message) if message.contains("vncpasswd")),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("hunter2"));
 
         fs::remove_dir_all(&dir).expect("cleanup stub dir");
     }

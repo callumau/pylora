@@ -134,10 +134,12 @@ impl Default for SshConfigDiscovery {
 }
 
 impl SshConfigDiscovery {
-    /// Discover from `$HOME/.ssh/config`.
+    /// Discover from `$HOME/.ssh/config`, or `%USERPROFILE%\.ssh\config` on
+    /// Windows.
     #[must_use]
     pub fn new() -> Self {
         let path = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(|home| PathBuf::from(home).join(".ssh").join("config"))
             .unwrap_or_else(|| PathBuf::from(".ssh").join("config"));
         Self::with_path(path)

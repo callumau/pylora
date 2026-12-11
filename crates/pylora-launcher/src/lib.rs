@@ -18,7 +18,8 @@ mod askpass;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, TerminalAdapter,
@@ -49,6 +50,59 @@ pub use askpass::{AskpassServer, AskpassToken, fetch_askpass_secret};
 pub const SSH_KEX_ALGORITHMS: &str =
     "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256";
 
+/// Key-exchange algorithms this local `ssh` understands, queried once per
+/// process.
+///
+/// `None` means `ssh -Q kex` is unavailable, so the default list is passed
+/// through unfiltered.
+fn local_ssh_kex_algorithms() -> Option<&'static Vec<String>> {
+    static SUPPORTED: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    SUPPORTED
+        .get_or_init(|| {
+            let output = Command::new("ssh")
+                .arg("-Q")
+                .arg("kex")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let algorithms = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            (!algorithms.is_empty()).then_some(algorithms)
+        })
+        .as_ref()
+}
+
+/// Default key-exchange list filtered to the algorithms this `ssh` supports.
+///
+/// OpenSSH before 9.9 does not know `mlkem768x25519-sha256` and aborts with
+/// `Bad KexAlgorithms`, so the advertised post-quantum defaults are intersected
+/// with `ssh -Q kex` while keeping PQC first. Falls back to
+/// [`SSH_KEX_ALGORITHMS`] when no local capability list is available.
+fn default_ssh_kex_algorithms() -> &'static str {
+    static FILTERED: OnceLock<String> = OnceLock::new();
+    FILTERED.get_or_init(|| {
+        let Some(supported) = local_ssh_kex_algorithms() else {
+            return SSH_KEX_ALGORITHMS.to_owned();
+        };
+        let kept = SSH_KEX_ALGORITHMS
+            .split(',')
+            .filter(|algorithm| supported.iter().any(|known| known.as_str() == *algorithm))
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            return SSH_KEX_ALGORITHMS.to_owned();
+        }
+        kept.join(",")
+    })
+}
+
 /// OpenSSH adapter: validates the resolved target, then builds `ssh` argv.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SshProtocolAdapter;
@@ -66,7 +120,10 @@ impl ProtocolAdapter for SshProtocolAdapter {
         let host = resolve_template(&conn.host, layers)?;
         validate_hostname(&host)?;
 
-        let kex = ssh_algorithm_override(conn, "ssh_kex")?.unwrap_or(SSH_KEX_ALGORITHMS);
+        let kex = match ssh_algorithm_override(conn, "ssh_kex")? {
+            Some(value) => value,
+            None => default_ssh_kex_algorithms(),
+        };
         let mut args = vec!["-o".to_owned(), format!("KexAlgorithms={kex}")];
 
         if let Some(ciphers) = ssh_algorithm_override(conn, "ssh_ciphers")? {

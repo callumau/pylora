@@ -38,9 +38,18 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// One-time capability token guarding a single askpass handoff.
 ///
 /// The token authorises *reading* the secret over the local socket; it is not
-/// the secret itself, but it is still redacted from `Debug` output.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AskpassToken(String);
+/// the secret itself, but it is still zeroized on drop and redacted from
+/// `Debug` output.
+#[derive(Clone)]
+pub struct AskpassToken(Zeroizing<String>);
+
+impl PartialEq for AskpassToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for AskpassToken {}
 
 impl Default for AskpassToken {
     fn default() -> Self {
@@ -52,13 +61,13 @@ impl AskpassToken {
     /// Generate a fresh 122-bit random token (hex, no dashes).
     #[must_use]
     pub fn new() -> Self {
-        Self(Uuid::new_v4().simple().to_string())
+        Self(Zeroizing::new(Uuid::new_v4().simple().to_string()))
     }
 
     /// Token text as presented over the socket and in the helper environment.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
