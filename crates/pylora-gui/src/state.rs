@@ -449,6 +449,22 @@ pub struct FolderTreeNode {
     pub count: usize,
 }
 
+/// Floating right-click menu anchored at the pointer's window coordinates.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub target: ContextMenuTarget,
+}
+
+/// Vault, folder or connection the floating context menu acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    Vault(PathBuf),
+    Folder(Uuid),
+    Connection(Uuid),
+}
+
 /// Display label for a protocol badge or column.
 #[must_use]
 pub fn protocol_label(protocol: &ProtocolKind) -> &str {
@@ -458,6 +474,15 @@ pub fn protocol_label(protocol: &ProtocolKind) -> &str {
         ProtocolKind::Vnc => "VNC",
         ProtocolKind::Custom(name) => name.as_str(),
     }
+}
+
+/// Sort sibling folders by manual `sort_order`, then case-insensitively by name.
+fn sort_sibling_folders(folders: &mut [FolderEntry]) {
+    folders.sort_by(|left, right| {
+        left.sort_order
+            .cmp(&right.sort_order)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
 }
 
 /// Full `Parent / Child / Leaf` path of a folder, for pills and pickers.
@@ -521,8 +546,10 @@ pub struct AppState {
     pub collapsed_folders: BTreeSet<Uuid>,
     /// Vaults whose folder tree is folded shut in the navigator.
     pub collapsed_vaults: BTreeSet<PathBuf>,
-    /// Vault whose right-click action menu is open under its navigator row.
-    pub vault_context_menu: Option<PathBuf>,
+    /// Floating right-click context menu, anchored at the pointer.
+    pub context_menu: Option<ContextMenuState>,
+    /// Hovered navigator action, shown as a hint in the status bar.
+    pub hovered_hint: Option<String>,
     /// True while the virtual `Discovered (SSH)` folder is selected.
     pub show_discovered_folder: bool,
     /// Whether the navigator's vaults section is unfolded.
@@ -602,6 +629,12 @@ pub struct AppState {
     pub expanded_commit_files: Vec<String>,
     /// Commit whose `Revert Commit` button awaits a second click.
     pub pending_revert_hash: Option<String>,
+    /// Whether the dedicated Vault Git History modal is open.
+    pub show_vault_git_modal: bool,
+    /// Commit selected in the Vault Git History modal.
+    pub vault_git_selected_hash: Option<String>,
+    /// Colour-coded patch lines of the modal's selected commit.
+    pub vault_git_diff_lines: Vec<String>,
     /// Destination/source path typed into the Settings import/export card.
     pub transfer_path_input: String,
     /// True while the import/export path input owns typing.
@@ -800,7 +833,8 @@ impl AppState {
             pending_delete_folder_id: None,
             collapsed_folders: BTreeSet::new(),
             collapsed_vaults: BTreeSet::new(),
-            vault_context_menu: None,
+            context_menu: None,
+            hovered_hint: None,
             show_discovered_folder: false,
             vaults_expanded: true,
             tags_expanded: false,
@@ -851,6 +885,9 @@ impl AppState {
             expanded_commit_hash: None,
             expanded_commit_files: Vec::new(),
             pending_revert_hash: None,
+            show_vault_git_modal: false,
+            vault_git_selected_hash: None,
+            vault_git_diff_lines: Vec::new(),
             transfer_path_input: String::new(),
             transfer_input_active: false,
             transfer_feedback: None,
@@ -918,7 +955,8 @@ impl AppState {
             pending_delete_folder_id: None,
             collapsed_folders: BTreeSet::new(),
             collapsed_vaults: BTreeSet::new(),
-            vault_context_menu: None,
+            context_menu: None,
+            hovered_hint: None,
             show_discovered_folder: false,
             vaults_expanded: true,
             tags_expanded: false,
@@ -967,6 +1005,9 @@ impl AppState {
             expanded_commit_hash: None,
             expanded_commit_files: Vec::new(),
             pending_revert_hash: None,
+            show_vault_git_modal: false,
+            vault_git_selected_hash: None,
+            vault_git_diff_lines: Vec::new(),
             transfer_path_input: String::new(),
             transfer_input_active: false,
             transfer_feedback: None,
@@ -1088,7 +1129,11 @@ impl AppState {
         self.new_folder_input = None;
         self.new_folder_parent_id = None;
         self.pending_delete_folder_id = None;
-        self.vault_context_menu = None;
+        self.context_menu = None;
+        self.hovered_hint = None;
+        self.show_vault_git_modal = false;
+        self.vault_git_selected_hash = None;
+        self.vault_git_diff_lines.clear();
         self.show_discovered_folder = false;
         self.connection_form = None;
         self.identity_form = None;
@@ -1526,8 +1571,8 @@ impl AppState {
     /// Flattened folder tree for the navigator, hiding collapsed subtrees.
     ///
     /// Roots are folders without a parent (or whose parent is missing), walked
-    /// depth-first with sibling folders sorted by name. `count` is recursive:
-    /// connections in the folder plus every descendant folder.
+    /// depth-first with siblings sorted by `sort_order` then name. `count` is
+    /// recursive: connections in the folder plus every descendant folder.
     #[must_use]
     pub fn folder_tree(&self) -> Vec<FolderTreeNode> {
         let index: BTreeMap<Uuid, &FolderEntry> = self
@@ -1547,12 +1592,16 @@ impl AppState {
             }
         }
 
-        let by_name = |ids: &mut Vec<Uuid>| {
-            ids.sort_by_key(|id| index.get(id).map(|folder| folder.name.to_lowercase()));
+        let by_display_order = |ids: &mut Vec<Uuid>| {
+            ids.sort_by_key(|id| {
+                index
+                    .get(id)
+                    .map(|folder| (folder.sort_order, folder.name.to_lowercase()))
+            });
         };
-        by_name(&mut roots);
+        by_display_order(&mut roots);
         for ids in children.values_mut() {
-            by_name(ids);
+            by_display_order(ids);
         }
 
         let mut nodes = Vec::new();
@@ -1681,7 +1730,7 @@ impl AppState {
 
     /// Fold or unfold one vault's folder tree in the navigator.
     pub fn toggle_vault_expanded(&mut self, root: PathBuf) {
-        self.vault_context_menu = None;
+        self.context_menu = None;
         if !self.collapsed_vaults.remove(&root) {
             self.collapsed_vaults.insert(root);
         }
@@ -1699,21 +1748,34 @@ impl AppState {
         folder_path(&self.folders, folder_id)
     }
 
-    /// Open the floating action menu under one vault row.
-    pub fn open_vault_context_menu(&mut self, root: PathBuf) {
-        self.vault_context_menu = Some(root);
+    /// Open the floating context menu at the pointer, replacing any open one.
+    pub fn open_context_menu(&mut self, x: f32, y: f32, target: ContextMenuTarget) {
+        self.context_menu = Some(ContextMenuState { x, y, target });
     }
 
-    /// Close the floating vault action menu, if it is open.
-    pub fn close_vault_context_menu(&mut self) {
-        self.vault_context_menu = None;
+    /// Close the floating context menu, if it is open.
+    pub fn close_context_menu(&mut self) {
+        self.context_menu = None;
+    }
+
+    /// True while the floating context menu acts on `target`.
+    #[must_use]
+    pub fn context_menu_target_is(&self, target: &ContextMenuTarget) -> bool {
+        self.context_menu
+            .as_ref()
+            .is_some_and(|menu| &menu.target == target)
+    }
+
+    /// Record which icon action the pointer is hovering (or clear it).
+    pub fn set_hovered_hint(&mut self, hint: Option<String>) {
+        self.hovered_hint = hint;
     }
 
     /// Switch to the vault at `root` first, so every menu action targets it.
     ///
     /// Returns `true` when that vault is active afterwards.
     fn activate_vault_for_action(&mut self, root: PathBuf) -> bool {
-        self.vault_context_menu = None;
+        self.context_menu = None;
         if root != self.vault_root {
             let target = root.clone();
             self.switch_vault(root);
@@ -1745,12 +1807,47 @@ impl AppState {
         }
     }
 
-    /// Context menu: switch to the vault and show its whole Git history.
+    /// Context menu: switch to the vault and open the Vault Git History modal.
     pub fn open_vault_git_history(&mut self, root: PathBuf) {
         if self.activate_vault_for_action(root) {
-            self.set_git_scope(GitHistoryScope::EntireVault);
-            self.git_refresh();
-            self.set_inspector_tab(InspectorTab::Git);
+            self.open_vault_git_modal();
+        }
+    }
+
+    /// Open the dedicated Vault Git History modal on the newest commit.
+    pub fn open_vault_git_modal(&mut self) {
+        self.context_menu = None;
+        self.refresh_git();
+        self.show_vault_git_modal = true;
+        let latest = self.git_history.first().map(|commit| commit.hash.clone());
+        self.select_vault_git_commit(latest);
+    }
+
+    /// Close the Vault Git History modal, dropping its loaded patch.
+    pub fn close_vault_git_modal(&mut self) {
+        self.show_vault_git_modal = false;
+        self.vault_git_selected_hash = None;
+        self.vault_git_diff_lines.clear();
+        self.pending_revert_hash = None;
+    }
+
+    /// Select one commit in the Vault Git History modal and load its patch.
+    ///
+    /// The patch is read straight from `git show --no-color`, so ciphertext
+    /// hunks of encrypted entities arrive as a placeholder and never as noise.
+    pub fn select_vault_git_commit(&mut self, hash: Option<String>) {
+        self.pending_revert_hash = None;
+        self.vault_git_diff_lines.clear();
+        self.vault_git_selected_hash = hash.clone();
+        let Some(hash) = hash else {
+            return;
+        };
+        match self.git_repo().and_then(|git| {
+            git.show_commit_diff(&hash, None)
+                .map_err(|error| format!("Cannot read commit diff: {error}"))
+        }) {
+            Ok(lines) => self.vault_git_diff_lines = lines,
+            Err(message) => self.status = StatusMessage::error(message),
         }
     }
 
@@ -1766,6 +1863,16 @@ impl AppState {
         self.set_folder_filter(None);
         self.show_discovered_folder = false;
         self.sync_selection();
+    }
+
+    /// Click a vault row: switch to that vault if needed, then show all of its
+    /// connections (the vault row doubles as the tree's `All Connections` row).
+    pub fn select_vault_all_connections(&mut self, root: PathBuf) {
+        self.context_menu = None;
+        if root != self.vault_root {
+            self.switch_vault(root);
+        }
+        self.select_all_connections();
     }
 
     /// Filter the table to one folder and everything nested below it.
@@ -2643,6 +2750,7 @@ impl AppState {
             id: Uuid::new_v4(),
             name,
             parent_id: self.new_folder_parent_id,
+            sort_order: 0,
             defaults: BTreeMap::new(),
         };
         let message = format!("vault: add folder {}", folder.name);
@@ -2678,6 +2786,93 @@ impl AppState {
             return Err(format!("a folder named '{name}' already exists"));
         }
         Ok(name.to_owned())
+    }
+
+    /// Move one folder up or down among its siblings and persist the order.
+    ///
+    /// Sibling `sort_order` values are normalized to `0, 1, 2, …` first, so a
+    /// hand-edited vault with duplicate or gapped values still reorders
+    /// deterministically. Every folder whose order changed is saved, and all
+    /// of them land in one commit before the catalog is reloaded.
+    pub fn move_folder(&mut self, folder_id: Uuid, up: bool) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(target) = self
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)
+            .cloned()
+        else {
+            self.status = StatusMessage::error("Move failed: folder not found");
+            return;
+        };
+        let mut siblings = self
+            .folders
+            .iter()
+            .filter(|folder| folder.parent_id == target.parent_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        sort_sibling_folders(&mut siblings);
+        let Some(position) = siblings.iter().position(|folder| folder.id == folder_id) else {
+            self.status = StatusMessage::error("Move failed: folder not found");
+            return;
+        };
+        let neighbour = if up {
+            position.checked_sub(1)
+        } else {
+            (position + 1 < siblings.len()).then_some(position + 1)
+        };
+        let Some(neighbour) = neighbour else {
+            self.status = StatusMessage::warning(if up {
+                format!("Folder '{}' is already first", target.name)
+            } else {
+                format!("Folder '{}' is already last", target.name)
+            });
+            return;
+        };
+        siblings.swap(position, neighbour);
+
+        let mut changed = Vec::new();
+        for (index, mut folder) in siblings.into_iter().enumerate() {
+            let order = i32::try_from(index).unwrap_or(i32::MAX);
+            if folder.sort_order != order {
+                folder.sort_order = order;
+                changed.push(folder);
+            }
+        }
+
+        let message = format!("vault: reorder folder {}", target.name);
+        let result = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let vmk = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let mut paths = Vec::with_capacity(changed.len());
+            for folder in &changed {
+                let path = repository
+                    .save_folder(folder, vmk)
+                    .map_err(|error| format!("cannot write folder: {error}"))?;
+                paths.push(path);
+            }
+            let git = self.git_repo()?;
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            commit_vault(&git, &paths, &message)?;
+            Ok(())
+        })();
+
+        match result.and_then(|()| self.reload_catalog()) {
+            Ok(()) => {
+                self.refresh_git();
+                self.status = StatusMessage::success(format!(
+                    "Moved folder '{}' {}",
+                    target.name,
+                    if up { "up" } else { "down" }
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Move failed: {error}"));
+            }
+        }
     }
 
     /// Delete a folder on the second click, moving its connections to Root.
@@ -4771,6 +4966,11 @@ impl AppState {
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
         self.pending_revert_hash = None;
+        self.show_vault_git_modal = false;
+        self.vault_git_selected_hash = None;
+        self.vault_git_diff_lines.clear();
+        self.context_menu = None;
+        self.hovered_hint = None;
         self.transfer_path_input.clear();
         self.transfer_input_active = false;
         self.transfer_feedback = None;
@@ -5091,6 +5291,15 @@ impl AppState {
         {
             self.expanded_commit_hash = None;
             self.expanded_commit_files.clear();
+            self.pending_revert_hash = None;
+        }
+        // The Vault Git History modal only lists the newest commits, so a
+        // dropped commit can no longer stay selected there either.
+        if let Some(hash) = self.vault_git_selected_hash.clone()
+            && !self.git_history.iter().any(|commit| commit.hash == hash)
+        {
+            self.vault_git_selected_hash = None;
+            self.vault_git_diff_lines.clear();
             self.pending_revert_hash = None;
         }
     }
@@ -6177,36 +6386,42 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             id: production,
             name: "Production".to_owned(),
             parent_id: None,
+            sort_order: 0,
             defaults: BTreeMap::from([("user".to_owned(), "deploy".to_owned())]),
         },
         FolderEntry {
             id: bastions,
             name: "Bastions".to_owned(),
             parent_id: Some(production),
+            sort_order: 0,
             defaults: BTreeMap::new(),
         },
         FolderEntry {
             id: databases,
             name: "Databases".to_owned(),
             parent_id: Some(production),
+            sort_order: 0,
             defaults: BTreeMap::new(),
         },
         FolderEntry {
             id: staging,
             name: "Staging".to_owned(),
             parent_id: None,
+            sort_order: 0,
             defaults: BTreeMap::new(),
         },
         FolderEntry {
             id: lab,
             name: "Lab".to_owned(),
             parent_id: None,
+            sort_order: 0,
             defaults: BTreeMap::new(),
         },
         FolderEntry {
             id: switches,
             name: "Switches".to_owned(),
             parent_id: Some(lab),
+            sort_order: 0,
             defaults: BTreeMap::new(),
         },
     ];
@@ -9496,12 +9711,20 @@ mod tests {
             state.expanded_commit_files
         );
 
-        // The vault context menu action widens the scope to every commit.
+        // The vault context menu action opens the dedicated Vault Git History
+        // modal, which always lists every commit and auto-loads the newest patch.
         state.open_vault_git_history(vault_root);
-        assert_eq!(state.git_scope, GitHistoryScope::EntireVault);
-        assert_eq!(state.inspector_tab, InspectorTab::Git);
+        assert!(state.show_vault_git_modal);
+        assert_eq!(
+            state.vault_git_selected_hash.as_deref(),
+            state.git_history.first().map(|commit| commit.hash.as_str())
+        );
+        assert!(
+            !state.vault_git_diff_lines.is_empty(),
+            "latest patch loaded"
+        );
         let subjects: Vec<&str> = state
-            .active_git_history()
+            .git_history
             .iter()
             .map(|commit| commit.subject.as_str())
             .collect();
@@ -10871,6 +11094,226 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_folder_up_and_down_persists_sort_order_and_git_order() {
+        let temp = TempDir::new("folder-order");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        state.settings_path = None;
+
+        fn roots(state: &AppState) -> Vec<String> {
+            state
+                .folder_tree()
+                .into_iter()
+                .filter(|node| node.depth == 0)
+                .map(|node| node.folder.name)
+                .collect()
+        }
+
+        // Every seeded folder starts at `sort_order = 0`, so siblings fall back
+        // to a case-insensitive name sort.
+        assert_eq!(roots(&state), ["Lab", "Production", "Staging"]);
+
+        let staging = folder_id(&state, "Staging");
+        state.move_folder(staging, true);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(roots(&state), ["Lab", "Staging", "Production"]);
+        assert_eq!(
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.id == staging)
+                .map(|folder| folder.sort_order),
+            Some(1),
+            "the moved folder takes the previous sibling's slot"
+        );
+        assert_eq!(
+            state
+                .git_history
+                .first()
+                .map(|commit| commit.subject.clone()),
+            Some("vault: reorder folder Staging".to_owned()),
+            "the reorder is one Git commit"
+        );
+
+        // The exact same order is read back from disk after a fresh open.
+        let reloaded = AppState::load_from_paths(vault_root.clone(), store.clone());
+        assert_eq!(roots(&reloaded), ["Lab", "Staging", "Production"]);
+        let order = |state: &AppState, name: &str| {
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.name == name)
+                .expect("folder")
+                .sort_order
+        };
+        assert!(order(&reloaded, "Lab") < order(&reloaded, "Staging"));
+        assert!(order(&reloaded, "Staging") < order(&reloaded, "Production"));
+
+        // Moving down swaps the same pair back.
+        state.move_folder(staging, false);
+        assert_eq!(roots(&state), ["Lab", "Production", "Staging"]);
+
+        // Nested siblings reorder independently of the top level.
+        let production = folder_id(&state, "Production");
+        let bastions = folder_id(&state, "Bastions");
+        state.move_folder(bastions, false);
+        let children = |state: &AppState| {
+            state
+                .folder_tree()
+                .into_iter()
+                .filter(|node| node.folder.parent_id == Some(production))
+                .map(|node| node.folder.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(children(&state), ["Databases", "Bastions"]);
+        assert_eq!(roots(&state), ["Lab", "Production", "Staging"]);
+
+        // The first sibling cannot move up: a warning, no commit.
+        let lab = folder_id(&state, "Lab");
+        let commits_before = state.git_history.len();
+        state.move_folder(lab, true);
+        assert_eq!(state.status.tone, Tone::Warning);
+        assert_eq!(
+            state.git_history.len(),
+            commits_before,
+            "a no-op never creates a commit"
+        );
+
+        // A locked vault refuses to reorder anything.
+        state.vault_encrypted = true;
+        state.locked = true;
+        state.move_folder(staging, true);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(roots(&state), ["Lab", "Production", "Staging"]);
+    }
+
+    #[test]
+    fn vault_git_history_modal_auto_loads_the_latest_commit_patch() {
+        let temp = TempDir::new("vault-git-modal");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        state.settings_path = None;
+
+        // A real content change gives the modal something to render.
+        let mut renamed = connection(&state, "staging-web").clone();
+        renamed.name = "staging-web-renamed".to_owned();
+        state
+            .persist_connection(&renamed, "vault: rename staging-web")
+            .expect("commit rename");
+
+        state.open_vault_git_modal();
+        assert!(state.show_vault_git_modal);
+        let latest = state
+            .git_history
+            .first()
+            .expect("latest commit")
+            .hash
+            .clone();
+        assert_eq!(
+            state.vault_git_selected_hash.as_deref(),
+            Some(latest.as_str()),
+            "the newest commit is selected on open"
+        );
+        assert!(
+            !state.vault_git_diff_lines.is_empty(),
+            "the newest patch is loaded on open"
+        );
+        assert!(
+            state
+                .vault_git_diff_lines
+                .iter()
+                .any(|line| line.starts_with('-') && line.contains("staging-web")),
+            "{:?}",
+            state.vault_git_diff_lines
+        );
+        assert!(
+            state
+                .vault_git_diff_lines
+                .iter()
+                .any(|line| line.starts_with('+') && line.contains("staging-web-renamed")),
+            "{:?}",
+            state.vault_git_diff_lines
+        );
+
+        // Selecting an older commit replaces the patch with that commit's.
+        let oldest = state
+            .git_history
+            .last()
+            .expect("initial commit")
+            .hash
+            .clone();
+        state.select_vault_git_commit(Some(oldest.clone()));
+        assert_eq!(
+            state.vault_git_selected_hash.as_deref(),
+            Some(oldest.as_str())
+        );
+        assert!(!state.vault_git_diff_lines.is_empty());
+
+        // Closing the modal drops the selection and its loaded patch.
+        state.close_vault_git_modal();
+        assert!(!state.show_vault_git_modal);
+        assert!(state.vault_git_selected_hash.is_none());
+        assert!(state.vault_git_diff_lines.is_empty());
+    }
+
+    #[test]
+    fn context_menu_opens_for_every_target_and_closes_on_dismiss_lock_and_switch() {
+        let temp = TempDir::new("context-menu-targets");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        state.settings_path = None;
+
+        let folder = folder_id(&state, "Production");
+        let conn = connection(&state, "prod-bastion-1").id;
+
+        for target in [
+            ContextMenuTarget::Vault(vault_root.clone()),
+            ContextMenuTarget::Folder(folder),
+            ContextMenuTarget::Connection(conn),
+        ] {
+            state.open_context_menu(40.0, 80.0, target.clone());
+            let menu = state.context_menu.as_ref().expect("menu open");
+            assert_eq!((menu.x, menu.y), (40.0, 80.0));
+            assert_eq!(menu.target, target);
+            assert!(state.context_menu_target_is(&target));
+
+            // Another target replaces the open menu instead of stacking one.
+            state.open_context_menu(5.0, 6.0, ContextMenuTarget::Folder(folder));
+            assert_eq!(
+                state.context_menu.as_ref().map(|menu| (menu.x, menu.y)),
+                Some((5.0, 6.0))
+            );
+
+            state.close_context_menu();
+            assert!(state.context_menu.is_none(), "dismiss closes the menu");
+        }
+
+        // A vault switch drops the open menu.
+        state.open_context_menu(3.0, 4.0, ContextMenuTarget::Vault(vault_root.clone()));
+        state.open_vault_create();
+        {
+            let form = state.vault_create.as_mut().expect("new vault form");
+            form.name = "Other".to_owned();
+            form.encrypt = false;
+        }
+        state.create_vault();
+        assert_ne!(state.vault_root, vault_root, "the new vault became active");
+        assert!(state.context_menu.is_none(), "switching vaults closes it");
+        state.switch_vault(vault_root.clone());
+        assert_eq!(state.vault_root, vault_root);
+
+        // Locking drops the open menu as well.
+        state.open_context_menu(7.0, 8.0, ContextMenuTarget::Folder(folder));
+        state.vault_encrypted = true;
+        state.lock_vault();
+        assert!(state.locked);
+        assert!(state.context_menu.is_none(), "locking closes it");
+    }
+
+    #[test]
     fn vault_context_menu_opens_and_runs_every_action_on_the_active_vault() {
         let temp = TempDir::new("vault-context-menu");
         let vault_root = temp.join("vault");
@@ -10879,49 +11322,51 @@ mod tests {
         // Keep tests hermetic: never write the developer's real settings.json.
         state.settings_path = None;
 
-        state.open_vault_context_menu(vault_root.clone());
-        assert_eq!(
-            state.vault_context_menu.as_deref(),
-            Some(vault_root.as_path())
-        );
-        state.close_vault_context_menu();
-        assert_eq!(state.vault_context_menu, None);
+        state.open_context_menu(120.0, 240.0, ContextMenuTarget::Vault(vault_root.clone()));
+        let menu = state.context_menu.as_ref().expect("menu opened");
+        assert_eq!((menu.x, menu.y), (120.0, 240.0));
+        assert_eq!(menu.target, ContextMenuTarget::Vault(vault_root.clone()));
+        assert!(state.context_menu_target_is(&ContextMenuTarget::Vault(vault_root.clone())));
+        state.close_context_menu();
+        assert!(state.context_menu.is_none());
 
         // `Vault Settings` opens Settings → Vault & Git and closes the menu.
-        state.open_vault_context_menu(vault_root.clone());
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Vault(vault_root.clone()));
         state.open_vault_settings(vault_root.clone());
         assert!(state.show_settings);
         assert_eq!(state.settings_section, SettingsSection::GitVault);
-        assert_eq!(state.vault_context_menu, None);
+        assert!(state.context_menu.is_none());
         state.close_settings();
 
         // `Vault Identities` opens the modal on the default vault's Personal tab.
-        state.open_vault_context_menu(vault_root.clone());
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Vault(vault_root.clone()));
         state.open_vault_identities(vault_root.clone());
         assert!(state.show_identities_modal);
         assert_eq!(state.identities_tab, IdentitiesTab::Personal);
         state.close_identities_modal();
 
-        // `Git History` lands on the inspector's Git tab.
+        // `Git History (Vault)…` opens the dedicated Vault Git History modal.
         state.set_inspector_tab(InspectorTab::Details);
-        state.open_vault_context_menu(vault_root.clone());
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Vault(vault_root.clone()));
         state.open_vault_git_history(vault_root.clone());
-        assert_eq!(state.inspector_tab, InspectorTab::Git);
-        assert_eq!(state.vault_context_menu, None);
+        assert!(state.show_vault_git_modal);
+        assert_eq!(state.inspector_tab, InspectorTab::Details);
+        assert!(state.context_menu.is_none());
+        state.close_vault_git_modal();
 
         // `+ New Folder` starts a top-level inline folder editor.
-        state.open_vault_context_menu(vault_root.clone());
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Vault(vault_root.clone()));
         state.open_vault_new_folder(vault_root.clone());
         assert!(state.new_folder_input.is_some());
         assert_eq!(state.new_folder_parent_id, None);
-        assert_eq!(state.vault_context_menu, None);
+        assert!(state.context_menu.is_none());
         state.cancel_new_folder();
 
         // The chevron state is per vault and the active one starts expanded.
         assert!(state.vault_expanded(&vault_root));
         state.toggle_vault_expanded(vault_root.clone());
         assert!(!state.vault_expanded(&vault_root));
-        assert_eq!(state.vault_context_menu, None, "toggling closes the menu");
+        assert!(state.context_menu.is_none(), "toggling closes the menu");
         state.toggle_vault_expanded(vault_root.clone());
         assert!(state.vault_expanded(&vault_root));
 
@@ -10939,7 +11384,7 @@ mod tests {
         state.switch_vault(vault_root.clone());
         assert_eq!(state.vault_root, vault_root);
 
-        state.open_vault_context_menu(team_root.clone());
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Vault(team_root.clone()));
         state.open_vault_settings(team_root.clone());
         assert_eq!(state.vault_root, team_root, "the action switched vaults");
         assert_eq!(state.active_vault.name, "Team Infra");
@@ -10947,7 +11392,7 @@ mod tests {
         assert_eq!(state.settings_section, SettingsSection::GitVault);
         state.close_settings();
 
-        state.open_vault_context_menu(team_root.clone());
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Vault(team_root.clone()));
         state.open_vault_identities(team_root.clone());
         assert_eq!(state.vault_root, team_root);
         assert!(state.show_identities_modal);

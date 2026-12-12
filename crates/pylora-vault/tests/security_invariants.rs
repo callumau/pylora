@@ -108,6 +108,7 @@ fn canary_folder(id: Uuid) -> FolderEntry {
         id,
         name: CANARY_FOLDER.to_owned(),
         parent_id: None,
+        sort_order: 0,
         defaults: BTreeMap::from([("user".to_owned(), CANARY_USERNAME.to_owned())]),
     }
 }

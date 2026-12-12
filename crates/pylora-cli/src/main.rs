@@ -1657,6 +1657,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "prod".to_owned(),
             parent_id: None,
+            sort_order: 0,
             defaults: BTreeMap::from([
                 (
                     "bastion".to_owned(),
@@ -1988,6 +1989,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "prod".to_owned(),
             parent_id: None,
+            sort_order: 0,
             defaults: BTreeMap::new(),
         };
         source.save_folder(&folder, None).expect("save folder");

@@ -123,6 +123,7 @@ fn encrypted_vault_overlay_resolution_and_manifest_signature_round_trip()
         id: parent_id,
         name: "network".to_owned(),
         parent_id: None,
+        sort_order: 0,
         defaults: BTreeMap::from([
             ("user".to_owned(), "shared-netops".to_owned()),
             ("host".to_owned(), "core-sw-01.internal".to_owned()),
@@ -132,6 +133,7 @@ fn encrypted_vault_overlay_resolution_and_manifest_signature_round_trip()
         id: child_id,
         name: "network/core".to_owned(),
         parent_id: Some(parent_id),
+        sort_order: 0,
         defaults: BTreeMap::new(),
     };
     let core = templated_connection(

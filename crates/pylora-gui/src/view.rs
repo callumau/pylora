@@ -23,8 +23,9 @@ use crate::dialogs::{
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
 use crate::state::{
-    AppState, GitHistoryScope, IdentitiesTab, InspectorTab, OverlayBinding, ProtocolFilter,
-    SettingsSection, Tone, log_layout_label, probe_all_providers_blocking, protocol_label,
+    AppState, ContextMenuState, ContextMenuTarget, GitHistoryScope, IdentitiesTab, InspectorTab,
+    OverlayBinding, ProtocolFilter, SettingsSection, Tone, log_layout_label,
+    probe_all_providers_blocking, protocol_label,
 };
 use crate::text_input::split_at_cursor;
 use crate::theme::{self, ThemePreset};
@@ -441,15 +442,7 @@ impl PyloraApp {
             for (index, vault) in self.state.vaults.iter().enumerate() {
                 let active = vault.active;
                 let root = vault.root.clone();
-                let menu_open = self
-                    .state
-                    .vault_context_menu
-                    .as_ref()
-                    .is_some_and(|open| open == &vault.root);
                 section = section.child(self.vault_row(vault, index, cx));
-                if menu_open {
-                    section = section.child(self.vault_context_panel(&root, index, cx));
-                }
                 if active && self.state.vault_expanded(&root) {
                     section = section.child(self.vault_tree(cx));
                 }
@@ -521,7 +514,8 @@ impl PyloraApp {
         section
     }
 
-    /// One vault row: chevron, lock badge, name, branch and the `⚙` action.
+    /// One vault row: chevron, name, branch, then a fixed-width action column
+    /// (`+` new top-level folder, `⚙` vault settings, right-aligned count).
     fn vault_row(
         &self,
         vault: &crate::state::VaultSummary,
@@ -535,8 +529,20 @@ impl PyloraApp {
         let switch_root = root.clone();
         let menu_root = root.clone();
         let settings_root = root.clone();
+        let folder_root = root.clone();
+        let count = if active {
+            self.state.connections.len().to_string()
+        } else {
+            "—".to_owned()
+        };
+        let menu_open = self
+            .state
+            .context_menu_target_is(&ContextMenuTarget::Vault(root.clone()));
+        // The lock glyph rides in the name column so vault and folder names
+        // line up on the same left edge.
+        let label = format!("{} {}", if encrypted { "🔒" } else { "🔓" }, vault.name);
 
-        let mut row = div()
+        div()
             .id(("vault", index))
             .flex()
             .flex_row()
@@ -547,7 +553,7 @@ impl PyloraApp {
             .rounded_sm()
             .cursor_pointer()
             .text_xs()
-            .bg(if active {
+            .bg(if active || menu_open {
                 rgb(theme::surface())
             } else {
                 rgb(theme::panel())
@@ -558,33 +564,53 @@ impl PyloraApp {
                 rgb(theme::muted())
             })
             .border_1()
-            .border_color(if active {
+            .border_color(if active || menu_open {
                 rgb(theme::accent())
             } else {
                 rgb(theme::border())
             })
             .hover(|style| style.bg(rgb(theme::surface())))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.switch_vault(switch_root.clone());
+                this.state.select_vault_all_connections(switch_root.clone());
                 cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.state.open_vault_context_menu(menu_root.clone());
+                    let x: f32 = event.position.x.into();
+                    let y: f32 = event.position.y.into();
+                    this.state
+                        .open_context_menu(x, y, ContextMenuTarget::Vault(menu_root.clone()));
                     cx.notify();
                 }),
             )
             .child(
                 div()
                     .id(("vault-chevron", index))
-                    .w(px(12.))
+                    .w(px(22.))
+                    .h(px(22.))
                     .flex_none()
-                    .text_xs()
-                    .text_color(rgb(theme::muted()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::canvas()))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if expanded {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::muted())
+                    })
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(theme::accent())))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme::surface()))
+                            .border_color(rgb(theme::accent()))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.toggle_vault_expanded(root.clone());
@@ -594,22 +620,12 @@ impl PyloraApp {
             )
             .child(
                 div()
-                    .flex_none()
-                    .text_color(if encrypted {
-                        rgb(theme::green())
-                    } else {
-                        rgb(theme::muted())
-                    })
-                    .child(if encrypted { "🔒" } else { "🔓" }),
-            )
-            .child(
-                div()
                     .flex_1()
                     .min_w(px(0.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(vault.name.clone()),
+                    .child(label),
             )
             .child(
                 div()
@@ -617,181 +633,233 @@ impl PyloraApp {
                     .text_color(rgb(theme::muted()))
                     .opacity(0.8)
                     .child(vault.branch.clone()),
-            );
-
-        row = row.child(
-            div()
-                .id(("vault-settings-btn", index))
-                .flex_none()
-                .px_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(rgb(theme::muted()))
-                .hover(|style| {
-                    style
-                        .text_color(rgb(theme::accent()))
-                        .bg(rgb(theme::panel()))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.state.open_vault_settings(settings_root.clone());
-                    cx.notify();
-                }))
-                .child("⚙"),
-        );
-        row
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .child(sidebar_icon_button(
+                        ("vault-new-folder", index),
+                        "+",
+                        "New top-level folder",
+                        cx,
+                        move |view| view.state.open_vault_new_folder(folder_root.clone()),
+                    ))
+                    .child(sidebar_icon_button(
+                        ("vault-settings-btn", index),
+                        "⚙",
+                        "Vault settings",
+                        cx,
+                        move |view| view.state.open_vault_settings(settings_root.clone()),
+                    ))
+                    .child(count_badge_width(count)),
+            )
     }
 
-    /// Floating action menu opened by right-clicking a vault row.
-    fn vault_context_panel(
-        &self,
-        root: &std::path::Path,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let settings_root = root.to_path_buf();
-        let identities_root = root.to_path_buf();
-        let history_root = root.to_path_buf();
-        let folder_root = root.to_path_buf();
+    /// Full-screen click-away backdrop plus the floating context menu card.
+    fn context_menu_overlay(&self, menu: &ContextMenuState, cx: &mut Context<Self>) -> Div {
+        let mut items = div().flex().flex_col();
+        match &menu.target {
+            ContextMenuTarget::Vault(root) => {
+                let settings_root = root.clone();
+                let identities_root = root.clone();
+                let history_root = root.clone();
+                let folder_root = root.clone();
+                items = items
+                    .child(context_menu_item(
+                        ("ctx-vault-settings", 0),
+                        "Vault Settings",
+                        cx,
+                        move |view| view.state.open_vault_settings(settings_root.clone()),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-vault-identities", 0),
+                        "Vault Identities",
+                        cx,
+                        move |view| view.state.open_vault_identities(identities_root.clone()),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-vault-history", 0),
+                        "Git History (Vault)…",
+                        cx,
+                        move |view| view.state.open_vault_git_history(history_root.clone()),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-vault-folder", 0),
+                        "New Folder",
+                        cx,
+                        move |view| view.state.open_vault_new_folder(folder_root.clone()),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-vault-lock", 0),
+                        "Lock / Encrypt Vault",
+                        cx,
+                        |view| view.state.lock_vault(),
+                    ));
+            }
+            ContextMenuTarget::Folder(folder_id) => {
+                let folder_id = *folder_id;
+                items = items
+                    .child(context_menu_item(
+                        ("ctx-folder-new", 0),
+                        "New Subfolder",
+                        cx,
+                        move |view| view.state.open_new_subfolder(folder_id),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-folder-up", 0),
+                        "Move Up",
+                        cx,
+                        move |view| view.state.move_folder(folder_id, true),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-folder-down", 0),
+                        "Move Down",
+                        cx,
+                        move |view| view.state.move_folder(folder_id, false),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-folder-delete", 0),
+                        "Delete Folder",
+                        cx,
+                        move |view| view.state.request_delete_folder(folder_id),
+                    ));
+            }
+            ContextMenuTarget::Connection(id) => {
+                let id = *id;
+                items = items
+                    .child(context_menu_item(
+                        ("ctx-conn-launch", 0),
+                        "Launch",
+                        cx,
+                        move |view| view.state.launch(id),
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-conn-edit", 0),
+                        "Edit Connection",
+                        cx,
+                        move |view| {
+                            view.state.select_connection(id);
+                            view.state.open_edit_connection();
+                        },
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-conn-history", 0),
+                        "Git History",
+                        cx,
+                        move |view| {
+                            view.state.select_connection(id);
+                            view.state
+                                .set_git_scope(GitHistoryScope::SelectedConnection);
+                            view.state.set_inspector_tab(InspectorTab::Git);
+                        },
+                    ))
+                    .child(context_menu_item(
+                        ("ctx-conn-delete", 0),
+                        "Delete Connection",
+                        cx,
+                        move |view| {
+                            view.state.select_connection(id);
+                            view.state.delete_selected_connection();
+                        },
+                    ));
+            }
+        }
 
         div()
-            .id(("vault-menu", index))
-            .mb_1()
-            .p_1()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .rounded_md()
-            .bg(rgb(theme::surface()))
-            .border_1()
-            .border_color(rgb(theme::accent()))
-            .shadow_md()
-            .child(self.vault_menu_item(
-                ("vault-menu-settings", index),
-                "Vault Settings",
-                move |state| state.open_vault_settings(settings_root.clone()),
-                cx,
-            ))
-            .child(self.vault_menu_item(
-                ("vault-menu-identities", index),
-                "Vault Identities",
-                move |state| state.open_vault_identities(identities_root.clone()),
-                cx,
-            ))
-            .child(self.vault_menu_item(
-                ("vault-menu-history", index),
-                "Git History (All Vault Changes)",
-                move |state| state.open_vault_git_history(history_root.clone()),
-                cx,
-            ))
-            .child(self.vault_menu_item(
-                ("vault-menu-new-folder", index),
-                "+ New Folder",
-                move |state| state.open_vault_new_folder(folder_root.clone()),
-                cx,
-            ))
-    }
-
-    /// One clickable entry of the vault action menu.
-    fn vault_menu_item(
-        &self,
-        id: (&'static str, usize),
-        label: &str,
-        action: impl Fn(&mut AppState) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_xs()
-            .text_color(rgb(theme::text()))
-            .hover(|style| style.bg(rgb(theme::panel())))
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    action(&mut this.state);
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.state.close_context_menu();
                     cx.notify();
                 }),
             )
-            .child(label.to_owned())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.state.close_context_menu();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("context-menu")
+                    .absolute()
+                    .left(px(menu.x))
+                    .top(px(menu.y))
+                    .w(px(220.))
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .rounded_md()
+                    .bg(rgb(theme::panel()))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(items),
+            )
     }
 
-    /// Unified tree inside the expanded active vault: connections, folders and
-    /// the discovered SSH config folder, then per-vault actions.
+    /// Unified tree inside the expanded active vault: nested folders, the
+    /// virtual discovered SSH folder, and the inline subfolder editor.
     fn vault_tree(&self, cx: &mut Context<Self>) -> Div {
         let mut tree = div()
             .flex()
             .flex_col()
             .gap_1()
-            .pl(px(10.))
+            .pl(px(8.))
             .pb_1()
             .border_l_1()
             .border_color(rgb(theme::border()));
-
-        let all_active = self.state.folder_filter.is_none() && !self.state.show_discovered_folder;
-        tree = tree.child(
-            div()
-                .id("folder-all")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_xs()
-                .bg(if all_active {
-                    rgb(theme::surface())
-                } else {
-                    rgb(theme::panel())
-                })
-                .text_color(if all_active {
-                    rgb(theme::text())
-                } else {
-                    rgb(theme::muted())
-                })
-                .hover(|style| style.bg(rgb(theme::surface())))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.select_all_connections();
-                    cx.notify();
-                }))
-                .child(div().w(px(10.)).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child("All Connections"),
-                )
-                .child(count_badge(self.state.connections.len())),
-        );
 
         if self.state.new_folder_input.is_some() && self.state.new_folder_parent_id.is_none() {
             tree = tree.child(self.folder_editor_row(0, cx));
         }
 
+        let locked = self.state.locked;
         for (index, node) in self.state.folder_tree().into_iter().enumerate() {
             let folder_id = node.folder.id;
             let active =
                 self.state.folder_filter == Some(folder_id) && !self.state.show_discovered_folder;
             let depth = node.depth;
+            let pending_delete = self.state.pending_delete_folder_id == Some(folder_id);
+            let menu_open = self
+                .state
+                .context_menu_target_is(&ContextMenuTarget::Folder(folder_id));
+
             let mut chevron_cell = div()
                 .id(("folder-chevron", index))
-                .w(px(10.))
+                .w(px(22.))
+                .h(px(22.))
                 .flex_none()
-                .text_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme::muted()));
             if node.has_children {
                 chevron_cell = chevron_cell
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(theme::accent())))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::canvas()))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme::surface()))
+                            .border_color(rgb(theme::accent()))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.toggle_folder_expanded(folder_id);
@@ -800,48 +868,16 @@ impl PyloraApp {
                     .child(if node.expanded { "▾" } else { "▸" });
             }
 
-            let mut row = div()
-                .id(("folder", index))
+            let mut actions = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .pl(px(depth as f32 * 14.0))
-                .pr_1()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_xs()
-                .bg(if active {
-                    rgb(theme::surface())
-                } else {
-                    rgb(theme::panel())
-                })
-                .text_color(if active {
-                    rgb(theme::text())
-                } else {
-                    rgb(theme::muted())
-                })
-                .hover(|style| style.bg(rgb(theme::surface())))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.select_folder(folder_id);
-                    cx.notify();
-                }))
-                .child(chevron_cell)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(node.folder.name.clone()),
-                )
-                .child(count_badge(node.count));
-
-            if !self.state.locked {
-                if self.state.pending_delete_folder_id == Some(folder_id) {
-                    row = row
+                .flex_none()
+                .child(count_badge_width(node.count.to_string()));
+            if !locked && pending_delete {
+                actions =
+                    actions
                         .child(
                             settings_pill(("folder-delete-confirm", index), "Confirm", false)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -858,42 +894,87 @@ impl PyloraApp {
                                     cx.notify();
                                 })),
                         );
-                } else {
-                    row = row
-                        .child(
-                            div()
-                                .id(("folder-add-child", index))
-                                .flex_none()
-                                .px_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_color(rgb(theme::muted()))
-                                .hover(|style| style.text_color(rgb(theme::accent())))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.open_new_subfolder(folder_id);
-                                    cx.notify();
-                                }))
-                                .child("+"),
-                        )
-                        .child(
-                            div()
-                                .id(("folder-delete", index))
-                                .flex_none()
-                                .px_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_color(rgb(theme::muted()))
-                                .hover(|style| style.text_color(rgb(theme::red())))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.request_delete_folder(folder_id);
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        );
-                }
+            } else if !locked {
+                actions = actions
+                    .child(sidebar_icon_button(
+                        ("folder-add-child", index),
+                        "+",
+                        "New subfolder",
+                        cx,
+                        move |view| view.state.open_new_subfolder(folder_id),
+                    ))
+                    .child(sidebar_icon_button(
+                        ("folder-move-up", index),
+                        "↑",
+                        "Move folder up",
+                        cx,
+                        move |view| view.state.move_folder(folder_id, true),
+                    ))
+                    .child(sidebar_icon_button(
+                        ("folder-move-down", index),
+                        "↓",
+                        "Move folder down",
+                        cx,
+                        move |view| view.state.move_folder(folder_id, false),
+                    ))
+                    .child(sidebar_icon_button(
+                        ("folder-delete", index),
+                        "×",
+                        "Delete folder",
+                        cx,
+                        move |view| view.state.request_delete_folder(folder_id),
+                    ));
             }
+
+            let row = div()
+                .id(("folder", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pl(px(depth as f32 * 14.0))
+                .pr_1()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .bg(if active || menu_open {
+                    rgb(theme::surface())
+                } else {
+                    rgb(theme::panel())
+                })
+                .text_color(if active || menu_open {
+                    rgb(theme::text())
+                } else {
+                    rgb(theme::muted())
+                })
+                .hover(|style| style.bg(rgb(theme::surface())))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.select_folder(folder_id);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let x: f32 = event.position.x.into();
+                        let y: f32 = event.position.y.into();
+                        this.state
+                            .open_context_menu(x, y, ContextMenuTarget::Folder(folder_id));
+                        cx.notify();
+                    }),
+                )
+                .child(chevron_cell)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(node.folder.name.clone()),
+                )
+                .child(actions);
 
             tree = tree.child(row);
             if self.state.new_folder_input.is_some()
@@ -903,42 +984,6 @@ impl PyloraApp {
             }
         }
 
-        if !self.state.locked {
-            tree = tree.child(
-                div()
-                    .id("folder-new")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(rgb(theme::muted()))
-                    .hover(|style| {
-                        style
-                            .bg(rgb(theme::surface()))
-                            .text_color(rgb(theme::accent()))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.open_new_folder();
-                        cx.notify();
-                    }))
-                    .child(div().w(px(10.)).flex_none())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child("+ New Folder"),
-                    ),
-            );
-        }
-
         let discovered_active = self.state.show_discovered_folder;
         tree = tree.child(
             div()
@@ -946,7 +991,7 @@ impl PyloraApp {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .px_2()
                 .py_1()
                 .rounded_sm()
@@ -969,8 +1014,12 @@ impl PyloraApp {
                 }))
                 .child(
                     div()
-                        .w(px(10.))
+                        .w(px(22.))
+                        .h(px(22.))
                         .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .text_color(rgb(theme::accent()))
                         .child("⌁"),
                 )
@@ -983,7 +1032,15 @@ impl PyloraApp {
                         .text_ellipsis()
                         .child("Discovered (SSH Config)"),
                 )
-                .child(count_badge(self.state.discovered.len())),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_none()
+                        .child(count_badge_width(self.state.discovered.len().to_string())),
+                ),
         );
         if let Some(error) = &self.state.discovery_error {
             tree = tree.child(
@@ -1356,6 +1413,9 @@ impl PyloraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.state.selected == Some(conn.id);
+        let menu_open = self
+            .state
+            .context_menu_target_is(&ContextMenuTarget::Connection(conn.id));
         let overridden = self.state.has_local_override(conn);
         let label = protocol_label(&conn.protocol).to_owned();
         let color = protocol_color(&label);
@@ -1364,6 +1424,7 @@ impl PyloraApp {
         let locked = self.state.locked;
         let row_id = conn.id;
         let launch_id = conn.id;
+        let menu_id = conn.id;
 
         let mut tags = div()
             .w(px(150.))
@@ -1395,7 +1456,7 @@ impl PyloraApp {
             .flex_none()
             .border_b_1()
             .border_color(rgb(theme::border()))
-            .bg(if selected {
+            .bg(if selected || menu_open {
                 rgb(theme::surface())
             } else {
                 rgb(theme::canvas())
@@ -1406,6 +1467,17 @@ impl PyloraApp {
                 this.state.select_connection(row_id);
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let x: f32 = event.position.x.into();
+                    let y: f32 = event.position.y.into();
+                    this.state
+                        .open_context_menu(x, y, ContextMenuTarget::Connection(menu_id));
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -3295,12 +3367,10 @@ impl PyloraApp {
             .items_center()
             .gap_2()
             .child(
-                settings_pill((id, 0), "Pull (ff-only)", false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.state.git_pull();
-                        cx.notify();
-                    },
-                )),
+                settings_pill((id, 0), "Pull", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.git_pull();
+                    cx.notify();
+                })),
             )
             .child(
                 settings_pill((id, 1), "Push", false).on_click(cx.listener(|this, _, _, cx| {
@@ -3309,20 +3379,16 @@ impl PyloraApp {
                 })),
             )
             .child(
-                settings_pill((id, 2), "Commit Changes", dirty).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.state.git_commit_all();
-                        cx.notify();
-                    },
-                )),
+                settings_pill((id, 2), "Commit", dirty).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.git_commit_all();
+                    cx.notify();
+                })),
             )
             .child(
-                settings_pill((id, 3), "Refresh Git", false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.state.git_refresh();
-                        cx.notify();
-                    },
-                )),
+                settings_pill((id, 3), "Refresh", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.git_refresh();
+                    cx.notify();
+                })),
             )
     }
 
@@ -4437,7 +4503,22 @@ impl PyloraApp {
             .flex_col()
             .gap_2()
             .text_xs()
-            .child(self.scope_pills(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.scope_pills(cx))
+                    .child(
+                        settings_pill(("open-vault-git", 0), "Full Vault History…", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.open_vault_git_modal();
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(section_title("Vault repository"))
             .child(field_row("Root", root))
             .child(field_row("Branch", self.state.active_vault.branch.clone()))
@@ -4510,6 +4591,8 @@ impl PyloraApp {
 
             let mut card = div()
                 .id(("commit", index))
+                .w_full()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -4562,6 +4645,8 @@ impl PyloraApp {
 
             if expanded {
                 let mut files = div()
+                    .w_full()
+                    .min_w(px(0.))
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -4572,15 +4657,7 @@ impl PyloraApp {
                     files = files.child("No changed files reported");
                 }
                 for line in &self.state.expanded_commit_files {
-                    files = files.child(
-                        div()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(rgb(diff_line_color(line)))
-                            .child(line.clone()),
-                    );
+                    files = files.child(diff_line_row(line));
                 }
                 card = card.child(files);
                 if !locked {
@@ -4631,6 +4708,298 @@ impl PyloraApp {
         }
 
         content
+    }
+
+    /// Large two-pane Vault Git History modal: commits left, patch right.
+    fn vault_git_modal(&self, cx: &mut Context<Self>) -> Div {
+        let locked = self.state.locked;
+        let selected = self.state.vault_git_selected_hash.clone();
+        let pending = self.state.pending_revert_hash.is_some();
+        let (status_label, status_color) = if self.state.git_status.is_empty() {
+            ("Working tree clean".to_owned(), theme::green())
+        } else {
+            (
+                format!("{} changed file(s)", self.state.git_status.len()),
+                theme::amber(),
+            )
+        };
+        let title = format!(
+            "Vault Git History — {} ({})",
+            self.state.active_vault.name, self.state.active_vault.branch
+        );
+
+        let mut commits = div()
+            .id("vault-git-commits")
+            .w(px(380.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(rgb(theme::border()));
+        if self.state.git_history.is_empty() {
+            commits = commits.child(empty_state("No commits yet"));
+        }
+        for (index, commit) in self.state.git_history.iter().enumerate() {
+            let hash = commit.hash.clone();
+            let short: String = commit.hash.chars().take(8).collect();
+            let is_selected = selected.as_deref() == Some(commit.hash.as_str());
+            commits = commits.child(
+                div()
+                    .id(("vault-git-commit", index))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        rgb(theme::surface())
+                    } else {
+                        rgb(theme::panel())
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::border())
+                    })
+                    .hover(|style| style.bg(rgb(theme::surface())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.select_vault_git_commit(Some(hash.clone()));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family("monospace")
+                                    .text_color(rgb(theme::accent()))
+                                    .child(short),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(rgb(theme::text()))
+                                    .child(commit.subject.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .text_color(rgb(theme::muted()))
+                            .child(commit.author.clone())
+                            .child("·")
+                            .child(readable_commit_timestamp(&commit.timestamp)),
+                    ),
+            );
+        }
+
+        let mut diff_pane = div()
+            .id("vault-git-diff")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .font_family("monospace");
+        if selected.is_none() {
+            diff_pane = diff_pane.child(empty_state("Select a commit to read its patch"));
+        } else if self.state.vault_git_diff_lines.is_empty() {
+            diff_pane = diff_pane.child(empty_state("No changed files reported"));
+        } else {
+            for line in &self.state.vault_git_diff_lines {
+                diff_pane = diff_pane.child(diff_line_row(line));
+            }
+        }
+
+        let mut footer_actions = div().flex().flex_row().items_center().gap_2();
+        if locked {
+            footer_actions = footer_actions.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child("Locked"),
+            );
+        } else if pending {
+            footer_actions = footer_actions
+                .child(
+                    settings_pill(("vault-git-revert-confirm", 0), "Confirm Revert", true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(hash) = this.state.vault_git_selected_hash.clone() {
+                                this.state.confirm_revert_commit(&hash);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    settings_pill(("vault-git-revert-cancel", 0), "Cancel", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.cancel_revert_commit();
+                            cx.notify();
+                        }),
+                    ),
+                );
+        } else if let Some(hash) = selected.clone() {
+            footer_actions = footer_actions.child(
+                settings_pill(("vault-git-revert", 0), "Revert Commit", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.request_revert_commit(hash.clone());
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(gpui::black().opacity(0.72))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_vault_git_modal();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("vault-git-modal")
+                    .w_full()
+                    .h_full()
+                    .max_w(px(1160.))
+                    .max_h(px(820.))
+                    .min_w(px(640.))
+                    .min_h(px(420.))
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(theme::panel()))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(rgb(theme::border()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::text()))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(theme::surface()))
+                                                    .border_1()
+                                                    .border_color(rgb(status_color))
+                                                    .text_color(rgb(status_color))
+                                                    .child(status_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(theme::muted()))
+                                                    .child(format!(
+                                                        "{} commit(s)",
+                                                        self.state.git_history.len()
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(self.git_action_buttons("vault-git-action", cx))
+                            .child(
+                                settings_pill(("vault-git-close", 0), "Close", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.close_vault_git_modal();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(commits)
+                            .child(diff_pane),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(rgb(theme::border()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(if locked {
+                                        "Vault locked — unlock it before reverting a commit"
+                                    } else {
+                                        "Click a commit to read its patch · revert restores it as a new commit"
+                                    }),
+                            )
+                            .child(footer_actions),
+                    ),
+            )
     }
 
     /// Two pills that switch the Git inspector between connection and vault scope.
@@ -4850,6 +5219,9 @@ impl PyloraApp {
         }
         if let Some(form) = self.state.vault_clone.as_ref() {
             return Some(self.vault_clone_modal(form, cx).into_any_element());
+        }
+        if self.state.show_vault_git_modal {
+            return Some(self.vault_git_modal(cx).into_any_element());
         }
         if self.state.show_identities_modal {
             return Some(self.identities_modal(cx).into_any_element());
@@ -6397,8 +6769,14 @@ impl PyloraApp {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_xs()
-                    .text_color(tone_color(self.state.status.tone))
-                    .child(self.state.status.text.clone()),
+                    .when_some(self.state.hovered_hint.clone(), |this, hint| {
+                        this.text_color(rgb(theme::accent()))
+                            .child(format!("↳ {hint}"))
+                    })
+                    .when(self.state.hovered_hint.is_none(), |this| {
+                        this.text_color(tone_color(self.state.status.tone))
+                            .child(self.state.status.text.clone())
+                    }),
             )
             .child(
                 div()
@@ -6464,7 +6842,7 @@ impl Render for PyloraApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    if this.state.vault_context_menu.take().is_some() {
+                    if this.state.context_menu.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -6476,10 +6854,21 @@ impl Render for PyloraApp {
                     this.cursor_visible = true;
                     cx.notify();
                 }
-                // Esc closes the floating vault action menu from anywhere.
-                if this.state.vault_context_menu.is_some() && keystroke.key.as_str() == "escape" {
-                    this.state.close_vault_context_menu();
+                // Esc closes the Vault Git History modal and the floating
+                // context menu from anywhere.
+                if this.state.show_vault_git_modal && keystroke.key.as_str() == "escape" {
+                    this.state.close_vault_git_modal();
                     cx.notify();
+                    return;
+                }
+                if this.state.context_menu.is_some() && keystroke.key.as_str() == "escape" {
+                    this.state.close_context_menu();
+                    cx.notify();
+                    return;
+                }
+                // The Vault Git History modal owns the keyboard while it is open,
+                // so arrows and Enter can never reach the table behind it.
+                if this.state.show_vault_git_modal {
                     return;
                 }
                 // An open dialog modal owns every keystroke.
@@ -6704,6 +7093,11 @@ impl Render for PyloraApp {
         if let Some(modal) = self.modal(cx) {
             root = root.child(modal);
         }
+        // The floating context menu sits above every modal and closes on a
+        // click-away backdrop.
+        if let Some(menu) = self.state.context_menu.clone() {
+            root = root.child(self.context_menu_overlay(&menu, cx));
+        }
         // Rendered last so the palette always sits above an open Settings modal.
         if self.palette.open {
             root = root.child(self.palette_overlay(cx));
@@ -6922,6 +7316,92 @@ fn count_badge(count: usize) -> Div {
         .child(count.to_string())
 }
 
+/// Fixed-width, right-aligned monospace count so sidebar columns never jitter.
+fn count_badge_width(value: String) -> Div {
+    div()
+        .w(px(28.))
+        .flex_none()
+        .text_right()
+        .font_family("monospace")
+        .text_xs()
+        .text_color(rgb(theme::muted()))
+        .opacity(0.8)
+        .child(value)
+}
+
+/// Uniform 22×22 bordered square icon button used by the navigator rows.
+///
+/// Hovering reports `hint` to the status bar, so every glyph explains itself.
+fn sidebar_icon_button(
+    id: (&'static str, usize),
+    glyph: &'static str,
+    hint: &'static str,
+    cx: &mut Context<PyloraApp>,
+    action: impl Fn(&mut PyloraApp) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(22.))
+        .h(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .bg(rgb(theme::canvas()))
+        .text_sm()
+        .text_color(rgb(theme::muted()))
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(rgb(theme::surface()))
+                .border_color(rgb(theme::accent()))
+                .text_color(rgb(theme::accent()))
+        })
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            this.state
+                .set_hovered_hint((*hovered).then(|| hint.to_owned()));
+            cx.notify();
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            action(this);
+            cx.notify();
+        }))
+        .child(glyph)
+}
+
+/// One clickable row of the floating right-click context menu.
+fn context_menu_item(
+    id: (&'static str, usize),
+    label: &str,
+    cx: &mut Context<PyloraApp>,
+    action: impl Fn(&mut PyloraApp) + 'static,
+) -> Stateful<Div> {
+    let label = label.to_owned();
+    div()
+        .id(id)
+        .px_3()
+        .py_1p5()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(theme::text()))
+        .hover(|style| {
+            style
+                .bg(rgb(theme::surface()))
+                .text_color(rgb(theme::accent()))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.state.close_context_menu();
+            action(this);
+            cx.notify();
+        }))
+        .child(label)
+}
+
 fn section_title(text: &str) -> Div {
     div()
         .text_xs()
@@ -6991,6 +7471,45 @@ fn diff_line_color(line: &str) -> u32 {
         theme::red()
     } else {
         theme::muted()
+    }
+}
+
+/// Subtle green/red row tint so added and removed lines never blur together.
+fn diff_line_background(line: &str) -> Hsla {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        let tint: Hsla = rgb(theme::green()).into();
+        tint.opacity(0.12)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        let tint: Hsla = rgb(theme::red()).into();
+        tint.opacity(0.12)
+    } else {
+        transparent_black()
+    }
+}
+
+/// One naturally wrapping, tinted patch line: full width, never `…`.
+fn diff_line_row(line: &str) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .px_1()
+        .py_0p5()
+        .rounded_xs()
+        .bg(diff_line_background(line))
+        .whitespace_normal()
+        .text_color(rgb(diff_line_color(line)))
+        .child(line.to_owned())
+}
+
+/// Compact `YYYY-MM-DD HH:MM` form of a Git ISO-8601 author timestamp.
+fn readable_commit_timestamp(timestamp: &str) -> String {
+    let (date, rest) = timestamp.split_once('T').unwrap_or((timestamp, ""));
+    let time = rest.split(['+', '-', 'Z']).next().unwrap_or_default();
+    let time = time.get(..5).unwrap_or(time);
+    if time.is_empty() {
+        date.to_owned()
+    } else {
+        format!("{date} {time}")
     }
 }
 

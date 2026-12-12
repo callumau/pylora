@@ -872,6 +872,7 @@ mod tests {
             id,
             name: name.to_owned(),
             parent_id: None,
+            sort_order: 0,
             defaults: BTreeMap::new(),
         }
     }

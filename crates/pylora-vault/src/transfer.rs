@@ -404,6 +404,7 @@ pub fn import_into_vault(
                 id: Uuid::new_v4(),
                 name: folder.name.clone(),
                 parent_id,
+                sort_order: 0,
                 defaults: BTreeMap::new(),
             };
             repo.save_folder(&entry, key)?;
@@ -850,6 +851,7 @@ mod tests {
             id,
             name: name.to_owned(),
             parent_id,
+            sort_order: 0,
             defaults: BTreeMap::new(),
         }
     }

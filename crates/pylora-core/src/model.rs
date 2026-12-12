@@ -253,6 +253,9 @@ pub struct FolderEntry {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<Uuid>,
+    /// Manual position among sibling folders; ties break by name.
+    #[serde(default)]
+    pub sort_order: i32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, String>,
 }
@@ -610,5 +613,15 @@ mod tests {
         connection.identity_id = None;
         let json = serde_json::to_string(&connection).expect("serialize connection");
         assert!(!json.contains("shared-identity"), "{json}");
+    }
+
+    #[test]
+    fn legacy_folder_json_without_sort_order_defaults_to_zero() {
+        let id = Uuid::from_u128(0x1234);
+        let json = format!(r#"{{"id":"{id}","name":"Production"}}"#);
+        let folder: FolderEntry = serde_json::from_str(&json).expect("legacy folder");
+        assert_eq!(folder.sort_order, 0);
+        assert_eq!(folder.parent_id, None);
+        assert!(folder.defaults.is_empty());
     }
 }
