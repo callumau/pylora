@@ -29,6 +29,25 @@ const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 /// Default session filename template: `<UTC timestamp>_<name>_<host>_<id>`.
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{timestamp}_{name}_{host}_{id}";
+/// Default per-session byte cap (512 MiB) before a session is truncated.
+pub const DEFAULT_MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+/// Marker written once when a session reaches its byte cap.
+pub const LOG_TRUNCATED_MARKER: &[u8] = b"[LOG_TRUNCATED: session size limit reached]\n";
+
+/// Per-session writer limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLogOptions {
+    /// Maximum input bytes accepted for one session; `None` is unlimited.
+    pub max_session_bytes: Option<u64>,
+}
+
+impl Default for SessionLogOptions {
+    fn default() -> Self {
+        Self {
+            max_session_bytes: Some(DEFAULT_MAX_SESSION_BYTES),
+        }
+    }
+}
 
 /// Directory shape used for a vault's session logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +492,67 @@ impl SessionLogStore {
         cols: u16,
         rows: u16,
     ) -> Result<SessionLogWriter, LoggingError> {
+        self.create_session_inner(
+            vault_root,
+            vault_id,
+            session_id,
+            layout,
+            store_raw,
+            store_clean,
+            enable_cast,
+            cols,
+            rows,
+            &SessionLogOptions::default(),
+        )
+    }
+
+    /// Create the session artifacts with explicit [`SessionLogOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Same failures as [`Self::create_session_with_options`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_log_options(
+        &self,
+        vault_root: &Path,
+        vault_id: Uuid,
+        session_id: &str,
+        layout: LogFolderLayout,
+        store_raw: bool,
+        store_clean: bool,
+        enable_cast: bool,
+        cols: u16,
+        rows: u16,
+        options: &SessionLogOptions,
+    ) -> Result<SessionLogWriter, LoggingError> {
+        self.create_session_inner(
+            vault_root,
+            vault_id,
+            session_id,
+            layout,
+            store_raw,
+            store_clean,
+            enable_cast,
+            cols,
+            rows,
+            options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_session_inner(
+        &self,
+        vault_root: &Path,
+        vault_id: Uuid,
+        session_id: &str,
+        layout: LogFolderLayout,
+        store_raw: bool,
+        store_clean: bool,
+        enable_cast: bool,
+        cols: u16,
+        rows: u16,
+        options: &SessionLogOptions,
+    ) -> Result<SessionLogWriter, LoggingError> {
         validate_session_id(session_id)?;
         self.assert_outside_vault(vault_root)?;
 
@@ -489,6 +569,14 @@ impl SessionLogStore {
                 month_dir
             }
         };
+
+        // Never append to or clobber an earlier session reusing this id
+        // (e.g. a template without `{timestamp}`/`{id}`): suffix a fresh one.
+        let base_session_id = session_id.to_owned();
+        let mut session_id = base_session_id.clone();
+        while session_artifacts_exist(&session_dir, &session_id) {
+            session_id = format!("{base_session_id}-{}", random_hex_suffix());
+        }
 
         let raw_path = store_raw.then(|| session_dir.join(format!("{session_id}.{RAW_EXTENSION}")));
         let clean_path =
@@ -533,6 +621,10 @@ impl SessionLogStore {
             line_buf: Vec::new(),
             cleaner: VtCleaner::new(),
             redactor: Some(SecretRedactor::new()),
+            clean_redactor: Some(SecretRedactor::new()),
+            max_session_bytes: options.max_session_bytes,
+            session_bytes: 0,
+            truncated: false,
             started_at_unix,
             started: Instant::now(),
         })
@@ -568,6 +660,16 @@ pub struct SessionLogWriter {
     cleaner: VtCleaner,
     /// Scrubs secrets before any artifact sees the bytes.
     redactor: Option<SecretRedactor>,
+    /// Dedicated redactor for clean-line defense in depth, kept separate
+    /// from the raw stream redactor so re-redacting a cleaned line can
+    /// never corrupt the stream redactor's PEM-block state.
+    clean_redactor: Option<SecretRedactor>,
+    /// Per-session input byte cap; `None` is unlimited.
+    max_session_bytes: Option<u64>,
+    /// Input bytes accepted so far toward `max_session_bytes`.
+    session_bytes: u64,
+    /// Whether the truncation marker has been emitted and input is dropped.
+    truncated: bool,
     /// Wall-clock start time, recorded in `meta.json`.
     started_at_unix: u64,
     started: Instant,
@@ -578,52 +680,102 @@ impl SessionLogWriter {
     ///
     /// Has no effect while redaction is disabled.
     pub fn add_known_secret(&mut self, secret: impl Into<String>) {
+        let secret = secret.into();
         if let Some(redactor) = self.redactor.as_mut() {
-            redactor.add_known_secret(secret);
+            redactor.add_known_secret(secret.clone());
         }
+        if let Some(clean_redactor) = self.clean_redactor.as_mut() {
+            clean_redactor.add_known_secret(secret);
+        }
+    }
+
+    /// Cap the input bytes accepted for this session (`None` = unlimited).
+    pub fn set_max_session_bytes(&mut self, max_session_bytes: Option<u64>) {
+        self.max_session_bytes = max_session_bytes;
+    }
+
+    /// Apply [`SessionLogOptions`] to this writer.
+    pub fn set_session_options(&mut self, options: &SessionLogOptions) {
+        self.max_session_bytes = options.max_session_bytes;
+    }
+
+    /// Builder form of [`Self::set_max_session_bytes`].
+    #[must_use]
+    pub fn with_max_session_bytes(mut self, max_session_bytes: Option<u64>) -> Self {
+        self.max_session_bytes = max_session_bytes;
+        self
     }
 
     /// Enable or disable redaction for the chunks written from now on.
     pub fn set_redaction_enabled(&mut self, enabled: bool) {
         if enabled {
             self.redactor.get_or_insert_with(SecretRedactor::new);
+            self.clean_redactor.get_or_insert_with(SecretRedactor::new);
         } else {
             self.redactor = None;
+            self.clean_redactor = None;
         }
     }
 
     /// Append one chunk of PTY stdout to every enabled artifact.
     ///
-    /// The chunk is redacted once, before it reaches `.raw`, `.log`, or
-    /// `.cast`, so all three artifacts agree.
+    /// The chunk is redacted once via the streaming redactor (so a secret
+    /// split across chunks is reassembled first), before it reaches
+    /// `.raw`, `.log`, or `.cast`, so all three artifacts agree. Chunks
+    /// beyond the per-session byte cap are dropped after a single
+    /// [`LOG_TRUNCATED_MARKER`] line.
     ///
     /// # Errors
     ///
     /// Returns [`LoggingError::Io`] or [`LoggingError::Serialize`] when a sink
     /// cannot be written.
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
+        if self.truncated {
+            return Ok(());
+        }
+        let accepted = self.session_bytes.saturating_add(bytes.len() as u64);
+        if self.max_session_bytes.is_some_and(|cap| accepted > cap) {
+            // Flush pre-cap buffered bytes first so ordering is preserved,
+            // then emit the marker once and drop this and later chunks.
+            let flushed = self
+                .redactor
+                .as_mut()
+                .map(|redactor| redactor.flush_stream());
+            if let Some(flushed) = flushed.filter(|flushed| !flushed.is_empty()) {
+                self.write_sink_bytes(&flushed)?;
+            }
+            self.write_sink_bytes(LOG_TRUNCATED_MARKER)?;
+            self.truncated = true;
+            return self.flush();
+        }
+        self.session_bytes = accepted;
+
         let redacted = self
             .redactor
             .as_mut()
-            .map(|redactor| redactor.redact_bytes(bytes));
+            .map(|redactor| redactor.redact_stream_chunk(bytes));
         let bytes = redacted.as_deref().unwrap_or(bytes);
+        // Even when the streaming redactor buffered a partial line (empty
+        // output), still emit the per-chunk cast event for this chunk.
+        self.write_sink_bytes(bytes)?;
+        self.flush()
+    }
 
+    /// Write already-redacted bytes to the raw, clean, and cast sinks.
+    fn write_sink_bytes(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
         if let Some(raw) = self.raw.as_mut() {
             raw.write_all(bytes)?;
         }
-
         if self.clean.is_some() {
             self.cleaner.process(bytes, &mut self.line_buf);
             self.write_clean_lines()?;
         }
-
         if let Some(cast) = self.cast.as_mut() {
             let event = serde_json::to_string(&String::from_utf8_lossy(bytes))?;
             let elapsed = self.started.elapsed().as_secs_f64();
             writeln!(cast, "[{elapsed}, \"o\", {event}]")?;
         }
-
-        self.flush()
+        Ok(())
     }
 
     /// Flush all active log sinks to the OS so mid-session reads and crash
@@ -674,6 +826,13 @@ impl SessionLogWriter {
         mut self,
         exit_code: Option<i32>,
     ) -> Result<SessionLogSummary, LoggingError> {
+        let flushed = self
+            .redactor
+            .as_mut()
+            .map(|redactor| redactor.flush_stream());
+        if let Some(flushed) = flushed.filter(|flushed| !flushed.is_empty()) {
+            self.write_sink_bytes(&flushed)?;
+        }
         if self.clean.is_some() {
             self.cleaner.finish(&mut self.line_buf);
             self.write_clean_lines()?;
@@ -722,9 +881,19 @@ impl SessionLogWriter {
             return Ok(());
         };
         let mut lines = std::mem::take(&mut self.line_buf);
-        let result = lines
-            .iter()
-            .try_for_each(|line| writeln!(clean, "{line}").map_err(LoggingError::from));
+        // Defense in depth: re-redact completed clean lines in case the VT
+        // cleaner reassembled a secret from separately innocuous bytes.
+        let mut result = Ok(());
+        for line in &lines {
+            let rendered = match self.clean_redactor.as_mut() {
+                Some(redactor) => redactor.redact_str(line),
+                None => line.clone(),
+            };
+            result = writeln!(clean, "{rendered}").map_err(LoggingError::from);
+            if result.is_err() {
+                break;
+            }
+        }
         lines.clear();
         self.line_buf = lines;
         result
@@ -738,6 +907,24 @@ struct CastHeader {
     width: u16,
     height: u16,
     timestamp: u64,
+}
+
+/// Whether any artifact file for `session_id` already exists in `dir`.
+fn session_artifacts_exist(dir: &Path, session_id: &str) -> bool {
+    [
+        RAW_EXTENSION,
+        CLEAN_EXTENSION,
+        CAST_EXTENSION,
+        META_EXTENSION,
+    ]
+    .iter()
+    .any(|extension| fs::symlink_metadata(dir.join(format!("{session_id}.{extension}"))).is_ok())
+}
+
+/// Six random hex characters used to disambiguate a reused session id.
+fn random_hex_suffix() -> String {
+    let bytes = Uuid::new_v4().into_bytes();
+    format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
 }
 
 /// Reject ids that are not a single safe path component.
@@ -889,28 +1076,50 @@ fn normalize(path: &Path) -> Result<PathBuf, LoggingError> {
     }
 }
 
+/// Reject `path` when it exists as a symlink, so a planted link cannot
+/// redirect owner-only log creation, chmod, or writes outside the store.
+fn reject_symlink(path: &Path) -> Result<(), LoggingError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(LoggingError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to follow symlink: {}", path.display()),
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(LoggingError::Io(error)),
+    }
+}
+
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<(), LoggingError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    reject_symlink(path)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
+    reject_symlink(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> Result<(), LoggingError> {
+    reject_symlink(path)?;
     fs::create_dir_all(path)?;
+    reject_symlink(path)?;
     Ok(())
 }
 
-/// Open `path` for append, creating it owner-only where the platform allows.
+/// Create `path` new (never append or follow an existing file/symlink),
+/// owner-only where the platform allows.
 fn open_private(path: &Path) -> Result<File, LoggingError> {
+    reject_symlink(path)?;
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -918,6 +1127,7 @@ fn open_private(path: &Path) -> Result<File, LoggingError> {
         options.mode(0o600);
     }
     let file = options.open(path)?;
+    reject_symlink(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -927,11 +1137,12 @@ fn open_private(path: &Path) -> Result<File, LoggingError> {
     Ok(file)
 }
 
-/// Create or replace `path` with `contents`, owner-only where the platform
+/// Create `path` new with `contents`, owner-only where the platform
 /// allows (used for the `meta.json` companion file).
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), LoggingError> {
+    reject_symlink(path)?;
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -939,6 +1150,7 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), LoggingError> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
+    reject_symlink(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1363,6 +1575,54 @@ mod tests {
     }
 
     #[test]
+    fn clean_line_reredaction_cannot_close_the_stream_pem_block() {
+        let temp = TempDir::new("pem-clean-isolation");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session(
+                &vault_root,
+                vault_id(),
+                "pem-clean-isolation",
+                false,
+                80,
+                24,
+            )
+            .expect("create session");
+        // The backspace-obfuscated END is not an END in the raw stream view
+        // (`...KEY----X-` after the C0 backspace is stripped), but the VT
+        // cleaner reassembles it into a real END line. Following it in the
+        // same chunk is a real BEGIN whose body must stay suppressed in the
+        // next chunk; re-redacting the clean fake-END line must not close
+        // the raw stream redactor's PEM block.
+        writer
+            .write_chunk(
+                b"-----END OPENSSH PRIVATE KEY----X\x08-\n\
+                  -----BEGIN OPENSSH PRIVATE KEY-----\nBODY_ONE_SECRET\n",
+            )
+            .expect("write first chunk");
+        writer
+            .write_chunk(b"BODY_TWO_SECRET\n-----END OPENSSH PRIVATE KEY-----\nafter\n")
+            .expect("write second chunk");
+        let paths = writer.finish().expect("finish");
+
+        let raw =
+            fs::read_to_string(paths.raw_path.as_deref().expect("raw path")).expect("read raw");
+        let clean = fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+            .expect("read clean");
+        for leaked in ["BODY_ONE_SECRET", "BODY_TWO_SECRET"] {
+            assert!(!raw.contains(leaked), "raw leaked {leaked}: {raw:?}");
+            assert!(!clean.contains(leaked), "clean leaked {leaked}: {clean:?}");
+        }
+        assert!(raw.contains("[REDACTED_PRIVATE_KEY]"), "{raw:?}");
+        assert!(
+            clean.contains("-----END OPENSSH PRIVATE KEY-----"),
+            "{clean:?}"
+        );
+        assert!(clean.contains("after"), "{clean:?}");
+    }
+
+    #[test]
     fn cast_can_be_disabled() {
         let temp = TempDir::new("nocast");
         let (store, vault_root) = store_and_vault(&temp);
@@ -1688,5 +1948,140 @@ mod tests {
         let alpha_raw = alpha.raw_path.as_deref().expect("alpha raw path");
         assert_eq!(alpha.clean_path, Some(alpha_raw.with_extension("log")));
         assert_eq!(alpha.cast_path, Some(alpha_raw.with_extension("cast")));
+    }
+
+    #[test]
+    fn duplicate_session_id_is_disambiguated_without_concatenation() {
+        let temp = TempDir::new("duplicate");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut first = store
+            .create_session(&vault_root, vault_id(), "dup", false, 80, 24)
+            .expect("create first");
+        first.write_chunk(b"first\n").expect("write first");
+        let first_paths = first.finish().expect("finish first");
+
+        let mut second = store
+            .create_session(&vault_root, vault_id(), "dup", false, 80, 24)
+            .expect("create second");
+        second.write_chunk(b"second\n").expect("write second");
+        let second_paths = second.finish().expect("finish second");
+
+        assert_ne!(first_paths.raw_path, second_paths.raw_path);
+        let first_raw = first_paths.raw_path.as_deref().expect("first raw");
+        let second_raw = second_paths.raw_path.as_deref().expect("second raw");
+        assert_eq!(fs::read(first_raw).expect("read first"), b"first\n");
+        assert_eq!(fs::read(second_raw).expect("read second"), b"second\n");
+        let second_id = second_raw
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("second id");
+        assert!(second_id.starts_with("dup-"), "{second_id}");
+        assert_eq!(second_id.len(), "dup-".len() + 6);
+        assert!(
+            second_id[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "{second_id}"
+        );
+        // The first session's metadata is not clobbered by the second.
+        let first_meta =
+            read_metadata(&first_raw.with_extension(META_EXTENSION)).expect("first metadata");
+        assert_eq!(first_meta.session_id, "dup");
+        assert_eq!(store.list_sessions(vault_id()).expect("list").len(), 2);
+    }
+
+    #[test]
+    fn per_session_byte_cap_truncates_once_and_drops_later_chunks() {
+        assert_eq!(
+            SessionLogOptions::default().max_session_bytes,
+            Some(DEFAULT_MAX_SESSION_BYTES)
+        );
+        let temp = TempDir::new("bytecap");
+        let (store, vault_root) = store_and_vault(&temp);
+        let options = SessionLogOptions {
+            max_session_bytes: Some(10),
+        };
+        let mut writer = store
+            .create_session_with_log_options(
+                &vault_root,
+                vault_id(),
+                "capped",
+                LogFolderLayout::Flat,
+                true,
+                true,
+                false,
+                80,
+                24,
+                &options,
+            )
+            .expect("create capped session");
+        writer.write_chunk(b"12345\n").expect("write within cap");
+        writer.write_chunk(b"6789\n").expect("write crossing cap");
+        writer.write_chunk(b"later\n").expect("write after cap");
+        let paths = writer.finish().expect("finish");
+
+        let expected = "12345\n[LOG_TRUNCATED: session size limit reached]\n";
+        let raw =
+            fs::read_to_string(paths.raw_path.as_deref().expect("raw path")).expect("read raw");
+        assert_eq!(raw, expected);
+        assert_eq!(raw.matches("[LOG_TRUNCATED").count(), 1);
+        assert_eq!(
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+                .expect("read clean"),
+            expected
+        );
+    }
+
+    #[test]
+    fn chunk_split_secret_is_redacted_by_the_writer() {
+        let temp = TempDir::new("split-secret");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "split", true, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"password=hunt").expect("write partial");
+        writer.write_chunk(b"er2\n").expect("write rest");
+        let paths = writer.finish().expect("finish");
+        let raw =
+            fs::read_to_string(paths.raw_path.as_deref().expect("raw path")).expect("read raw");
+        assert_eq!(raw, "password=[REDACTED]\n");
+        let cast = fs::read_to_string(paths.cast_path.expect("cast path")).expect("read cast");
+        assert!(!cast.contains("hunter2"), "{cast}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_rejected_in_log_creation() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("symlink");
+        let vault_root = temp.path().join("shared-vault");
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, b"victim").expect("write victim");
+
+        // A symlinked log root is rejected before anything is created.
+        let target_dir = temp.path().join("elsewhere");
+        fs::create_dir_all(&target_dir).expect("create target dir");
+        let link = temp.path().join("logs-link");
+        symlink(&target_dir, &link).expect("link log root");
+        let store = SessionLogStore::new(link.clone());
+        assert!(
+            store
+                .create_session(&vault_root, vault_id(), "s", false, 80, 24)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_dir(&target_dir).expect("target entries").count(),
+            0
+        );
+
+        // The private file helpers reject symlinks outright.
+        let file_link = temp.path().join("file-link");
+        symlink(&victim, &file_link).expect("link file");
+        assert!(create_private_dir(&link).is_err());
+        assert!(open_private(&file_link).is_err());
+        assert!(write_private(&file_link, b"overwritten").is_err());
+        assert_eq!(fs::read(&victim).expect("read victim"), b"victim");
     }
 }

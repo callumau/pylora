@@ -198,7 +198,9 @@ fn cisco_switch_pager_transcript_is_lossless_raw_and_clean_on_disk()
         replayed.push_str(fields[2].as_str().expect("event payload is a string"));
         events += 1;
     }
-    assert_eq!(events, chunks.len(), "one cast event per PTY chunk");
+    // One cast event per PTY chunk, plus one for the final unterminated
+    // fragment flushed by the streaming redactor at finish.
+    assert_eq!(events, chunks.len() + 1);
     assert_eq!(
         replayed,
         String::from_utf8_lossy(CISCO_RUNNING_CONFIG.as_bytes())

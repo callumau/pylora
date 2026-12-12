@@ -23,6 +23,14 @@ pub const MIN_ARGON2_MEMORY_KIB: u32 = 65_536;
 pub const DEFAULT_ARGON2_TIME_COST: u32 = 3;
 /// Default Argon2id parallelism (lanes).
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
+/// Maximum Argon2id memory cost accepted when unwrapping: 1 GiB. Anything
+/// larger in a (possibly attacker-supplied) keyring is rejected before
+/// Argon2id gets a chance to allocate it.
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 1_048_576;
+/// Maximum Argon2id pass count accepted when unwrapping.
+pub const MAX_ARGON2_TIME_COST: u32 = 32;
+/// Maximum Argon2id parallelism (lanes) accepted when unwrapping.
+pub const MAX_ARGON2_PARALLELISM: u32 = 16;
 
 const ARGON2_SALT_LEN: usize = 16;
 const VMK_PASSWORD_AAD_PREFIX: &str = "pylora-vmk-pw-v1";
@@ -49,16 +57,24 @@ impl Default for Argon2Params {
 }
 
 impl Argon2Params {
-    /// Reject parameters weaker than the vault policy.
+    /// Reject parameters weaker than the vault policy, and parameters so
+    /// large that merely honouring them would exhaust memory or CPU.
     ///
     /// # Errors
     ///
     /// Returns [`VaultError::InsecureParameters`] when memory is below the
-    /// 64 MiB floor, the pass count is zero, or parallelism is zero.
+    /// 64 MiB floor or above [`MAX_ARGON2_MEMORY_KIB`], the pass count is zero
+    /// or above [`MAX_ARGON2_TIME_COST`], or parallelism is zero or above
+    /// [`MAX_ARGON2_PARALLELISM`].
     pub fn validate(&self) -> Result<(), VaultError> {
         if self.memory_kib < MIN_ARGON2_MEMORY_KIB {
             return Err(VaultError::InsecureParameters(
                 "Argon2id memory cost must be at least 64 MiB",
+            ));
+        }
+        if self.memory_kib > MAX_ARGON2_MEMORY_KIB {
+            return Err(VaultError::InsecureParameters(
+                "Argon2id memory cost exceeds the maximum accepted value",
             ));
         }
         if self.time_cost < 1 {
@@ -66,9 +82,19 @@ impl Argon2Params {
                 "Argon2id time cost must be at least 1",
             ));
         }
+        if self.time_cost > MAX_ARGON2_TIME_COST {
+            return Err(VaultError::InsecureParameters(
+                "Argon2id time cost exceeds the maximum accepted value",
+            ));
+        }
         if self.parallelism < 1 {
             return Err(VaultError::InsecureParameters(
                 "Argon2id parallelism must be at least 1",
+            ));
+        }
+        if self.parallelism > MAX_ARGON2_PARALLELISM {
+            return Err(VaultError::InsecureParameters(
+                "Argon2id parallelism exceeds the maximum accepted value",
             ));
         }
         Ok(())
@@ -133,6 +159,11 @@ pub fn unwrap_vmk_with_password(
     wrapped.params.validate()?;
 
     let salt = b64_decode(&wrapped.salt_b64)?;
+    if salt.len() != ARGON2_SALT_LEN {
+        return Err(VaultError::InvalidKeyMaterial(
+            "invalid Argon2id salt length",
+        ));
+    }
     let nonce = decode_nonce(&wrapped.nonce_b64)?;
     let ciphertext = b64_decode(&wrapped.ciphertext_b64)?;
     let wrapping_key = derive_wrapping_key(&wrapped.params, &salt, password)?;
@@ -242,6 +273,88 @@ mod tests {
             wrap_vmk_with_password(&vmk, &password("pw"), VAULT_ID, weak),
             Err(VaultError::InsecureParameters(_))
         ));
+    }
+
+    #[test]
+    fn rejects_excessive_argon2_parameters_before_allocating() {
+        for params in [
+            Argon2Params {
+                memory_kib: MAX_ARGON2_MEMORY_KIB + 1,
+                ..Argon2Params::default()
+            },
+            Argon2Params {
+                memory_kib: u32::MAX,
+                ..Argon2Params::default()
+            },
+            Argon2Params {
+                time_cost: MAX_ARGON2_TIME_COST + 1,
+                ..Argon2Params::default()
+            },
+            Argon2Params {
+                parallelism: MAX_ARGON2_PARALLELISM + 1,
+                ..Argon2Params::default()
+            },
+        ] {
+            assert!(
+                matches!(params.validate(), Err(VaultError::InsecureParameters(_))),
+                "params {params:?} must be rejected"
+            );
+            let vmk = VaultMasterKey::from_bytes([0x55; 32]);
+            assert!(matches!(
+                wrap_vmk_with_password(&vmk, &password("pw"), VAULT_ID, params),
+                Err(VaultError::InsecureParameters(_))
+            ));
+            // Unwrapping must reject before Argon2id allocates for these.
+            let wrapped = PasswordWrappedVmk {
+                params,
+                salt_b64: b64_encode(&[0u8; ARGON2_SALT_LEN]),
+                nonce_b64: b64_encode(&[0u8; 24]),
+                ciphertext_b64: b64_encode(&[0u8; 48]),
+            };
+            assert!(matches!(
+                unwrap_vmk_with_password(&wrapped, &password("pw"), VAULT_ID),
+                Err(VaultError::InsecureParameters(_))
+            ));
+        }
+        // The maxima themselves (and the defaults) stay accepted by validate;
+        // only values beyond them are rejected.
+        assert!(
+            Argon2Params {
+                memory_kib: MAX_ARGON2_MEMORY_KIB,
+                time_cost: MAX_ARGON2_TIME_COST,
+                parallelism: MAX_ARGON2_PARALLELISM,
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_salt_length_before_derive() {
+        // Valid parameters, so only the salt-length check can reject these;
+        // it must fire before any Argon2id derivation happens.
+        for salt in [
+            &[0u8; 0][..],
+            &[0u8; 8][..],
+            &[0u8; 15][..],
+            &[0u8; 17][..],
+            &[0u8; 32][..],
+        ] {
+            let wrapped = PasswordWrappedVmk {
+                params: Argon2Params::default(),
+                salt_b64: b64_encode(salt),
+                nonce_b64: b64_encode(&[0u8; 24]),
+                ciphertext_b64: b64_encode(&[0u8; 48]),
+            };
+            assert!(
+                matches!(
+                    unwrap_vmk_with_password(&wrapped, &password("pw"), VAULT_ID),
+                    Err(VaultError::InvalidKeyMaterial(_))
+                ),
+                "salt of {} bytes must be rejected",
+                salt.len()
+            );
+        }
     }
 
     #[test]

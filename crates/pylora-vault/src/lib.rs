@@ -73,13 +73,17 @@ pub enum VaultError {
     Validation(#[from] pylora_core::ValidationError),
     #[error("vault transfer failed: {0}")]
     Transfer(String),
+    #[error("symlinked vault path is not allowed: {}", .0.display())]
+    SymlinkNotAllowed(PathBuf),
+    #[error("vault registry conflict: {0}")]
+    VaultRegistryConflict(String),
 }
 
 pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
 pub use overlay_store::{
-    IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, resolve_identity,
-    resolve_identity_with_personal,
+    IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, VaultPin, VaultRegistry,
+    resolve_identity, resolve_identity_with_personal,
 };
 pub use personal_identities::PersonalIdentityStore;
 pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};

@@ -19,7 +19,6 @@ use pylora_core::{FieldValue, IdentityAuthMethod, IdentityEntry, SecretRef};
 use crate::{VaultError, to_canonical_json};
 
 const OVERLAY_FILE: &str = "overlay.json";
-const TEMP_SUFFIX: &str = "overlay.json.tmp";
 
 /// One user's private bindings for a single shared vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,23 +300,16 @@ impl OverlayStore {
     pub fn save(&self, vault_root: &Path, overlay: &LocalOverlay) -> Result<PathBuf, VaultError> {
         self.assert_outside_vault(vault_root)?;
 
+        reject_if_symlink(&self.base_dir)?;
         create_private_dir(&self.base_dir)?;
         let vault_dir = self.base_dir.join(overlay.vault_id.to_string());
+        reject_if_symlink(&vault_dir)?;
         create_private_dir(&vault_dir)?;
+        let final_path = vault_dir.join(OVERLAY_FILE);
+        reject_if_symlink(&final_path)?;
 
         let contents = to_canonical_json(overlay)?;
-        let temp_path = vault_dir.join(TEMP_SUFFIX);
-        let final_path = vault_dir.join(OVERLAY_FILE);
-
-        let mut file = open_private(&temp_path).map_err(|error| io_error(&temp_path, error))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|error| io_error(&temp_path, error))?;
-        file.sync_all()
-            .map_err(|error| io_error(&temp_path, error))?;
-        drop(file);
-
-        fs::rename(&temp_path, &final_path).map_err(|error| io_error(&final_path, error))?;
-        restrict_file(&final_path)?;
+        write_private_atomic(&final_path, contents.as_bytes())?;
         Ok(final_path)
     }
 
@@ -331,6 +323,10 @@ impl OverlayStore {
     /// the requested one.
     pub fn load(&self, vault_id: Uuid) -> Result<Option<LocalOverlay>, VaultError> {
         let path = self.overlay_path(vault_id);
+        if let Some(parent) = path.parent() {
+            reject_if_symlink(parent)?;
+        }
+        reject_if_symlink(&path)?;
         let contents = match fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -342,6 +338,376 @@ impl OverlayStore {
             return Err(VaultError::InvalidEnvelope("overlay vault_id mismatch"));
         }
         Ok(Some(overlay))
+    }
+}
+
+/// Locally pinned facts about one vault root.
+///
+/// The pin lives only in the per-user registry outside Git: `vault_id` binds
+/// a root directory to the vault it claimed to be, and `encrypted` records
+/// whether that vault was ever seen encrypted, so a later plaintext manifest
+/// at the same root is a downgrade instead of a fresh vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultPin {
+    /// Vault ID seen at this root.
+    pub vault_id: Uuid,
+    /// Whether the vault was encrypted when pinned (never downgrades).
+    pub encrypted: bool,
+}
+
+/// On-disk form of [`VaultRegistry`]: canonical root paths as string keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct VaultRegistryFile {
+    #[serde(default)]
+    pins: BTreeMap<String, VaultPin>,
+}
+
+/// Per-user registry mapping canonical vault roots to their [`VaultPin`].
+///
+/// Stored locally outside every Git vault (by default
+/// `<config_dir>/pylora/vault-registry.json`, `0700` directory / `0600`
+/// file, written atomically and refusing symlinked paths), so pins can
+/// never be pushed, reverted, or forged by a shared vault. [`Self::verify_or_register`]
+/// is the gate that stops one root claiming another vault's ID for
+/// overlay/keychain/log lookups, and stops an encrypted vault silently
+/// reverting to a plaintext manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRegistry {
+    path: PathBuf,
+    pins: BTreeMap<PathBuf, VaultPin>,
+}
+
+impl VaultRegistry {
+    /// An empty registry that persists on the first
+    /// [`Self::verify_or_register`]. `path` may be the registry file itself
+    /// (`.../vault-registry.json`) or its parent directory, in which case
+    /// `vault-registry.json` is appended.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: resolve_registry_path(path.into()),
+            pins: BTreeMap::new(),
+        }
+    }
+
+    /// Load the registry at `path`, or an empty one when no file exists yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::SymlinkNotAllowed`] when the registry file (or
+    /// its parent directory) is a symlink, [`VaultError::Io`] on read
+    /// failure, and [`VaultError::Serialize`] on malformed JSON.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, VaultError> {
+        let path = resolve_registry_path(path.into());
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            reject_if_symlink(parent)?;
+        }
+        reject_if_symlink(&path)?;
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    path,
+                    pins: BTreeMap::new(),
+                });
+            }
+            Err(error) => return Err(io_error(&path, error)),
+        };
+        let file: VaultRegistryFile = serde_json::from_str(&contents)?;
+        Ok(Self {
+            path,
+            pins: file
+                .pins
+                .into_iter()
+                .map(|(root, pin)| (PathBuf::from(root), pin))
+                .collect(),
+        })
+    }
+
+    /// Resolve the platform config location (`<config_dir>/pylora/vault-registry.json`)
+    /// and load the registry there.
+    ///
+    /// Uses `$XDG_CONFIG_HOME/pylora` (falling back to
+    /// `$HOME/.config/pylora`) on Unix and `%APPDATA%\pylora` on Windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Io`] when the platform config directory cannot
+    /// be resolved, and the [`Self::load`] errors.
+    #[cfg(unix)]
+    pub fn default_xdg() -> Result<Self, VaultError> {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .ok_or_else(|| VaultError::Io("neither XDG_CONFIG_HOME nor HOME is set".to_owned()))?;
+        Self::load(config_dir.join("pylora").join("vault-registry.json"))
+    }
+
+    /// Resolve the platform config location and load the registry there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Io`] when `%APPDATA%` is unset, and the
+    /// [`Self::load`] errors.
+    #[cfg(windows)]
+    pub fn default_xdg() -> Result<Self, VaultError> {
+        let app_data = std::env::var_os("APPDATA")
+            .ok_or_else(|| VaultError::Io("%APPDATA% is not set".to_owned()))?;
+        Self::load(
+            PathBuf::from(app_data)
+                .join("pylora")
+                .join("vault-registry.json"),
+        )
+    }
+
+    /// Resolve the platform config location and load the registry there.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`VaultError::Io`] on platforms without a config
+    /// directory convention.
+    #[cfg(not(any(unix, windows)))]
+    pub fn default_xdg() -> Result<Self, VaultError> {
+        Err(VaultError::Io(
+            "no config directory convention on this platform".to_owned(),
+        ))
+    }
+
+    /// Registry file path this handle persists to.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// All pins, keyed by canonical vault root.
+    #[must_use]
+    pub fn pins(&self) -> &BTreeMap<PathBuf, VaultPin> {
+        &self.pins
+    }
+
+    /// Pin for `vault_root` (canonicalised the same way as registration),
+    /// or `None` when this root was never registered.
+    #[must_use]
+    pub fn pin_for(&self, vault_root: &Path) -> Option<&VaultPin> {
+        let canonical = normalize(vault_root).ok()?;
+        self.pins.get(&canonical)
+    }
+
+    /// Alias for [`Self::pin_for`].
+    #[must_use]
+    pub fn get(&self, vault_root: &Path) -> Option<&VaultPin> {
+        self.pin_for(vault_root)
+    }
+
+    /// Verify `vault_root` against its pin, registering it on first sight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultRegistryConflict`] when a different root
+    /// already owns `vault_id` (cross-vault hijacking), or when this root is
+    /// pinned to a different `vault_id`; [`VaultError::EncryptionDowngrade`]
+    /// when this root was pinned encrypted and now claims plaintext; and
+    /// [`VaultError`] when canonicalisation or persisting the pin fails.
+    /// A plaintext-to-encrypted upgrade updates the pin and persists it.
+    pub fn verify_or_register(
+        &mut self,
+        vault_root: &Path,
+        vault_id: Uuid,
+        encrypted: bool,
+    ) -> Result<(), VaultError> {
+        let canonical = normalize(vault_root)?;
+        // Reload on-disk pins so a stale in-memory registry cannot clobber
+        // pins another handle registered after this one was loaded, and so
+        // an on-disk encryption pin cannot be downgraded by stale state.
+        let on_disk = Self::load(self.path.clone())?;
+        for (root, disk_pin) in on_disk.pins {
+            match self.pins.get_mut(&root) {
+                Some(existing) => {
+                    if existing.vault_id != disk_pin.vault_id {
+                        return Err(VaultError::VaultRegistryConflict(format!(
+                            "vault at {} is registered with vault_id {} on disk, not {}",
+                            root.display(),
+                            disk_pin.vault_id,
+                            existing.vault_id
+                        )));
+                    }
+                    existing.encrypted = existing.encrypted || disk_pin.encrypted;
+                }
+                None => {
+                    self.pins.insert(root, disk_pin);
+                }
+            }
+        }
+        for (root, pin) in &self.pins {
+            if root != &canonical && pin.vault_id == vault_id {
+                return Err(VaultError::VaultRegistryConflict(format!(
+                    "vault_id {vault_id} is already registered for a different vault root: {}",
+                    root.display()
+                )));
+            }
+        }
+        match self.pins.get(&canonical).copied() {
+            Some(pin) => {
+                if pin.vault_id != vault_id {
+                    return Err(VaultError::VaultRegistryConflict(format!(
+                        "vault at {} is registered with vault_id {}, not {vault_id}",
+                        canonical.display(),
+                        pin.vault_id
+                    )));
+                }
+                if pin.encrypted && !encrypted {
+                    return Err(VaultError::EncryptionDowngrade);
+                }
+                if !pin.encrypted && encrypted {
+                    self.pins.insert(
+                        canonical.clone(),
+                        VaultPin {
+                            vault_id,
+                            encrypted,
+                        },
+                    );
+                    if let Err(error) = self.persist() {
+                        self.pins.insert(canonical, pin);
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            }
+            None => {
+                self.pins.insert(
+                    canonical.clone(),
+                    VaultPin {
+                        vault_id,
+                        encrypted,
+                    },
+                );
+                if let Err(error) = self.persist() {
+                    self.pins.remove(&canonical);
+                    return Err(error);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically persist every pin: private parent directory, a freshly
+    /// created `0600` sibling temp file, sync, then rename over the target
+    /// after verifying neither side is a symlink.
+    fn persist(&self) -> Result<(), VaultError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            reject_if_symlink(parent)?;
+            create_private_dir(parent)?;
+        }
+        reject_if_symlink(&self.path)?;
+
+        let file = VaultRegistryFile {
+            pins: self
+                .pins
+                .iter()
+                .map(|(root, pin)| (root.to_string_lossy().into_owned(), *pin))
+                .collect(),
+        };
+        let contents = to_canonical_json(&file)?;
+        let temp_parent = parent.unwrap_or_else(|| Path::new("."));
+
+        let mut temp_path: Option<PathBuf> = None;
+        let mut handle: Option<fs::File> = None;
+        for _ in 0..16 {
+            let mut suffix = [0u8; 8];
+            getrandom::fill(&mut suffix).map_err(VaultError::from)?;
+            let suffix_hex: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+            let candidate = temp_parent.join(format!(".vault-registry.tmp-{suffix_hex}"));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(opened) => {
+                    temp_path = Some(candidate);
+                    handle = Some(opened);
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(io_error(&candidate, error)),
+            }
+        }
+        let (temp_path, mut handle) = match (temp_path, handle) {
+            (Some(temp_path), Some(handle)) => (temp_path, handle),
+            _ => {
+                return Err(VaultError::Io(format!(
+                    "could not create temporary registry file beside {}",
+                    self.path.display()
+                )));
+            }
+        };
+        let write_result = (|| -> Result<(), VaultError> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                handle
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|error| io_error(&temp_path, error))?;
+            }
+            handle
+                .write_all(contents.as_bytes())
+                .map_err(|error| io_error(&temp_path, error))?;
+            handle
+                .flush()
+                .map_err(|error| io_error(&temp_path, error))?;
+            handle
+                .sync_all()
+                .map_err(|error| io_error(&temp_path, error))?;
+            Ok(())
+        })();
+        drop(handle);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+        if let Err(error) = reject_if_symlink(&self.path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&temp_path, &self.path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(io_error(&self.path, error));
+        }
+        restrict_file(&self.path)
+    }
+}
+
+/// Accept either a registry file path or its parent directory.
+fn resolve_registry_path(path: PathBuf) -> PathBuf {
+    if path.extension().is_some_and(|ext| ext == "json") {
+        path
+    } else {
+        path.join("vault-registry.json")
+    }
+}
+
+/// Reject `path` when its final component is a symlink (a missing path is
+/// left for callers to handle as absence).
+pub(crate) fn reject_if_symlink(path: &Path) -> Result<(), VaultError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(VaultError::SymlinkNotAllowed(path.to_path_buf()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, error)),
     }
 }
 
@@ -388,30 +754,112 @@ pub(crate) fn io_error(path: &Path, error: std::io::Error) -> VaultError {
 pub(crate) fn create_private_dir(path: &Path) -> Result<(), VaultError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    reject_if_symlink(path)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)
         .map_err(|error| io_error(path, error))?;
+    reject_if_symlink(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|error| io_error(path, error))
 }
 
 #[cfg(not(unix))]
 pub(crate) fn create_private_dir(path: &Path) -> Result<(), VaultError> {
-    fs::create_dir_all(path).map_err(|error| io_error(path, error))
+    reject_if_symlink(path)?;
+    fs::create_dir_all(path).map_err(|error| io_error(path, error))?;
+    reject_if_symlink(path)
 }
 
-pub(crate) fn open_private(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
+/// Atomically write `contents` to `path` as an owner-only file.
+///
+/// The temp file gets a random 64-bit hex suffix, is created with
+/// `create_new(true)` and mode `0600`, is tightened via
+/// `set_permissions(0o600)` on the open handle before rename, and is
+/// cleaned up on any error.
+pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<(), VaultError> {
+    reject_if_symlink(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_if_symlink(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "private-file".to_owned());
 
-        options.mode(0o600);
+    let mut temp_path: Option<PathBuf> = None;
+    let mut handle: Option<fs::File> = None;
+    for _ in 0..16 {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(VaultError::from)?;
+        let suffix_hex: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+        let candidate = parent.join(format!(".{file_name}.tmp-{suffix_hex}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                handle = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&candidate, error)),
+        }
     }
-    options.open(path)
+    let (temp_path, mut handle) = match (temp_path, handle) {
+        (Some(temp_path), Some(handle)) => (temp_path, handle),
+        _ => {
+            return Err(VaultError::Io(format!(
+                "could not create temporary file beside {}",
+                path.display()
+            )));
+        }
+    };
+
+    let write_result = (|| -> Result<(), VaultError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            handle
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| io_error(&temp_path, error))?;
+        }
+        handle
+            .write_all(contents)
+            .map_err(|error| io_error(&temp_path, error))?;
+        handle
+            .flush()
+            .map_err(|error| io_error(&temp_path, error))?;
+        handle
+            .sync_all()
+            .map_err(|error| io_error(&temp_path, error))?;
+        Ok(())
+    })();
+    drop(handle);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = reject_if_symlink(path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(io_error(path, error));
+    }
+    reject_if_symlink(path)?;
+    restrict_file(path)
 }
 
 #[cfg(unix)]
@@ -683,6 +1131,159 @@ mod tests {
                 ),
             ]),
         }
+    }
+
+    fn registry_fixture() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        let temp = TempDir::new("vault-registry");
+        let root_a = temp.path().join("vault-a");
+        let root_b = temp.path().join("vault-b");
+        fs::create_dir_all(&root_a).expect("create vault a");
+        fs::create_dir_all(&root_b).expect("create vault b");
+        let registry_path = temp.path().join("pylora").join("vault-registry.json");
+        (temp, root_a, root_b, registry_path)
+    }
+
+    #[test]
+    fn vault_registry_registers_and_reloads_a_pin() {
+        let (_temp, root_a, _root_b, registry_path) = registry_fixture();
+        let id = vault_id();
+
+        let mut registry = VaultRegistry::load(&registry_path).expect("load empty registry");
+        registry
+            .verify_or_register(&root_a, id, true)
+            .expect("register");
+        // Re-verifying the same root, id, and mode is idempotent.
+        registry
+            .verify_or_register(&root_a, id, true)
+            .expect("re-verify");
+        assert_eq!(
+            registry.pin_for(&root_a),
+            Some(&VaultPin {
+                vault_id: id,
+                encrypted: true
+            })
+        );
+
+        let reloaded = VaultRegistry::load(&registry_path).expect("reload registry");
+        assert_eq!(
+            reloaded.pin_for(&root_a),
+            Some(&VaultPin {
+                vault_id: id,
+                encrypted: true
+            })
+        );
+        assert_eq!(reloaded.pins().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_registry_file_and_directory_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, root_a, _root_b, registry_path) = registry_fixture();
+        let mut registry = VaultRegistry::new(&registry_path);
+        registry
+            .verify_or_register(&root_a, vault_id(), false)
+            .expect("register");
+
+        let dir_mode = fs::metadata(registry_path.parent().expect("parent"))
+            .expect("dir metadata")
+            .permissions()
+            .mode();
+        let file_mode = fs::metadata(&registry_path)
+            .expect("file metadata")
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+        assert_eq!(file_mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn vault_registry_rejects_encryption_downgrade() {
+        let (_temp, root_a, _root_b, registry_path) = registry_fixture();
+        let id = vault_id();
+        let mut registry = VaultRegistry::new(&registry_path);
+        registry
+            .verify_or_register(&root_a, id, true)
+            .expect("register encrypted");
+
+        assert!(matches!(
+            registry.verify_or_register(&root_a, id, false),
+            Err(VaultError::EncryptionDowngrade)
+        ));
+        // The pin (and its on-disk form) stay encrypted.
+        assert_eq!(
+            registry.pin_for(&root_a),
+            Some(&VaultPin {
+                vault_id: id,
+                encrypted: true
+            })
+        );
+        let reloaded = VaultRegistry::load(&registry_path).expect("reload");
+        assert_eq!(
+            reloaded.pin_for(&root_a).map(|pin| pin.encrypted),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn vault_registry_rejects_vault_id_collision_across_roots() {
+        let (_temp, root_a, root_b, registry_path) = registry_fixture();
+        let id = vault_id();
+        let mut registry = VaultRegistry::new(&registry_path);
+        registry
+            .verify_or_register(&root_a, id, false)
+            .expect("register vault a");
+
+        // A second root claiming the same vault_id would hijack the first
+        // vault's overlays/keychain/logs.
+        assert!(matches!(
+            registry.verify_or_register(&root_b, id, false),
+            Err(VaultError::VaultRegistryConflict(_))
+        ));
+        assert_eq!(registry.pin_for(&root_b), None);
+
+        // The same root claiming a different vault_id is rejected too.
+        assert!(matches!(
+            registry.verify_or_register(&root_a, Uuid::from_u128(99), false),
+            Err(VaultError::VaultRegistryConflict(_))
+        ));
+    }
+
+    #[test]
+    fn vault_registry_upgrades_plaintext_pin_to_encrypted() {
+        let (_temp, root_a, _root_b, registry_path) = registry_fixture();
+        let id = vault_id();
+        let mut registry = VaultRegistry::new(&registry_path);
+        registry
+            .verify_or_register(&root_a, id, false)
+            .expect("register plaintext");
+        assert_eq!(
+            registry.pin_for(&root_a).map(|pin| pin.encrypted),
+            Some(false)
+        );
+
+        registry
+            .verify_or_register(&root_a, id, true)
+            .expect("upgrade to encrypted");
+        assert_eq!(
+            registry.pin_for(&root_a),
+            Some(&VaultPin {
+                vault_id: id,
+                encrypted: true
+            })
+        );
+        let reloaded = VaultRegistry::load(&registry_path).expect("reload");
+        assert_eq!(
+            reloaded.pin_for(&root_a).map(|pin| pin.encrypted),
+            Some(true)
+        );
+        // After upgrading, a plaintext claim is a downgrade.
+        let mut reloaded = reloaded;
+        assert!(matches!(
+            reloaded.verify_or_register(&root_a, id, false),
+            Err(VaultError::EncryptionDowngrade)
+        ));
     }
 
     #[test]

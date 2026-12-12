@@ -201,6 +201,12 @@ impl VaultRepository {
     /// `vault.key.json`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
+        reject_if_symlink(&root)?;
+        reject_if_symlink(&root.join(MANIFEST_FILE))?;
+        reject_if_symlink(&root.join(KEYRING_FILE))?;
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+            reject_if_symlink(&root.join(dir))?;
+        }
         let manifest_path = root.join(MANIFEST_FILE);
         let contents =
             fs::read_to_string(&manifest_path).map_err(|error| io_error(&manifest_path, error))?;
@@ -283,17 +289,25 @@ impl VaultRepository {
         &self,
         keypair: &HybridKemKeypair,
     ) -> Result<VaultMasterKey, VaultError> {
-        let wrapped = self
-            .keyring
-            .as_ref()
-            .and_then(|keyring| {
-                keyring
-                    .recipient_wraps
-                    .iter()
-                    .find(|wrapped| wrapped.recipient_id == keypair.recipient_id())
-            })
-            .ok_or(VaultError::MissingKeyring)?;
-        unwrap_vmk_for_recipient(wrapped, keypair, self.manifest.vault_id)
+        // Try every wrap naming this recipient, not just the first: a forged
+        // wrap prepended to the keyring must not be able to DoS unlock for
+        // the legitimate holder of a later, valid wrap.
+        let keyring = self.keyring.as_ref().ok_or(VaultError::MissingKeyring)?;
+        let mut last_error: Option<VaultError> = None;
+        for wrapped in keyring
+            .recipient_wraps
+            .iter()
+            .filter(|wrapped| wrapped.recipient_id == keypair.recipient_id())
+        {
+            match unwrap_vmk_for_recipient(wrapped, keypair, self.manifest.vault_id) {
+                Ok(vmk) => return Ok(vmk),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match last_error {
+            Some(error) => Err(error),
+            None => Err(VaultError::MissingKeyring),
+        }
     }
 
     /// Persist a folder and return its canonical vault-relative path.
@@ -408,6 +422,7 @@ impl VaultRepository {
     ///
     /// Returns [`VaultError::Io`] when an existing file cannot be removed.
     pub fn delete_identity(&self, id: Uuid) -> Result<Option<String>, VaultError> {
+        reject_if_symlink(&self.root.join(IDENTITIES_DIR))?;
         for extension in [PLAINTEXT_EXT, ENCRYPTED_EXT] {
             let rel = format!("{IDENTITIES_DIR}/{id}.{extension}");
             let path = self.root.join(&rel);
@@ -426,6 +441,7 @@ impl VaultRepository {
     ///
     /// Returns [`VaultError::Io`] when an existing file cannot be removed.
     pub fn delete_connection(&self, id: Uuid) -> Result<Option<String>, VaultError> {
+        reject_if_symlink(&self.root.join(CONNECTIONS_DIR))?;
         for extension in [PLAINTEXT_EXT, ENCRYPTED_EXT] {
             let rel = format!("{CONNECTIONS_DIR}/{id}.{extension}");
             let path = self.root.join(&rel);
@@ -444,6 +460,7 @@ impl VaultRepository {
     ///
     /// Returns [`VaultError::Io`] when an existing file cannot be removed.
     pub fn delete_folder(&self, id: Uuid) -> Result<Option<String>, VaultError> {
+        reject_if_symlink(&self.root.join(FOLDERS_DIR))?;
         for extension in [PLAINTEXT_EXT, ENCRYPTED_EXT] {
             let rel = format!("{FOLDERS_DIR}/{id}.{extension}");
             let path = self.root.join(&rel);
@@ -513,9 +530,11 @@ impl VaultRepository {
     /// refuses the chmod, and that must never stop the vault from opening.
     /// Writes stay strictly `0600` (see [`write_private_file`]).
     fn restrict_permissions(&self) -> Result<(), VaultError> {
+        reject_if_symlink(&self.root)?;
         migrate_permissions(&self.root, 0o700)?;
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             let path = self.root.join(dir);
+            reject_if_symlink(&path)?;
             if path.is_dir() {
                 migrate_permissions(&path, 0o700)?;
                 restrict_entity_files(&path)?;
@@ -523,6 +542,7 @@ impl VaultRepository {
         }
         for file in [MANIFEST_FILE, KEYRING_FILE] {
             let path = self.root.join(file);
+            reject_if_symlink(&path)?;
             if path.is_file() {
                 migrate_permissions(&path, 0o600)?;
             }
@@ -560,6 +580,7 @@ impl VaultRepository {
     fn remove_entity_files(&self, extension: &str) -> Result<(), VaultError> {
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             let dir_path = self.root.join(dir);
+            reject_if_symlink(&self.root.join(dir))?;
             let entries = match fs::read_dir(&dir_path) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -585,6 +606,8 @@ impl VaultRepository {
         vmk: Option<&VaultMasterKey>,
     ) -> Result<String, VaultError> {
         let rel = format!("{dir}/{id}.{}", self.extension());
+        reject_if_symlink(&self.root.join(dir))?;
+        reject_if_symlink(&self.root.join(&rel))?;
         let contents = if self.manifest.encrypted {
             let vmk = vmk.ok_or(VaultError::VaultLocked)?;
             // Zeroize the serialized plaintext as soon as the envelope is sealed.
@@ -610,6 +633,7 @@ impl VaultRepository {
         vmk: Option<&VaultMasterKey>,
     ) -> Result<Vec<T>, VaultError> {
         let dir_path = self.root.join(dir);
+        reject_if_symlink(&dir_path)?;
         let entries = match fs::read_dir(&dir_path) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -621,6 +645,7 @@ impl VaultRepository {
         for entry in entries {
             let entry = entry.map_err(|error| io_error(&dir_path, error))?;
             let path = entry.path();
+            reject_if_symlink(&path)?;
             // A plaintext entity inside an encrypted vault is injected data;
             // never silently ignore it.
             if self.manifest.encrypted
@@ -648,6 +673,10 @@ impl VaultRepository {
         vmk: Option<&VaultMasterKey>,
     ) -> Result<T, VaultError> {
         let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            reject_if_symlink(parent)?;
+        }
+        reject_if_symlink(&path)?;
         let contents = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
         if self.manifest.encrypted {
             let vmk = vmk.ok_or(VaultError::VaultLocked)?;
@@ -667,9 +696,13 @@ impl VaultRepository {
 
     fn write_contents(&self, rel: &str, contents: &str) -> Result<(), VaultError> {
         let path = self.root.join(rel);
+        reject_if_symlink(&self.root)?;
+        reject_if_symlink(&path)?;
         if let Some(parent) = path.parent() {
+            reject_if_symlink(parent)?;
             create_private_dir(parent)?;
         }
+        reject_if_symlink(&path)?;
         write_private_file(&path, contents.as_bytes())
     }
 
@@ -690,6 +723,7 @@ const ENCRYPTED_EXT: &str = "enc";
 fn create_private_dir(path: &Path) -> Result<(), VaultError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    reject_if_symlink(path)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -701,24 +735,92 @@ fn create_private_dir(path: &Path) -> Result<(), VaultError> {
 
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> Result<(), VaultError> {
+    reject_if_symlink(path)?;
     fs::create_dir_all(path).map_err(|error| io_error(path, error))
 }
 
 fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), VaultError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
+    reject_if_symlink(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_if_symlink(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault-file".to_owned());
 
-        options.mode(0o600);
+    // Write to a freshly created sibling temp file, then atomically rename
+    // over the target. The rename replaces the target path itself (never
+    // following a symlink planted at the target), and `create_new` guarantees
+    // the temp file cannot be a pre-planted symlink or FIFO.
+    let mut temp_path: Option<PathBuf> = None;
+    let mut file: Option<fs::File> = None;
+    for _ in 0..16 {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(VaultError::from)?;
+        let suffix_hex: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+        let candidate = parent.join(format!(".{file_name}.tmp-{suffix_hex}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(&candidate, error)),
+        }
     }
-    let mut file = options.open(path).map_err(|error| io_error(path, error))?;
-    file.write_all(contents)
-        .map_err(|error| io_error(path, error))?;
+    let (temp_path, mut file) = match (temp_path, file) {
+        (Some(temp_path), Some(file)) => (temp_path, file),
+        _ => {
+            return Err(VaultError::Io(format!(
+                "could not create temporary file beside {}",
+                path.display()
+            )));
+        }
+    };
+
+    let write_result = (|| -> Result<(), VaultError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| io_error(&temp_path, error))?;
+        }
+        file.write_all(contents)
+            .map_err(|error| io_error(&temp_path, error))?;
+        file.flush().map_err(|error| io_error(&temp_path, error))?;
+        file.sync_all()
+            .map_err(|error| io_error(&temp_path, error))?;
+        Ok(())
+    })();
     drop(file);
-    // `OpenOptions::mode` only applies on creation; fix up files that already
-    // existed with looser permissions.
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // Re-verify the target is not a symlink a racing writer planted.
+    if let Err(error) = reject_if_symlink(path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(io_error(path, error));
+    }
+    reject_if_symlink(path)?;
     restrict_file(path)
 }
 
@@ -752,6 +854,7 @@ fn is_immutable_mount(error: &std::io::Error) -> bool {
 fn migrate_permissions(path: &Path, mode: u32) -> Result<(), VaultError> {
     use std::os::unix::fs::PermissionsExt;
 
+    reject_if_symlink(path)?;
     match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
         Ok(()) => Ok(()),
         Err(error) if is_immutable_mount(&error) => Ok(()),
@@ -760,18 +863,20 @@ fn migrate_permissions(path: &Path, mode: u32) -> Result<(), VaultError> {
 }
 
 #[cfg(not(unix))]
-fn migrate_permissions(_path: &Path, _mode: u32) -> Result<(), VaultError> {
-    Ok(())
+fn migrate_permissions(path: &Path, _mode: u32) -> Result<(), VaultError> {
+    reject_if_symlink(path)
 }
 
 /// Tighten every regular file inside one entity directory (`folders/`,
 /// `connections/`, `identities/`) so vaults written before entity files were
 /// `0600` are migrated on open.
 fn restrict_entity_files(dir: &Path) -> Result<(), VaultError> {
+    reject_if_symlink(dir)?;
     let entries = fs::read_dir(dir).map_err(|error| io_error(dir, error))?;
     for entry in entries {
         let entry = entry.map_err(|error| io_error(dir, error))?;
         let path = entry.path();
+        reject_if_symlink(&path)?;
         if path.is_file() {
             migrate_permissions(&path, 0o600)?;
         }
@@ -791,6 +896,7 @@ fn dir_has_extension(root: &Path, extension: &str) -> Result<bool, VaultError> {
         for entry in entries {
             let entry = entry.map_err(|error| io_error(&dir_path, error))?;
             let path = entry.path();
+            reject_if_symlink(&path)?;
             if path.is_file() && path.extension().and_then(OsStr::to_str) == Some(extension) {
                 return Ok(true);
             }
@@ -801,6 +907,22 @@ fn dir_has_extension(root: &Path, extension: &str) -> Result<bool, VaultError> {
 
 fn io_error(path: &Path, error: std::io::Error) -> VaultError {
     VaultError::Io(format!("{}: {error}", path.display()))
+}
+
+/// Reject `path` when its final component is a symlink.
+///
+/// Vault files live in a Git working tree another tool (or attacker) may
+/// have planted symlinks in; following one could read or chmod outside the
+/// vault. A missing path is not an error: callers handle absence themselves.
+fn reject_if_symlink(path: &Path) -> Result<(), VaultError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(VaultError::SymlinkNotAllowed(path.to_path_buf()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, error)),
+    }
 }
 
 fn collect_ids(dir: &Path) -> Result<Vec<Uuid>, VaultError> {
@@ -1511,6 +1633,152 @@ mod tests {
                 .contains("plaintext entity file found in encrypted vault"),
             "unexpected error: {error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_connections_directory_is_rejected_on_open_and_save() {
+        let temp = TempDir::new("symlink-connections-dir");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+
+        let outside = temp.path().join("outside-connections");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(outside.join("evil.json"), "{}").expect("write outside file");
+        fs::remove_dir_all(root.join(CONNECTIONS_DIR)).expect("remove connections dir");
+        std::os::unix::fs::symlink(&outside, root.join(CONNECTIONS_DIR)).expect("symlink dir");
+
+        assert!(matches!(
+            VaultRepository::open(&root),
+            Err(VaultError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            repository.save_connection(
+                &connection(Uuid::from_u128(91), "web", "web.internal"),
+                None
+            ),
+            Err(VaultError::SymlinkNotAllowed(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(outside.join("evil.json")).expect("read outside"),
+            "{}",
+            "symlink target must never be written through"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_connection_file_is_rejected_on_open_and_save() {
+        let temp = TempDir::new("symlink-connection-file");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+        let conn = connection(Uuid::from_u128(92), "web", "web.internal");
+        let rel = repository
+            .save_connection(&conn, None)
+            .expect("save connection");
+
+        let outside_target = temp.path().join("outside-connection.json");
+        fs::write(&outside_target, "outside").expect("write outside target");
+        let entity_path = root.join(&rel);
+        fs::remove_file(&entity_path).expect("remove entity file");
+        std::os::unix::fs::symlink(&outside_target, &entity_path).expect("symlink entity file");
+
+        assert!(matches!(
+            VaultRepository::open(&root),
+            Err(VaultError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            repository.save_connection(&conn, None),
+            Err(VaultError::SymlinkNotAllowed(_))
+        ));
+        assert!(matches!(
+            repository.load_all(None),
+            Err(VaultError::SymlinkNotAllowed(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&outside_target).expect("read outside target"),
+            "outside",
+            "symlink target must never be written through"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_keyring_is_rejected_on_open() {
+        let temp = TempDir::new("symlink-keyring");
+        let root = temp.path().join("vault");
+        let (repository, _vmk) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &password("vault password"),
+            Argon2Params::default(),
+        )
+        .expect("init");
+        assert!(repository.keyring().is_some());
+
+        let outside_keyring = temp.path().join("outside-vault-key.json");
+        fs::copy(root.join(KEYRING_FILE), &outside_keyring).expect("copy keyring");
+        fs::remove_file(root.join(KEYRING_FILE)).expect("remove keyring");
+        std::os::unix::fs::symlink(&outside_keyring, root.join(KEYRING_FILE))
+            .expect("symlink keyring");
+
+        assert!(matches!(
+            VaultRepository::open(&root),
+            Err(VaultError::SymlinkNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn prepended_forged_recipient_wrap_does_not_block_valid_wrap() {
+        let temp = TempDir::new("forged-recipient-wrap");
+        let root = temp.path().join("vault");
+        let (repository, _) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &password("vault password"),
+            Argon2Params::default(),
+        )
+        .expect("init");
+
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let vmk = VaultMasterKey::from_bytes([0x43; 32]);
+        let valid =
+            wrap_vmk_for_recipient(&vmk, &keypair.public_key(), repository.manifest().vault_id)
+                .expect("wrap valid");
+        // A forged wrap for the same recipient (zero nonce) prepended to the
+        // keyring: stopping at the first matching wrap would let it DoS
+        // unlock, so unlock must keep trying later wraps.
+        let mut forged = valid.clone();
+        forged.nonce_b64 = "A".repeat(32);
+
+        let mut keyring = repository.keyring().cloned().expect("keyring");
+        keyring.recipient_wraps = vec![forged.clone(), valid];
+        fs::write(
+            root.join(KEYRING_FILE),
+            to_canonical_json(&keyring).expect("serialize keyring"),
+        )
+        .expect("write keyring");
+
+        let reopened = VaultRepository::open(&root).expect("open");
+        let unlocked = reopened
+            .unlock_with_recipient(&keypair)
+            .expect("valid wrap behind forged wrap must unlock");
+        assert_eq!(unlocked.as_bytes(), vmk.as_bytes());
+
+        // With only the forged wrap present, the last error surfaces instead
+        // of a spurious missing-keyring.
+        let mut keyring = repository.keyring().cloned().expect("keyring");
+        keyring.recipient_wraps = vec![forged];
+        fs::write(
+            root.join(KEYRING_FILE),
+            to_canonical_json(&keyring).expect("serialize keyring"),
+        )
+        .expect("write forged-only keyring");
+        let reopened = VaultRepository::open(&root).expect("reopen");
+        assert!(matches!(
+            reopened.unlock_with_recipient(&keypair),
+            Err(VaultError::AuthenticationFailed)
+        ));
     }
 
     #[test]

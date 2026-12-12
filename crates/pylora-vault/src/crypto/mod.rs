@@ -18,8 +18,9 @@ pub mod types;
 
 pub use aead::{ENVELOPE_MAGIC, derive_file_subkey, open_file, seal_file};
 pub use kdf::{
-    Argon2Params, DEFAULT_ARGON2_PARALLELISM, DEFAULT_ARGON2_TIME_COST, MIN_ARGON2_MEMORY_KIB,
-    PasswordWrappedVmk, unwrap_vmk_with_password, wrap_vmk_with_password,
+    Argon2Params, DEFAULT_ARGON2_PARALLELISM, DEFAULT_ARGON2_TIME_COST, MAX_ARGON2_MEMORY_KIB,
+    MAX_ARGON2_PARALLELISM, MAX_ARGON2_TIME_COST, MIN_ARGON2_MEMORY_KIB, PasswordWrappedVmk,
+    unwrap_vmk_with_password, wrap_vmk_with_password,
 };
 pub use kem::{
     HybridKemKeypair, HybridKemPublicKey, HybridWrappedVmk, unwrap_vmk_for_recipient,

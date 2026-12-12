@@ -17,7 +17,7 @@ use pylora_core::{
     VariableLayers,
 };
 #[cfg(unix)]
-use pylora_launcher::probe_ssh_algorithms;
+use pylora_launcher::probe_ssh_algorithms_with_legacy;
 use pylora_launcher::ssh_probe::{
     HandshakeOutcome, SshSecurityTier, apply_profile_to_extra, classify_ssh_probe_stderr,
     security_profiles,
@@ -41,18 +41,22 @@ use std::thread::sleep;
 #[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ANCIENT_KEX: &str = "KexAlgorithms=diffie-hellman-group14-sha1,diffie-hellman-group1-sha1";
-const ANCIENT_CIPHERS: &str =
-    "Ciphers=aes256-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc";
-const ANCIENT_HOST_KEY: &str = "HostKeyAlgorithms=ssh-rsa";
+const MODERN_KEX: &str =
+    "KexAlgorithms=curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256";
+const MODERN_CIPHERS: &str =
+    "Ciphers=chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com";
+const MODERN_HOST_KEY: &str =
+    "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256";
+const MODERN_PUBKEY: &str =
+    "PubkeyAcceptedAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256";
 
-/// An SSH launch spec that negotiated the ancient legacy profile, plus the
+/// An SSH launch spec that negotiated the modern profile, plus the
 /// askpass plumbing the launcher injects for password prompts.
-fn ancient_ssh_spec() -> LaunchSpec {
+fn modern_ssh_spec() -> LaunchSpec {
     let profile = security_profiles()
         .iter()
-        .find(|profile| profile.tier == SshSecurityTier::AncientLegacy)
-        .expect("ancient legacy profile");
+        .find(|profile| profile.tier == SshSecurityTier::Modern)
+        .expect("modern profile");
 
     let mut conn = ConnectionEntry {
         id: Uuid::from_u128(0xa11c_1e17),
@@ -115,17 +119,12 @@ fn assert_shell_free(spec: &LaunchSpec, label: &str) {
 }
 
 #[test]
-fn every_terminal_wraps_an_ancient_ssh_session_without_a_shell() {
-    let spec = ancient_ssh_spec();
+fn every_terminal_wraps_a_modern_ssh_session_without_a_shell() {
+    let spec = modern_ssh_spec();
     let title = "core-sw-01 (netops)";
 
-    // The negotiated ancient profile must survive into the ssh argv.
-    for option in [
-        ANCIENT_KEX,
-        ANCIENT_CIPHERS,
-        ANCIENT_HOST_KEY,
-        "PubkeyAcceptedAlgorithms=ssh-rsa",
-    ] {
+    // The negotiated modern profile must survive into the ssh argv.
+    for option in [MODERN_KEX, MODERN_CIPHERS, MODERN_HOST_KEY, MODERN_PUBKEY] {
         assert!(
             spec.args
                 .windows(2)
@@ -185,7 +184,7 @@ fn every_terminal_wraps_an_ancient_ssh_session_without_a_shell() {
 
 #[test]
 fn hold_on_error_composes_with_tabs_and_windows_in_exact_order() {
-    let inner = ancient_ssh_spec();
+    let inner = modern_ssh_spec();
     let held = wrap_with_hold_on_error(&inner, Path::new("/opt/pylora/bin/pylora"));
 
     assert_eq!(held.program, "/opt/pylora/bin/pylora");
@@ -460,7 +459,9 @@ fn probes_a_real_sshd_that_only_offers_ancient_algorithms() {
         return;
     }
 
-    let probe = probe_ssh_algorithms("127.0.0.1", Some(port));
+    // The ancient-only server requires the explicit legacy probe ladder; the
+    // default ladder stops at Compat and must never pin these algorithms.
+    let probe = probe_ssh_algorithms_with_legacy("127.0.0.1", Some(port));
     match probe {
         Ok(probe) => {
             assert_eq!(probe.host, "127.0.0.1");

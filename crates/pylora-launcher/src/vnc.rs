@@ -66,9 +66,16 @@ impl ProtocolAdapter for VncProtocolAdapter {
 
         let port = conn.port.unwrap_or(DEFAULT_VNC_PORT);
 
+        // Only certificate-authenticated security types are ever offered:
+        // `TLSVnc`/`TLSPlain` use anonymous DH and are unauthenticated, and
+        // a shared vault must never be able to opt back into them.
+        let mut args = vec!["-SecurityTypes".to_owned(), "X509Vnc,X509Plain".to_owned()];
+        args.push("--".to_owned());
+        args.push(format!("{host}:{port}"));
+
         Ok(LaunchSpec {
             program: self.binary.clone(),
-            args: vec!["--".to_owned(), format!("{host}:{port}")],
+            args,
             env: std::collections::BTreeMap::new(),
         })
     }
@@ -110,7 +117,16 @@ mod tests {
             .expect("launch spec");
 
         assert_eq!(spec.program, "vncviewer");
-        assert_eq!(spec.args, ["--", "example.com:5900"].map(str::to_owned));
+        assert_eq!(
+            spec.args,
+            [
+                "-SecurityTypes",
+                "X509Vnc,X509Plain",
+                "--",
+                "example.com:5900"
+            ]
+            .map(str::to_owned)
+        );
         assert!(spec.env.is_empty());
         assert_eq!(VncProtocolAdapter::default().protocol(), ProtocolKind::Vnc);
     }
@@ -126,8 +142,37 @@ mod tests {
             .expect("launch spec");
 
         assert_eq!(spec.program, "/opt/vnc/bin/vncviewer");
-        assert_eq!(spec.args, ["--", "10.0.0.5:5907"].map(str::to_owned));
+        assert_eq!(
+            spec.args,
+            ["-SecurityTypes", "X509Vnc,X509Plain", "--", "10.0.0.5:5907"].map(str::to_owned)
+        );
         assert_eq!(DEFAULT_VNC_PORT, 5900);
+    }
+
+    #[test]
+    fn shared_vault_cannot_reenable_unauthenticated_security_types() {
+        let mut conn = connection("example.com", None);
+        conn.extra
+            .insert("vnc_allow_legacy_auth".to_owned(), "true".into());
+        let spec = VncProtocolAdapter::default()
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+        assert_eq!(
+            spec.args,
+            [
+                "-SecurityTypes",
+                "X509Vnc,X509Plain",
+                "--",
+                "example.com:5900"
+            ]
+            .map(str::to_owned)
+        );
+        assert!(
+            !spec
+                .args
+                .iter()
+                .any(|arg| arg.contains("TLSVnc") || arg.contains("TLSPlain"))
+        );
     }
 
     #[test]

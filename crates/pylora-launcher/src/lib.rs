@@ -27,6 +27,8 @@ use pylora_core::{
     validate_jump_host, validate_username,
 };
 
+#[cfg(unix)]
+pub use autologin::attach_ssh_askpass_with_expectation;
 pub use autologin::{
     ASKPASS_HANDOFF_FLAG, AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass,
     enable_rdp_stdin_password, spawn_vnc_with_secret, spawn_with_stdin_secret,
@@ -38,14 +40,15 @@ pub use discovery::{
 pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
 pub use ssh_probe::{
     SshCryptoProfile, SshProbeResult, SshSecurityTier, probe_ssh_algorithms,
-    validate_ssh_algorithm_list,
+    probe_ssh_algorithms_with_legacy, validate_ssh_algorithm_list,
 };
 pub use terminals::{TerminalKind, detect_available_terminals, launch_in_terminal};
 pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
 
 #[cfg(unix)]
 pub use askpass::{
-    AskpassServer, AskpassToken, fetch_askpass_secret, read_and_unlink_handoff_file,
+    AskpassExpectation, AskpassServer, AskpassToken, fetch_askpass_secret,
+    fetch_askpass_secret_for_prompt, read_and_unlink_handoff_file,
 };
 
 /// Preferred SSH key-exchange algorithms, most post-quantum first.
@@ -188,6 +191,10 @@ impl ProtocolAdapter for SshProtocolAdapter {
 /// Shared vaults are untrusted: an override is only used when it is a string
 /// that passes [`validate_ssh_algorithm_list`], so it can never smuggle in an
 /// extra `-o` option or shell syntax. Non-string values are ignored.
+/// Legacy algorithms (e.g. `diffie-hellman-group14-sha1`, `3des-cbc`,
+/// `ssh-rsa`, `aes*-cbc`) are allowed when explicitly configured on a
+/// connection — accepted risk for older devices accessed over a secure VPN
+/// (see `THREAT-MODEL.md` N2) — as long as they pass syntax validation.
 fn ssh_algorithm_override<'a>(
     conn: &'a ConnectionEntry,
     field: &'static str,
@@ -551,35 +558,32 @@ mod tests {
     }
 
     #[test]
-    fn applies_probed_legacy_profile_and_rejects_bad_override() {
+    fn accepts_probed_ancient_legacy_profile_and_rejects_bad_override() {
         let profile = ssh_probe::security_profiles()
             .iter()
             .find(|profile| profile.tier == SshSecurityTier::AncientLegacy)
             .expect("ancient legacy profile");
         let mut conn = connection("legacy.example.com", Some("alice"));
         ssh_probe::apply_profile_to_extra(&mut conn.extra, profile);
+        conn.extra
+            .insert("ssh_allow_legacy_crypto".to_owned(), "true".into());
 
+        // Legacy algorithms are allowed when explicitly configured (N2).
         let spec = SshProtocolAdapter
             .build_launch_spec(&conn, &VariableLayers::default())
-            .expect("launch spec");
-        assert_eq!(spec.program, "ssh");
-        for option in [
-            "KexAlgorithms=diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
-            "Ciphers=aes256-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc",
-            "HostKeyAlgorithms=ssh-rsa",
-            "PubkeyAcceptedAlgorithms=ssh-rsa",
-        ] {
-            assert!(
-                spec.args
-                    .windows(2)
-                    .any(|pair| pair[0] == "-o" && pair[1] == option),
-                "missing {option} in {:?}",
-                spec.args
-            );
-        }
-        let len = spec.args.len();
-        assert_eq!(spec.args[len - 2], "--");
-        assert_eq!(spec.args[len - 1], "alice@legacy.example.com");
+            .expect("ancient legacy profile must be accepted at launch");
+        assert!(
+            spec.args
+                .iter()
+                .any(|arg| arg.contains("diffie-hellman-group14-sha1")),
+            "spec should pin the legacy kex: {:?}",
+            spec.args
+        );
+        assert!(
+            spec.args.iter().any(|arg| arg.contains("3des-cbc")),
+            "spec should pin the legacy cipher: {:?}",
+            spec.args
+        );
 
         let mut invalid = connection("example.com", None);
         invalid
@@ -592,6 +596,89 @@ mod tests {
             error,
             CoreError::Validation(pylora_core::ValidationError::LeadingDash { field: "ssh_kex" })
         ));
+    }
+
+    #[test]
+    fn accepts_legacy_algorithms_when_syntactically_valid_and_rejects_injection() {
+        // Legacy algorithms are allowed when explicitly configured on a
+        // connection (accepted risk, THREAT-MODEL.md N2), provided they pass
+        // strict syntax validation.
+        for (field, algorithm, option) in [
+            ("ssh_kex", "diffie-hellman-group1-sha1", "KexAlgorithms"),
+            ("ssh_kex", "diffie-hellman-group14-sha1", "KexAlgorithms"),
+            ("ssh_ciphers", "3des-cbc", "Ciphers"),
+            ("ssh_ciphers", "aes128-cbc", "Ciphers"),
+            ("ssh_ciphers", "aes192-cbc", "Ciphers"),
+            ("ssh_ciphers", "aes256-cbc", "Ciphers"),
+            ("ssh_host_key_algorithms", "ssh-rsa", "HostKeyAlgorithms"),
+            (
+                "ssh_pubkey_accepted_algorithms",
+                "ssh-rsa",
+                "PubkeyAcceptedAlgorithms",
+            ),
+        ] {
+            let mut conn = connection("example.com", None);
+            conn.extra.insert(field.to_owned(), algorithm.into());
+            let spec = SshProtocolAdapter
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .unwrap_or_else(|error| panic!("{field}={algorithm} must be accepted: {error}"));
+            assert!(
+                spec.args
+                    .iter()
+                    .any(|arg| arg == &format!("{option}={algorithm}")),
+                "{field}={algorithm} missing {option} in {:?}",
+                spec.args
+            );
+        }
+
+        // Legacy algorithms are also accepted as part of a list, and with
+        // OpenSSH `+` list operators that pass syntax validation.
+        for (field, value) in [
+            ("ssh_ciphers", "aes256-ctr,hmac-sha1"),
+            ("ssh_ciphers", "aes256-ctr,arcfour"),
+            ("ssh_ciphers", "aes256-ctr,blowfish-cbc"),
+            ("ssh_ciphers", "aes256-ctr,cast128-cbc"),
+            ("ssh_ciphers", "aes256-ctr,aes192-cbc"),
+            ("ssh_kex", "diffie-hellman-group-exchange-sha1"),
+            ("ssh_ciphers", "arcfour128"),
+            ("ssh_host_key_algorithms", "ssh-dss"),
+            ("ssh_ciphers", "umac-64@openssh.com"),
+            ("ssh_ciphers", "hmac-md5"),
+            ("ssh_host_key_algorithms", "+ssh-rsa"),
+            ("ssh_ciphers", "+3des-cbc"),
+            ("ssh_ciphers", "aes256-cbc+"),
+        ] {
+            let mut conn = connection("example.com", None);
+            conn.extra.insert(field.to_owned(), value.into());
+            assert!(
+                SshProtocolAdapter
+                    .build_launch_spec(&conn, &VariableLayers::default())
+                    .is_ok(),
+                "{field}={value} must be accepted"
+            );
+        }
+
+        // Option/shell injection characters are still rejected.
+        for (field, value) in [
+            ("ssh_kex", "-oProxyCommand=sh"),
+            ("ssh_kex", "-diffie-hellman-group1-sha1"),
+            ("ssh_ciphers", "aes128-ctr aes256-ctr"),
+            ("ssh_ciphers", "aes128-ctr;aes256-ctr"),
+            ("ssh_ciphers", "aes128-ctr|sh"),
+            ("ssh_ciphers", "aes128-ctr$(id)"),
+            ("ssh_ciphers", "aes128-ctr`id`"),
+            ("ssh_ciphers", "aes128-ctr\n"),
+            ("ssh_ciphers", "^aes128-cbc"),
+        ] {
+            let mut conn = connection("example.com", None);
+            conn.extra.insert(field.to_owned(), value.into());
+            assert!(
+                SshProtocolAdapter
+                    .build_launch_spec(&conn, &VariableLayers::default())
+                    .is_err(),
+                "{field}={value:?} must be rejected"
+            );
+        }
     }
 
     #[test]

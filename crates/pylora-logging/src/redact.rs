@@ -18,6 +18,10 @@ use zeroize::Zeroizing;
 pub const REDACTED: &str = "[REDACTED]";
 /// Placeholder that replaces a multiline PEM private key block.
 pub const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
+/// Maximum suppressed bytes for an unterminated PEM block before resuming.
+pub const MAX_PEM_BLOCK_BYTES: usize = 64 * 1024;
+/// Maximum trailing fragment buffered by [`SecretRedactor::redact_stream_chunk`].
+pub const MAX_STREAM_PENDING_BYTES: usize = 64 * 1024;
 
 /// Minimum length of the random tail that must follow a token prefix.
 const MIN_TOKEN_TAIL: usize = 10;
@@ -85,6 +89,10 @@ pub struct SecretRedactor {
     known_secrets: Vec<Zeroizing<String>>,
     /// Whether a multiline PEM private key block is currently open.
     in_pem_block: bool,
+    /// Bytes suppressed since the current PEM block opened.
+    pem_suppressed_bytes: usize,
+    /// Trailing unterminated line fragment held for the next stream chunk.
+    pending: Vec<u8>,
 }
 
 impl SecretRedactor {
@@ -108,17 +116,14 @@ impl SecretRedactor {
             .sort_by_key(|known| std::cmp::Reverse(known.len()));
     }
 
-    /// Redact one raw PTY chunk.
+    /// Redact one raw PTY chunk (single-shot; no cross-chunk buffering).
     ///
-    /// Valid UTF-8 is redacted losslessly; other byte streams are redacted
-    /// through a lossy conversion, which is acceptable for a transcript.
+    /// Lines without a redaction match are copied verbatim, so invalid
+    /// UTF-8 bytes survive instead of becoming replacement characters.
     pub fn redact_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => self.redact_str(text).into_bytes(),
-            Err(_) => self
-                .redact_str(&String::from_utf8_lossy(bytes))
-                .into_bytes(),
-        }
+        let mut output = Vec::with_capacity(bytes.len());
+        self.redact_bytes_into(bytes, &mut output);
+        output
     }
 
     /// Redact one text chunk, keeping line structure intact.
@@ -126,52 +131,152 @@ impl SecretRedactor {
         if input.is_empty() {
             return String::new();
         }
+        let mut output = Vec::with_capacity(input.len());
+        self.redact_bytes_into(input.as_bytes(), &mut output);
+        String::from_utf8_lossy(&output).into_owned()
+    }
 
-        let mut replaced;
-        let mut text = input;
-        if !self.known_secrets.is_empty() {
-            replaced = input.to_owned();
-            for secret in &self.known_secrets {
-                if replaced.contains(secret.as_str()) {
-                    replaced = replaced.replace(secret.as_str(), REDACTED);
-                }
-            }
-            text = &replaced;
+    /// Redact a streaming PTY chunk, buffering a trailing partial line.
+    ///
+    /// Only complete lines are emitted (plus the pending fragment when it
+    /// grows past [`MAX_STREAM_PENDING_BYTES`]), so a secret split across
+    /// read chunks is reassembled and redacted before it reaches disk.
+    /// Call [`Self::flush_stream`] at end of stream for the remainder.
+    pub fn redact_stream_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let mut output = Vec::new();
+        while let Some(position) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=position).collect();
+            self.redact_line_bytes(&line[..line.len() - 1], true, &mut output);
         }
-
-        let mut output = String::with_capacity(text.len());
-        let mut rest = text;
-        while !rest.is_empty() {
-            let (line, newline, tail) = match rest.find('\n') {
-                Some(index) => (&rest[..index], true, &rest[index + 1..]),
-                None => (rest, false, ""),
-            };
-            rest = tail;
-            self.redact_line(line, newline, &mut output);
+        if self.pending.len() > MAX_STREAM_PENDING_BYTES {
+            // Flush all but a tail overlap window so a secret straddling
+            // the cap is retained whole for the next chunk instead of
+            // being emitted (and leaked) in two halves.
+            let max_known_secret_len = self
+                .known_secrets
+                .iter()
+                .map(|secret| secret.len())
+                .max()
+                .unwrap_or(0);
+            let retain =
+                std::cmp::max(256, max_known_secret_len).min(self.pending.len().saturating_sub(1));
+            let flush_len = self.pending.len() - retain;
+            let fragment: Vec<u8> = self.pending.drain(..flush_len).collect();
+            self.redact_line_bytes(&fragment, false, &mut output);
         }
         output
     }
 
-    /// Redact one line, tracking PEM private key blocks across chunks.
-    fn redact_line(&mut self, line: &str, newline: bool, output: &mut String) {
+    /// Redact and clear any buffered stream fragment.
+    pub fn flush_stream(&mut self) -> Vec<u8> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let fragment = std::mem::take(&mut self.pending);
+        let mut output = Vec::with_capacity(fragment.len());
+        self.redact_line_bytes(&fragment, false, &mut output);
+        output
+    }
+
+    /// Split `bytes` into lines and redact each, appending to `output`.
+    fn redact_bytes_into(&mut self, bytes: &[u8], output: &mut Vec<u8>) {
+        let mut start = 0;
+        while start < bytes.len() {
+            match bytes[start..].iter().position(|&byte| byte == b'\n') {
+                Some(offset) => {
+                    let line = &bytes[start..start + offset];
+                    self.redact_line_bytes(line, true, output);
+                    start += offset + 1;
+                }
+                None => {
+                    let line = &bytes[start..];
+                    self.redact_line_bytes(line, false, output);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Redact one line (without its newline), tracking PEM blocks across calls.
+    fn redact_line_bytes(&mut self, line: &[u8], newline: bool, output: &mut Vec<u8>) {
+        let (stripped, map) = strip_escape_view(line);
         if self.in_pem_block {
-            if is_pem_end(line) {
+            if is_pem_end(&stripped) {
                 self.in_pem_block = false;
+                self.pem_suppressed_bytes = 0;
+                return;
+            }
+            self.pem_suppressed_bytes = self
+                .pem_suppressed_bytes
+                .saturating_add(line.len())
+                .saturating_add(usize::from(newline));
+            if self.pem_suppressed_bytes > MAX_PEM_BLOCK_BYTES {
+                self.in_pem_block = false;
+                self.pem_suppressed_bytes = 0;
+                output.extend_from_slice(REDACTED_PRIVATE_KEY.as_bytes());
+                output.push(b'\n');
             }
             return;
         }
-        if is_pem_begin(line) {
+        if is_pem_begin(&stripped) {
             self.in_pem_block = true;
-            output.push_str(REDACTED_PRIVATE_KEY);
+            self.pem_suppressed_bytes = 0;
+            output.extend_from_slice(REDACTED_PRIVATE_KEY.as_bytes());
             if newline {
-                output.push('\n');
+                output.push(b'\n');
             }
             return;
         }
-        redact_line_matches(line, output);
-        if newline {
-            output.push('\n');
+        let spans = self.redacted_spans(&stripped);
+        if spans.is_empty() {
+            output.extend_from_slice(line);
+        } else {
+            let mut copy_from = 0;
+            for (start, end) in spans {
+                let (raw_start, raw_end) = (map[start].0, map[end - 1].1);
+                output.extend_from_slice(&line[copy_from..raw_start]);
+                output.extend_from_slice(REDACTED.as_bytes());
+                copy_from = raw_end;
+            }
+            output.extend_from_slice(&line[copy_from..]);
         }
+        if newline {
+            output.push(b'\n');
+        }
+    }
+
+    /// Matched secret spans in stripped-view coordinates, left to right.
+    fn redacted_spans(&self, stripped: &[u8]) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        let mut index = 0;
+        while index < stripped.len() {
+            if let Some(secret) = self
+                .known_secrets
+                .iter()
+                .find(|secret| stripped[index..].starts_with(secret.as_bytes()))
+            {
+                let end = index + secret.len();
+                spans.push((index, end));
+                index = end;
+                continue;
+            }
+            let matched = if stripped[index] == b':' {
+                url_credential_range(stripped, index)
+            } else if INTERESTING[usize::from(stripped[index])] && left_boundary_ok(stripped, index)
+            {
+                match_redaction(stripped, index)
+            } else {
+                None
+            };
+            if let Some((start, end)) = matched {
+                spans.push((start, end));
+                index = end;
+            } else {
+                index += 1;
+            }
+        }
+        spans
     }
 }
 
@@ -182,36 +287,17 @@ impl fmt::Debug for SecretRedactor {
             .debug_struct("SecretRedactor")
             .field("known_secrets", &self.known_secrets.len())
             .field("in_pem_block", &self.in_pem_block)
+            .field("pem_suppressed_bytes", &self.pem_suppressed_bytes)
+            .field("pending", &self.pending.len())
             .finish()
     }
 }
 
-/// Copy `line` to `output`, replacing every matched secret range.
-fn redact_line_matches(line: &str, output: &mut String) {
-    let bytes = line.as_bytes();
-    let mut copy_from = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        let matched = if byte == b':' {
-            url_credential_range(bytes, index)
-        } else if INTERESTING[usize::from(byte)] && (index == 0 || !is_word_byte(bytes[index - 1]))
-        {
-            match_redaction(bytes, index)
-        } else {
-            None
-        };
-
-        if let Some((start, end)) = matched {
-            output.push_str(&line[copy_from..start]);
-            output.push_str(REDACTED);
-            copy_from = end;
-            index = end;
-        } else {
-            index += 1;
-        }
-    }
-    output.push_str(&line[copy_from..]);
+/// Left word-boundary gate: a match may start at the line start, after a
+/// non-word byte, or after a `_`/`-`/`.` separator (compound keys such as
+/// `DB_PASSWORD` and `password.hash`).
+fn left_boundary_ok(bytes: &[u8], index: usize) -> bool {
+    index == 0 || !is_word_byte(bytes[index - 1]) || matches!(bytes[index - 1], b'_' | b'-' | b'.')
 }
 
 /// Try every redaction rule anchored at `start`.
@@ -367,12 +453,54 @@ fn match_network_secret(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 }
 
 /// `key = value` / `key: value` assignments for secret-shaped key names.
+///
+/// Compound keys also match: after a secret key, additional
+/// `_`/`-`/`.`-separated identifier segments are allowed before the
+/// separator (`SECRET_KEY_BASE`, `TOKEN_VALUE`, `password.hash`). A bare
+/// alphanumeric suffix (`tokens=...`) does not match.
 fn match_key_value(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     for key in SECRET_KEYS {
         if !starts_with_ignore_case(bytes, start, key) {
             continue;
         }
         let mut index = start + key.len();
+        loop {
+            if !matches!(bytes.get(index), Some(b'_' | b'-' | b'.')) {
+                break;
+            }
+            let segment_start = index + 1;
+            let mut segment_end = segment_start;
+            while bytes
+                .get(segment_end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                segment_end += 1;
+            }
+            if segment_end == segment_start
+                || !bytes[segment_start..segment_end]
+                    .iter()
+                    .any(|byte| byte.is_ascii_alphanumeric())
+            {
+                break;
+            }
+            index = segment_end;
+        }
+        // JSON/single-quoted keys (`"password": "secret"`,
+        // `'api_key': 'secret'`): consume the matching closing quote when
+        // the (possibly compound) key was preceded by the same quote.
+        let mut key_start = start;
+        while key_start > 0
+            && (bytes[key_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[key_start - 1], b'_' | b'-' | b'.'))
+        {
+            key_start -= 1;
+        }
+        if key_start > 0
+            && matches!(bytes[key_start - 1], b'"' | b'\'')
+            && bytes.get(index) == Some(&bytes[key_start - 1])
+        {
+            index += 1;
+        }
         while bytes.get(index) == Some(&b' ') {
             index += 1;
         }
@@ -462,12 +590,144 @@ fn rest_of_line(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     (end > begin).then_some((begin, end))
 }
 
-fn is_pem_begin(line: &str) -> bool {
-    line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")
+fn is_pem_begin(stripped: &[u8]) -> bool {
+    contains_bytes(stripped, b"-----BEGIN ") && contains_bytes(stripped, b"PRIVATE KEY-----")
 }
 
-fn is_pem_end(line: &str) -> bool {
-    line.contains("-----END ") && line.contains("PRIVATE KEY-----")
+fn is_pem_end(stripped: &[u8]) -> bool {
+    contains_bytes(stripped, b"-----END ") && contains_bytes(stripped, b"PRIVATE KEY-----")
+}
+
+/// Whether `haystack` contains `needle` as a contiguous subsequence.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Strip ANSI escape sequences and C0 controls from `raw`, returning the
+/// clean bytes plus, per clean byte, its `(start, end)` span in `raw`.
+///
+/// Removes CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL/ST`), two-byte ESC
+/// sequences, and C0 bytes except `\n`/`\r`/`\t` (plus DEL). Matchers run
+/// on the clean view; matched spans map back through the offsets so a
+/// secret wrapped in or split by escape bytes is still replaced in `raw`.
+fn strip_escape_view(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut clean = Vec::with_capacity(raw.len());
+    let mut map = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        let byte = raw[index];
+        if byte == 0x1b {
+            match raw.get(index + 1) {
+                None => index += 1,
+                Some(b'[') => {
+                    let mut end = index + 2;
+                    while end < raw.len() {
+                        let current = raw[end];
+                        if (0x40..=0x7e).contains(&current) {
+                            end += 1;
+                            break;
+                        }
+                        if (0x20..=0x3f).contains(&current) {
+                            end += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    index = end;
+                }
+                Some(b']') => {
+                    let mut end = index + 2;
+                    while end < raw.len() {
+                        match raw[end] {
+                            0x07 => {
+                                end += 1;
+                                break;
+                            }
+                            0x1b => {
+                                if raw.get(end + 1) == Some(&b'\\') {
+                                    end += 2;
+                                }
+                                break;
+                            }
+                            _ => end += 1,
+                        }
+                    }
+                    index = end;
+                }
+                // DCS/SOS/PM/APC string sequences (`ESC P`/`X`/`^`/`_` ...
+                // `ESC \\`): consume the whole payload so bytes inside the
+                // string never join the stripped view.
+                Some(b'P' | b'X' | b'^' | b'_') => {
+                    let mut end = index + 2;
+                    while end < raw.len() {
+                        match raw[end] {
+                            0x1b => {
+                                if raw.get(end + 1) == Some(&b'\\') {
+                                    end += 2;
+                                }
+                                break;
+                            }
+                            _ => end += 1,
+                        }
+                    }
+                    index = end;
+                }
+                // ESC plus intermediate bytes (`0x20..=0x2f`, e.g. a charset
+                // designator) plus a final byte (`0x30..=0x7e`).
+                Some(&first) if (0x20..=0x2f).contains(&first) => {
+                    let mut end = index + 1;
+                    while end < raw.len() && (0x20..=0x2f).contains(&raw[end]) {
+                        end += 1;
+                    }
+                    if end < raw.len() && (0x30..=0x7e).contains(&raw[end]) {
+                        end += 1;
+                    }
+                    index = end;
+                }
+                Some(_) => index += 2,
+            }
+            continue;
+        }
+        if (byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t')) || byte == 0x7f {
+            index += 1;
+            continue;
+        }
+        // UTF-8 encoded C1 controls (U+0080..=U+009F) and bidi controls can
+        // disguise or reorder text; keep them out of the stripped view.
+        if byte >= 0x80 {
+            let width = match byte {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 0,
+            };
+            if width > 0
+                && index + width <= raw.len()
+                && let Ok(text) = std::str::from_utf8(&raw[index..index + width])
+                && let Some(character) = text.chars().next()
+                && matches!(
+                    character,
+                    '\u{0080}'..='\u{009f}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{061c}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
+                index += width;
+                continue;
+            }
+        }
+        clean.push(byte);
+        map.push((index, index + 1));
+        index += 1;
+    }
+    (clean, map)
 }
 
 fn starts_with_ignore_case(bytes: &[u8], at: usize, needle: &str) -> bool {
@@ -687,5 +947,95 @@ mod tests {
         let mut redactor = SecretRedactor::new();
         let output = redactor.redact_bytes(b"password=hunter2 \xff\xfe tail\n");
         assert!(output.starts_with(b"password=[REDACTED] "), "{output:?}");
+    }
+
+    #[test]
+    fn compound_secret_keys_are_redacted() {
+        assert_eq!(redact("DB_PASSWORD=hunter2"), "DB_PASSWORD=[REDACTED]");
+        assert_eq!(
+            redact("AWS_SECRET_ACCESS_KEY=secret123"),
+            "AWS_SECRET_ACCESS_KEY=[REDACTED]"
+        );
+        assert_eq!(redact("MY_API_KEY=abc"), "MY_API_KEY=[REDACTED]");
+        assert_eq!(
+            redact("SECRET_KEY_BASE=deadbeef"),
+            "SECRET_KEY_BASE=[REDACTED]"
+        );
+        assert_eq!(redact("TOKEN_VALUE=xyz"), "TOKEN_VALUE=[REDACTED]");
+        assert_eq!(redact("PASSWORD_HASH=abc"), "PASSWORD_HASH=[REDACTED]");
+        assert_eq!(redact("password.hash=abc"), "password.hash=[REDACTED]");
+        // A bare alphanumeric suffix is still not a secret key.
+        assert_eq!(redact("tokens=abc"), "tokens=abc");
+    }
+
+    #[test]
+    fn ansi_wrapped_and_split_secrets_are_redacted() {
+        let output = redact("password=\x1b[31mhunter2");
+        assert!(!output.contains("hunter2"), "{output:?}");
+        assert!(output.contains(REDACTED), "{output:?}");
+
+        let mut redactor = SecretRedactor::new();
+        redactor.add_known_secret("hunter2");
+        let output = redactor.redact_str("hunt\x1b[31mer2");
+        assert!(!output.contains("hunter2"), "{output:?}");
+        assert!(output.contains(REDACTED), "{output:?}");
+
+        let output = redact("https://user:\x1b[31mhunter2@host");
+        assert!(!output.contains("hunter2"), "{output:?}");
+        assert!(output.contains(REDACTED), "{output:?}");
+
+        let output = redact("https://user:hunt\x1b[31mer2@host");
+        assert!(!output.contains("hunter2"), "{output:?}");
+
+        let output = redact("ghp_\x1b[31m0123456789abcdef");
+        assert!(!output.contains("0123456789abcdef"), "{output:?}");
+        assert!(output.contains(REDACTED), "{output:?}");
+
+        let output = redact("AKIA\x1b[31mIOSFODNN7EXAMPLE");
+        assert!(!output.contains("IOSFODNN7EXAMPLE"), "{output:?}");
+    }
+
+    #[test]
+    fn ansi_split_pem_begin_is_suppressed() {
+        let output = redact(
+            "-----BEGIN\x1b[31m OPENSSH PRIVATE KEY-----\nbody\n-----END OPENSSH PRIVATE KEY-----\nafter\n",
+        );
+        assert_eq!(output, "[REDACTED_PRIVATE_KEY]\nafter\n");
+    }
+
+    #[test]
+    fn unterminated_pem_resumes_after_cap() {
+        let mut input = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for _ in 0..700 {
+            input.push_str(&"A".repeat(100));
+            input.push('\n');
+        }
+        input.push_str("after\n");
+        let output = redact(&input);
+        assert!(output.contains(REDACTED_PRIVATE_KEY), "{output:.80}...");
+        assert!(output.contains("after\n"), "tail must resume");
+        // Lines after the 64 KiB cap are emitted again.
+        assert!(output.contains(&"A".repeat(100)), "output must resume");
+    }
+
+    #[test]
+    fn stream_chunks_reassemble_split_secrets() {
+        let mut redactor = SecretRedactor::new();
+        let first = redactor.redact_stream_chunk(b"password=hunt");
+        assert!(first.is_empty(), "partial line must be buffered: {first:?}");
+        let second = redactor.redact_stream_chunk(b"er2\nnext password=hunter2");
+        assert_eq!(second, b"password=[REDACTED]\n");
+        let flushed = redactor.flush_stream();
+        assert_eq!(flushed, b"next password=[REDACTED]");
+        assert!(redactor.flush_stream().is_empty());
+    }
+
+    #[test]
+    fn raw_non_utf8_bytes_are_preserved_when_unmodified() {
+        let mut redactor = SecretRedactor::new();
+        let input: &[u8] = b"plain \xff\xfe bytes\n";
+        assert_eq!(redactor.redact_bytes(input), input);
+        let streamed = redactor.redact_stream_chunk(b"stream \xff\x80\n");
+        assert_eq!(streamed, b"stream \xff\x80\n");
     }
 }

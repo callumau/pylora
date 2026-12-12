@@ -14,18 +14,17 @@
 //! carry secrets.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
 use pylora_core::{IdentityEntry, validate_identity_custom_field};
 
-use crate::overlay_store::{create_private_dir, io_error, open_private, restrict_file};
+use crate::overlay_store::{create_private_dir, io_error, reject_if_symlink, write_private_atomic};
 use crate::{VaultError, to_canonical_json};
 
 const IDENTITIES_FILE: &str = "identities.json";
-const TEMP_SUFFIX: &str = "identities.json.tmp";
 
 /// Owner-only JSON file holding this user's personal identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +87,14 @@ impl PersonalIdentityStore {
     /// Returns [`VaultError::Io`] when an existing file cannot be read and
     /// [`VaultError::Serialize`] when it is not a valid identity list.
     pub fn load(&self) -> Result<Vec<IdentityEntry>, VaultError> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            reject_if_symlink(parent)?;
+        }
+        reject_if_symlink(&self.path)?;
         let contents = match fs::read_to_string(&self.path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -118,20 +125,13 @@ impl PersonalIdentityStore {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
+        reject_if_symlink(parent)?;
+        reject_if_symlink(&self.path)?;
         create_private_dir(parent)?;
+        reject_if_symlink(&self.path)?;
 
         let contents = to_canonical_json(&identities)?;
-        let temp_path = parent.join(TEMP_SUFFIX);
-
-        let mut file = open_private(&temp_path).map_err(|error| io_error(&temp_path, error))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|error| io_error(&temp_path, error))?;
-        file.sync_all()
-            .map_err(|error| io_error(&temp_path, error))?;
-        drop(file);
-
-        fs::rename(&temp_path, &self.path).map_err(|error| io_error(&self.path, error))?;
-        restrict_file(&self.path)
+        write_private_atomic(&self.path, contents.as_bytes())
     }
 
     /// Insert or replace `identity` by id and return the stored list.

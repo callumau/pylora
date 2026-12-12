@@ -62,7 +62,7 @@ pub fn seal_file(
     schema_version: u32,
     plaintext: &[u8],
 ) -> Result<EncryptedFileEnvelope, VaultError> {
-    let nonce = random_array::<24>()?;
+    let nonce = Zeroizing::new(random_array::<24>()?);
     let subkey = derive_file_subkey(vmk, &nonce, canonical_path, schema_version)?;
     let aad = crate::aad::build_file_aad(vault_id, canonical_path, schema_version)?;
     let ciphertext = seal_bytes(&subkey, &nonce, &aad, plaintext)?;
@@ -71,7 +71,7 @@ pub fn seal_file(
         magic: ENVELOPE_MAGIC.to_owned(),
         schema_version,
         vault_id,
-        nonce_b64: b64_encode(&nonce),
+        nonce_b64: b64_encode(&*nonce),
         ciphertext_b64: b64_encode(&ciphertext),
     })
 }
@@ -103,7 +103,7 @@ pub fn open_file(
         return Err(VaultError::InvalidEnvelope("schema version mismatch"));
     }
 
-    let nonce = decode_nonce(&envelope.nonce_b64)?;
+    let nonce = Zeroizing::new(decode_nonce(&envelope.nonce_b64)?);
     let ciphertext = b64_decode(&envelope.ciphertext_b64)?;
     let subkey = derive_file_subkey(vmk, &nonce, canonical_path, schema_version)?;
     let aad = crate::aad::build_file_aad(vault_id, canonical_path, schema_version)?;
@@ -119,8 +119,8 @@ pub(crate) fn seal_bytes(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, VaultError> {
-    let key = Key::<XChaCha20Poly1305>::from(*key);
-    let nonce = Nonce::<XChaCha20Poly1305>::from(*nonce);
+    let key = Zeroizing::new(Key::<XChaCha20Poly1305>::from(*key));
+    let nonce = Zeroizing::new(Nonce::<XChaCha20Poly1305>::from(*nonce));
     let cipher = XChaCha20Poly1305::new(&key);
     cipher
         .encrypt(
@@ -140,8 +140,8 @@ pub(crate) fn open_bytes(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, VaultError> {
-    let key = Key::<XChaCha20Poly1305>::from(*key);
-    let nonce = Nonce::<XChaCha20Poly1305>::from(*nonce);
+    let key = Zeroizing::new(Key::<XChaCha20Poly1305>::from(*key));
+    let nonce = Zeroizing::new(Nonce::<XChaCha20Poly1305>::from(*nonce));
     let cipher = XChaCha20Poly1305::new(&key);
     cipher
         .decrypt(

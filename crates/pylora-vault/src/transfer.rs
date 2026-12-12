@@ -379,6 +379,77 @@ pub fn import_into_vault(
             .or_insert(folder);
     }
 
+    // Pre-validate every folder parent and every connection folder
+    // reference before the first save_folder() call, so a rejected bundle
+    // never leaves partial folders written on disk.
+    let mut known_folders: BTreeSet<String> = folder_ids.keys().cloned().collect();
+    known_folders.extend(unique_folders.keys().cloned());
+    for folder in unique_folders.values() {
+        if let Some(parent) = &folder.parent
+            && !known_folders.contains(&parent.to_lowercase())
+        {
+            return Err(VaultError::Transfer(format!(
+                "folders reference a missing or cyclic parent: {}",
+                folder.name
+            )));
+        }
+    }
+    // Simulate folder resolution in dependency order without writing:
+    // anything still unresolved after a pass with no progress is a cycle.
+    let mut resolved: BTreeSet<String> = folder_ids.keys().cloned().collect();
+    let mut unresolved: Vec<&ExportFolder> = unique_folders
+        .values()
+        .copied()
+        .filter(|folder| !resolved.contains(&folder.name.to_lowercase()))
+        .collect();
+    while !unresolved.is_empty() {
+        let mut deferred = Vec::new();
+        let mut progressed = false;
+        for folder in unresolved {
+            let can_resolve = match &folder.parent {
+                None => true,
+                Some(parent) => resolved.contains(&parent.to_lowercase()),
+            };
+            if can_resolve {
+                resolved.insert(folder.name.to_lowercase());
+                progressed = true;
+            } else {
+                deferred.push(folder);
+            }
+        }
+        if deferred.is_empty() {
+            break;
+        }
+        if !progressed {
+            let names: Vec<&str> = deferred.iter().map(|folder| folder.name.as_str()).collect();
+            return Err(VaultError::Transfer(format!(
+                "folders reference a missing or cyclic parent: {}",
+                names.join(", ")
+            )));
+        }
+        unresolved = deferred;
+    }
+    for connection in &bundle.connections {
+        if let Some(folder) = &connection.folder
+            && !known_folders.contains(&folder.to_lowercase())
+        {
+            return Err(VaultError::Transfer(format!(
+                "connection '{}' references unknown folder '{folder}'",
+                connection.name
+            )));
+        }
+    }
+
+    // Track every entity file created below so a failure part-way through
+    // the import can be rolled back best-effort instead of leaving a
+    // partial import behind.
+    let mut created_paths: Vec<String> = Vec::new();
+    let rollback_created = |created_paths: &[String]| {
+        for rel in created_paths {
+            let _ = std::fs::remove_file(repo.root().join(rel));
+        }
+    };
+
     let mut pending: Vec<&ExportFolder> = unique_folders.into_values().collect();
     while !pending.is_empty() {
         let mut deferred = Vec::new();
@@ -407,7 +478,13 @@ pub fn import_into_vault(
                 sort_order: 0,
                 defaults: BTreeMap::new(),
             };
-            repo.save_folder(&entry, key)?;
+            match repo.save_folder(&entry, key) {
+                Ok(rel) => created_paths.push(rel),
+                Err(error) => {
+                    rollback_created(&created_paths);
+                    return Err(error);
+                }
+            }
             folder_ids.insert(normalized, entry.id);
             folders_created += 1;
             progressed = true;
@@ -417,6 +494,7 @@ pub fn import_into_vault(
             break;
         }
         if !progressed {
+            rollback_created(&created_paths);
             let names: Vec<&str> = deferred.iter().map(|folder| folder.name.as_str()).collect();
             return Err(VaultError::Transfer(format!(
                 "folders reference a missing or cyclic parent: {}",
@@ -442,12 +520,16 @@ pub fn import_into_vault(
         }
 
         let folder_id = match &connection.folder {
-            Some(folder) => Some(*folder_ids.get(&folder.to_lowercase()).ok_or_else(|| {
-                VaultError::Transfer(format!(
-                    "connection '{}' references unknown folder '{folder}'",
-                    connection.name
-                ))
-            })?),
+            Some(folder) => match folder_ids.get(&folder.to_lowercase()) {
+                Some(folder_id) => Some(*folder_id),
+                None => {
+                    rollback_created(&created_paths);
+                    return Err(VaultError::Transfer(format!(
+                        "connection '{}' references unknown folder '{folder}'",
+                        connection.name
+                    )));
+                }
+            },
             None => None,
         };
 
@@ -468,7 +550,13 @@ pub fn import_into_vault(
             logging_enabled: connection.logging_enabled,
             extra: BTreeMap::new(),
         };
-        repo.save_connection(&entry, key)?;
+        match repo.save_connection(&entry, key) {
+            Ok(rel) => created_paths.push(rel),
+            Err(error) => {
+                rollback_created(&created_paths);
+                return Err(error);
+            }
+        }
         existing.insert(duplicate_key);
         report.connections_imported += 1;
     }
@@ -579,11 +667,34 @@ fn validate_import_connection(
 }
 
 /// Whether a value is a complete `{{ ... }}` variable placeholder.
+///
+/// The entire trimmed string must be exactly one strict placeholder:
+/// `{{ var.<ident> }}` or `{{ <ident> }}`, with no leading `-`, no control
+/// characters, and no surrounding untrusted text.
 fn is_variable_template(value: &str) -> bool {
-    match value.find("{{") {
-        Some(start) => value[start + 2..].contains("}}"),
-        None => false,
+    if value.chars().any(char::is_control) || value.trim_start().starts_with('-') {
+        return false;
     }
+    let trimmed = value.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("{{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+    else {
+        return false;
+    };
+    let inner = inner.trim();
+    let ident = inner.strip_prefix("var.").unwrap_or(inner);
+    is_template_ident(ident)
+}
+
+/// Whether `value` is one strict identifier: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_template_ident(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn transfer_error(location: &str, message: &str) -> VaultError {
@@ -1263,6 +1374,50 @@ mod tests {
             error.to_string().contains("missing or cyclic parent"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn import_with_unknown_connection_folder_writes_no_folders() {
+        let temp = TempDir::new("unknown-connection-folder");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Personal").expect("init");
+
+        let bundle = ExportBundle {
+            schema_version: SCHEMA_VERSION,
+            folders: vec![ExportFolder {
+                name: "new-folder".to_owned(),
+                parent: None,
+            }],
+            connections: vec![ExportConnection {
+                name: "web".to_owned(),
+                protocol: ProtocolKind::Ssh,
+                host: "web.example.com".to_owned(),
+                port: Some(22),
+                username: Some("alice".to_owned()),
+                folder: Some("ghost-folder".to_owned()),
+                tags: Vec::new(),
+                jump_host: None,
+                identity_file: None,
+                logging_enabled: false,
+            }],
+        };
+
+        let error = import_into_vault(&repository, None, &bundle)
+            .expect_err("connection referencing a missing folder must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("references unknown folder 'ghost-folder'"),
+            "{error}"
+        );
+
+        let catalog = repository.load_all(None).expect("load vault");
+        assert!(
+            catalog.folders.is_empty(),
+            "a rejected bundle must write zero folders, found {:?}",
+            catalog.folders
+        );
+        assert!(catalog.connections.is_empty());
     }
 
     #[test]

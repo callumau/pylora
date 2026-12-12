@@ -36,11 +36,13 @@ pub enum LoggingError {
 pub use pty::{
     PostSessionAction, PtyRecordConfig, PtyRecordOutcome, read_post_session_key, run_pty_recorded,
 };
-pub use redact::{REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor};
+pub use redact::{
+    MAX_PEM_BLOCK_BYTES, MAX_STREAM_PENDING_BYTES, REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor,
+};
 pub use store::{
-    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore,
-    SessionLogSummary, SessionLogWriter, SessionMetadata, format_session_id, format_session_id_now,
-    utc_datetime,
+    DEFAULT_FILENAME_TEMPLATE, DEFAULT_MAX_SESSION_BYTES, LOG_TRUNCATED_MARKER, LogFolderLayout,
+    LogSettings, SessionLogOptions, SessionLogPaths, SessionLogStore, SessionLogSummary,
+    SessionLogWriter, SessionMetadata, format_session_id, format_session_id_now, utc_datetime,
 };
 pub use time_buckets::{
     TimeBucket, classify_time_bucket, current_unix_secs, format_human_timestamp,

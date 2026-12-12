@@ -90,6 +90,12 @@ impl GitInvocation {
     pub fn new() -> Self {
         let mut env = BTreeMap::new();
         env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+        // Defense-in-depth: let `git` itself refuse dangerous transports
+        // (e.g. `ext::`) even if a caller bypasses `validate_url`.
+        env.insert(
+            "GIT_ALLOW_PROTOCOL".to_owned(),
+            "https:http:ssh:git:file".to_owned(),
+        );
         Self {
             program: GIT_PROGRAM.to_owned(),
             args: Vec::new(),
@@ -492,25 +498,208 @@ fn validate_url(url: &str) -> Result<(), GitError> {
             .chars()
             .any(|character| character.is_control() || character.is_whitespace());
     if unsafe_url {
-        return Err(GitError::InvalidArgument(url.to_owned()));
+        return Err(GitError::InvalidArgument(redact_credentials(url)));
     }
 
-    // HTTP(S) credentials in the URL authority travel as plaintext argv and
-    // end up in terminal scrollback, shell history and process listings.
-    let lowercase = url.to_ascii_lowercase();
-    if lowercase.starts_with("http://") || lowercase.starts_with("https://") {
-        let after_scheme = &url[url.find("://").map_or(url.len(), |index| index + 3)..];
+    // Credentials smuggled in a query string travel as plaintext argv just
+    // like userinfo credentials do.
+    if has_sensitive_query_param(url) {
+        return Err(GitError::InvalidArgument(
+            "Git URLs must not contain credentials in the query string".to_owned(),
+        ));
+    }
+
+    // Explicit `<scheme>://` URLs: only allow-listed transports pass. This
+    // rejects `ext::`-style helpers reached via a scheme and any unknown
+    // `<scheme>://` transport.
+    if let Some(scheme_end) = url.find("://") {
+        let scheme = &url[..scheme_end];
+        let scheme_lowercase = scheme.to_ascii_lowercase();
+        if !matches!(
+            scheme_lowercase.as_str(),
+            "https" | "http" | "ssh" | "git" | "file"
+        ) {
+            return Err(GitError::InvalidArgument(redact_credentials(url)));
+        }
+        let after_scheme = &url[scheme_end + 3..];
         let authority_end = after_scheme
             .find(['/', '?', '#'])
             .unwrap_or(after_scheme.len());
-        if after_scheme[..authority_end].contains('@') {
-            return Err(GitError::InvalidArgument(
-                "Git HTTP(S) URLs must not contain embedded credentials — use SSH or a Git credential helper instead"
-                    .to_owned(),
-            ));
+        let authority = &after_scheme[..authority_end];
+        match scheme_lowercase.as_str() {
+            "http" | "https" => {
+                // HTTP(S) credentials in the authority travel as plaintext
+                // argv and end up in scrollback, history and process lists.
+                if authority.contains('@') {
+                    return Err(GitError::InvalidArgument(
+                        "Git HTTP(S) URLs must not contain embedded credentials — use SSH or a Git credential helper instead"
+                            .to_owned(),
+                    ));
+                }
+            }
+            "ssh" => {
+                let (userinfo, host_port) = match authority.rsplit_once('@') {
+                    Some((userinfo, host_port)) => (Some(userinfo), host_port),
+                    None => (None, authority),
+                };
+                let hostname = url_hostname(host_port);
+                let unsafe_userinfo = userinfo
+                    .is_some_and(|userinfo| userinfo.starts_with('-') || userinfo.contains(':'));
+                if unsafe_userinfo || hostname.starts_with('-') {
+                    return Err(GitError::InvalidArgument(
+                        "Git SSH URLs must not contain a password or an option-shaped user or host"
+                            .to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    // Any remaining `<helper>::` form (`ext::`, `fd::`, …) names a Git
+    // transport helper that runs an arbitrary command; reject them all.
+    if url.contains("::") {
+        return Err(GitError::InvalidArgument(redact_credentials(url)));
+    }
+
+    // SCP-style `[user@]host:path`: the part before `:` contains no `/`
+    // (otherwise it is a plain local path) and must not be option-shaped.
+    if let Some((before_colon, _)) = url.split_once(':')
+        && !before_colon.contains('/')
+    {
+        let (userinfo, host) = match before_colon.rsplit_once('@') {
+            Some((userinfo, host)) => (Some(userinfo), host),
+            None => (None, before_colon),
+        };
+        let unsafe_userinfo = userinfo.is_some_and(|userinfo| userinfo.starts_with('-'));
+        if before_colon.starts_with('-') || unsafe_userinfo || url_hostname(host).starts_with('-') {
+            return Err(GitError::InvalidArgument(redact_credentials(url)));
         }
     }
     Ok(())
+}
+
+/// Query-string keys that carry credentials and must never appear in a URL.
+const SENSITIVE_QUERY_KEYS: [&str; 8] = [
+    "token",
+    "private_token",
+    "access_token",
+    "password",
+    "passwd",
+    "secret",
+    "auth",
+    "api_key",
+];
+
+/// Whether `url` carries a credential as a `?key=` / `&key=` query value.
+fn has_sensitive_query_param(url: &str) -> bool {
+    let lowercase = url.to_ascii_lowercase();
+    let bytes = lowercase.as_bytes();
+    bytes.iter().enumerate().any(|(index, byte)| {
+        (*byte == b'?' || *byte == b'&') && {
+            let rest = &lowercase[index + 1..];
+            SENSITIVE_QUERY_KEYS
+                .iter()
+                .any(|key| rest.starts_with(key) && rest[key.len()..].starts_with('='))
+        }
+    })
+}
+
+/// Hostname portion of a URL authority, without userinfo, port or brackets.
+fn url_hostname(host_port: &str) -> &str {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    }
+}
+
+/// Redact URL credentials (`scheme://user:pass@…` passwords and sensitive
+/// query values) from one argv element so a stored
+/// [`GitError::CommandFailed`] can never leak them into messages or logs.
+pub(crate) fn redact_credentials(input: &str) -> String {
+    redact_query_credentials(&redact_url_userinfo(input))
+}
+
+/// Redact every argv element in `args` (see [`redact_credentials`]).
+pub(crate) fn redact_arg_credentials(args: &[String]) -> Vec<String> {
+    args.iter().map(|arg| redact_credentials(arg)).collect()
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let Some(scheme_end) = rest.find("://") else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(&rest[..=scheme_end + 2]);
+        // Scheme token immediately before `://` (backing up to a delimiter).
+        let before_scheme = &rest[..scheme_end];
+        let scheme_start = before_scheme
+            .rfind(['/', '?', '#', ' ', '\t', '"', '\'', '='])
+            .map_or(0, |index| index + 1);
+        let scheme = before_scheme[scheme_start..].to_ascii_lowercase();
+
+        let after_scheme = &rest[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n', '\'', '"', '>', ')'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                if let Some(password_at) = userinfo.find(':') {
+                    output.push_str(&userinfo[..password_at]);
+                    output.push_str(":***");
+                } else if (scheme == "http" || scheme == "https") && !userinfo.is_empty() {
+                    output.push_str("***");
+                } else {
+                    output.push_str(userinfo);
+                }
+                output.push('@');
+                output.push_str(host);
+            }
+            None => output.push_str(authority),
+        }
+        rest = &after_scheme[authority_end..];
+    }
+    output
+}
+
+fn redact_query_credentials(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let Some(delimiter) = rest.find(['?', '&']) else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(&rest[..=delimiter]);
+        let after = &rest[delimiter + 1..];
+        let key_len = after
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .unwrap_or(after.len());
+        let key = &after[..key_len];
+        let sensitive = SENSITIVE_QUERY_KEYS
+            .iter()
+            .any(|candidate| key.eq_ignore_ascii_case(candidate));
+        if sensitive && after[key_len..].starts_with('=') {
+            output.push_str(key);
+            output.push_str("=***");
+            let value_start = key_len + 1;
+            let value_end = after[value_start..]
+                .find(|character: char| {
+                    character == '&' || character == '#' || character.is_whitespace()
+                })
+                .map_or(after.len(), |index| index + value_start);
+            rest = &after[value_end..];
+        } else {
+            rest = after;
+        }
+    }
+    output
 }
 
 /// Reject a remote or branch name that could be re-read as an option or that
@@ -553,7 +742,34 @@ fn validate_path(path: &str) -> Result<(), GitError> {
     if unsafe_path {
         return Err(GitError::InvalidArgument(path.to_owned()));
     }
+    // Hard staging deny-list: local-only artifacts must never be staged,
+    // regardless of `.gitignore` contents (which a hostile vault could
+    // negate). Matching is case-insensitive on filename and segments.
+    if is_local_only_path(path) {
+        return Err(GitError::InvalidArgument(path.to_owned()));
+    }
     Ok(())
+}
+
+/// Whether `path` names a local-only artifact: `*.local.json`, anything
+/// under an `overlays/` or `logs/` segment, or a `*.raw` / `*.cast` /
+/// `*.log` file (case-insensitive on filename and segments).
+fn is_local_only_path(path: &str) -> bool {
+    let lowercased = path.to_lowercase();
+    let segments: Vec<&str> = lowercased.split(['/', '\\']).collect();
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, "overlays" | "logs"))
+    {
+        return true;
+    }
+    let Some(filename) = segments.last() else {
+        return false;
+    };
+    filename.ends_with(".local.json")
+        || filename.ends_with(".raw")
+        || filename.ends_with(".cast")
+        || filename.ends_with(".log")
 }
 
 /// Reject a config key that could be re-read as an option.
@@ -585,6 +801,148 @@ mod tests {
         assert_eq!(
             GitInvocation::default().env_var("GIT_TERMINAL_PROMPT"),
             Some("0")
+        );
+    }
+
+    #[test]
+    fn allow_protocol_env_blocks_dangerous_transports() {
+        let invocation = GitInvocation::new();
+        assert_eq!(
+            invocation.env_var("GIT_ALLOW_PROTOCOL"),
+            Some("https:http:ssh:git:file")
+        );
+        assert_eq!(
+            GitInvocation::default().env_var("GIT_ALLOW_PROTOCOL"),
+            Some("https:http:ssh:git:file")
+        );
+        // Arguments built from the hardened base keep the restriction.
+        assert_eq!(
+            invocation.status().env_var("GIT_ALLOW_PROTOCOL"),
+            Some("https:http:ssh:git:file")
+        );
+    }
+
+    #[test]
+    fn rejects_dangerous_and_unknown_transports_in_urls() {
+        for url in [
+            "ext::sh",
+            "ext::sh -c id",
+            "fd::17",
+            "fd::0",
+            "foo::bar",
+            "ftp://example.com/repo.git",
+            "gopher://example.com/repo.git",
+            "://example.com/repo.git",
+        ] {
+            assert!(
+                matches!(
+                    GitInvocation::new().clone_repo(url, Path::new("/tmp/vault")),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "url {url:?}"
+            );
+            assert!(
+                GitInvocation::new().remote_add("origin", url).is_err(),
+                "url {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_passwords_and_option_shaped_ssh_urls() {
+        for url in [
+            "ssh://user:pass@host/repo",
+            "ssh://user:pass@github.com/org/repo.git",
+            "ssh://-oProxyCommand=x@host/repo",
+            "ssh://user@-oProxyCommand=x/repo",
+            "ssh://-oProxyCommand=x/repo",
+            "-oProxyCommand=x@host:repo",
+        ] {
+            assert!(
+                matches!(
+                    GitInvocation::new().clone_repo(url, Path::new("/tmp/vault")),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "url {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_query_string_credentials_in_all_urls() {
+        for url in [
+            "https://host/repo?private_token=abc",
+            "https://github.com/org/repo.git?token=abc",
+            "https://github.com/org/repo.git?x=1&access_token=abc",
+            "http://github.com/org/repo.git?PASSWORD=abc",
+            "ssh://git@github.com/org/repo.git?passwd=abc",
+            "git@github.com:org/repo.git?secret=abc",
+            "/tmp/vault.git?api_key=abc",
+            "https://github.com/org/repo.git?auth=abc",
+            "https://github.com/org/repo.git?x=1&Token=abc",
+        ] {
+            assert!(
+                matches!(
+                    GitInvocation::new().clone_repo(url, Path::new("/tmp/vault")),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "url {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_allow_listed_urls() {
+        for url in [
+            "ssh://git@github.com/org/repo.git",
+            "ssh://github.com/org/repo.git",
+            "https://github.com/org/repo.git",
+            "http://github.com/org/repo.git",
+            "git://github.com/org/repo.git",
+            "file:///tmp/vault.git",
+            "git@github.com:org/repo.git",
+            "github.com:org/repo.git",
+            "ssh://git@[::1]/repo.git",
+            "https://github.com/org/repo.git?x=1&other=2",
+            "/tmp/vault.git",
+        ] {
+            assert!(
+                GitInvocation::new()
+                    .clone_repo(url, Path::new("/tmp/vault"))
+                    .is_ok(),
+                "url {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_credentials_from_argv_for_errors() {
+        assert_eq!(
+            redact_credentials("https://user:hunter2@example.com/repo.git?token=abc&x=1"),
+            "https://user:***@example.com/repo.git?token=***&x=1"
+        );
+        assert_eq!(
+            redact_credentials("https://ghp_secret@example.com/repo.git"),
+            "https://***@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_credentials("ssh://git@github.com/org/repo.git?Private_Token=abc#frag"),
+            "ssh://git@github.com/org/repo.git?Private_Token=***#frag"
+        );
+        assert_eq!(
+            redact_credentials("https://github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        let redacted = redact_arg_credentials(&[
+            "clone".to_owned(),
+            "https://user:hunter2@example.com/repo.git".to_owned(),
+        ]);
+        assert_eq!(
+            redacted,
+            [
+                "clone".to_owned(),
+                "https://user:***@example.com/repo.git".to_owned()
+            ]
         );
     }
 

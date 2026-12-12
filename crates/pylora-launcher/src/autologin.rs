@@ -98,7 +98,9 @@ pub fn spawn_with_stdin_secret(
         )));
     };
 
-    let mut payload = Zeroizing::new(secret.expose_secret().as_bytes().to_vec());
+    let secret_bytes = secret.expose_secret().as_bytes();
+    let mut payload = Zeroizing::new(Vec::with_capacity(secret_bytes.len() + 1));
+    payload.extend_from_slice(secret_bytes);
     payload.push(b'\n');
     let handed = stdin.write_all(&payload).and_then(|()| stdin.flush());
     // Closing stdin sends EOF; the zeroizing payload is wiped on drop.
@@ -167,7 +169,59 @@ pub fn attach_ssh_askpass(
     secret: SecretString,
     pylora_bin: &Path,
 ) -> Result<AskpassHandle, CoreError> {
-    let mut server = crate::askpass::AskpassServer::new(secret)?;
+    attach_ssh_askpass_inner(
+        spec,
+        secret,
+        crate::askpass::AskpassExpectation::Any,
+        pylora_bin,
+    )
+}
+
+/// Attach a one-shot `SSH_ASKPASS` handoff for `secret` to an owned `spec`,
+/// returning the updated spec and the detached serving handle.
+///
+/// The [`crate::askpass::AskpassExpectation`] restricts which OpenSSH prompt
+/// (target password vs. key passphrase) the secret may answer. When `spec`
+/// already runs a `pylora record` / `pylora exec` wrapper its program is the
+/// helper binary; a raw spec is wrapped with the current executable.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Adapter`] when the server socket or handoff file
+/// cannot be created, or the helper binary path is not valid UTF-8.
+#[cfg(unix)]
+pub fn attach_ssh_askpass_with_expectation(
+    spec: LaunchSpec,
+    secret: SecretString,
+    expectation: crate::askpass::AskpassExpectation,
+) -> Result<(LaunchSpec, AskpassHandle), CoreError> {
+    let pylora_bin = if is_pylora_wrapper(&spec) {
+        PathBuf::from(&spec.program)
+    } else {
+        std::env::current_exe().map_err(|error| {
+            CoreError::Adapter(format!(
+                "failed to locate the pylora helper binary: {error}"
+            ))
+        })?
+    };
+    let mut spec = spec;
+    let handle = attach_ssh_askpass_inner(&mut spec, secret, expectation, &pylora_bin)?;
+    Ok((spec, handle))
+}
+
+#[cfg(unix)]
+fn attach_ssh_askpass_inner(
+    spec: &mut LaunchSpec,
+    secret: SecretString,
+    expectation: crate::askpass::AskpassExpectation,
+    pylora_bin: &Path,
+) -> Result<AskpassHandle, CoreError> {
+    // Pin the authentication methods `ssh` may use *before* the handoff is
+    // attached, so a malicious server cannot spoof a keyboard-interactive
+    // prompt (or fall back to password auth for a key passphrase) and
+    // harvest the secret through the askpass socket.
+    insert_ssh_auth_hardening(spec, &expectation);
+    let mut server = crate::askpass::AskpassServer::with_expectation(secret, expectation)?;
     let handoff = server.write_handoff_file(pylora_bin)?;
     attach_handoff_arg(spec, pylora_bin, &handoff)?;
 
@@ -185,6 +239,89 @@ pub fn attach_ssh_askpass(
     Ok(AskpassHandle {
         thread: Some(thread),
     })
+}
+
+/// SSH `-o` options that restrict which auth prompts may reach the askpass
+/// socket for `expectation`.
+#[cfg(unix)]
+fn ssh_auth_hardening_options(expectation: &crate::askpass::AskpassExpectation) -> Vec<String> {
+    let mut options = vec![
+        "-o".to_owned(),
+        "KbdInteractiveAuthentication=no".to_owned(),
+    ];
+    match expectation {
+        crate::askpass::AskpassExpectation::KeyPassphrase { .. } => {
+            options.push("-o".to_owned());
+            options.push("PasswordAuthentication=no".to_owned());
+        }
+        crate::askpass::AskpassExpectation::TargetPassword { .. } => {
+            options.push("-o".to_owned());
+            options.push("PreferredAuthentications=password".to_owned());
+        }
+        crate::askpass::AskpassExpectation::Any => {}
+    }
+    options
+}
+
+/// Insert [`ssh_auth_hardening_options`] into the `ssh` invocation inside
+/// `spec`, before its `--` terminator or (without one) before the
+/// destination argument, which is the last argv entry.
+///
+/// For a `pylora record`/`exec` wrapper the options land after the inner
+/// `ssh` program token; for a raw spec they land in `spec.args` directly.
+/// Idempotent: a spec already carrying `KbdInteractiveAuthentication=no`
+/// is left unchanged.
+#[cfg(unix)]
+fn insert_ssh_auth_hardening(
+    spec: &mut LaunchSpec,
+    expectation: &crate::askpass::AskpassExpectation,
+) {
+    if spec
+        .args
+        .iter()
+        .any(|arg| arg == "KbdInteractiveAuthentication=no")
+    {
+        return;
+    }
+    let options = ssh_auth_hardening_options(expectation);
+    let insert_at = if is_pylora_wrapper(spec) {
+        let Some(terminator) = spec.args.iter().position(|arg| arg == "--") else {
+            return;
+        };
+        let ssh_pos = terminator + 1;
+        let is_ssh = spec.args.get(ssh_pos).is_some_and(|arg| {
+            Path::new(arg).file_stem().and_then(|stem| stem.to_str()) == Some("ssh")
+        });
+        if !is_ssh {
+            return;
+        }
+        let ssh_args_start = ssh_pos + 1;
+        match spec.args[ssh_args_start..]
+            .iter()
+            .position(|arg| arg == "--")
+        {
+            Some(relative) => ssh_args_start + relative,
+            None => insertion_before_destination(&spec.args, ssh_args_start),
+        }
+    } else {
+        match spec.args.iter().position(|arg| arg == "--") {
+            Some(terminator) => terminator,
+            None => insertion_before_destination(&spec.args, 0),
+        }
+    };
+    for (offset, option) in options.into_iter().enumerate() {
+        spec.args.insert(insert_at + offset, option);
+    }
+}
+
+/// Index just before the destination argument (the final argv entry).
+#[cfg(unix)]
+fn insertion_before_destination(args: &[String], start: usize) -> usize {
+    if args.len() > start {
+        args.len() - 1
+    } else {
+        args.len()
+    }
 }
 
 /// Hand the one-shot handoff path to the `pylora` wrapper that will consume it.
@@ -303,7 +440,9 @@ pub fn obfuscate_vnc_password(
         )));
     };
 
-    let mut payload = Zeroizing::new(secret.expose_secret().as_bytes().to_vec());
+    let secret_bytes = secret.expose_secret().as_bytes();
+    let mut payload = Zeroizing::new(Vec::with_capacity(secret_bytes.len() + 1));
+    payload.extend_from_slice(secret_bytes);
     payload.push(b'\n');
     let handed = stdin.write_all(&payload).and_then(|()| stdin.flush());
     // EOF marks the password complete; the zeroizing payload is wiped on drop.
@@ -421,10 +560,74 @@ fn accepts_password_file(program: &str) -> bool {
     stem.contains("vncviewer") || stem.contains("tigervnc")
 }
 
-/// Write already-obfuscated password bytes to a new `0600` file under the
-/// system temp directory.
+/// Base directory for per-launch VNC password directories.
+///
+/// On Windows this is `%LOCALAPPDATA%\pylora\tmp` — the owner-only user
+/// profile — never the shared `%TEMP%`, which other local users/processes
+/// can traverse or pre-create entries in. Everywhere else it is the system
+/// temp directory (the private directory and file modes still apply).
+#[cfg(windows)]
+fn vnc_temp_base() -> PathBuf {
+    vnc_temp_base_from(std::env::var_os("LOCALAPPDATA"))
+}
+
+/// [`vnc_temp_base`] resolved from an explicit `LOCALAPPDATA` value.
+#[cfg(windows)]
+fn vnc_temp_base_from(local_app_data: Option<std::ffi::OsString>) -> PathBuf {
+    match local_app_data.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value).join("pylora").join("tmp"),
+        None => std::env::temp_dir(),
+    }
+}
+
+#[cfg(not(windows))]
+fn vnc_temp_base() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Create a fresh `0700` per-launch private directory under the temp dir.
+fn create_private_vnc_dir() -> Result<PathBuf, CoreError> {
+    let base = vnc_temp_base();
+    #[cfg(windows)]
+    fs::create_dir_all(&base).map_err(|error| {
+        CoreError::Adapter(format!(
+            "failed to create private VNC directory '{}': {error}",
+            base.display()
+        ))
+    })?;
+    for _ in 0..16 {
+        // 12 hex chars = a random 48-bit suffix naming the private directory.
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let dir = base.join(format!("{VNC_PASSWD_PREFIX}-{suffix}"));
+        #[cfg(unix)]
+        let result = {
+            use std::os::unix::fs::DirBuilderExt;
+
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let result = fs::DirBuilder::new().create(&dir);
+        match result {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(CoreError::Adapter(format!(
+                    "failed to create private VNC directory '{}': {error}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Err(CoreError::Adapter(
+        "failed to create a unique private VNC directory".to_owned(),
+    ))
+}
+
+/// Write already-obfuscated password bytes to a new `0600` file inside a
+/// fresh `0700` per-launch private directory under the system temp directory.
 fn write_private_secret_file(payload: &[u8]) -> Result<PathBuf, CoreError> {
-    let path = std::env::temp_dir().join(format!(
+    let dir = create_private_vnc_dir()?;
+    let path = dir.join(format!(
         "{VNC_PASSWD_PREFIX}{}-{}.passwd",
         std::process::id(),
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -484,9 +687,18 @@ fn schedule_wipe(path: PathBuf) {
     });
 }
 
-/// Overwrite `path` with zeros, then unlink it.
+/// Overwrite `path` with zeros, unlink it, and remove its private directory.
+///
+/// Symlinks are refused: zero-filling through a symlink would wipe an
+/// unrelated target, so a symlinked path is left completely untouched.
 fn wipe_and_unlink(path: &Path) {
-    if let Ok(metadata) = fs::metadata(path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    if metadata.is_file() {
         let len = usize::try_from(metadata.len()).unwrap_or(0);
         if len > 0 {
             let zeros = Zeroizing::new(vec![0u8; len]);
@@ -494,8 +706,16 @@ fn wipe_and_unlink(path: &Path) {
                 let _ = file.write_all(&zeros).and_then(|()| file.sync_all());
             }
         }
+        let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_file(path);
+    if let Some(parent) = path.parent()
+        && parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(VNC_PASSWD_PREFIX))
+    {
+        let _ = fs::remove_dir(parent);
+    }
 }
 
 #[cfg(test)]
@@ -691,6 +911,12 @@ mod tests {
         let mut expected = before.clone();
         expected.insert(3, ASKPASS_HANDOFF_FLAG.to_owned());
         expected.insert(4, handoff.display().to_string());
+        // Keyboard-interactive auth is disabled on the inner ssh invocation
+        // (after its `ssh` token, before its `--` terminator) so a server
+        // cannot spoof a keyboard-interactive prompt. `attach_ssh_askpass`
+        // uses the `Any` expectation, so no further auth pinning is added.
+        expected.insert(7, "-o".to_owned());
+        expected.insert(8, "KbdInteractiveAuthentication=no".to_owned());
         assert_eq!(record.args, expected);
 
         // The handoff carries the socket and token, and reaches the secret.
@@ -728,7 +954,14 @@ mod tests {
         assert_eq!(raw.args[4], "--");
         assert_eq!(
             raw.args[5..].to_vec(),
-            ["ssh", "--", "alice@example.com"].map(str::to_owned)
+            [
+                "ssh",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "--",
+                "alice@example.com"
+            ]
+            .map(str::to_owned)
         );
         assert!(handoff.is_file());
         assert_no_askpass_env(&raw);
@@ -769,9 +1002,112 @@ mod tests {
         assert_eq!(wrapped.args[4], "--");
         assert_eq!(
             wrapped.args[5..].to_vec(),
-            ["ssh", "--", "alice@example.com"].map(str::to_owned)
+            [
+                "ssh",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "--",
+                "alice@example.com"
+            ]
+            .map(str::to_owned)
         );
         assert_no_askpass_env(&wrapped);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vnc_temp_base_prefers_local_app_data_over_shared_temp() {
+        let base = vnc_temp_base_from(Some(std::ffi::OsString::from(
+            r"C:\Users\alice\AppData\Local",
+        )));
+        assert_eq!(
+            base,
+            PathBuf::from(r"C:\Users\alice\AppData\Local\pylora\tmp")
+        );
+        assert_eq!(
+            vnc_temp_base_from(None),
+            std::env::temp_dir(),
+            "without LOCALAPPDATA the system temp dir is the fallback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_password_expectation_pins_password_auth_and_disables_keyboard_interactive() {
+        let raw = spec("ssh", &["--", "alice@example.com"]);
+        let (attached, _handle) = attach_ssh_askpass_with_expectation(
+            raw,
+            secret("hunter2"),
+            crate::askpass::AskpassExpectation::TargetPassword {
+                host: "example.com".to_owned(),
+                username: Some("alice".to_owned()),
+            },
+        )
+        .expect("attach askpass");
+        let handoff = handoff_path(&attached).display().to_string();
+
+        assert_eq!(
+            attached.args,
+            [
+                "exec",
+                "--hold-on-error",
+                ASKPASS_HANDOFF_FLAG,
+                handoff.as_str(),
+                "--",
+                "ssh",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "-o",
+                "PreferredAuthentications=password",
+                "--",
+                "alice@example.com"
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_passphrase_expectation_disables_password_and_keyboard_interactive_auth() {
+        let record = spec(
+            "/opt/pylora/pylora",
+            &[
+                "record",
+                "--vault-root",
+                "/tmp/vault",
+                "--",
+                "ssh",
+                "alice@example.com",
+            ],
+        );
+        let (attached, _handle) = attach_ssh_askpass_with_expectation(
+            record,
+            secret("hunter2"),
+            crate::askpass::AskpassExpectation::KeyPassphrase {
+                key_path: Some("/home/alice/.ssh/id_ed25519".to_owned()),
+            },
+        )
+        .expect("attach askpass");
+
+        // The options land after the inner `ssh` token and before the
+        // destination argument (this spec carries no inner `--`).
+        let ssh_pos = attached
+            .args
+            .iter()
+            .position(|arg| arg == "ssh")
+            .expect("inner ssh token");
+        assert_eq!(
+            attached.args[ssh_pos..].to_vec(),
+            [
+                "ssh",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "-o",
+                "PasswordAuthentication=no",
+                "alice@example.com"
+            ]
+            .map(str::to_owned)
+        );
     }
 
     #[test]
@@ -854,15 +1190,38 @@ mod tests {
     }
 
     /// VNC password files this test binary created and did not remove yet.
+    ///
+    /// Password files live inside per-launch private directories, so scan
+    /// those directories as well as any legacy direct temp files.
     #[cfg(unix)]
     fn vnc_password_files() -> Vec<PathBuf> {
-        fs::read_dir(std::env::temp_dir())
+        let mut files = Vec::new();
+        for entry in fs::read_dir(std::env::temp_dir())
             .expect("temp dir")
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                let name = path.file_name()?.to_str()?;
-                (path.is_file() && name.starts_with(VNC_PASSWD_PREFIX)).then_some(path)
-            })
-            .collect()
+            .flatten()
+        {
+            let path = entry.path();
+            let Some(name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !name.starts_with(VNC_PASSWD_PREFIX) {
+                continue;
+            }
+            if path.is_file() {
+                files.push(path);
+            } else if path.is_dir() {
+                for inner in fs::read_dir(&path).expect("vnc private dir").flatten() {
+                    let inner_path = inner.path();
+                    if inner_path.is_file() {
+                        files.push(inner_path);
+                    }
+                }
+            }
+        }
+        files
     }
 }

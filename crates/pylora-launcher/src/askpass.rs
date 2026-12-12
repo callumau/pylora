@@ -45,6 +45,7 @@ const DIR_PREFIX: &str = "pa";
 const MAX_RUNTIME_DIR_LEN: usize = 64;
 const TOKEN_ENV: &str = "PYLORA_ASKPASS_TOKEN";
 const SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
+const HELPER_ENV: &str = "PYLORA_ASKPASS_HELPER";
 const ASKPASS_REQUIRE_ENV: &str = "SSH_ASKPASS_REQUIRE";
 const ASKPASS_ENV: &str = "SSH_ASKPASS";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -91,6 +92,93 @@ impl std::fmt::Debug for AskpassToken {
     }
 }
 
+/// Which prompts this server's secret may answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskpassExpectation {
+    /// Password for the target host (and optionally user), never a jump host,
+    /// key passphrase, or host-key confirmation prompt.
+    TargetPassword {
+        host: String,
+        username: Option<String>,
+    },
+    /// Passphrase for a specific (or any) private key file.
+    KeyPassphrase { key_path: Option<String> },
+    /// Matches any prompt (unit tests / explicit opt-in).
+    Any,
+}
+
+impl AskpassExpectation {
+    /// Whether `prompt` is one this expectation may answer.
+    #[must_use]
+    pub fn matches(&self, prompt: Option<&str>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::TargetPassword { host, username } => {
+                let Some(prompt) = prompt else { return false };
+                let lowered = prompt.to_ascii_lowercase();
+                let trimmed = lowered.trim_end();
+                // Anchor strictly to OpenSSH's exact password prompt shape:
+                // `<prefix>'s password:` or `<prefix>password:` at the end.
+                let Some(prefix) = trimmed
+                    .strip_suffix("'s password:")
+                    .or_else(|| trimmed.strip_suffix("password:"))
+                else {
+                    return false;
+                };
+                let prefix = prefix.trim_end();
+                let host_lowered = host.to_ascii_lowercase();
+                if host_lowered.is_empty() {
+                    return false;
+                }
+                // The prefix must *end* with the expected host (or
+                // `user@host`), preceded by `@`, a space, or the start of
+                // the prompt — never a mere substring, so
+                // `evil-target.internal` and `target.internal.evil.com`
+                // cannot collide with `target.internal`.
+                let ends_with_delimited = |needle: &str| -> bool {
+                    prefix.strip_suffix(needle).is_some_and(|rest| {
+                        rest.is_empty() || rest.ends_with('@') || rest.ends_with(' ')
+                    })
+                };
+                match username {
+                    Some(user) => {
+                        let user_host = format!("{}@{}", user.to_ascii_lowercase(), host_lowered);
+                        ends_with_delimited(&user_host)
+                    }
+                    None => ends_with_delimited(&host_lowered),
+                }
+            }
+            Self::KeyPassphrase { key_path } => {
+                let Some(prompt) = prompt else { return false };
+                let lowered = prompt.to_ascii_lowercase();
+                let trimmed = lowered.trim();
+                // Anchor strictly to OpenSSH's exact key-passphrase prompt:
+                // `Enter passphrase for key '<path>':`
+                if !trimmed.starts_with("enter passphrase for key '") || !trimmed.ends_with("':") {
+                    return false;
+                }
+                match key_path {
+                    Some(key) => {
+                        let Some(quoted) = trimmed
+                            .strip_prefix("enter passphrase for key '")
+                            .and_then(|rest| rest.strip_suffix("':"))
+                        else {
+                            return false;
+                        };
+                        let key_lowered = key.to_ascii_lowercase();
+                        let file_name = Path::new(key)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_ascii_lowercase);
+                        quoted == key_lowered || file_name.as_deref() == Some(quoted)
+                    }
+                    None => true,
+                }
+            }
+        }
+    }
+}
+
 /// Serves one secret to one token-bearing client, then cleans up.
 #[derive(Debug)]
 pub struct AskpassServer {
@@ -98,6 +186,7 @@ pub struct AskpassServer {
     socket_path: PathBuf,
     token: AskpassToken,
     secret: SecretString,
+    expectation: AskpassExpectation,
     listener: Option<UnixListener>,
 }
 
@@ -112,12 +201,26 @@ impl AskpassServer {
     /// Returns [`CoreError::Adapter`] when the directory or socket cannot be
     /// created, or when the socket permissions cannot be restricted.
     pub fn new(secret: SecretString) -> Result<Self, CoreError> {
+        Self::with_expectation(secret, AskpassExpectation::Any)
+    }
+
+    /// Create a private socket for `secret` that only answers prompts matching
+    /// `expectation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Adapter`] when the directory or socket cannot be
+    /// created, or when the socket permissions cannot be restricted.
+    pub fn with_expectation(
+        secret: SecretString,
+        expectation: AskpassExpectation,
+    ) -> Result<Self, CoreError> {
         let token = AskpassToken::new();
-        // Only a 48-bit slice of the token names the directory; the full token
-        // stays in `token` for authentication, so shortening the path costs no
-        // meaningful entropy (the socket itself is already `0600` in a `0700`
-        // directory).
-        let dir = askpass_base_dir().join(format!("{DIR_PREFIX}-{}", &token.as_str()[..12]));
+        // The directory gets its own independent random name: no bits of the
+        // auth token ever appear in a directory path (which surfaces in
+        // `argv` for handoff-based launches) or anywhere else on disk.
+        let dir_suffix = &Uuid::new_v4().simple().to_string()[..12];
+        let dir = askpass_base_dir().join(format!("{DIR_PREFIX}-{dir_suffix}"));
         create_private_dir(&dir)?;
 
         let socket_path = dir.join(SOCKET_FILE);
@@ -140,6 +243,7 @@ impl AskpassServer {
             socket_path,
             token,
             secret,
+            expectation,
             listener: Some(listener),
         })
     }
@@ -174,6 +278,7 @@ impl AskpassServer {
             (ASKPASS_REQUIRE_ENV.to_owned(), "force".to_owned()),
             (SOCKET_ENV.to_owned(), socket),
             (TOKEN_ENV.to_owned(), self.token.as_str().to_owned()),
+            (HELPER_ENV.to_owned(), "1".to_owned()),
         ]))
     }
 
@@ -198,7 +303,7 @@ impl AskpassServer {
         validate_handoff_field("askpass socket", &socket)?;
 
         let path = self.dir.join(HANDOFF_FILE);
-        let payload = Zeroizing::new(format!("{exe}\n{socket}\n{}\n", self.token.as_str()));
+        let payload = Zeroizing::new(format!("{exe}\n{socket}\n{}\n1\n", self.token.as_str()));
 
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -256,9 +361,16 @@ impl AskpassServer {
             .read_line(&mut request)
             .map_err(|error| CoreError::Adapter(format!("askpass read failed: {error}")))?;
 
-        if request.trim_end_matches(['\r', '\n']) != self.token.as_str() {
+        let line = request.trim_end_matches(['\r', '\n']);
+        let (client_token, client_prompt) = match line.split_once('\t') {
+            Some((token, prompt)) => (token, Some(prompt)),
+            None => (line, None),
+        };
+        if client_token != self.token.as_str() || !self.expectation.matches(client_prompt) {
+            let _ = stream.shutdown(Shutdown::Both);
             return Err(CoreError::Adapter(
-                "askpass request presented an invalid token".to_owned(),
+                "askpass request presented an invalid token or a prompt that does not match the expected prompt"
+                    .to_owned(),
             ));
         }
 
@@ -293,12 +405,13 @@ impl Drop for AskpassServer {
 /// The file is wiped and unlinked **before** it is parsed, so the one-time token
 /// never outlives the read even if parsing fails. The returned map is exactly the
 /// environment `ssh` needs: `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force`,
-/// `PYLORA_ASKPASS_SOCK` and `PYLORA_ASKPASS_TOKEN`.
+/// `PYLORA_ASKPASS_SOCK`, `PYLORA_ASKPASS_TOKEN` and
+/// `PYLORA_ASKPASS_HELPER=1`.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::Adapter`] when the file cannot be read or unlinked,
-/// is not UTF-8, does not contain exactly three non-empty lines, or a line
+/// is not UTF-8, does not contain exactly four non-empty lines, or a line
 /// carries control characters.
 pub fn read_and_unlink_handoff_file(path: &Path) -> Result<BTreeMap<String, String>, CoreError> {
     let contents = Zeroizing::new(fs::read(path).map_err(|error| {
@@ -320,23 +433,35 @@ pub fn read_and_unlink_handoff_file(path: &Path) -> Result<BTreeMap<String, Stri
     })?;
     let text = text.strip_suffix('\n').unwrap_or(text);
     let mut lines = text.split('\n');
-    let (Some(exe), Some(socket), Some(token), None) =
-        (lines.next(), lines.next(), lines.next(), lines.next())
-    else {
+    let (Some(exe), Some(socket), Some(token), Some(helper), None) = (
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+    ) else {
         return Err(CoreError::Adapter(format!(
-            "askpass handoff file '{}' must contain exactly three lines",
+            "askpass handoff file '{}' must contain exactly four lines",
             path.display()
         )));
     };
     validate_handoff_field("askpass executable", exe)?;
     validate_handoff_field("askpass socket", socket)?;
     validate_handoff_field("askpass token", token)?;
+    validate_handoff_field("askpass helper flag", helper)?;
+    if helper != "1" && helper != "PYLORA_ASKPASS_HELPER=1" {
+        return Err(CoreError::Adapter(format!(
+            "askpass handoff file '{}' has an invalid helper flag",
+            path.display()
+        )));
+    }
 
     Ok(BTreeMap::from([
         (ASKPASS_ENV.to_owned(), exe.to_owned()),
         (ASKPASS_REQUIRE_ENV.to_owned(), "force".to_owned()),
         (SOCKET_ENV.to_owned(), socket.to_owned()),
         (TOKEN_ENV.to_owned(), token.to_owned()),
+        (HELPER_ENV.to_owned(), "1".to_owned()),
     ]))
 }
 
@@ -350,6 +475,21 @@ pub fn read_and_unlink_handoff_file(path: &Path) -> Result<BTreeMap<String, Stri
 /// Returns [`CoreError::Adapter`] when the socket cannot be reached, the
 /// exchange fails, or the server rejected the token.
 pub fn fetch_askpass_secret(socket_path: &Path, token: &str) -> Result<SecretString, CoreError> {
+    fetch_askpass_secret_for_prompt(socket_path, token, None)
+}
+
+/// Fetch the secret, presenting the OpenSSH `prompt` so the server can check
+/// it against its [`AskpassExpectation`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Adapter`] when the socket cannot be reached, the
+/// exchange fails, or the server rejected the token or prompt.
+pub fn fetch_askpass_secret_for_prompt(
+    socket_path: &Path,
+    token: &str,
+    prompt: Option<&str>,
+) -> Result<SecretString, CoreError> {
     let mut stream = UnixStream::connect(socket_path).map_err(|error| {
         CoreError::Adapter(format!(
             "cannot reach askpass socket '{}': {error}",
@@ -361,7 +501,22 @@ pub fn fetch_askpass_secret(socket_path: &Path, token: &str) -> Result<SecretStr
         .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
         .map_err(|error| CoreError::Adapter(format!("askpass stream setup failed: {error}")))?;
 
-    let request = Zeroizing::new(format!("{token}\n"));
+    let request = Zeroizing::new(match prompt {
+        Some(prompt) => {
+            let single_line: String = prompt
+                .chars()
+                .map(|ch| {
+                    if matches!(ch, '\r' | '\n' | '\t') {
+                        ' '
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            format!("{token}\t{single_line}\n")
+        }
+        None => format!("{token}\n"),
+    });
     stream
         .write_all(request.as_bytes())
         .and_then(|()| stream.flush())
@@ -494,6 +649,27 @@ mod tests {
     }
 
     #[test]
+    fn directory_name_never_contains_token_bits() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let dir_name = server
+            .socket_path()
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .expect("dir name");
+        let suffix = dir_name.strip_prefix("pa-").expect("pa- prefix");
+        assert_eq!(suffix.len(), 12);
+        assert!(
+            !server.token().as_str().starts_with(suffix),
+            "directory suffix must be independent of the auth token"
+        );
+        assert!(
+            !dir_name.contains(&server.token().as_str()[..12]),
+            "no token prefix may appear in the directory path"
+        );
+    }
+
+    #[test]
     fn serves_the_secret_once_to_the_matching_token() {
         let mut server = AskpassServer::new(secret("hunter2")).expect("server");
         let socket = server.socket_path().to_path_buf();
@@ -539,6 +715,133 @@ mod tests {
     }
 
     #[test]
+    fn target_password_expectation_rejects_jump_host_and_accepts_target() {
+        let expectation = AskpassExpectation::TargetPassword {
+            host: "prod.example.com".to_owned(),
+            username: Some("alice".to_owned()),
+        };
+        assert!(!expectation.matches(Some("ops@bastion.example.com's password: ")));
+        assert!(expectation.matches(Some("alice@prod.example.com's password: ")));
+        assert!(!expectation.matches(Some(
+            "Enter passphrase for key '/home/alice/.ssh/id_ed25519': "
+        )));
+        assert!(!expectation.matches(Some(
+            "The authenticity of host 'prod.example.com' can't be established. Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+        )));
+        // Substring collisions and look-alike hosts are rejected, while a
+        // case-variant of the exact prompt still matches.
+        assert!(!expectation.matches(Some("alice@evil-prod.example.com's password: ")));
+        assert!(!expectation.matches(Some("alice@prod.example.com.evil.com's password: ")));
+        assert!(!expectation.matches(Some("bob@prod.example.com's password: ")));
+        assert!(!expectation.matches(Some("prod.example.com's password: extra")));
+        assert!(expectation.matches(Some("ALICE@PROD.EXAMPLE.COM'S PASSWORD:")));
+        assert!(!expectation.matches(None));
+
+        // Socket-level: a jump-host prompt is refused without the secret.
+        let mut server = AskpassServer::with_expectation(secret("hunter2"), expectation.clone())
+            .expect("server");
+        let socket = server.socket_path().to_path_buf();
+        let token = server.token().as_str().to_owned();
+        let handle = std::thread::spawn(move || server.serve_once());
+        let error = fetch_askpass_secret_for_prompt(
+            &socket,
+            &token,
+            Some("ops@bastion.example.com's password: "),
+        )
+        .expect_err("jump host prompt must be rejected");
+        assert!(!error.to_string().contains("hunter2"));
+        assert!(handle.join().expect("join server thread").is_err());
+        assert!(!socket.exists());
+
+        // Socket-level: the matching target prompt is accepted.
+        let mut server =
+            AskpassServer::with_expectation(secret("hunter2"), expectation).expect("server");
+        let socket = server.socket_path().to_path_buf();
+        let token = server.token().as_str().to_owned();
+        let handle = std::thread::spawn(move || server.serve_once());
+        let fetched = fetch_askpass_secret_for_prompt(
+            &socket,
+            &token,
+            Some("alice@prod.example.com's password: "),
+        )
+        .expect("matching prompt");
+        assert_eq!(fetched.expose_secret(), "hunter2");
+        handle.join().expect("join server thread").expect("serve");
+    }
+
+    #[test]
+    fn target_password_without_username_anchors_on_the_host() {
+        let expectation = AskpassExpectation::TargetPassword {
+            host: "target.internal".to_owned(),
+            username: None,
+        };
+        assert!(expectation.matches(Some("target.internal's password: ")));
+        assert!(expectation.matches(Some("alice@target.internal's password: ")));
+        assert!(expectation.matches(Some("target.internal password:")));
+        assert!(!expectation.matches(Some("alice@evil-target.internal's password: ")));
+        assert!(!expectation.matches(Some("alice@target.internal.evil.com's password: ")));
+        assert!(!expectation.matches(Some("password:")));
+        assert!(!expectation.matches(Some(
+            "Enter passphrase for key '/home/alice/.ssh/id_ed25519': "
+        )));
+    }
+
+    #[test]
+    fn key_passphrase_expectation_rejects_server_password_and_accepts_key_prompt() {
+        let expectation = AskpassExpectation::KeyPassphrase {
+            key_path: Some("/home/alice/.ssh/id_ed25519".to_owned()),
+        };
+        assert!(!expectation.matches(Some("alice@prod.example.com's password: ")));
+        assert!(expectation.matches(Some(
+            "Enter passphrase for key '/home/alice/.ssh/id_ed25519': "
+        )));
+        // The quoted path must match the expected key exactly (or its
+        // basename): a different key or a look-alike suffix is rejected.
+        assert!(!expectation.matches(Some("Enter passphrase for key '/home/alice/.ssh/id_rsa': ")));
+        assert!(!expectation.matches(Some(
+            "Enter passphrase for key '/home/alice/.ssh/evil_id_ed25519': "
+        )));
+        assert!(expectation.matches(Some("Enter passphrase for key 'id_ed25519': ")));
+        // Unquoted key prompts are not OpenSSH's exact format: rejected.
+        assert!(!expectation.matches(Some("Enter passphrase for key id_ed25519: ")));
+        // Substring collisions and look-alike hosts are rejected.
+        assert!(!expectation.matches(Some("alice@evil-prod.example.com's password: ")));
+        assert!(!expectation.matches(Some("alice@prod.example.com.evil.com's password: ")));
+        assert!(!expectation.matches(Some("bob@prod.example.com's password: ")));
+        assert!(!expectation.matches(Some("prod.example.com's password: extra")));
+        assert!(!expectation.matches(Some("ALICE@PROD.EXAMPLE.COM'S PASSWORD:")));
+        assert!(!expectation.matches(None));
+
+        let mut server = AskpassServer::with_expectation(secret("hunter2"), expectation.clone())
+            .expect("server");
+        let socket = server.socket_path().to_path_buf();
+        let token = server.token().as_str().to_owned();
+        let handle = std::thread::spawn(move || server.serve_once());
+        let error = fetch_askpass_secret_for_prompt(
+            &socket,
+            &token,
+            Some("alice@prod.example.com's password: "),
+        )
+        .expect_err("server password prompt must be rejected for a key passphrase");
+        assert!(!error.to_string().contains("hunter2"));
+        assert!(handle.join().expect("join server thread").is_err());
+
+        let mut server =
+            AskpassServer::with_expectation(secret("hunter2"), expectation).expect("server");
+        let socket = server.socket_path().to_path_buf();
+        let token = server.token().as_str().to_owned();
+        let handle = std::thread::spawn(move || server.serve_once());
+        let fetched = fetch_askpass_secret_for_prompt(
+            &socket,
+            &token,
+            Some("Enter passphrase for key '/home/alice/.ssh/id_ed25519': "),
+        )
+        .expect("matching key prompt");
+        assert_eq!(fetched.expose_secret(), "hunter2");
+        handle.join().expect("join server thread").expect("serve");
+    }
+
+    #[test]
     fn removes_socket_and_directory_on_drop() {
         let server = AskpassServer::new(secret("hunter2")).expect("server");
         let socket = server.socket_path().to_path_buf();
@@ -572,6 +875,11 @@ mod tests {
             env.get("PYLORA_ASKPASS_SOCK").map(String::as_str),
             Some(server.socket_path().to_str().expect("utf-8 socket path"))
         );
+        assert_eq!(
+            env.get("PYLORA_ASKPASS_HELPER").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(env.get(HELPER_ENV).map(String::as_str), Some("1"));
         assert!(!env.values().any(|value| value.contains("hunter2")));
         assert!(!format!("{server:?}").contains("hunter2"));
     }
@@ -601,6 +909,8 @@ mod tests {
         assert_eq!(mode, 0o600);
         let written = fs::read(&path).expect("handoff bytes");
         assert!(!written.windows(7).any(|window| window == b"hunter2"));
+        let written_text = String::from_utf8(written.clone()).expect("handoff utf-8");
+        assert_eq!(written_text.lines().last(), Some("1"));
 
         let env = read_and_unlink_handoff_file(&path).expect("read handoff");
         assert_eq!(
@@ -620,6 +930,7 @@ mod tests {
                     "PYLORA_ASKPASS_TOKEN".to_owned(),
                     server.token().as_str().to_owned(),
                 ),
+                ("PYLORA_ASKPASS_HELPER".to_owned(), "1".to_owned()),
             ])
         );
         // Consumed: the token is gone from disk and a second read fails.

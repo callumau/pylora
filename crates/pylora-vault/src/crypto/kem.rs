@@ -53,9 +53,10 @@ impl HybridKemKeypair {
     ///
     /// Returns [`VaultError::Random`] when the system CSPRNG fails.
     pub fn generate(recipient_id: impl Into<String>) -> Result<Self, VaultError> {
-        let ml_kem_seed = Zeroizing::new(Seed::from(random_array::<64>()?));
+        let ml_kem_seed = Zeroizing::new(Seed::from(*Zeroizing::new(random_array::<64>()?)));
         let ml_kem_decapsulation_key = DecapsulationKey::from_seed(*ml_kem_seed);
-        let x25519_static_secret = StaticSecret::from(random_array::<32>()?);
+        let x25519_seed = Zeroizing::new(random_array::<32>()?);
+        let x25519_static_secret = StaticSecret::from(*x25519_seed);
 
         Ok(Self {
             recipient_id: recipient_id.into(),
@@ -132,7 +133,7 @@ pub fn wrap_vmk_for_recipient(
         vault_id,
         &recipient.recipient_id,
     )?;
-    let nonce = random_array::<24>()?;
+    let nonce = Zeroizing::new(random_array::<24>()?);
     let aad = kem_context(vault_id, &recipient.recipient_id);
     let ciphertext = seal_bytes(&wrapping_key, &nonce, aad.as_bytes(), vmk.as_bytes())?;
 
@@ -140,7 +141,7 @@ pub fn wrap_vmk_for_recipient(
         recipient_id: recipient.recipient_id.clone(),
         ml_kem_ct_b64: b64_encode(ml_kem_ct.as_ref()),
         x25519_ephemeral_pk_b64: b64_encode(ephemeral_pk.as_bytes()),
-        nonce_b64: b64_encode(&nonce),
+        nonce_b64: b64_encode(&*nonce),
         ciphertext_b64: b64_encode(&ciphertext),
     })
 }
@@ -184,7 +185,7 @@ pub fn unwrap_vmk_for_recipient(
         vault_id,
         &wrapped.recipient_id,
     )?;
-    let nonce = decode_nonce(&wrapped.nonce_b64)?;
+    let nonce = Zeroizing::new(decode_nonce(&wrapped.nonce_b64)?);
     let ciphertext = b64_decode(&wrapped.ciphertext_b64)?;
     let aad = kem_context(vault_id, &wrapped.recipient_id);
     let plaintext = Zeroizing::new(open_bytes(

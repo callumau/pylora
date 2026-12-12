@@ -2,11 +2,14 @@
 //!
 //! Equipment fleets span from servers that speak hybrid post-quantum key
 //! exchange down to ancient switches that only offer
-//! `diffie-hellman-group1-sha1`. [`probe_ssh_algorithms`] walks an ordered
-//! ladder of [`SshCryptoProfile`]s, from [`SshSecurityTier::PostQuantum`] down
-//! to [`SshSecurityTier::AncientLegacy`], invoking the system `ssh` client with
+//! `diffie-hellman-group1-sha1`. [`probe_ssh_algorithms`] walks the full
+//! ordered ladder of [`SshCryptoProfile`]s from
+//! [`SshSecurityTier::PostQuantum`] down to
+//! [`SshSecurityTier::AncientLegacy`], invoking the system `ssh` client with
 //! explicit algorithm lists and classifying the handshake result from its
-//! stderr.
+//! stderr, so legacy devices (e.g. over a secure VPN, see `THREAT-MODEL.md`
+//! N2) can negotiate the `Legacy` / `AncientLegacy` rungs when the stronger
+//! tiers fail, while PQC/Modern are still preferred first.
 //!
 //! The winning profile is persisted with [`apply_profile_to_extra`] so every
 //! later launch reuses exactly the negotiated algorithms. The algorithm strings
@@ -290,6 +293,47 @@ fn local_list(wanted: &str, supported: Option<&BTreeSet<String>>) -> Option<Stri
 /// [`CoreError::Adapter`] when `ssh` cannot be spawned, the host is unreachable,
 /// or no profile negotiates.
 pub fn probe_ssh_algorithms(host: &str, port: Option<u16>) -> Result<SshProbeResult, CoreError> {
+    probe_ssh_algorithms_inner(host, port, true)
+}
+
+/// Probe `host` including the `Legacy` / `AncientLegacy` rungs.
+///
+/// [`probe_ssh_algorithms`] now walks the same full ladder; this entry point
+/// is retained for explicit legacy opt-in callers.
+///
+/// # Errors
+///
+/// Same as [`probe_ssh_algorithms`].
+pub fn probe_ssh_algorithms_with_legacy(
+    host: &str,
+    port: Option<u16>,
+) -> Result<SshProbeResult, CoreError> {
+    probe_ssh_algorithms_inner(host, port, true)
+}
+
+/// Profiles walked by a probe: the full ladder (PostQuantum first, down to
+/// AncientLegacy) when `include_legacy` is set, or only
+/// PostQuantum/Modern/Compat otherwise.
+fn probe_profiles(include_legacy: bool) -> Vec<&'static SshCryptoProfile> {
+    security_profiles()
+        .iter()
+        .filter(|profile| {
+            include_legacy
+                || matches!(
+                    profile.tier,
+                    SshSecurityTier::PostQuantum
+                        | SshSecurityTier::Modern
+                        | SshSecurityTier::Compat
+                )
+        })
+        .collect()
+}
+
+fn probe_ssh_algorithms_inner(
+    host: &str,
+    port: Option<u16>,
+    include_legacy: bool,
+) -> Result<SshProbeResult, CoreError> {
     validate_hostname(host)?;
     let port = port.unwrap_or(DEFAULT_SSH_PORT);
 
@@ -311,7 +355,7 @@ pub fn probe_ssh_algorithms(host: &str, port: Option<u16>) -> Result<SshProbeRes
 
     let mut last_stderr = String::new();
 
-    for profile in security_profiles() {
+    for profile in probe_profiles(include_legacy) {
         let Some(kex) = local_list(profile.kex_algorithms, kex_supported.as_ref()) else {
             continue;
         };
@@ -461,6 +505,33 @@ mod tests {
                 profile.tier
             );
         }
+    }
+
+    #[test]
+    fn default_probe_ladder_includes_full_ladder_preferring_pqc_first() {
+        // `probe_ssh_algorithms` walks the full ladder (include_legacy=true),
+        // preferring PostQuantum/Modern/Compat before Legacy/AncientLegacy.
+        let default_tiers: Vec<SshSecurityTier> =
+            probe_profiles(true).iter().map(|p| p.tier).collect();
+        assert_eq!(
+            default_tiers,
+            [
+                SshSecurityTier::PostQuantum,
+                SshSecurityTier::Modern,
+                SshSecurityTier::Compat,
+                SshSecurityTier::Legacy,
+                SshSecurityTier::AncientLegacy,
+            ]
+        );
+        assert!(default_tiers.contains(&SshSecurityTier::Legacy));
+        assert!(default_tiers.contains(&SshSecurityTier::AncientLegacy));
+
+        let legacy_tiers: Vec<SshSecurityTier> =
+            probe_profiles(true).iter().map(|p| p.tier).collect();
+        assert_eq!(legacy_tiers.len(), 5);
+        assert_eq!(legacy_tiers[0], SshSecurityTier::PostQuantum);
+        assert_eq!(legacy_tiers[3], SshSecurityTier::Legacy);
+        assert_eq!(legacy_tiers[4], SshSecurityTier::AncientLegacy);
     }
 
     #[test]

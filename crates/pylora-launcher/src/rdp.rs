@@ -81,7 +81,9 @@ impl ProtocolAdapter for RdpProtocolAdapter {
             // passed as `/p:`.
             args.push(format!("/u:{user}"));
         }
-        args.push("/cert:tofu".to_owned());
+        // Certificate verification is never downgraded to TOFU on the say-so
+        // of an untrusted shared vault.
+        args.push("/cert:verify".to_owned());
         args.push("+dynamic-resolution".to_owned());
 
         Ok(LaunchSpec {
@@ -136,7 +138,7 @@ mod tests {
             [
                 "/v:example.com:3390",
                 "/u:alice",
-                "/cert:tofu",
+                "/cert:verify",
                 "+dynamic-resolution",
             ]
             .map(str::to_owned)
@@ -156,7 +158,7 @@ mod tests {
             .expect("launch spec");
         assert_eq!(
             spec.args,
-            ["/v:example.com:3389", "/cert:tofu", "+dynamic-resolution"].map(str::to_owned)
+            ["/v:example.com:3389", "/cert:verify", "+dynamic-resolution"].map(str::to_owned)
         );
     }
 
@@ -179,11 +181,26 @@ mod tests {
             [
                 "/v:prod.internal:3389",
                 "/u:deploy",
-                "/cert:tofu",
+                "/cert:verify",
                 "+dynamic-resolution",
             ]
             .map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn shared_vault_cannot_downgrade_certificate_verification_to_tofu() {
+        let mut conn = connection("example.com", Some("alice"), None);
+        conn.extra.insert("rdp_cert_tofu".to_owned(), "true".into());
+        let spec = RdpProtocolAdapter::default()
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+        assert!(
+            spec.args.iter().any(|arg| arg == "/cert:verify"),
+            "{:?}",
+            spec.args
+        );
+        assert!(!spec.args.iter().any(|arg| arg == "/cert:tofu"));
     }
 
     #[test]

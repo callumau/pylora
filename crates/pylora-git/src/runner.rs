@@ -5,19 +5,35 @@
 //! through a shell, and translates a non-zero exit into
 //! [`GitError::CommandFailed`] so callers can surface `stderr` verbatim.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{GitError, GitInvocation, validate_commit_sha};
+use crate::{
+    GitError, GitInvocation, redact_arg_credentials, redact_credentials, validate_commit_sha,
+};
 
 /// Defence-in-depth `.gitignore` entries for a vault working tree.
 ///
 /// Local overlays, logs and raw captures must never be committable, even if a
 /// future overlay writer is pointed at a tracked directory by mistake.
-const VAULT_GITIGNORE_ENTRIES: [&str; 5] =
-    ["*.local.json", "overlays/", "logs/", "*.raw", "*.cast"];
+const VAULT_GITIGNORE_ENTRIES: [&str; 6] = [
+    "*.local.json",
+    "overlays/",
+    "logs/",
+    "*.raw",
+    "*.cast",
+    "*.log",
+];
+
+/// Upper bound on captured `git` output, per stream (16 MiB).
+pub const MAX_GIT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Uniquifies atomic-write temp files created by `ensure_ignore_entries`.
+static IGNORE_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const GITIGNORE_FILE: &str = ".gitignore";
 
@@ -79,15 +95,25 @@ pub struct GitRepo {
 impl GitRepo {
     /// Attach to an existing working tree.
     ///
+    /// `root` must itself carry a `.git` entry (directory or worktree file,
+    /// never a symlink): a plain subdirectory of an unrelated parent
+    /// repository is rejected instead of silently attaching to that parent.
+    ///
     /// # Errors
     ///
-    /// Returns [`GitError::RepoPathMissing`] when `root` is not a directory.
+    /// Returns [`GitError::RepoPathMissing`] when `root` is not a directory,
+    /// has no `.git`, or its `.git` is a symlink.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, GitError> {
         let root = root.into();
         if !root.is_dir() {
             return Err(GitError::RepoPathMissing(root));
         }
-        Ok(Self { root })
+        let git_path = root.join(".git");
+        match fs::symlink_metadata(&git_path) {
+            Ok(metadata) if !metadata.file_type().is_symlink() => Ok(Self { root }),
+            Ok(_) => Err(GitError::RepoPathMissing(git_path)),
+            Err(_) => Err(GitError::RepoPathMissing(git_path)),
+        }
     }
 
     /// Create `root` if needed and initialise a repository inside it.
@@ -106,7 +132,8 @@ impl GitRepo {
             create_private_dir(&root)?;
         }
 
-        let repo = Self::open(root)?;
+        // Bypass `open`: there is no `.git` until `git init` below creates it.
+        let repo = Self { root };
         repo.run(&GitInvocation::new().init(initial_branch)?)?;
         // Vault JSON is canonical LF; never let Git rewrite it to CRLF.
         repo.config_local("core.autocrlf", "false")?;
@@ -412,66 +439,272 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Idempotently add Pylora's local-artifact entries to `.gitignore`.
+    /// Idempotently add Pylora's local-artifact entries to `.gitignore` and
+    /// to `.git/info/exclude`.
     ///
-    /// Existing lines are preserved and the file always ends with a newline.
+    /// Existing lines are preserved and both files always end with a
+    /// newline. Mirroring the entries into the (never committed) exclude
+    /// file is defence-in-depth alongside `.gitignore`: even if a negated
+    /// or nested ignore file were committed by mistake, the local exclude
+    /// file still carries the vault's own protection entries.
+    ///
+    /// Neither target is ever written through a symlink: a symlinked
+    /// `.gitignore`/`exclude` is refused, and writes go through a
+    /// `create_new` temp file plus `fs::rename`.
     ///
     /// # Errors
     ///
-    /// Returns [`GitError::Io`] when the file cannot be read or written.
+    /// Returns [`GitError::Io`] when a file cannot be read or written, or
+    /// when a target (or `.git` / `.git/info`) is a symlink.
     pub fn ensure_vault_gitignore(&self) -> Result<(), GitError> {
-        let path = self.root.join(GITIGNORE_FILE);
-        let existing = match fs::read_to_string(&path) {
-            Ok(contents) => Some(contents),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(GitError::Io(format!("{}: {error}", path.display()))),
-        };
+        ensure_ignore_entries(&self.root.join(GITIGNORE_FILE))?;
+        self.ensure_git_info_exclude()
+    }
 
-        let mut contents = existing.clone().unwrap_or_default();
-        if !contents.is_empty() && !contents.ends_with('\n') {
-            contents.push('\n');
+    /// Mirror the defence entries into `.git/info/exclude`.
+    ///
+    /// Skipped when `.git` is a worktree gitdir *file* (missing `.git`
+    /// likewise): there is no local `info/` directory to write without
+    /// resolving the gitdir indirection.
+    fn ensure_git_info_exclude(&self) -> Result<(), GitError> {
+        let git_dir = self.root.join(".git");
+        let metadata = match fs::symlink_metadata(&git_dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(GitError::Io(format!("{}: {error}", git_dir.display())));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(refusing_symlink(&git_dir));
         }
-        for entry in VAULT_GITIGNORE_ENTRIES {
-            if !contents.lines().any(|line| line.trim() == entry) {
-                contents.push_str(entry);
-                contents.push('\n');
+        if !metadata.is_dir() {
+            return Ok(());
+        }
+
+        let info_dir = git_dir.join("info");
+        match fs::symlink_metadata(&info_dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(refusing_symlink(&info_dir));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(GitError::Io(format!(
+                    "{}: not a directory",
+                    info_dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&info_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&info_dir).map_err(|error| {
+                        GitError::Io(format!("{}: {error}", info_dir.display()))
+                    })?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(refusing_symlink(&info_dir));
+                    }
+                }
+                Err(error) => {
+                    return Err(GitError::Io(format!("{}: {error}", info_dir.display())));
+                }
+            },
+            Err(error) => {
+                return Err(GitError::Io(format!("{}: {error}", info_dir.display())));
             }
         }
-
-        if existing.as_deref() != Some(contents.as_str()) {
-            fs::write(&path, contents)
-                .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?;
-        }
-        Ok(())
+        ensure_ignore_entries(&info_dir.join("exclude"))
     }
 }
 
-/// Spawn `git` in `current_dir` with the invocation's argv and captured output.
+/// Error for a path that must never be followed because it is a symlink.
+fn refusing_symlink(path: &Path) -> GitError {
+    GitError::Io(format!(
+        "{}: refusing to follow symlinked file",
+        path.display()
+    ))
+}
+
+/// Idempotently append the vault defence entries to the ignore file at
+/// `path`, refusing to read or write through a symlink.
+fn ensure_ignore_entries(path: &Path) -> Result<(), GitError> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(refusing_symlink(path));
+        }
+        Ok(_) => Some(
+            fs::read_to_string(path)
+                .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?,
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(GitError::Io(format!("{}: {error}", path.display()))),
+    };
+
+    let mut contents = existing.clone().unwrap_or_default();
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    // A defence entry already present can still lose to a later `!`
+    // negation line (the last matching pattern wins in gitignore), so
+    // re-append it at the end in that case. Checking the last occurrence
+    // keeps this idempotent: a re-appended entry now follows the negation.
+    let existing_lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    for entry in VAULT_GITIGNORE_ENTRIES {
+        let needs_append = match existing_lines.iter().rposition(|line| line.trim() == entry) {
+            None => true,
+            Some(position) => existing_lines[position + 1..]
+                .iter()
+                .any(|line| line.trim().starts_with('!')),
+        };
+        if needs_append {
+            contents.push_str(entry);
+            contents.push('\n');
+        }
+    }
+
+    if existing.as_deref() != Some(contents.as_str()) {
+        write_file_atomically(path, &contents)?;
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` via a `create_new` temp file in the same
+/// directory plus `fs::rename`, so an existing (or concurrently planted)
+/// symlink at `path` is replaced itself rather than followed.
+fn write_file_atomically(path: &Path, contents: &str) -> Result<(), GitError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| GitError::Io(format!("{}: missing parent directory", path.display())))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let leaf_name = path.file_name().map_or_else(
+        || "ignore".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    for _ in 0..16 {
+        let temp_path = parent.join(format!(
+            ".pylora-ignore-{}-{nanos}-{}-{leaf_name}.tmp",
+            std::process::id(),
+            IGNORE_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut temp_file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(GitError::Io(format!("{}: {error}", temp_path.display())));
+            }
+        };
+        let write_result = temp_file
+            .write_all(contents.as_bytes())
+            .and_then(|()| temp_file.flush());
+        drop(temp_file);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(GitError::Io(format!("{}: {error}", temp_path.display())));
+        }
+        if let Err(error) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(GitError::Io(format!("{}: {error}", path.display())));
+        }
+        return Ok(());
+    }
+    Err(GitError::Io(format!(
+        "{}: could not create a temporary file in {}",
+        path.display(),
+        parent.display()
+    )))
+}
+
+/// Spawn `git` in `current_dir` with the invocation's argv and captured
+/// output, capping each captured stream at [`MAX_GIT_OUTPUT_BYTES`] so a
+/// multi-gigabyte diff cannot OOM the process.
 fn run_git(current_dir: &Path, invocation: &GitInvocation) -> Result<GitOutput, GitError> {
-    let output = Command::new(invocation.program())
+    run_git_bounded(current_dir, invocation, MAX_GIT_OUTPUT_BYTES)
+}
+
+/// [`run_git`] with an explicit per-stream capture cap (tests use a small
+/// cap instead of generating 16 MiB of output).
+fn run_git_bounded(
+    current_dir: &Path,
+    invocation: &GitInvocation,
+    max_output_bytes: u64,
+) -> Result<GitOutput, GitError> {
+    let mut child = Command::new(invocation.program())
         .current_dir(current_dir)
         .args(invocation.args())
         .envs(invocation.env())
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| GitError::SpawnFailed(format!("{}: {error}", invocation.program())))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // Read both pipes concurrently on scoped threads: a child that fills
+    // one pipe while we block reading the other would otherwise deadlock.
+    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let (stdout_bytes, stderr_bytes, status) = std::thread::scope(|scope| {
+        let stdout_thread = scope.spawn(|| read_capped(&mut stdout_pipe, max_output_bytes));
+        let stderr_thread = scope.spawn(|| read_capped(&mut stderr_pipe, max_output_bytes));
+        let status = child.wait();
+        let stdout = stdout_thread
+            .join()
+            .expect("stdout reader thread panicked")
+            .map_err(|error| GitError::Io(format!("reading git stdout: {error}")));
+        let stderr = stderr_thread
+            .join()
+            .expect("stderr reader thread panicked")
+            .map_err(|error| GitError::Io(format!("reading git stderr: {error}")));
+        match (status, stdout, stderr) {
+            (Ok(status), Ok(stdout), Ok(stderr)) => Ok((stdout, stderr, status)),
+            (Err(error), _, _) => Err(GitError::SpawnFailed(format!(
+                "{}: {error}",
+                invocation.program()
+            ))),
+            (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+        }
+    })?;
 
-    if !output.status.success() {
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if !status.success() {
         return Err(GitError::CommandFailed {
-            args: invocation.args().to_vec(),
-            exit_code: output.status.code(),
-            stderr,
+            // Never let a credential embedded in argv (e.g. a URL) leak
+            // into an error message or UI notice.
+            args: redact_arg_credentials(invocation.args()),
+            exit_code: status.code(),
+            // `git` frequently echoes the offending URL in its diagnostics.
+            stderr: redact_credentials(&stderr),
         });
     }
 
     Ok(GitOutput {
         stdout,
         stderr,
-        exit_code: output.status.code().unwrap_or(0),
+        exit_code: status.code().unwrap_or(0),
     })
+}
+
+/// Read `reader` to EOF, keeping at most `max_bytes` and draining (and
+/// discarding) anything beyond the cap so the child never blocks on a
+/// full pipe. Uses `take(max_bytes + 1)` so a single byte past the cap is
+/// enough to detect overflow.
+fn read_capped(reader: &mut impl Read, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let mut captured = Vec::new();
+    limited.read_to_end(&mut captured)?;
+    if captured.len() as u64 > max_bytes {
+        captured.truncate(max_bytes as usize);
+        let mut rest = limited.into_inner();
+        io::copy(&mut rest, &mut io::sink())?;
+    }
+    Ok(captured)
 }
 
 /// Parse porcelain v1 records (`XY path`, renames as `XY old -> new`).
@@ -779,6 +1012,108 @@ mod tests {
                 "entry {entry} should appear exactly once"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_vault_gitignore_rejects_a_symlinked_gitignore() {
+        let temp = TempDir::new("gitignore-symlink");
+        let repo = init_repo(&temp.path().join("vault"));
+        let target = temp.path().join("target-gitignore");
+        fs::write(&target, "keep me\n").expect("write target");
+        std::os::unix::fs::symlink(&target, repo.root().join(GITIGNORE_FILE))
+            .expect("symlink .gitignore");
+
+        let error = repo.ensure_vault_gitignore().expect_err("must refuse");
+        assert!(matches!(error, GitError::Io(_)), "{error:?}");
+        // The symlink target must not have been read through or truncated.
+        assert_eq!(fs::read_to_string(&target).expect("read"), "keep me\n");
+    }
+
+    #[test]
+    fn ensure_vault_gitignore_populates_git_info_exclude() {
+        let temp = TempDir::new("git-exclude");
+        let repo = init_repo(&temp.path().join("vault"));
+        repo.ensure_vault_gitignore().expect("ensure");
+
+        let exclude = repo.root().join(".git").join("info").join("exclude");
+        let contents = fs::read_to_string(&exclude).expect("read exclude");
+        for entry in VAULT_GITIGNORE_ENTRIES {
+            assert!(
+                contents.lines().any(|line| line == entry),
+                "missing {entry}"
+            );
+        }
+        assert!(contents.lines().any(|line| line == "*.log"));
+        assert!(contents.ends_with('\n'));
+
+        // Idempotent: a second pass adds no duplicates.
+        repo.ensure_vault_gitignore().expect("ensure again");
+        assert_eq!(fs::read_to_string(&exclude).expect("read"), contents);
+    }
+
+    #[test]
+    fn open_rejects_a_plain_subdirectory_of_a_parent_repository() {
+        let temp = TempDir::new("open-subdir");
+        let parent = init_repo(&temp.path().join("parent"));
+        let subdir = parent.root().join("plain-subdir");
+        fs::create_dir_all(&subdir).expect("create subdir");
+
+        assert!(GitRepo::open(parent.root()).is_ok());
+        // `git` would happily operate on the parent repo from here; Pylora
+        // must not silently attach to it.
+        assert_eq!(
+            GitRepo::open(&subdir),
+            Err(GitError::RepoPathMissing(subdir.join(".git")))
+        );
+    }
+
+    #[test]
+    fn bounded_output_capture_truncates_and_drains() {
+        assert_eq!(MAX_GIT_OUTPUT_BYTES, 16 * 1024 * 1024);
+
+        // Directly: the capture stops at the cap and the reader is drained.
+        let mut cursor = std::io::Cursor::new(vec![b'x'; 100]);
+        let captured = read_capped(&mut cursor, 10).expect("read capped");
+        assert_eq!(captured.len(), 10);
+        assert_eq!(cursor.position(), 100);
+
+        // Through a real `git` invocation with a small test cap.
+        let temp = TempDir::new("bounded");
+        let repo = init_repo(&temp.path().join("vault"));
+        fs::write(repo.root().join("vault.json"), "{}\n").expect("write");
+        repo.add(&["vault.json".to_owned()]).expect("add");
+        repo.commit("vault: initial").expect("commit");
+        let output = run_git_bounded(repo.root(), &GitInvocation::new().log(1).expect("log"), 8)
+            .expect("bounded log");
+        assert_eq!(output.stdout.len(), 8);
+        assert!(output.stderr.len() <= 8);
+    }
+
+    #[test]
+    fn command_failed_redacts_credentials_from_args() {
+        let temp = TempDir::new("redact-args");
+        let repo = init_repo(&temp.path().join("vault"));
+        let mut invocation = GitInvocation::new();
+        invocation.args = vec![
+            "show".to_owned(),
+            "--format=".to_owned(),
+            "https://user:hunter2@example.com/repo.git?token=abc123".to_owned(),
+            "--".to_owned(),
+        ];
+        let error = run_git(repo.root(), &invocation).expect_err("must fail");
+        let GitError::CommandFailed { args, .. } = &error else {
+            panic!("expected CommandFailed, got {error:?}");
+        };
+        let joined = args.join(" ");
+        assert!(!joined.contains("hunter2"), "{joined}");
+        assert!(!joined.contains("abc123"), "{joined}");
+        assert!(joined.contains("***"), "{joined}");
+        // `git` echoes the bad rev in stderr too: the rendered error must
+        // not leak the credentials either.
+        let rendered = error.to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("abc123"), "{rendered}");
     }
 
     #[test]
@@ -1299,7 +1634,16 @@ mod tests {
     #[test]
     fn remote_url_fails_outside_a_repository_instead_of_reporting_absence() {
         let temp = TempDir::new("not-a-repo");
-        let repo = GitRepo::open(temp.path()).expect("open plain directory");
+        // Public `open` refuses a directory without its own `.git`…
+        assert_eq!(
+            GitRepo::open(temp.path()),
+            Err(GitError::RepoPathMissing(temp.path().join(".git")))
+        );
+        // …and a handle forced onto such a directory still surfaces the
+        // real git failure instead of reporting the remote as absent.
+        let repo = GitRepo {
+            root: temp.path().to_path_buf(),
+        };
         assert!(matches!(
             repo.remote_url("origin"),
             Err(GitError::CommandFailed { .. })
