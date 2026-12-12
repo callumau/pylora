@@ -1,0 +1,356 @@
+/**
+ * TypeScript mirror of the Tauri IPC surface in `crates/pylora-gui/src/ipc.rs`.
+ *
+ * Every DTO is `camelCase` on the wire and every optional Rust field arrives as
+ * `null` (never `undefined`). Command payloads follow the same rule; Tauri v2
+ * maps JS camelCase arguments onto snake_case Rust parameters.
+ */
+
+export type ToneId = 'idle' | 'success' | 'warning' | 'error'
+export type ProtocolFilterId = 'all' | 'ssh' | 'rdp' | 'vnc'
+export type ProtocolId = 'ssh' | 'rdp' | 'vnc'
+export type GitScopeId = 'selected-connection' | 'entire-vault'
+export type GitSyncModeId = 'instant' | 'manual'
+export type LogLayoutId = 'year-month' | 'flat'
+
+export interface VaultDto {
+  name: string
+  root: string
+  branch: string
+  encrypted: boolean
+  active: boolean
+  expanded: boolean
+  connectionCount: number
+}
+
+export interface ActiveVaultDto {
+  name: string
+  root: string
+  branch: string
+  encrypted: boolean
+  locked: boolean
+  lockLabel: string
+  lockTone: ToneId
+  modeLabel: string
+  gitRemote: string
+  workingTreeSummary: string
+  /** Whether this vault's passphrase is cached in the OS keychain. */
+  hasKeychainPassphrase: boolean
+}
+
+export interface FolderDto {
+  id: string
+  name: string
+  parentId: string | null
+  depth: number
+  hasChildren: boolean
+  expanded: boolean
+  count: number
+}
+
+/** Complete folder tree for one vault, for the folder picker. */
+export interface VaultFolderTreeDto {
+  vaultName: string
+  vaultRoot: string
+  branch: string
+  active: boolean
+  locked: boolean
+  encrypted: boolean
+  folders: FolderDto[]
+}
+
+export interface ConnectionDto {
+  id: string
+  name: string
+  /** Display label (`SSH`, `RDP`, `VNC`). */
+  protocol: string
+  host: string
+  port: number
+  /** Username template as stored in the vault. */
+  username: string | null
+  resolvedUsername: string | null
+  folderId: string | null
+  folderPath: string
+  tags: string[]
+  authMethod: string | null
+  authMethodLabel: string
+  identityId: string | null
+  identityName: string | null
+  /** Secret reference URI (`op://…`), never a secret value. */
+  secretRef: string | null
+  jumpHost: string | null
+  identityFile: string | null
+  loggingEnabled: boolean
+  hasLocalOverride: boolean
+  /** Shared-vault secret still needs one-time local approval for this host. */
+  secretApprovalRequired: boolean
+  /** Resolved secret reference URI awaiting approval, never a value. */
+  pendingSecretRef: string | null
+  /** Resolved host the pending secret reference would be used against. */
+  pendingSecretHost: string | null
+  /** Local per-connection username override (`null` while locked). */
+  localOverrideUsername: string | null
+  /** Local per-connection identity override UUID (`null` while locked). */
+  localOverrideIdentityId: string | null
+  sshCipherTier: string | null
+  launchPreview: string
+}
+
+export interface DiscoveredDto {
+  index: number
+  name: string
+  host: string
+  port: number
+  username: string | null
+  source: string
+  identityFile: string | null
+}
+
+export interface TagDto {
+  name: string
+  count: number
+  active: boolean
+}
+
+export interface SelectionDto {
+  connectionId: string | null
+  discoveredIndex: number | null
+  showDiscoveredFolder: boolean
+  folderFilter: string | null
+  protocolFilter: ProtocolFilterId
+  searchQuery: string
+}
+
+export interface BindingDto {
+  key: string
+  value: string
+  provenance: string
+}
+
+export interface CommitDto {
+  hash: string
+  shortHash: string
+  subject: string
+  author: string
+  timestamp: string
+}
+
+export interface SessionDto {
+  id: string
+  connectionName: string
+  startedAt: number | null
+  durationMs: number | null
+  exitCode: number | null
+  logPath: string | null
+  rawPath: string | null
+  castPath: string | null
+  sizeBytes: number
+}
+
+export interface InspectorDto {
+  localBindings: BindingDto[]
+  gitScope: GitScopeId
+  gitCommits: CommitDto[]
+  inspectedCommitHash: string | null
+  inspectedDiff: string[]
+  /** Recordings of the selected connection only. */
+  sessions: SessionDto[]
+  /** Every recording in the active vault. */
+  allVaultSessions: SessionDto[]
+  logDir: string
+  logLayout: string
+}
+
+export interface IdentityDto {
+  id: string
+  name: string
+  authMethod: string
+  authMethodLabel: string
+  shareBindings: boolean
+  personal: boolean
+  username: string
+  secretRef: string
+  identityFile: string
+  resolvedUsername: string
+  resolvedSecretRef: string
+  resolvedIdentityFile: string
+  hasLocalOverride: boolean
+  linkedPersonalIdentity: string | null
+}
+
+export interface IdentitiesDto {
+  summary: string
+  vaultIdentities: IdentityDto[]
+  personalIdentities: IdentityDto[]
+}
+
+export interface ProviderDto {
+  id: string
+  name: string
+  /** Short status word (`Connected`, `Locked`, `bw missing`, …). */
+  label: string
+  /** Secret-reference URI scheme the provider resolves. */
+  scheme: string
+  tone: ToneId
+  /** Full status line, never clipped in the UI. */
+  detail: string
+}
+
+/** One live password-manager entry: metadata and a reference, never a value. */
+export interface SecretCatalogItemDto {
+  scheme: string
+  vaultOrGroup: string
+  itemName: string
+  defaultAttribute: string
+  secretRef: string
+}
+
+export interface ProvidersDto {
+  items: ProviderDto[]
+  passwordManagerLabel: string
+  passwordManagerTone: ToneId
+  sshAgentLabel: string
+  sshAgentTone: ToneId
+}
+
+export interface ThemePaletteDto {
+  canvas: string
+  panel: string
+  surface: string
+  border: string
+  text: string
+  muted: string
+  accent: string
+  green: string
+  amber: string
+  red: string
+}
+
+export interface ThemePresetDto {
+  id: string
+  label: string
+  palette: ThemePaletteDto
+}
+
+export interface TerminalDto {
+  id: string
+  label: string
+}
+
+export interface PasswordManagerDto {
+  id: string
+  label: string
+}
+
+export interface SettingsDto {
+  themePreset: string
+  activePalette: ThemePaletteDto
+  presets: ThemePresetDto[]
+  fontFamily: string | null
+  fontSize: number
+  fontFamilies: string[]
+  customBg: string | null
+  customText: string | null
+  preferredTerminal: string | null
+  availableTerminals: TerminalDto[]
+  logLayout: LogLayoutId
+  recordCast: boolean
+  defaultLogging: boolean
+  storeRaw: boolean
+  storeClean: boolean
+  filenameTemplate: string
+  redactSecrets: boolean
+  logDir: string
+  passwordManager: string
+  passwordManagers: PasswordManagerDto[]
+  /** `instant` syncs after every vault edit; `manual` only on request. */
+  gitSyncMode: GitSyncModeId
+  /** Background pull interval in minutes; `0` disables it. */
+  gitAutoPullMins: number
+}
+
+export interface NoticeDto {
+  message: string
+  tone: ToneId
+}
+
+export interface TourStepDto {
+  title: string
+  body: string
+}
+
+export interface TourDto {
+  open: boolean
+  step: number
+  steps: TourStepDto[]
+}
+
+export interface AppSnapshot {
+  vaults: VaultDto[]
+  activeVault: ActiveVaultDto
+  folders: FolderDto[]
+  vaultFolderTrees: VaultFolderTreeDto[]
+  connections: ConnectionDto[]
+  totalConnections: number
+  discovered: DiscoveredDto[]
+  tags: TagDto[]
+  selection: SelectionDto
+  inspector: InspectorDto
+  identities: IdentitiesDto
+  providers: ProvidersDto
+  settings: SettingsDto
+  notice: NoticeDto
+  probingConnectionId: string | null
+  /** Login name of the user running the shell, for prefilled usernames. */
+  currentOsUser: string | null
+  tour: TourDto
+}
+
+export interface SaveConnectionInput {
+  id?: string | null
+  name: string
+  protocol: ProtocolId
+  host: string
+  port?: number | null
+  username?: string | null
+  folderId?: string | null
+  /** Vault to save into; switches vaults first when it differs from active. */
+  vaultRoot?: string | null
+  tags: string[]
+  authMethod?: string | null
+  identityId?: string | null
+  secretRef?: string | null
+  jumpHost?: string | null
+  identityFile?: string | null
+  loggingEnabled: boolean
+}
+
+export interface SaveIdentityInput {
+  id?: string | null
+  name: string
+  authMethod?: string | null
+  shareBindings: boolean
+  username?: string | null
+  secretRef?: string | null
+  identityFile?: string | null
+  personal: boolean
+}
+
+export interface SettingsPatchInput {
+  themePreset?: string
+  fontFamily?: string
+  fontSize?: number
+  customBg?: string
+  customText?: string
+  preferredTerminal?: string
+  logLayout?: LogLayoutId
+  recordCast?: boolean
+  defaultLogging?: boolean
+  storeRaw?: boolean
+  storeClean?: boolean
+  filenameTemplate?: string
+  redactSecrets?: boolean
+  passwordManager?: string
+  gitSyncMode?: GitSyncModeId
+  gitAutoPullMins?: number
+}

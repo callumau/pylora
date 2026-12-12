@@ -34,6 +34,41 @@ fn default_font_size() -> u16 {
     13
 }
 
+fn default_git_auto_pull_mins() -> u32 {
+    5
+}
+
+/// How the desktop shell keeps the vault in sync with its Git remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitSyncMode {
+    /// Commit locally, then pull and push the moment a vault edit lands.
+    #[default]
+    Instant,
+    /// Only sync when the user asks, from the Git toolbar.
+    Manual,
+}
+
+impl GitSyncMode {
+    /// Stable identifier used over IPC (`instant`, `manual`).
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Instant => "instant",
+            Self::Manual => "manual",
+        }
+    }
+
+    /// Pill label in the Git Sync settings card.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Instant => "Instant (Auto pull & push on change)",
+            Self::Manual => "Manual",
+        }
+    }
+}
+
 /// Vendor-agnostic password-manager preference shown in the header pill.
 ///
 /// Nothing here stores a secret: the choice only selects which external
@@ -56,17 +91,32 @@ pub enum PasswordManagerChoice {
     KeePassXc,
     /// `pass` store (`pass://`).
     Pass,
+    /// Keeper Commander (`keeper://`).
+    Keeper,
+    /// Proton Pass CLI (`protonpass://`).
+    ProtonPass,
+    /// Dashlane CLI (`dashlane://`).
+    Dashlane,
+    /// Doppler CLI (`doppler://`).
+    Doppler,
+    /// Infisical CLI (`infisical://`).
+    Infisical,
 }
 
 impl PasswordManagerChoice {
     /// Every choice pill, left to right.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::Auto,
         Self::Keychain,
         Self::OnePassword,
         Self::Bitwarden,
         Self::KeePassXc,
         Self::Pass,
+        Self::Keeper,
+        Self::ProtonPass,
+        Self::Dashlane,
+        Self::Doppler,
+        Self::Infisical,
     ];
 
     /// Pill and status label.
@@ -79,6 +129,11 @@ impl PasswordManagerChoice {
             Self::Bitwarden => "Bitwarden",
             Self::KeePassXc => "KeePassXC",
             Self::Pass => "pass",
+            Self::Keeper => "Keeper",
+            Self::ProtonPass => "Proton Pass",
+            Self::Dashlane => "Dashlane",
+            Self::Doppler => "Doppler",
+            Self::Infisical => "Infisical",
         }
     }
 
@@ -92,6 +147,11 @@ impl PasswordManagerChoice {
             Self::Bitwarden => "bw://",
             Self::KeePassXc => "keepassxc://",
             Self::Pass => "pass://",
+            Self::Keeper => "keeper://",
+            Self::ProtonPass => "protonpass://",
+            Self::Dashlane => "dashlane://",
+            Self::Doppler => "doppler://",
+            Self::Infisical => "infisical://",
         }
     }
 }
@@ -129,7 +189,7 @@ impl Default for AppearanceSettings {
 }
 
 /// Desktop preferences persisted between launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Theme, font, and colour overrides.
     #[serde(default)]
@@ -149,6 +209,26 @@ pub struct AppSettings {
     /// `settings.json` files keep loading without the new field.
     #[serde(default)]
     pub welcome_tour_completed: bool,
+    /// `Instant` syncs right after every vault edit; `Manual` only on request.
+    #[serde(default)]
+    pub git_sync_mode: GitSyncMode,
+    /// Background pull interval in minutes; `0` disables periodic pulls.
+    #[serde(default = "default_git_auto_pull_mins")]
+    pub git_auto_pull_mins: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            appearance: AppearanceSettings::default(),
+            logging: LogSettings::default(),
+            password_manager: PasswordManagerChoice::default(),
+            preferred_terminal: None,
+            welcome_tour_completed: false,
+            git_sync_mode: GitSyncMode::default(),
+            git_auto_pull_mins: default_git_auto_pull_mins(),
+        }
+    }
 }
 
 impl AppSettings {
@@ -315,6 +395,8 @@ mod tests {
             password_manager: PasswordManagerChoice::Bitwarden,
             preferred_terminal: Some("ghostty".to_owned()),
             welcome_tour_completed: true,
+            git_sync_mode: GitSyncMode::Manual,
+            git_auto_pull_mins: 15,
             appearance: AppearanceSettings {
                 theme: ThemePreset::Nord,
                 font_family: Some("JetBrains Mono".to_owned()),
@@ -360,6 +442,31 @@ mod tests {
         assert_eq!(settings.appearance.font_size, 13);
         assert_eq!(settings.appearance.font_family, None);
         assert_eq!(settings.password_manager, PasswordManagerChoice::Auto);
+        assert_eq!(settings.git_sync_mode, GitSyncMode::Instant);
+        assert_eq!(settings.git_auto_pull_mins, 5);
+    }
+
+    #[test]
+    fn git_sync_mode_round_trips_as_kebab_case() {
+        for (mode, json) in [
+            (GitSyncMode::Instant, "\"instant\""),
+            (GitSyncMode::Manual, "\"manual\""),
+        ] {
+            let settings = AppSettings {
+                git_sync_mode: mode,
+                git_auto_pull_mins: 30,
+                ..AppSettings::default()
+            };
+            let encoded = to_canonical_json(&settings).expect("serialize settings");
+            assert!(
+                encoded.contains(&format!("\"git_sync_mode\": {json}")),
+                "{encoded}"
+            );
+            assert!(encoded.contains("\"git_auto_pull_mins\": 30"), "{encoded}");
+            let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded.git_sync_mode, mode);
+            assert_eq!(decoded.git_auto_pull_mins, 30);
+        }
     }
 
     #[test]
@@ -371,6 +478,11 @@ mod tests {
             (PasswordManagerChoice::Bitwarden, "\"bitwarden\""),
             (PasswordManagerChoice::KeePassXc, "\"keepassxc\""),
             (PasswordManagerChoice::Pass, "\"pass\""),
+            (PasswordManagerChoice::Keeper, "\"keeper\""),
+            (PasswordManagerChoice::ProtonPass, "\"proton-pass\""),
+            (PasswordManagerChoice::Dashlane, "\"dashlane\""),
+            (PasswordManagerChoice::Doppler, "\"doppler\""),
+            (PasswordManagerChoice::Infisical, "\"infisical\""),
         ] {
             let settings = AppSettings {
                 password_manager: choice,
@@ -384,7 +496,12 @@ mod tests {
             let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
             assert_eq!(decoded.password_manager, choice);
         }
-        assert_eq!(PasswordManagerChoice::ALL.len(), 6);
+        assert_eq!(PasswordManagerChoice::ALL.len(), 11);
+        assert_eq!(PasswordManagerChoice::Keeper.scheme(), "keeper://");
+        assert_eq!(PasswordManagerChoice::ProtonPass.scheme(), "protonpass://");
+        assert_eq!(PasswordManagerChoice::Dashlane.scheme(), "dashlane://");
+        assert_eq!(PasswordManagerChoice::Doppler.scheme(), "doppler://");
+        assert_eq!(PasswordManagerChoice::Infisical.scheme(), "infisical://");
         assert_eq!(PasswordManagerChoice::KeePassXc.scheme(), "keepassxc://");
     }
 

@@ -264,13 +264,18 @@ pub fn identity_auth_label(method: IdentityAuthMethod) -> &'static str {
 }
 
 /// Secret-reference schemes offered as provider pills in the picker.
-pub const SECRET_SCHEMES: [&str; 7] = [
+pub const SECRET_SCHEMES: [&str; 12] = [
     "op",
     "bw",
     "keychain",
     "keepassxc",
     "pass",
     "ssh-agent",
+    "keeper",
+    "protonpass",
+    "dashlane",
+    "doppler",
+    "infisical",
     "var",
 ];
 
@@ -284,6 +289,11 @@ pub fn secret_scheme_label(scheme: &str) -> &'static str {
         "keepassxc" => "KeePassXC",
         "pass" => "pass",
         "ssh-agent" => "SSH Agent",
+        "keeper" => "Keeper",
+        "protonpass" => "Proton Pass",
+        "dashlane" => "Dashlane",
+        "doppler" => "Doppler",
+        "infisical" => "Infisical",
         "var" => "Variable",
         _ => "Custom",
     }
@@ -375,6 +385,9 @@ impl SecretAttributeKind {
             ("op", Self::Notes) => "notesPlain".to_owned(),
             ("bw", Self::PrivateKey) => "private_key".to_owned(),
             ("op", Self::PrivateKey) => "private key".to_owned(),
+            ("keeper" | "protonpass" | "dashlane", Self::Password) => "password".to_owned(),
+            ("keeper" | "protonpass" | "dashlane", Self::Username) => "username".to_owned(),
+            ("keeper" | "protonpass" | "dashlane", Self::Notes) => "notes".to_owned(),
             (_, Self::Custom) => secret_segment(custom),
             _ => return None,
         };
@@ -435,6 +448,61 @@ impl SecretPickerItem {
                     |(folder, _)| (Some(folder.to_owned()), path.to_owned()),
                 )
             }
+            "keeper" => {
+                // `keeper://<record>[/<field>]`; a known trailing field (or a
+                // two-segment uid/custom reference) is not part of the name.
+                let segments: Vec<&str> = path.split('/').collect();
+                let last = segments.last().copied().unwrap_or_default();
+                let known = matches!(last, "password" | "login" | "username" | "notes");
+                let record = if segments.len() > 1 && (known || segments.len() == 2) {
+                    segments[..segments.len() - 1].join("/")
+                } else {
+                    path.to_owned()
+                };
+                (None, record)
+            }
+            "protonpass" => {
+                // `protonpass://<vault>/<item>[/<field>]`.
+                let mut segments = path.splitn(3, '/');
+                let first = segments.next().unwrap_or_default();
+                match (segments.next(), segments.next()) {
+                    (Some(item), _) => (Some(first.to_owned()), item.to_owned()),
+                    _ => (None, first.to_owned()),
+                }
+            }
+            "dashlane" => {
+                // `dashlane://<item>[/<field>]`.
+                let item = path.split_once('/').map_or(path, |(item, _)| item);
+                (None, item.to_owned())
+            }
+            "doppler" => {
+                // `doppler://<project>/<config>/<secret>`; the first two
+                // segments ride in the picker's vault field.
+                let segments: Vec<&str> = path.split('/').collect();
+                if segments.len() >= 3 {
+                    (
+                        Some(segments[..segments.len() - 1].join("/")),
+                        segments[segments.len() - 1].to_owned(),
+                    )
+                } else if segments.len() == 2 {
+                    (Some(segments[0].to_owned()), segments[1].to_owned())
+                } else {
+                    (None, path.to_owned())
+                }
+            }
+            "infisical" => {
+                // `infisical://<project>/<env>[/<path>]/<secret>`; everything
+                // before the secret name rides in the vault field.
+                let segments: Vec<&str> = path.split('/').collect();
+                if segments.len() >= 2 {
+                    (
+                        Some(segments[..segments.len() - 1].join("/")),
+                        segments[segments.len() - 1].to_owned(),
+                    )
+                } else {
+                    (None, path.to_owned())
+                }
+            }
             _ => (None, path.to_owned()),
         };
         Some(Self {
@@ -474,7 +542,10 @@ impl SecretPickerState {
     #[must_use]
     pub fn new(provider_scheme: &str) -> Self {
         let provider_scheme = normalize_scheme(provider_scheme);
-        let active_input = if matches!(provider_scheme.as_str(), "op" | "keychain" | "keepassxc") {
+        let active_input = if matches!(
+            provider_scheme.as_str(),
+            "op" | "keychain" | "keepassxc" | "protonpass" | "doppler" | "infisical"
+        ) {
             SecretPickerInput::VaultOrGroup
         } else {
             SecretPickerInput::ItemName
@@ -504,6 +575,11 @@ impl SecretPickerState {
             PasswordManagerChoice::Bitwarden => "bw",
             PasswordManagerChoice::KeePassXc => "keepassxc",
             PasswordManagerChoice::Pass => "pass",
+            PasswordManagerChoice::Keeper => "keeper",
+            PasswordManagerChoice::ProtonPass => "protonpass",
+            PasswordManagerChoice::Dashlane => "dashlane",
+            PasswordManagerChoice::Doppler => "doppler",
+            PasswordManagerChoice::Infisical => "infisical",
         }
     }
 
@@ -559,6 +635,50 @@ impl SecretPickerState {
                     self.vault_or_group = path.to_owned();
                 }
             }
+            "keeper" => {
+                let segments: Vec<&str> = path.split('/').collect();
+                let last = segments.last().copied().unwrap_or_default();
+                let known = matches!(last, "password" | "login" | "username" | "notes");
+                if segments.len() > 1 && (known || segments.len() == 2) {
+                    self.item_name = segments[..segments.len() - 1].join("/");
+                    self.set_attribute(last);
+                } else {
+                    self.item_name = path.to_owned();
+                }
+            }
+            "protonpass" => {
+                let mut parts = path.splitn(3, '/');
+                let vault = parts.next().unwrap_or_default();
+                match parts.next() {
+                    Some(item) => {
+                        self.vault_or_group = vault.to_owned();
+                        self.item_name = item.to_owned();
+                        if let Some(attribute) = parts.next() {
+                            self.set_attribute(attribute);
+                        }
+                    }
+                    None => self.item_name = vault.to_owned(),
+                }
+            }
+            "dashlane" => {
+                if let Some((item, attribute)) = path.split_once('/') {
+                    self.item_name = item.to_owned();
+                    self.set_attribute(attribute);
+                } else {
+                    self.item_name = path.to_owned();
+                }
+            }
+            "doppler" | "infisical" => {
+                // Everything before the final secret-name segment rides in
+                // the vault field (`project/config`, resp. `project/env/path`).
+                let segments: Vec<&str> = path.split('/').collect();
+                if segments.len() >= 2 {
+                    self.vault_or_group = segments[..segments.len() - 1].join("/");
+                    self.item_name = segments[segments.len() - 1].to_owned();
+                } else {
+                    self.item_name = path.to_owned();
+                }
+            }
             _ => self.item_name = path.to_owned(),
         }
         self.active_input = self.default_input();
@@ -584,14 +704,17 @@ impl SecretPickerState {
     pub fn vault_visible(&self) -> bool {
         matches!(
             self.provider_scheme.as_str(),
-            "op" | "keychain" | "keepassxc"
+            "op" | "keychain" | "keepassxc" | "protonpass" | "doppler" | "infisical"
         )
     }
 
     /// Whether this scheme addresses a field inside the item.
     #[must_use]
     pub fn attribute_visible(&self) -> bool {
-        matches!(self.provider_scheme.as_str(), "op" | "bw")
+        matches!(
+            self.provider_scheme.as_str(),
+            "op" | "bw" | "keeper" | "protonpass" | "dashlane"
+        )
     }
 
     /// Label of the vault/service/database input for the current scheme.
@@ -600,6 +723,8 @@ impl SecretPickerState {
         match self.provider_scheme.as_str() {
             "keychain" => "Service",
             "keepassxc" => "Database path",
+            "doppler" => "Project / config",
+            "infisical" => "Project / env / path",
             _ => "Vault",
         }
     }
@@ -610,6 +735,8 @@ impl SecretPickerState {
         match self.provider_scheme.as_str() {
             "keychain" => "pylora",
             "keepassxc" => "~/vaults/infra.kdbx",
+            "doppler" => "acme-infra/prod",
+            "infisical" => "project-id/prod",
             _ => "acme-infra",
         }
     }
@@ -623,6 +750,8 @@ impl SecretPickerState {
             "pass" => "Entry",
             "ssh-agent" => "Key",
             "var" => "Variable",
+            "keeper" => "Record",
+            "doppler" | "infisical" => "Secret",
             _ => "Item",
         }
     }
@@ -636,6 +765,9 @@ impl SecretPickerState {
             "keepassxc" => "Bastions/prod-bastion-1",
             "ssh-agent" => "pylora/prod-bastion",
             "var" => "prod_ssh_password",
+            "keeper" => "record-uid",
+            "protonpass" | "dashlane" => "prod-bastion-1",
+            "doppler" | "infisical" => "DATABASE_URL",
             _ => "infra/bastions/prod",
         }
     }
@@ -836,6 +968,32 @@ impl SecretPickerState {
                     return None;
                 }
                 format!("keepassxc://{vault}#{item}")
+            }
+            "keeper" => format!(
+                "keeper://{item}/{}",
+                self.attribute_kind
+                    .as_segment(&self.provider_scheme, &self.custom_attribute)?
+            ),
+            "protonpass" => {
+                if vault.is_empty() {
+                    return None;
+                }
+                format!(
+                    "protonpass://{vault}/{item}/{}",
+                    self.attribute_kind
+                        .as_segment(&self.provider_scheme, &self.custom_attribute)?
+                )
+            }
+            "dashlane" => format!(
+                "dashlane://{item}/{}",
+                self.attribute_kind
+                    .as_segment(&self.provider_scheme, &self.custom_attribute)?
+            ),
+            "doppler" | "infisical" => {
+                if vault.is_empty() {
+                    return None;
+                }
+                format!("{}://{vault}/{item}", self.provider_scheme)
             }
             "pass" => format!("pass://{item}"),
             "ssh-agent" => format!("ssh-agent://{item}"),
@@ -3377,6 +3535,78 @@ mod tests {
                 attribute: SecretAttributeKind::Password,
                 custom: "",
                 uri: "var://prod ssh password",
+            },
+            Case {
+                scheme: "keeper",
+                vault: "",
+                item: "record-uid",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "keeper://record-uid/password",
+            },
+            Case {
+                scheme: "keeper",
+                vault: "",
+                item: "record-uid",
+                attribute: SecretAttributeKind::Username,
+                custom: "",
+                uri: "keeper://record-uid/username",
+            },
+            Case {
+                scheme: "keeper",
+                vault: "",
+                item: "record-uid",
+                attribute: SecretAttributeKind::Custom,
+                custom: "sudo_pass",
+                uri: "keeper://record-uid/sudo_pass",
+            },
+            Case {
+                scheme: "protonpass",
+                vault: "Private",
+                item: "Prod DB",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "protonpass://Private/Prod DB/password",
+            },
+            Case {
+                scheme: "dashlane",
+                vault: "",
+                item: "Prod DB",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "dashlane://Prod DB/password",
+            },
+            Case {
+                scheme: "dashlane",
+                vault: "",
+                item: "Prod DB",
+                attribute: SecretAttributeKind::Notes,
+                custom: "",
+                uri: "dashlane://Prod DB/notes",
+            },
+            Case {
+                scheme: "doppler",
+                vault: "acme-infra/prod",
+                item: "DATABASE_URL",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "doppler://acme-infra/prod/DATABASE_URL",
+            },
+            Case {
+                scheme: "infisical",
+                vault: "proj-1/prod",
+                item: "API_KEY",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "infisical://proj-1/prod/API_KEY",
+            },
+            Case {
+                scheme: "infisical",
+                vault: "proj-1/prod/services/db",
+                item: "DATABASE_URL",
+                attribute: SecretAttributeKind::Password,
+                custom: "",
+                uri: "infisical://proj-1/prod/services/db/DATABASE_URL",
             },
         ];
 

@@ -1,0 +1,60 @@
+import { createContext, useContext } from 'react'
+import type { AppSnapshot, ConnectionDto, ToneId } from './types'
+
+export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'git' | 'providers'
+
+export type InspectorTabId = 'details' | 'git' | 'logs'
+
+export type VaultModalKind =
+  | 'create-vault'
+  | 'clone-vault'
+  | 'unlock'
+  | 'encrypt'
+  | 'vault-settings'
+  | 'vault-git'
+  | 'vault-logs'
+
+export interface ConfirmOptions {
+  title: string
+  description: string
+  confirmLabel: string
+  tone?: 'danger' | 'default'
+  action: () => void | Promise<void>
+}
+
+export interface RunOutcome {
+  snapshot: AppSnapshot | null
+  /** Exact backend or validation message, `null` when the action succeeded. */
+  error: string | null
+}
+
+export interface WorkspaceValue {
+  snapshot: AppSnapshot
+  busy: boolean
+  run: (promise: Promise<AppSnapshot>) => Promise<AppSnapshot | null>
+  /**
+   * Like `run`, but hands the failure back so a dialog can render it inline
+   * instead of relying on the status toast alone.
+   */
+  runCaptured: (promise: Promise<AppSnapshot>) => Promise<RunOutcome>
+  notify: (message: string, tone?: ToneId) => void
+  openPalette: () => void
+  openConnectionEditor: (connection?: ConnectionDto | null, folderId?: string | null) => void
+  openIdentities: () => void
+  openSettings: (section?: SettingsSectionId) => void
+  openVaultModal: (kind: VaultModalKind) => void
+  openTour: () => void
+  confirm: (options: ConfirmOptions) => void
+  inspectorTab: InspectorTabId
+  openInspectorTab: (tab: InspectorTabId) => void
+}
+
+export const WorkspaceContext = createContext<WorkspaceValue | null>(null)
+
+export function useWorkspace(): WorkspaceValue {
+  const value = useContext(WorkspaceContext)
+  if (!value) {
+    throw new Error('useWorkspace must be used inside a WorkspaceContext.Provider')
+  }
+  return value
+}

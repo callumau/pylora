@@ -1,0 +1,351 @@
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
+import * as Popover from '@radix-ui/react-popover'
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileTerminal,
+  GitBranch,
+  History,
+  KeyRound,
+  Layers3,
+  Lock,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Unlock,
+} from 'lucide-react'
+import { useState } from 'react'
+import { api } from '@/lib/api'
+import { cn, toneClass, toneDotClass } from '@/lib/utils'
+import { useWorkspace } from '@/lib/workspace'
+import {
+  Button,
+  IconButton,
+  Kbd,
+  menuContentClass,
+  menuItemClass,
+  menuLabelClass,
+  menuSeparatorClass,
+} from '@/components/ui'
+
+export default function Header() {
+  const { snapshot, run, openPalette, openConnectionEditor, openVaultModal, openSettings } =
+    useWorkspace()
+  const vault = snapshot.activeVault
+  const providers = snapshot.providers
+  const activeProviders = providers.items.filter(
+    provider => provider.tone === 'success' || provider.tone === 'warning',
+  )
+  const inactiveProviders = providers.items.filter(
+    provider => provider.tone !== 'success' && provider.tone !== 'warning',
+  )
+  // Collapsed by default when anything is active; expanded when the popover
+  // would otherwise be blank. An explicit toggle wins until reopened.
+  const [inactiveOverride, setInactiveOverride] = useState<boolean | null>(null)
+  const inactiveExpanded = inactiveOverride ?? activeProviders.length === 0
+
+  const providerCard = (provider: (typeof providers.items)[number]) => (
+    <div
+      key={provider.id}
+      className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]/50 px-3 py-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-2">
+          <span
+            className={cn('h-[7px] w-[7px] shrink-0 rounded-full', toneDotClass(provider.tone))}
+          />
+          <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+            {provider.name}
+          </span>
+        </span>
+        <span className="mono shrink-0 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+          {provider.scheme}
+        </span>
+      </div>
+      <p className="mt-1 text-[12px] leading-snug text-[var(--text-muted)]">
+        {provider.detail || provider.label}
+      </p>
+    </div>
+  )
+  const lockTone = vault.lockTone === 'success' ? 'success' : 'warning'
+  const lockIcon = vault.locked ? (
+    <Lock size={14} />
+  ) : vault.encrypted ? (
+    <ShieldCheck size={14} />
+  ) : (
+    <ShieldAlert size={14} />
+  )
+
+  return (
+    <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-[var(--border-color)] bg-[var(--bg-panel)] px-3">
+      <div className="flex min-w-0 items-center gap-2">
+        <span
+          className="flex h-[27px] w-[27px] shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm"
+          aria-hidden
+        >
+          <Layers3 size={16} strokeWidth={2.1} />
+        </span>
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button
+              type="button"
+              aria-label="Switch vault"
+              className="focus-ring group flex h-9 min-w-0 items-center gap-2 rounded-md px-2 text-left transition-colors hover:bg-[var(--bg-hover)] data-[state=open]:bg-[var(--bg-hover)]"
+            >
+              <span className="flex min-w-0 flex-col justify-center leading-tight">
+                <span className="truncate text-[13px] font-semibold tracking-tight">
+                  {vault.name}
+                </span>
+                <span className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                  <GitBranch size={10} />
+                  <span className="mono">{vault.branch}</span>
+                  <span className="opacity-50">·</span>
+                  <span className={cn('flex items-center gap-1', toneClass(vault.lockTone))}>
+                    {vault.locked ? <Lock size={9} /> : <Unlock size={9} />}
+                    {vault.encrypted ? 'encrypted' : 'plaintext'}
+                  </span>
+                </span>
+              </span>
+              <ChevronDown
+                size={13}
+                className="shrink-0 text-[var(--text-muted)] transition-transform group-data-[state=open]:rotate-180"
+              />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="start"
+              sideOffset={6}
+              className={cn(menuContentClass, 'min-w-[280px]')}
+            >
+              <DropdownMenu.Label className={menuLabelClass}>Vaults</DropdownMenu.Label>
+              {snapshot.vaults.map(vaultRow => (
+                <DropdownMenu.Item
+                  key={vaultRow.root}
+                  className={menuItemClass}
+                  onSelect={() => {
+                    // Selecting the active vault also resets the folder and
+                    // discovered filters, so a click always shows every entry.
+                    void run(api.selectVault(vaultRow.root))
+                  }}
+                >
+                  <GitBranch
+                    size={15}
+                    className={vaultRow.active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{vaultRow.name}</span>
+                  <span className="mono text-[10.5px] text-[var(--text-muted)]">
+                    {vaultRow.branch}
+                  </span>
+                  {vaultRow.encrypted ? (
+                    <Lock size={12} className="text-[var(--text-muted)]" />
+                  ) : null}
+                  {vaultRow.active ? <Check size={14} className="text-[var(--accent)]" /> : null}
+                </DropdownMenu.Item>
+              ))}
+              <DropdownMenu.Separator className={menuSeparatorClass} />
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openVaultModal('create-vault')}
+              >
+                <Plus size={15} className="text-[var(--text-muted)]" />
+                New Vault…
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openVaultModal('clone-vault')}
+              >
+                <Download size={15} className="text-[var(--text-muted)]" />
+                Clone Git Vault…
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openVaultModal('vault-settings')}
+              >
+                <Settings2 size={15} className="text-[var(--text-muted)]" />
+                Vault Settings
+              </DropdownMenu.Item>
+              <DropdownMenu.Separator className={menuSeparatorClass} />
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openVaultModal('vault-git')}
+              >
+                <History size={15} className="text-[var(--text-muted)]" />
+                Git History…
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openVaultModal('vault-logs')}
+              >
+                <FileTerminal size={15} className="text-[var(--text-muted)]" />
+                Session Logs…
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+      </div>
+
+      <div className="flex min-w-0 flex-1 justify-center px-2">
+        <button
+          type="button"
+          onClick={openPalette}
+          className="focus-ring hidden h-9 w-full max-w-[420px] items-center gap-2.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 text-left text-[13px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface)] lg:flex"
+        >
+          <Search size={15} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">Search connections, folders, actions…</span>
+          <Kbd>Ctrl K</Kbd>
+        </button>
+        {/* Below `lg` the wide search bar is hidden, so the palette keeps a
+            clickable entry point at every window size. */}
+        <IconButton
+          variant="secondary"
+          size="sm"
+          className="lg:hidden"
+          label="Quick search (Ctrl+K)"
+          onClick={openPalette}
+        >
+          <Search size={15} />
+        </IconButton>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button variant="primary" size="sm" onClick={() => openConnectionEditor(null)}>
+          <Plus size={15} />
+          New
+        </Button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (vault.locked) {
+              if (vault.hasKeychainPassphrase) {
+                void (async () => {
+                  const result = await run(api.unlockVaultFromKeychain())
+                  if (!result) openVaultModal('unlock')
+                })()
+              } else {
+                openVaultModal('unlock')
+              }
+            } else if (vault.encrypted) {
+              void run(api.lockVault())
+            } else {
+              openVaultModal('encrypt')
+            }
+          }}
+          title={
+            vault.locked && vault.hasKeychainPassphrase
+              ? 'Click to unlock with OS Keychain'
+              : vault.lockLabel
+          }
+          className={cn(
+            'focus-ring inline-flex h-8 items-center gap-1.5 rounded-md border bg-[var(--surface-button)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]',
+            lockTone === 'success'
+              ? 'border-[var(--green-border)]'
+              : 'border-[var(--amber-border)]',
+          )}
+        >
+          <span className={lockTone === 'success' ? 'text-[var(--green)]' : 'text-[var(--amber)]'}>
+            {lockIcon}
+          </span>
+          <span className="hidden xl:inline">{vault.lockLabel}</span>
+          <span className="xl:hidden">{vault.locked ? 'Locked' : 'PQC'}</span>
+        </button>
+
+        <Popover.Root
+          onOpenChange={open => {
+            if (open) setInactiveOverride(null)
+          }}
+        >
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className="focus-ring inline-flex h-8 items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface-button)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] data-[state=open]:bg-[var(--bg-hover)]"
+            >
+              <span
+                className={cn(
+                  'h-[7px] w-[7px] rounded-full',
+                  toneDotClass(providers.passwordManagerTone),
+                )}
+              />
+              <span className="hidden md:inline">Providers</span>
+              <KeyRound size={13} className="text-[var(--text-secondary)]" />
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              align="end"
+              sideOffset={8}
+              className="animate-content z-[80] w-[400px] max-w-[calc(100vw-2rem)] rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-4 shadow-[var(--shadow-panel)] outline-none"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-semibold">Secret providers</p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                    References resolved at launch — no values cross IPC.
+                  </p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="shrink-0"
+                  onClick={() => void run(api.probeProviders())}
+                  title="Probe providers again"
+                >
+                  <RefreshCw size={13} />
+                  Refresh
+                </Button>
+              </div>
+              <div className="mt-3 space-y-2">
+                {activeProviders.map(providerCard)}
+                {inactiveProviders.length > 0 ? (
+                  <>
+                    {activeProviders.length > 0 ? (
+                      <button
+                        type="button"
+                        aria-expanded={inactiveExpanded}
+                        onClick={() => setInactiveOverride(!inactiveExpanded)}
+                        className="focus-ring flex h-8 w-full items-center gap-1.5 rounded-sm px-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        {inactiveExpanded ? (
+                          <ChevronDown size={14} className="shrink-0 text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
+                        )}
+                        <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                          Inactive ({inactiveProviders.length})
+                        </span>
+                      </button>
+                    ) : null}
+                    {inactiveExpanded ? inactiveProviders.map(providerCard) : null}
+                  </>
+                ) : null}
+              </div>
+              <div className="mt-3 border-t border-[var(--border-color)] pt-2">
+                <Popover.Close asChild>
+                  <button
+                    type="button"
+                    onClick={() => openSettings('providers')}
+                    className="focus-ring flex h-8 w-full items-center gap-2.5 rounded-sm px-2 text-[12.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Settings2 size={14} />
+                    Password Manager settings
+                  </button>
+                </Popover.Close>
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+
+        <IconButton variant="secondary" label="Settings" onClick={() => openSettings('appearance')}>
+          <Settings size={16} />
+        </IconButton>
+      </div>
+    </header>
+  )
+}

@@ -11,33 +11,40 @@ use std::process::{Command, Stdio};
 
 use pylora_core::{
     AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
-    FolderEntry, IdentityEntry, LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider,
-    SecretRef, TerminalAdapter, VariableLayers, resolve_template,
+    FolderEntry, IdentityAuthMethod, IdentityEntry, LaunchSpec, ProtocolAdapter, ProtocolKind,
+    SecretProvider, SecretRef, TerminalAdapter, VariableLayers, resolve_template,
 };
 use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
+#[cfg(not(unix))]
+use pylora_launcher::attach_ssh_askpass;
+#[cfg(unix)]
+use pylora_launcher::{AskpassExpectation, attach_ssh_askpass_with_expectation};
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, TerminalKind, VncProtocolAdapter, attach_ssh_askpass,
-    detect_available_terminals, discover_local_ssh_keys, enable_rdp_stdin_password,
-    launch_in_terminal, spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
+    SshProtocolAdapter, TerminalKind, VncProtocolAdapter, detect_available_terminals,
+    discover_local_ssh_keys, enable_rdp_stdin_password, launch_in_terminal, spawn_launch_spec,
+    spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
     format_session_id_now,
 };
 use pylora_secrets::{
-    BitwardenProvider, CompositeSecretProvider, KeePassXcProvider, KeychainProvider,
-    OnePasswordProvider, PassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
+    BitwardenProvider, CompositeSecretProvider, DashlaneProvider, DopplerProvider,
+    InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
+    PassProvider, ProtonPassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
 use pylora_vault::crypto::{Argon2Params, VaultMasterKey};
 use pylora_vault::{
     IdentityLocalOverride, ImportReport, LocalOverlay, OverlayStore, PersonalIdentityStore,
-    ResolvedIdentity, VaultError, VaultRepository, export_to_csv, export_to_json,
+    ResolvedIdentity, VaultError, VaultRegistry, VaultRepository, export_to_csv, export_to_json,
     import_into_vault, parse_import_csv, parse_import_json, resolve_identity,
     resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::dialogs::{
     ConfirmAction, ConfirmDialogState, ConnectionFormState, EncryptionField, FormField,
@@ -121,7 +128,7 @@ impl StatusMessage {
         }
     }
 
-    fn error(text: impl Into<String>) -> Self {
+    pub(crate) fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             tone: Tone::Error,
@@ -136,7 +143,9 @@ pub struct ProviderSummary {
     pub name: &'static str,
     /// Secret-reference URI scheme the provider resolves.
     pub scheme: &'static str,
-    /// Short human-readable status (never a secret).
+    /// Short status word (`Connected`, `Locked`, `bw missing`, …).
+    pub label: String,
+    /// Longer human-readable status (never a secret).
     pub status: String,
     /// Colour-coded health of the provider.
     pub tone: Tone,
@@ -154,6 +163,11 @@ pub struct ProviderProbes {
     pub bitwarden: ProviderStatus,
     pub keepassxc: ProviderStatus,
     pub pass: ProviderStatus,
+    pub keeper: ProviderStatus,
+    pub protonpass: ProviderStatus,
+    pub dashlane: ProviderStatus,
+    pub doppler: ProviderStatus,
+    pub infisical: ProviderStatus,
 }
 
 /// A mounted vault in the navigator.
@@ -511,6 +525,99 @@ pub fn folder_path(folders: &[FolderEntry], folder_id: Uuid) -> String {
     names.join(" / ")
 }
 
+/// One persisted `(canonical_vault_root, secret_ref_uri, host)` approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ApprovedSecretHostEntry {
+    vault_root: String,
+    secret_ref: String,
+    host: String,
+}
+
+/// Locally approved secret-to-host bindings for shared/remote vaults.
+///
+/// Persisted as `approved-secret-hosts.json` (`0600`, symlink-safe) beside the
+/// vault registry, outside every Git working tree, so a vault-authored
+/// `secret_ref` can never silently resolve against a host the operator has
+/// not approved. When no file path is configured the approvals live in
+/// memory only (in-memory demo state and unit tests).
+#[derive(Debug, Clone, Default)]
+struct ApprovedSecretHosts {
+    path: Option<PathBuf>,
+    entries: BTreeSet<(String, String, String)>,
+}
+
+impl ApprovedSecretHosts {
+    fn load(path: Option<PathBuf>) -> Self {
+        let mut hosts = Self {
+            path,
+            entries: BTreeSet::new(),
+        };
+        let Some(path) = hosts.path.as_deref() else {
+            return hosts;
+        };
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return hosts;
+        }
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return hosts;
+        };
+        if let Ok(entries) = serde_json::from_str::<Vec<ApprovedSecretHostEntry>>(&contents) {
+            hosts.entries = entries
+                .into_iter()
+                .map(|entry| (entry.vault_root, entry.secret_ref, entry.host))
+                .collect();
+        }
+        hosts
+    }
+
+    fn is_approved(&self, vault_root: &str, secret_ref: &str, host: &str) -> bool {
+        self.entries.contains(&(
+            vault_root.to_owned(),
+            secret_ref.to_owned(),
+            host.to_owned(),
+        ))
+    }
+
+    fn approve(&mut self, vault_root: &str, secret_ref: &str, host: &str) -> Result<(), String> {
+        self.entries.insert((
+            vault_root.to_owned(),
+            secret_ref.to_owned(),
+            host.to_owned(),
+        ));
+        self.persist()
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return Err(format!(
+                "refusing to write approved secret hosts through a symlink: {}",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_private_dir(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let entries = self
+            .entries
+            .iter()
+            .map(|(vault_root, secret_ref, host)| ApprovedSecretHostEntry {
+                vault_root: vault_root.clone(),
+                secret_ref: secret_ref.clone(),
+                host: host.clone(),
+            })
+            .collect::<Vec<_>>();
+        let contents = serde_json::to_string_pretty(&entries)
+            .map_err(|error| format!("cannot serialize approved secret hosts: {error}"))?;
+        write_private_file(path, &format!("{contents}\n"))
+    }
+}
+
 /// Everything the GPUI view needs, produced headlessly.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -564,6 +671,8 @@ pub struct AppState {
     pub locked: bool,
     /// Whether the vault on disk is encrypted at rest.
     pub vault_encrypted: bool,
+    /// Whether this vault's passphrase is cached in the OS keychain.
+    pub keychain_passphrase: bool,
     /// Inline shared-identity editor inside the Identities modal, if open.
     pub identity_form: Option<IdentityFormState>,
     /// Inline personal-identity editor inside the Identities modal, if open.
@@ -593,12 +702,25 @@ pub struct AppState {
     pub status: StatusMessage,
     /// Connection whose SSH cipher probe is running off-thread, if any.
     pub probing_connection_id: Option<Uuid>,
+    /// `(vault_root, connection_id, host)` captured when the in-flight SSH
+    /// probe started, so a result landing after a vault/host change is
+    /// discarded instead of being persisted against the wrong target.
+    pub probing_target: Option<(PathBuf, Uuid, String)>,
+    /// Local vault registry pinning canonical roots to vault ids/encryption.
+    pub vault_registry: Option<VaultRegistry>,
+    /// Locally approved `(vault_root, secret_ref, host)` launch approvals.
+    approved_secret_hosts: ApprovedSecretHosts,
     pub onepassword: ProviderStatus,
     pub ssh_agent: ProviderStatus,
     pub keychain_status: ProviderStatus,
     pub bitwarden_status: ProviderStatus,
     pub keepassxc_status: ProviderStatus,
     pub pass_status: ProviderStatus,
+    pub keeper_status: ProviderStatus,
+    pub protonpass_status: ProviderStatus,
+    pub dashlane_status: ProviderStatus,
+    pub doppler_status: ProviderStatus,
+    pub infisical_status: ProviderStatus,
     pub sessions: Vec<SessionLogSummary>,
     pub sessions_error: Option<String>,
     /// Root of the on-disk Git-backed vault this shell is bound to.
@@ -674,7 +796,17 @@ impl AppState {
     #[must_use]
     pub fn load_from_paths(vault_root: PathBuf, overlay_store: OverlayStore) -> Self {
         match Self::open_or_initialize(&vault_root, &overlay_store) {
-            Ok(state) => state,
+            Ok(state) => {
+                // Startup also honours a passphrase the user saved in the OS
+                // keychain; unit tests keep the locked-vault behaviour.
+                #[cfg(not(test))]
+                let state = {
+                    let mut state = state;
+                    state.unlock_from_keychain_if_saved();
+                    state
+                };
+                state
+            }
             Err(error) => {
                 let mut state = Self::build(Vec::new(), None);
                 state.vault_root = vault_root;
@@ -738,6 +870,33 @@ impl AppState {
             .map_err(|error| format!("cannot open vault Git repository: {error}"))?;
         git.ensure_vault_gitignore()
             .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
+
+        // Pin this root to its vault id/encryption locally, outside Git, so a
+        // shared commit flipping `encrypted: true -> false` or claiming
+        // another vault's id is rejected before anything is loaded.
+        let registry_path =
+            vault_registry_path(overlay_store, repository.manifest().vault_id, None);
+        let vault_registry = match registry_path.as_deref() {
+            Some(path) => {
+                let mut registry = VaultRegistry::load(path)
+                    .map_err(|error| format!("cannot load vault registry: {error}"))?;
+                registry
+                    .verify_or_register(
+                        vault_root,
+                        repository.manifest().vault_id,
+                        repository.manifest().encrypted,
+                    )
+                    .map_err(|error| format!("vault registry verification failed: {error}"))?;
+                Some(registry)
+            }
+            None => None,
+        };
+        let approved_secret_hosts = ApprovedSecretHosts::load(
+            registry_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("approved-secret-hosts.json")),
+        );
 
         let (folders, connections, identities, locked, note) = match repository.load_all(None) {
             Ok(catalog) => {
@@ -836,6 +995,7 @@ impl AppState {
             panes: PaneLayout::default(),
             locked,
             vault_encrypted,
+            keychain_passphrase: false,
             identity_form: None,
             personal_identity_form: None,
             identity_override: None,
@@ -855,21 +1015,43 @@ impl AppState {
                 StatusMessage::idle(note)
             },
             probing_connection_id: None,
+            probing_target: None,
+            vault_registry,
+            approved_secret_hosts,
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             keychain_status: ProviderStatus::Unavailable("not probed".to_owned()),
             bitwarden_status: ProviderStatus::Unavailable("not probed".to_owned()),
             keepassxc_status: ProviderStatus::Unavailable("not probed".to_owned()),
             pass_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            keeper_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            protonpass_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            dashlane_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            doppler_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            infisical_status: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
             sessions_error: None,
             vault_root: vault_root.to_path_buf(),
             overlay_store: Some(overlay_store.clone()),
-            git_history: git.log(20).unwrap_or_default(),
+            // A locked vault exposes no Git history, status or remote (and
+            // no sessions, above) until it is unlocked.
+            git_history: if locked {
+                Vec::new()
+            } else {
+                git.log(20).unwrap_or_default()
+            },
             git_scope: GitHistoryScope::default(),
             connection_git_history: Vec::new(),
-            git_status: git.status().unwrap_or_default(),
-            git_remote_url: git.remote_url(GIT_REMOTE).ok().flatten(),
+            git_status: if locked {
+                Vec::new()
+            } else {
+                git.status().unwrap_or_default()
+            },
+            git_remote_url: if locked {
+                None
+            } else {
+                git.remote_url(GIT_REMOTE).ok().flatten()
+            },
             git_remote_input: None,
             expanded_commit_hash: None,
             expanded_commit_files: Vec::new(),
@@ -891,7 +1073,9 @@ impl AppState {
             tour,
         };
         state.refresh_vaults();
-        state.refresh_selected_connection_git();
+        if !state.locked {
+            state.refresh_selected_connection_git();
+        }
         Ok(state)
     }
 
@@ -954,6 +1138,7 @@ impl AppState {
             panes: PaneLayout::default(),
             locked: false,
             vault_encrypted: false,
+            keychain_passphrase: false,
             identity_form: None,
             personal_identity_form: None,
             identity_override: None,
@@ -971,12 +1156,20 @@ impl AppState {
                 "Ready — pick a connection and launch it into Ghostty / FreeRDP / TigerVNC",
             ),
             probing_connection_id: None,
+            probing_target: None,
+            vault_registry: None,
+            approved_secret_hosts: ApprovedSecretHosts::default(),
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             keychain_status: ProviderStatus::Unavailable("not probed".to_owned()),
             bitwarden_status: ProviderStatus::Unavailable("not probed".to_owned()),
             keepassxc_status: ProviderStatus::Unavailable("not probed".to_owned()),
             pass_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            keeper_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            protonpass_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            dashlane_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            doppler_status: ProviderStatus::Unavailable("not probed".to_owned()),
+            infisical_status: ProviderStatus::Unavailable("not probed".to_owned()),
             sessions: Vec::new(),
             sessions_error: None,
             vault_root: PathBuf::new(),
@@ -1015,6 +1208,11 @@ impl AppState {
         self.bitwarden_status = probes.bitwarden;
         self.keepassxc_status = probes.keepassxc;
         self.pass_status = probes.pass;
+        self.keeper_status = probes.keeper;
+        self.protonpass_status = probes.protonpass;
+        self.dashlane_status = probes.dashlane;
+        self.doppler_status = probes.doppler;
+        self.infisical_status = probes.infisical;
         self.ssh_agent = probes.ssh_agent;
     }
 
@@ -1028,7 +1226,7 @@ impl AppState {
     }
 
     /// Rescan `vaults_root` and rebuild the navigator's vault list.
-    fn refresh_vaults(&mut self) {
+    pub(crate) fn refresh_vaults(&mut self) {
         if self.vault_root.as_os_str().is_empty() {
             return;
         }
@@ -1084,6 +1282,7 @@ impl AppState {
         // Drop the key first: the old VMK must never outlive the switch.
         self.unlocked_key = None;
         self.locked = false;
+        self.keychain_passphrase = false;
         self.folders.clear();
         self.connections.clear();
         self.identities.clear();
@@ -1129,6 +1328,7 @@ impl AppState {
         self.key_picker_open = false;
         self.encryption.reset();
         self.probing_connection_id = None;
+        self.probing_target = None;
         self.local_ssh_keys.clear();
         self.filename_template_editor = None;
         self.vault_root = vault_root.clone();
@@ -1162,8 +1362,17 @@ impl AppState {
                         return false;
                     }
                 }
+                // An encrypted vault whose passphrase this user already saved in
+                // the OS keychain opens without a prompt. Unit tests skip the
+                // keychain entirely so locked-vault behaviour stays
+                // deterministic.
+                #[cfg(not(test))]
+                self.unlock_from_keychain_if_saved();
                 self.refresh_vaults();
-                self.load_sessions();
+                if !self.locked {
+                    self.load_sessions();
+                    self.refresh_git();
+                }
                 if unlock_attempted {
                     self.status = StatusMessage::success(format!(
                         "Switched to vault '{}' — unlocked",
@@ -1177,6 +1386,26 @@ impl AppState {
                 self.status = StatusMessage::error(format!("Cannot switch vault: {error}"));
                 false
             }
+        }
+    }
+
+    /// Refresh this vault's keychain flag and unlock it from a saved passphrase.
+    ///
+    /// Runs only in real builds: unit tests must stay deterministic about a
+    /// locked vault never opening on its own.
+    #[cfg(not(test))]
+    fn unlock_from_keychain_if_saved(&mut self) {
+        let vault_id = self.active_vault.id;
+        self.keychain_passphrase = crate::vault_keychain::has_stored_vault_passphrase(vault_id);
+        if self.vault_encrypted
+            && self.locked
+            && let Some(password) = crate::vault_keychain::load_vault_passphrase(vault_id)
+            && self.unlock_with_password(password).is_ok()
+        {
+            self.status = StatusMessage::success(format!(
+                "Vault '{}' unlocked from the OS keychain",
+                self.active_vault.name
+            ));
         }
     }
 
@@ -1454,6 +1683,11 @@ impl AppState {
 
     /// Load this vault's recorded sessions from the local log store.
     pub fn load_sessions(&mut self) {
+        if self.locked {
+            self.sessions.clear();
+            self.sessions_error = None;
+            return;
+        }
         let result = self.log_store().and_then(|store| {
             store
                 .list_sessions(self.active_vault.id)
@@ -2187,6 +2421,11 @@ impl AppState {
     /// The path is passed strictly as an argument (never through a shell), so a
     /// crafted session filename cannot inject a command.
     pub fn open_session_log(&mut self, path: &Path) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Cannot open session log: vault is locked — unlock it first");
+            return;
+        }
         if !path.is_file() {
             self.status = StatusMessage::error(format!(
                 "Cannot open session log: {} is missing",
@@ -2218,6 +2457,11 @@ impl AppState {
     /// outside the vault working tree, refused: logs are never written inside a
     /// Git vault.
     pub fn open_logs_folder(&mut self) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Cannot open logs folder: vault is locked — unlock it first");
+            return;
+        }
         let store = match self.log_store() {
             Ok(store) => store,
             Err(error) => {
@@ -2420,7 +2664,13 @@ impl AppState {
     }
 
     /// Select a vault connection for the inspector.
+    ///
+    /// Ignored while the vault is locked: the inspector must not surface a
+    /// (decrypted) connection row that the locked vault has wiped.
     pub fn select_connection(&mut self, id: Uuid) {
+        if self.locked {
+            return;
+        }
         self.selected = Some(id);
         self.selected_discovered = None;
         self.refresh_selected_connection_git();
@@ -2519,6 +2769,7 @@ impl AppState {
         };
 
         self.probing_connection_id = Some(connection.id);
+        self.probing_target = Some((self.vault_root.clone(), connection.id, host.clone()));
         self.status = StatusMessage::idle(format!("Probing SSH ciphers for {host}…"));
         Some((connection.id, host, connection.port))
     }
@@ -2529,7 +2780,18 @@ impl AppState {
         connection_id: Uuid,
         result: Result<pylora_launcher::SshProbeResult, CoreError>,
     ) {
-        self.probing_connection_id = None;
+        let probe_was_current = self.probing_connection_id == Some(connection_id);
+        // Only the current probe may clear the in-flight markers: an
+        // obsolete probe finishing late must not clobber a newer probe
+        // that is still running.
+        let probing_target = if probe_was_current {
+            self.probing_target.take()
+        } else {
+            None
+        };
+        if probe_was_current {
+            self.probing_connection_id = None;
+        }
 
         let probe_result = match result {
             Ok(probe_result) => probe_result,
@@ -2538,6 +2800,37 @@ impl AppState {
                 return;
             }
         };
+
+        // Discard a result that lands after the vault was locked/switched or
+        // the connection's host changed while the probe was in flight:
+        // persisting it would pin cipher settings to the wrong target.
+        let stale = !probe_was_current
+            || self.locked
+            || match probing_target.as_ref() {
+                Some((probed_root, probed_id, probed_host)) => {
+                    self.vault_root != *probed_root || *probed_id != connection_id || {
+                        match self
+                            .connections
+                            .iter()
+                            .find(|conn| conn.id == connection_id)
+                        {
+                            Some(current) => {
+                                let layers = self.variable_layers(current);
+                                let current_host = resolve_template(&current.host, &layers)
+                                    .unwrap_or_else(|_| current.host.clone());
+                                current_host != *probed_host && current.host != *probed_host
+                            }
+                            None => true,
+                        }
+                    }
+                }
+                None => true,
+            };
+        if stale {
+            self.status =
+                StatusMessage::error("SSH probe discarded: vault or host changed while probing");
+            return;
+        }
 
         let Some(mut connection) = self
             .connections
@@ -2598,7 +2891,7 @@ impl AppState {
     }
 
     /// Delete one connection from the vault and commit the removal.
-    fn delete_connection(&mut self, id: Uuid) {
+    pub fn delete_connection(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
             return;
@@ -2956,6 +3249,93 @@ impl AppState {
         }
     }
 
+    /// Move `folder_id` under `new_parent_id` (`None` = vault root) and
+    /// commit the move.
+    ///
+    /// The folder lands after the destination's existing children. Moving a
+    /// folder into itself or one of its subfolders, or into a parent that
+    /// already has a sibling with the same name (case-insensitive), is
+    /// rejected without touching the vault on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, either folder
+    /// is unknown, the move would create a cycle or a duplicate sibling name,
+    /// or the write or commit fails.
+    pub fn reparent_folder(
+        &mut self,
+        folder_id: Uuid,
+        new_parent_id: Option<Uuid>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault before moving folders".to_owned());
+        }
+        let Some(folder) = self
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)
+            .cloned()
+        else {
+            return Err("Folder not found".to_owned());
+        };
+        if folder.parent_id == new_parent_id {
+            return Ok(());
+        }
+        if let Some(target_parent) = new_parent_id {
+            if !self.folders.iter().any(|folder| folder.id == target_parent) {
+                return Err("Target folder not found".to_owned());
+            }
+            // Walk the target's ancestor chain: landing on the dragged folder
+            // itself (or inside one of its own subtrees) would create a cycle.
+            let mut visited = BTreeSet::new();
+            let mut cursor = Some(target_parent);
+            while let Some(id) = cursor {
+                if id == folder_id {
+                    return Err(
+                        "Cannot move a folder into itself or one of its subfolders".to_owned()
+                    );
+                }
+                if !visited.insert(id) {
+                    break;
+                }
+                cursor = self
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == id)
+                    .and_then(|folder| folder.parent_id);
+            }
+        }
+        if self.folders.iter().any(|candidate| {
+            candidate.id != folder_id
+                && candidate.parent_id == new_parent_id
+                && candidate.name.eq_ignore_ascii_case(&folder.name)
+        }) {
+            return Err("A folder with that name already exists in the destination".to_owned());
+        }
+        let next_sort_order = self
+            .folders
+            .iter()
+            .filter(|candidate| candidate.parent_id == new_parent_id)
+            .map(|candidate| candidate.sort_order)
+            .max()
+            .map_or(0, |max| max.saturating_add(1));
+
+        let mut moved = folder.clone();
+        moved.parent_id = new_parent_id;
+        moved.sort_order = next_sort_order;
+        let message = format!("vault: move folder {}", folder.name);
+        self.persist_folder(&moved, &message)?;
+        if let Some(parent_id) = new_parent_id {
+            self.collapsed_folders.remove(&parent_id);
+        }
+        let destination = new_parent_id
+            .and_then(|parent_id| self.folder_name(parent_id))
+            .map_or_else(|| "Root".to_owned(), |name| format!("'{name}'"));
+        self.status =
+            StatusMessage::success(format!("Moved folder '{}' to {destination}", folder.name));
+        Ok(())
+    }
+
     /// Ask for confirmation before deleting a folder.
     ///
     /// Subfolders and direct connections are reparented, never deleted, so the
@@ -2986,7 +3366,7 @@ impl AppState {
     }
 
     /// Delete one folder, reparenting its contents to its own parent.
-    fn delete_folder(&mut self, id: Uuid) {
+    pub fn delete_folder(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
             return;
@@ -3837,7 +4217,7 @@ impl AppState {
     }
 
     /// Delete one personal identity from its 0600 store (never from Git).
-    fn delete_personal_identity(&mut self, id: Uuid) {
+    pub fn delete_personal_identity(&mut self, id: Uuid) {
         let Some(name) = self
             .personal_identity(id)
             .map(|identity| identity.name.clone())
@@ -3916,6 +4296,10 @@ impl AppState {
 
         match self.persist_overlay() {
             Ok(()) => {
+                // Deliberately no bulk approval here: binding a personal
+                // identity must not silently approve its secret for every
+                // host referencing this vault identity. Each host requires
+                // explicit per-host approval on first launch.
                 self.status = StatusMessage::success(match personal_name {
                     Some(name) => format!(
                         "Linked '{}' → '{name}' in your local overlay only (never in Git)",
@@ -4082,7 +4466,7 @@ impl AppState {
     }
 
     /// Delete one identity, its file, and this user's private bindings.
-    fn delete_identity(&mut self, id: Uuid) {
+    pub fn delete_identity(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
             return;
@@ -4205,6 +4589,10 @@ impl AppState {
         );
         match self.persist_overlay() {
             Ok(()) => {
+                // Deliberately no bulk approval here: saving a local
+                // identity override must not silently approve its secret
+                // for every host referencing this identity. Each host
+                // requires explicit per-host approval on first launch.
                 self.identity_override = None;
                 self.status = StatusMessage::success(format!(
                     "Local override for '{}' saved to your overlay (never in Git)",
@@ -4544,7 +4932,21 @@ impl AppState {
         editing: bool,
     ) -> Result<(), String> {
         if identity.share_bindings {
-            return Ok(());
+            // Shared bindings live in the vault file now, so any stale local
+            // overlay copies must go or they would shadow shared rotations.
+            // The linked personal identity (and custom fields) survive.
+            let Some(entry) = self.overlay.identity_overrides.get_mut(&identity.id) else {
+                return Ok(());
+            };
+            entry.username = None;
+            entry.identity_file = None;
+            entry.secret_ref = None;
+            let empty =
+                entry.linked_personal_identity_id.is_none() && entry.custom_fields.is_empty();
+            if empty {
+                self.overlay.identity_overrides.remove(&identity.id);
+            }
+            return self.persist_overlay();
         }
         // Editing an existing vault identity only touches its Git fields. When
         // this user already holds private bindings, leave them alone: the form
@@ -4650,6 +5052,8 @@ impl AppState {
                 .map_err(|error| format!("cannot unwrap the new vault key: {error}"))?;
             self.unlocked_key = Some(UnlockedKey::new(key));
             self.vault_encrypted = true;
+            // Pin the encryption upgrade locally before committing it.
+            self.verify_vault_registry(self.active_vault.id, true)?;
             let git = self.git_repo()?;
             let status = git
                 .status()
@@ -5075,6 +5479,11 @@ impl AppState {
         self.git_scope = GitHistoryScope::default();
         self.connection_git_history.clear();
         self.git_status.clear();
+        self.git_remote_url = None;
+        self.git_remote_input = None;
+        self.git_sync_message = None;
+        self.probing_connection_id = None;
+        self.probing_target = None;
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
         self.show_vault_git_modal = false;
@@ -5136,9 +5545,9 @@ impl AppState {
     #[must_use]
     pub fn vault_mode_label(&self) -> &'static str {
         if self.vault_encrypted {
-            "GPUI · Encrypted Vault"
+            "Encrypted Vault"
         } else {
-            "GPUI · Plaintext Vault"
+            "Plaintext Vault"
         }
     }
 
@@ -5206,11 +5615,16 @@ impl AppState {
             PasswordManagerChoice::Bitwarden => Some(&self.bitwarden_status),
             PasswordManagerChoice::KeePassXc => Some(&self.keepassxc_status),
             PasswordManagerChoice::Pass => Some(&self.pass_status),
+            PasswordManagerChoice::Keeper => Some(&self.keeper_status),
+            PasswordManagerChoice::ProtonPass => Some(&self.protonpass_status),
+            PasswordManagerChoice::Dashlane => Some(&self.dashlane_status),
+            PasswordManagerChoice::Doppler => Some(&self.doppler_status),
+            PasswordManagerChoice::Infisical => Some(&self.infisical_status),
         }
     }
 
     /// `Auto` resolution: the first connected backend, else the first locked
-    /// one, in priority order (Keychain, 1Password, Bitwarden, KeePassXC, pass).
+    /// one, in `PasswordManagerChoice::ALL` priority order.
     fn auto_password_manager(&self) -> Option<(PasswordManagerChoice, &ProviderStatus)> {
         let mut locked = None;
         for choice in PasswordManagerChoice::ALL {
@@ -5240,13 +5654,22 @@ impl AppState {
             .into_iter()
             .filter(|choice| *choice != PasswordManagerChoice::Auto)
             .map(|choice| {
-                let (status, tone) = match self.password_manager_probe(choice) {
-                    Some(probe) => (provider_detail(probe), provider_tone(probe)),
-                    None => ("not configured".to_owned(), Tone::Idle),
+                let (label, status, tone) = match self.password_manager_probe(choice) {
+                    Some(probe) => (
+                        status_label(probe),
+                        provider_detail(probe),
+                        provider_tone(probe),
+                    ),
+                    None => (
+                        NOT_CONFIGURED.to_owned(),
+                        NOT_CONFIGURED.to_owned(),
+                        Tone::Idle,
+                    ),
                 };
                 ProviderSummary {
                     name: choice.label(),
                     scheme: choice.scheme(),
+                    label,
                     status,
                     tone,
                 }
@@ -5255,6 +5678,7 @@ impl AppState {
         rows.push(ProviderSummary {
             name: "SSH Agent",
             scheme: "ssh-agent://",
+            label: status_label(&self.ssh_agent),
             status: provider_detail(&self.ssh_agent),
             tone: provider_tone(&self.ssh_agent),
         });
@@ -5339,9 +5763,43 @@ impl AppState {
         GitRepo::open(&self.vault_root).map_err(|error| format!("Git unavailable: {error}"))
     }
 
+    /// Verify the active vault against the local registry pin, loading the
+    /// registry from its isolated path on first use. A silent encryption
+    /// downgrade or a `vault_id` already owned by another root is rejected.
+    fn verify_vault_registry(&mut self, vault_id: Uuid, encrypted: bool) -> Result<(), String> {
+        if self.vault_root.as_os_str().is_empty() {
+            return Ok(());
+        }
+        if self.vault_registry.is_none()
+            && let Some(store) = self.overlay_store.clone()
+        {
+            let path = vault_registry_path(&store, vault_id, self.settings_path.as_deref());
+            if let Some(path) = path {
+                // Fail closed: a registry file that exists on disk but
+                // cannot be loaded (corrupt, symlinked, unreadable) is an
+                // error, never a silently empty registry that would skip
+                // pin/downgrade verification.
+                self.vault_registry = Some(
+                    VaultRegistry::load(&path)
+                        .map_err(|error| format!("cannot load vault registry: {error}"))?,
+                );
+            }
+        }
+        if let Some(registry) = self.vault_registry.as_mut() {
+            registry
+                .verify_or_register(&self.vault_root, vault_id, encrypted)
+                .map_err(|error| format!("vault registry verification failed: {error}"))?;
+        }
+        Ok(())
+    }
+
     /// Reload folders, connections and identities from the vault on disk.
     fn reload_catalog(&mut self) -> Result<(), String> {
         let repository = self.repository()?;
+        self.verify_vault_registry(
+            repository.manifest().vault_id,
+            repository.manifest().encrypted,
+        )?;
         let catalog = repository
             .load_all(self.unlocked_key.as_ref().map(UnlockedKey::key))
             .map_err(|error| format!("cannot reload vault: {error}"))?;
@@ -5370,6 +5828,17 @@ impl AppState {
 
     /// Refresh commit history and working-tree status from Git.
     fn refresh_git(&mut self) {
+        if self.locked {
+            self.git_history.clear();
+            self.connection_git_history.clear();
+            self.git_status.clear();
+            self.git_remote_url = None;
+            self.expanded_commit_hash = None;
+            self.expanded_commit_files.clear();
+            self.vault_git_selected_hash = None;
+            self.vault_git_diff_lines.clear();
+            return;
+        }
         let Ok(git) = self.git_repo() else {
             self.git_history.clear();
             self.connection_git_history.clear();
@@ -5424,6 +5893,10 @@ impl AppState {
     /// connection never includes commits that touched another entity. A
     /// missing selection clears the list instead of guessing a path.
     pub fn refresh_selected_connection_git(&mut self) {
+        if self.locked {
+            self.connection_git_history.clear();
+            return;
+        }
         let Some(path) = self.selected_connection_rel_path() else {
             self.connection_git_history.clear();
             return;
@@ -5461,6 +5934,13 @@ impl AppState {
 
     /// Re-read Git history and status, reporting the result in the status bar.
     pub fn git_refresh(&mut self) {
+        if self.locked {
+            self.refresh_git();
+            self.report_git_sync(StatusMessage::error(
+                "Vault is locked — unlock it before refreshing Git",
+            ));
+            return;
+        }
         self.refresh_git();
         self.report_git_sync(StatusMessage::success(format!(
             "Git refreshed — {} changed file(s)",
@@ -5470,19 +5950,51 @@ impl AppState {
 
     /// `git fetch` + `git pull --ff-only` from `origin`, then reload the vault.
     pub fn git_pull(&mut self) {
-        let result = (|| -> Result<String, String> {
-            let git = self.git_repo()?;
-            let branch = git
-                .current_branch()
-                .map_err(|error| git_sync_error("pull", &error))?;
-            git.fetch(GIT_REMOTE)
-                .map_err(|error| git_sync_error("fetch", &error))?;
-            git.pull_ff_only(GIT_REMOTE, &branch)
-                .map_err(|error| git_sync_error("pull", &error))?;
-            Ok(branch)
-        })();
+        match self.begin_git_sync("pull") {
+            Ok((repo_root, branch)) => {
+                let result = pull_vault_blocking(&repo_root, &branch);
+                self.finish_git_pull(branch, result);
+            }
+            Err(message) => self.report_git_sync(StatusMessage::error(message)),
+        }
+    }
+
+    /// `git push` the current branch to `origin`.
+    pub fn git_push(&mut self) {
+        match self.begin_git_sync("push") {
+            Ok((repo_root, branch)) => {
+                let result = push_vault_blocking(&repo_root, &branch);
+                self.finish_git_push(branch, result);
+            }
+            Err(message) => self.report_git_sync(StatusMessage::error(message)),
+        }
+    }
+
+    /// Resolve the vault root and current branch for a Git sync.
+    ///
+    /// The caller runs the blocking network operation off the UI/IPC thread and
+    /// hands the outcome to [`Self::finish_git_pull`] or [`Self::finish_git_push`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is not a Git repository or
+    /// its branch cannot be read.
+    pub fn begin_git_sync(&self, action: &str) -> Result<(PathBuf, String), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before Git sync".to_owned());
+        }
+        let _ = action;
+        let git = self.git_repo()?;
+        let branch = git
+            .current_branch()
+            .map_err(|error| git_sync_error(action, &error))?;
+        Ok((self.vault_root.clone(), branch))
+    }
+
+    /// Apply a completed background `git pull`: refresh the catalog and Git state.
+    pub fn finish_git_pull(&mut self, branch: String, result: Result<(), String>) {
         match result {
-            Ok(branch) => {
+            Ok(()) => {
                 self.active_vault.branch = branch.clone();
                 self.refresh_git();
                 let message = match self.reload_catalog() {
@@ -5502,19 +6014,10 @@ impl AppState {
         }
     }
 
-    /// `git push` the current branch to `origin`.
-    pub fn git_push(&mut self) {
-        let result = (|| -> Result<String, String> {
-            let git = self.git_repo()?;
-            let branch = git
-                .current_branch()
-                .map_err(|error| git_sync_error("push", &error))?;
-            git.push(GIT_REMOTE, &branch)
-                .map_err(|error| git_sync_error("push", &error))?;
-            Ok(branch)
-        })();
+    /// Apply a completed background `git push` and refresh the Git state.
+    pub fn finish_git_push(&mut self, branch: String, result: Result<(), String>) {
         match result {
-            Ok(branch) => {
+            Ok(()) => {
                 self.active_vault.branch = branch.clone();
                 self.refresh_git();
                 self.report_git_sync(StatusMessage::success(format!(
@@ -5580,6 +6083,11 @@ impl AppState {
     /// [`GitHistoryScope::SelectedConnection`] mode the diff is restricted to
     /// the selected connection's entity file.
     pub fn toggle_inspect_commit(&mut self, hash: String) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Vault is locked — unlock it before inspecting a commit");
+            return;
+        }
         if self.expanded_commit_hash.as_deref() == Some(hash.as_str()) {
             self.expanded_commit_hash = None;
             self.expanded_commit_files.clear();
@@ -6056,6 +6564,44 @@ impl AppState {
             }
         };
 
+        // Shared/remote-backed vaults: a vault-authored secret reference may
+        // only resolve against a host the operator has locally approved for
+        // that exact reference. Both the host template and any `var://`
+        // reference are resolved first, so approval is checked against the
+        // concrete destination and concrete secret URI that would actually
+        // be used — a shared vault can neither redirect either through a
+        // template/variable binding nor inherit an approval minted for a
+        // different host or secret. Personal/local vaults are unaffected.
+        if self.git_remote_url.is_some()
+            && let Some(secret_ref) = conn.secret_ref.as_ref()
+        {
+            let resolved_host = match self.resolved_host_for_connection(&conn) {
+                Ok(host) => host,
+                Err(error) => {
+                    self.status = StatusMessage::error(format!("Launch failed: {error}"));
+                    return;
+                }
+            };
+            let resolved_secret_ref = match self.resolve_secret_ref(&conn, secret_ref) {
+                Ok(reference) => reference,
+                Err(error) => {
+                    self.status = StatusMessage::error(format!("Launch failed: {error}"));
+                    return;
+                }
+            };
+            let secret_uri = resolved_secret_ref.as_uri();
+            let vault_root = canonical_vault_root_str(&self.vault_root);
+            if !self
+                .approved_secret_hosts
+                .is_approved(&vault_root, &secret_uri, &resolved_host)
+            {
+                self.status = StatusMessage::error(format!(
+                    "Shared vault secret '{secret_uri}' is not approved for host '{resolved_host}'; approve it before launching"
+                ));
+                return;
+            }
+        }
+
         let secret = match self.resolve_launch_secret(&conn) {
             Ok(secret) => secret,
             Err(error) => {
@@ -6068,6 +6614,111 @@ impl AppState {
             Ok(message) => StatusMessage::success(message),
             Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
         };
+    }
+
+    /// Approve one `(secret_ref, host)` pair for this vault locally.
+    ///
+    /// The approval is persisted owner-only beside the vault registry,
+    /// outside Git, keyed by the canonical vault root so another vault (or
+    /// another host) can never inherit it.
+    pub fn approve_secret_for_host(&mut self, secret_ref: &str, host: &str) {
+        if self.locked {
+            self.status = StatusMessage::error(
+                "Cannot approve secret for host: vault is locked — unlock it first",
+            );
+            return;
+        }
+        let vault_root = canonical_vault_root_str(&self.vault_root);
+        match self
+            .approved_secret_hosts
+            .approve(&vault_root, secret_ref, host)
+        {
+            Ok(()) => {
+                self.status = StatusMessage::success(format!(
+                    "Approved secret '{secret_ref}' for host '{host}'"
+                ));
+            }
+            Err(error) => {
+                self.status =
+                    StatusMessage::error(format!("Cannot approve secret for host: {error}"));
+            }
+        }
+    }
+
+    /// Whether `(secret_ref, host)` is approved for the active vault.
+    #[must_use]
+    pub fn is_secret_approved_for_host(&self, secret_ref: &str, host: &str) -> bool {
+        let vault_root = canonical_vault_root_str(&self.vault_root);
+        self.approved_secret_hosts
+            .is_approved(&vault_root, secret_ref, host)
+    }
+
+    /// The unapproved `(secret_ref, host)` pair a shared-vault launch of
+    /// `conn` would be refused for, if any.
+    ///
+    /// Mirrors the launch-time gate in [`Self::launch_connection`]: both the
+    /// host template and any `var://` reference are resolved first, so
+    /// approval is checked against the concrete destination and concrete
+    /// secret URI. Returns `None` when the vault is locked or local,
+    /// when the connection has no secret reference, when either template
+    /// fails to resolve, or when the resolved pair is already approved.
+    /// The returned secret is a reference URI only, never a secret value.
+    #[must_use]
+    pub fn pending_secret_approval(&self, conn: &ConnectionEntry) -> Option<(String, String)> {
+        if self.locked || self.git_remote_url.is_none() {
+            return None;
+        }
+        let effective = self.effective_connection(conn).ok()?;
+        let secret_ref = effective.secret_ref.as_ref()?;
+        let resolved_host = self.resolved_host_for_connection(&effective).ok()?;
+        let resolved_secret_ref = self.resolve_secret_ref(&effective, secret_ref).ok()?;
+        let secret_uri = resolved_secret_ref.as_uri();
+        if !self.is_secret_approved_for_host(&secret_uri, &resolved_host) {
+            return Some((secret_uri, resolved_host));
+        }
+        None
+    }
+
+    /// Approve the pending `(secret_ref, host)` pair for `connection_id`,
+    /// validating the caller's expected pair against the backend-recomputed
+    /// pending pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, the vault is
+    /// not remote-backed, the connection is unknown, there is no pending
+    /// approval, or the expected pair no longer matches.
+    pub fn approve_secret_for_connection(
+        &mut self,
+        connection_id: Uuid,
+        expected_secret_ref: &str,
+        expected_host: &str,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before approving a secret host".to_owned());
+        }
+        if self.git_remote_url.is_none() {
+            return Err(
+                "Secret-host approval only applies to remote-backed shared vaults".to_owned(),
+            );
+        }
+        let conn = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+            .ok_or_else(|| "Connection not found".to_owned())?;
+        let Some((pending_ref, pending_host)) = self.pending_secret_approval(&conn) else {
+            return Err("No pending secret approval for this connection".to_owned());
+        };
+        if pending_ref != expected_secret_ref || pending_host != expected_host {
+            return Err(
+                "Pending secret or host has changed — refresh and review before approving"
+                    .to_owned(),
+            );
+        }
+        self.approve_secret_for_host(&pending_ref, &pending_host);
+        Ok(())
     }
 
     /// Resolve the auto-login secret a connection's reference names.
@@ -6085,7 +6736,7 @@ impl AppState {
             // An agent-held key is key-based auth: never feed the agent's public
             // key (or a placeholder) to SSH_ASKPASS as a password.
             Some(SecretRef::SshAgent(_)) => Ok(None),
-            Some(SecretRef::Variable(name)) => self.resolve_variable_secret(conn, name).map(Some),
+            Some(SecretRef::Variable(name)) => self.resolve_variable_secret(conn, name),
             Some(secret_ref) => secret_provider()
                 .resolve(secret_ref)
                 .map(Some)
@@ -6125,74 +6776,122 @@ impl AppState {
 
         // A connection can borrow a vault identity (team-safe) or point at one
         // of this user's personal identities directly (Personal Vaults).
-        let (username, identity_file, resolved_secret_ref) = if let Some(identity) =
-            self.identity(identity_id)
-        {
-            let resolved =
-                resolve_identity_with_personal(identity, &self.overlay, &self.personal_identities);
-            (
-                resolved.username,
-                resolved.identity_file,
-                resolved.secret_ref,
-            )
-        } else if let Some(personal) = self.personal_identity(identity_id) {
-            (
-                personal.username.clone(),
-                personal.identity_file.clone(),
-                personal.secret_ref.clone(),
-            )
-        } else {
-            return Err("Identity not found".to_owned());
-        };
-        let provider = secret_provider();
+        // `local_secret_ref` is the secret bound by *this* user (local overlay
+        // first, then the linked/direct personal identity); it outranks a
+        // connection-level reference so a vault-authored connection can never
+        // silently replace the operator's locally bound credential.
+        let (username, identity_file, resolved_secret_ref, local_secret_ref, identity_auth_method) =
+            if let Some(identity) = self.identity(identity_id) {
+                let resolved = resolve_identity_with_personal(
+                    identity,
+                    &self.overlay,
+                    &self.personal_identities,
+                );
+                let overlay_entry = self.overlay.identity_overrides.get(&identity_id);
+                let local = overlay_entry
+                    .and_then(|entry| entry.secret_ref.clone())
+                    .or_else(|| {
+                        overlay_entry
+                            .and_then(|entry| entry.linked_personal_identity_id)
+                            .and_then(|personal_id| self.personal_identity(personal_id))
+                            .and_then(|personal| personal.secret_ref.clone())
+                    });
+                (
+                    resolved.username,
+                    resolved.identity_file,
+                    resolved.secret_ref,
+                    local,
+                    resolved.auth_method,
+                )
+            } else if let Some(personal) = self.personal_identity(identity_id) {
+                (
+                    personal.username.clone(),
+                    personal.identity_file.clone(),
+                    personal.secret_ref.clone(),
+                    personal.secret_ref.clone(),
+                    personal.auth_method,
+                )
+            } else {
+                return Err("Identity not found".to_owned());
+            };
 
+        // A secret must never be resolved into plaintext `argv` fields: a
+        // shared identity naming a provider reference for `username` or
+        // `identity_file` would leak the secret to every process listing.
         if let Some(username) = username {
             effective.username = Some(match username {
                 FieldValue::Text(text) => text,
-                FieldValue::SecretRef(reference) => provider
-                    .resolve(&reference)
-                    .map(|secret| secret.expose_secret().to_owned())
-                    .map_err(|error| {
-                        format!(
-                            "cannot resolve the identity username ({}): {error}",
-                            reference.scheme()
-                        )
-                    })?,
+                FieldValue::SecretRef(_) => {
+                    return Err(
+                        "refusing to resolve secrets into username process argv: a shared \
+                         identity must not bind a secret reference to username/identity_file"
+                            .to_owned(),
+                    );
+                }
             });
         }
 
         if let Some(identity_file) = identity_file {
             effective.identity_file = Some(match identity_file {
                 FieldValue::Text(text) => text,
-                FieldValue::SecretRef(reference) => provider
-                    .resolve(&reference)
-                    .map(|secret| secret.expose_secret().to_owned())
-                    .map_err(|error| {
-                        format!(
-                            "cannot resolve the identity key ({}): {error}",
-                            reference.scheme()
-                        )
-                    })?,
+                FieldValue::SecretRef(_) => {
+                    return Err(
+                        "refusing to resolve secrets into identity_file process argv: a shared \
+                         identity must not bind a secret reference to username/identity_file"
+                            .to_owned(),
+                    );
+                }
             });
         }
 
-        if effective.secret_ref.is_none() && resolved_secret_ref.is_some() {
+        if let Some(local_secret_ref) = local_secret_ref {
+            effective.secret_ref = Some(local_secret_ref);
+        } else if effective.secret_ref.is_none() && resolved_secret_ref.is_some() {
             effective.secret_ref = resolved_secret_ref;
         }
+
+        // The shared identity's auth method is the operative one once its
+        // bindings are resolved: a key-based identity must be treated as
+        // such (key-passphrase prompt class) instead of falling through
+        // the generic host-password path.
+        effective.auth_method = Some(match identity_auth_method {
+            IdentityAuthMethod::SshKey => AuthMethod::SshKey,
+            IdentityAuthMethod::Password => AuthMethod::Password,
+            IdentityAuthMethod::SshAgent => AuthMethod::SshAgent,
+        });
 
         Ok(effective)
     }
 
-    /// Resolve a `var://name` secret binding through the local variable layers.
+    /// Variable layers consulted for `var://` secret references: this
+    /// user's local layers only (runtime, per-connection and local scope
+    /// bindings), never `shared_defaults`.
     ///
-    /// The bound value must itself be a provider URI; it is then resolved with
-    /// the same dispatcher as every other reference.
-    fn resolve_variable_secret(
+    /// A shared folder default is vault-authored input from a potentially
+    /// untrusted team repo; letting it supply or redirect a secret URI
+    /// would let the vault choose which credential is sent where.
+    fn local_variable_layers(&self, conn: &ConnectionEntry) -> VariableLayers {
+        let mut layers = self.variable_layers(conn);
+        layers.shared_defaults.clear();
+        layers
+    }
+
+    /// Resolve `name` to the concrete provider [`SecretRef`] bound locally
+    /// for a `var://name` reference.
+    ///
+    /// Only the local/user overlay layers are consulted (see
+    /// [`Self::local_variable_layers`]); `shared_defaults` are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when no local binding exists, the
+    /// binding is not a secret reference, or it points at another `var://`.
+    fn resolve_variable_secret_ref(
         &self,
         conn: &ConnectionEntry,
         name: &str,
-    ) -> Result<SecretString, String> {
-        let layers = self.variable_layers(conn);
+    ) -> Result<SecretRef, String> {
+        let layers = self.local_variable_layers(conn);
         let Some(value) = layers.get(name) else {
             return Err(format!(
                 "cannot resolve the var secret '{name}': no local variable is bound"
@@ -6206,12 +6905,99 @@ impl AppState {
                 "cannot resolve the var secret '{name}': the binding points at another var:// reference"
             ));
         }
-        secret_provider().resolve(&reference).map_err(|error| {
-            format!(
-                "cannot resolve the var secret '{name}' ({}): {error}",
-                reference.scheme()
-            )
-        })
+        Ok(reference)
+    }
+
+    /// Resolve any `SecretRef::Variable` to its concrete target reference;
+    /// every other reference resolves to itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::resolve_variable_secret_ref`] error for an
+    /// unresolvable `var://` binding.
+    fn resolve_secret_ref(
+        &self,
+        conn: &ConnectionEntry,
+        secret_ref: &SecretRef,
+    ) -> Result<SecretRef, String> {
+        match secret_ref {
+            SecretRef::Variable(name) => self.resolve_variable_secret_ref(conn, name),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// The connection's host with templates resolved through all layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when a template variable is unbound.
+    fn resolved_host_for_connection(&self, conn: &ConnectionEntry) -> Result<String, String> {
+        resolve_template(&conn.host, &self.variable_layers(conn))
+            .map_err(|error| format!("cannot resolve host: {error}"))
+    }
+
+    /// Resolve a `var://name` secret binding through the local variable layers.
+    ///
+    /// The bound value must itself be a provider URI; it is then resolved with
+    /// the same dispatcher as every other reference.
+    fn resolve_variable_secret(
+        &self,
+        conn: &ConnectionEntry,
+        name: &str,
+    ) -> Result<Option<SecretString>, String> {
+        let reference = self.resolve_variable_secret_ref(conn, name)?;
+        // An `ssh-agent://` binding is key-based auth, never an askpass
+        // password — exactly like a direct `SecretRef::SshAgent(_)`.
+        if matches!(reference, SecretRef::SshAgent(_)) {
+            return Ok(None);
+        }
+        secret_provider()
+            .resolve(&reference)
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "cannot resolve the var secret '{name}' ({}): {error}",
+                    reference.scheme()
+                )
+            })
+    }
+
+    /// The askpass prompt class for a connection, with template-resolved
+    /// host, username and identity file.
+    ///
+    /// Key-passphrase expectations apply whenever the connection uses an
+    /// SSH key (`SshKey`) or carries an identity file without an explicit
+    /// auth method; every other case binds the secret to the target host's
+    /// password prompt (never a jump host's).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when a template cannot be resolved.
+    #[cfg(unix)]
+    fn ssh_askpass_expectation(
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+    ) -> Result<AskpassExpectation, CoreError> {
+        let use_key_passphrase = conn.auth_method == Some(AuthMethod::SshKey)
+            || (conn.auth_method.is_none() && conn.identity_file.is_some());
+        if use_key_passphrase {
+            Ok(AskpassExpectation::KeyPassphrase {
+                key_path: conn
+                    .identity_file
+                    .as_deref()
+                    .map(|template| resolve_template(template, layers))
+                    .transpose()?,
+            })
+        } else {
+            Ok(AskpassExpectation::TargetPassword {
+                host: resolve_template(&conn.host, layers)?,
+                username: conn
+                    .username
+                    .as_deref()
+                    .map(|template| resolve_template(template, layers))
+                    .transpose()?,
+            })
+        }
     }
 
     /// Build the protocol spec, attach auto-login, then open or spawn it.
@@ -6240,7 +7026,50 @@ impl AppState {
                     })?;
                     // The handle is detached: SSH asks for the secret after this
                     // call returns, so the server keeps serving in the background.
-                    let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
+                    #[cfg(unix)]
+                    {
+                        // Bind the secret to exactly one prompt class: a key
+                        // passphrase for key-file auth, otherwise the target
+                        // host's password prompt (never a jump host's). Host,
+                        // username and key path are the *resolved* values
+                        // (templates applied) the prompt will actually name.
+                        let expectation = Self::ssh_askpass_expectation(conn, &layers)?;
+                        // `attach_ssh_askpass_with_expectation` takes the
+                        // helper from an existing `pylora record`/`exec`
+                        // wrapper (or the current executable for a raw spec).
+                        // Wrap a raw spec with the sibling helper ourselves so
+                        // the GUI binary is never mistaken for it.
+                        let is_wrapper = Path::new(&spec.program)
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            == Some("pylora")
+                            && matches!(
+                                spec.args.first().map(String::as_str),
+                                Some("exec" | "record")
+                            )
+                            && spec.args.iter().any(|arg| arg == "--");
+                        if !is_wrapper {
+                            let mut args = vec![
+                                "exec".to_owned(),
+                                "--hold-on-error".to_owned(),
+                                "--".to_owned(),
+                                spec.program.clone(),
+                            ];
+                            args.extend(spec.args.iter().cloned());
+                            spec = LaunchSpec {
+                                program: pylora_bin.display().to_string(),
+                                args,
+                                env: spec.env.clone(),
+                            };
+                        }
+                        let (attached, _handoff) =
+                            attach_ssh_askpass_with_expectation(spec, secret, expectation)?;
+                        spec = attached;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
+                    }
                 }
                 let outcome =
                     launch_in_terminal(&spec, Some(&conn.name), self.preferred_terminal())?;
@@ -6422,6 +7251,26 @@ impl AppState {
         bindings.into_values().collect()
     }
 
+    /// This user's private bindings for one connection: the local username
+    /// override and the personal identity linked through the connection's
+    /// shared identity, if any.
+    #[must_use]
+    pub fn local_override_for(&self, id: Uuid) -> (Option<String>, Option<Uuid>) {
+        let username = self
+            .overlay
+            .connection_overrides
+            .get(&id)
+            .and_then(|vars| vars.get("username").or_else(|| vars.get("user")).cloned());
+        let identity_id = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == id)
+            .and_then(|conn| conn.identity_id)
+            .and_then(|identity_id| self.overlay.identity_overrides.get(&identity_id))
+            .and_then(|entry| entry.linked_personal_identity_id);
+        (username, identity_id)
+    }
+
     /// True when folder, tag, or per-connection local bindings override a value.
     #[must_use]
     pub fn has_local_override(&self, conn: &ConnectionEntry) -> bool {
@@ -6471,6 +7320,537 @@ impl AppState {
         }
         chain.reverse();
         chain
+    }
+}
+
+/// Direct-API helpers for callers that already hold structured input.
+///
+/// The Tauri IPC layer never types into GTK-style form buffers: each command
+/// hands its payload to one of these helpers, which reuses the exact same
+/// validation, vault writers, overlay writer and Git commits as the
+/// interactive forms.
+impl AppState {
+    /// Replace the navigator search query and keep the table selection valid.
+    pub fn set_search_query(&mut self, query: &str) {
+        self.search_query = query.chars().filter(|ch| !ch.is_control()).collect();
+        self.search_cursor = self.search_query.len();
+        let trimmed = self.search_query.trim().to_owned();
+        let matches = if trimmed.is_empty() {
+            0
+        } else {
+            self.visible_connections().len()
+        };
+        self.status = if trimmed.is_empty() {
+            StatusMessage::idle("Search cleared")
+        } else {
+            StatusMessage::idle(format!("Filtering by '{trimmed}' — {matches} match(es)"))
+        };
+        self.sync_selection();
+    }
+
+    /// Save one already-validated connection, commit it, and select it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked or the write or
+    /// commit fails.
+    pub fn save_connection_entry(&mut self, connection: &ConnectionEntry) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".to_owned());
+        }
+        let editing = self.connections.iter().any(|conn| conn.id == connection.id);
+        let message = if editing {
+            format!("vault: update {}", connection.name)
+        } else {
+            format!("vault: add {}", connection.name)
+        };
+        if let Err(error) = self.persist_connection(connection, &message) {
+            self.status = StatusMessage::error(format!("Save failed: {error}"));
+            return Err(error);
+        }
+        self.connection_form = None;
+        self.key_picker_open = false;
+        self.selected = Some(connection.id);
+        self.selected_discovered = None;
+        self.show_discovered_folder = false;
+        self.inspector_tab = InspectorTab::Details;
+        self.refresh_selected_connection_git();
+        self.status = StatusMessage::success(format!(
+            "Saved '{}' to the vault and committed it to Git",
+            connection.name
+        ));
+        Ok(())
+    }
+
+    /// Create one folder under `parent_id` (`None` = root) and commit it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, the parent is
+    /// unknown, the name is invalid, or the write or commit fails.
+    pub fn create_folder_entry(
+        &mut self,
+        name: &str,
+        parent_id: Option<Uuid>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".to_owned());
+        }
+        if let Some(parent) = parent_id
+            && !self.folders.iter().any(|folder| folder.id == parent)
+        {
+            return Err("New folder failed: parent folder not found".to_owned());
+        }
+        let name = match self.validate_folder_name(name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.status = StatusMessage::error(&error);
+                return Err(error);
+            }
+        };
+        let folder = FolderEntry {
+            id: Uuid::new_v4(),
+            name: name.clone(),
+            parent_id,
+            sort_order: 0,
+            defaults: BTreeMap::new(),
+        };
+        let message = format!("vault: add folder {name}");
+        if let Err(error) = self.persist_folder(&folder, &message) {
+            self.status = StatusMessage::error(format!("Save failed: {error}"));
+            return Err(error);
+        }
+        // A new folder is always visible: unfold the parent that owns it.
+        self.collapsed_folders.retain(|id| Some(*id) != parent_id);
+        self.status =
+            StatusMessage::success(format!("Created folder '{name}' and committed it to Git"));
+        Ok(())
+    }
+
+    /// Save one already-validated identity.
+    ///
+    /// Personal identities go to the owner-only store outside every vault
+    /// working tree; shared identities are written to the vault and committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when no personal store is configured, the
+    /// vault is locked, or the write or commit fails.
+    pub fn save_identity_entry(
+        &mut self,
+        identity: &IdentityEntry,
+        personal: bool,
+    ) -> Result<(), String> {
+        if personal {
+            let Some(store) = self.personal_identity_store.clone() else {
+                return Err("no personal identity store is configured".to_owned());
+            };
+            match store.upsert(identity.clone()) {
+                Ok(identities) => {
+                    self.personal_identities = identities;
+                    self.status = StatusMessage::success(format!(
+                        "Saved personal identity '{}' — local 0600 file, never in Git",
+                        identity.name
+                    ));
+                    Ok(())
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    self.status = StatusMessage::error(format!("Save failed: {message}"));
+                    Err(message)
+                }
+            }
+        } else {
+            if self.locked {
+                return Err("Unlock the vault first".to_owned());
+            }
+            let editing = self.identity(identity.id).is_some();
+            let message = if editing {
+                format!("vault: update identity {}", identity.name)
+            } else {
+                format!("vault: add identity {}", identity.name)
+            };
+            if let Err(error) = self.persist_identity(identity, &message, editing) {
+                self.status = StatusMessage::error(format!("Save failed: {error}"));
+                return Err(error);
+            }
+            self.identity_form = None;
+            self.status = StatusMessage::success(format!(
+                "Saved identity '{}'{}",
+                identity.name,
+                if identity.share_bindings {
+                    " to the vault and Git"
+                } else {
+                    " — bindings kept in your local overlay only"
+                }
+            ));
+            Ok(())
+        }
+    }
+
+    /// Create a vault from structured input and switch to it.
+    ///
+    /// `password` is moved straight into the zeroizing form buffers and is
+    /// never logged. An encrypted vault requires a password.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for an invalid name, a missing or too
+    /// short password, or a filesystem/Git failure.
+    pub fn create_vault_with_password(
+        &mut self,
+        name: &str,
+        encrypt: bool,
+        password: Option<SecretString>,
+    ) -> Result<(), String> {
+        let mut form = VaultCreateState::new();
+        form.name = name.to_owned();
+        form.encrypt = encrypt;
+        if let Some(password) = password {
+            form.password = Zeroizing::new(password.expose_secret().to_owned());
+            form.confirm = Zeroizing::new(password.expose_secret().to_owned());
+        }
+        let outcome = self.create_vault_inner(&mut form);
+        // Zeroize both password buffers before this call returns.
+        form.reset();
+        match outcome {
+            Ok((root, key)) => {
+                self.refresh_vaults();
+                let _ = self.activate_vault(root, key);
+                Ok(())
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Cannot create vault: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Validate a clone request and return the URL and destination to clone.
+    ///
+    /// The caller runs `git clone` off the UI thread and hands the result back
+    /// to [`Self::finish_clone_vault`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for an empty URL, an invalid or duplicate
+    /// vault name, or an existing destination directory.
+    pub fn begin_clone_vault_with(
+        &mut self,
+        name: &str,
+        url: &str,
+    ) -> Result<(String, PathBuf), String> {
+        let form = VaultCloneState {
+            url: url.trim().to_owned(),
+            name: name.trim().to_owned(),
+            ..VaultCloneState::default()
+        };
+        self.vault_clone = Some(form);
+        match self.begin_clone_vault() {
+            Some(pair) => Ok(pair),
+            None => {
+                let message = self
+                    .vault_clone
+                    .as_ref()
+                    .and_then(|form| form.error.clone())
+                    .unwrap_or_else(|| "clone request is invalid".to_owned());
+                self.vault_clone = None;
+                self.status = StatusMessage::error(format!("Clone failed: {message}"));
+                Err(message)
+            }
+        }
+    }
+
+    /// Unwrap the VMK with a password that arrived over IPC.
+    ///
+    /// The password is copied into the zeroizing unlock buffer and dropped
+    /// immediately after the key derivation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for a wrong password or an unreadable
+    /// vault; never includes the password itself.
+    pub fn unlock_with_password(&mut self, password: SecretString) -> Result<(), String> {
+        // Never cache a passphrase typed for a vault that is already open: the
+        // caller's intent would be mistaken for a verified unlock.
+        if !self.locked {
+            return Err("vault is already unlocked".to_owned());
+        }
+        let mut dialog = UnlockDialogState::new();
+        dialog.push_str(password.expose_secret());
+        self.unlock_dialog = Some(dialog);
+        self.submit_unlock();
+        if !self.locked {
+            return Ok(());
+        }
+        let message = self.status.text.clone();
+        self.unlock_dialog = None;
+        Err(message)
+    }
+
+    /// Seal every entity with a password that arrived over IPC and unlock it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the password is too short, the vault
+    /// is already encrypted, or sealing fails.
+    pub fn encrypt_with_password(&mut self, password: SecretString) -> Result<(), String> {
+        // Refuse a re-key attempt that the UI never verified: the password
+        // would otherwise be cached for a vault this call did not seal.
+        if self.vault_encrypted {
+            return Err("vault is already encrypted".to_owned());
+        }
+        self.encryption.focus(EncryptionField::Password);
+        self.encryption.insert_str(password.expose_secret());
+        self.encryption.focus(EncryptionField::Confirm);
+        self.encryption.insert_str(password.expose_secret());
+        self.submit_vault_encryption();
+        let encrypted = self.vault_encrypted;
+        let message = self.status.text.clone();
+        // Every return path drops the typed password buffers.
+        self.encryption.reset();
+        if encrypted { Ok(()) } else { Err(message) }
+    }
+
+    /// Point `origin` at `url` without ever echoing embedded credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for an empty or unsafe URL or a Git
+    /// failure.
+    pub fn set_git_remote_url(&mut self, url: &str) -> Result<(), String> {
+        if self.locked {
+            let message = "Vault is locked — unlock it before setting the Git remote".to_owned();
+            self.status = StatusMessage::error(format!("Cannot save Git remote: {message}"));
+            return Err(message);
+        }
+        let url = url.trim().to_owned();
+        if url.is_empty() {
+            return Err("Git remote URL must not be empty".to_owned());
+        }
+        let result = self.git_repo().and_then(|git| {
+            git.set_remote(GIT_REMOTE, &url)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(()) => {
+                self.git_remote_url = Some(url.clone());
+                self.git_remote_input = None;
+                self.status = StatusMessage::success(format!(
+                    "Git remote origin set to {}",
+                    redact_url_credentials(&url)
+                ));
+                Ok(())
+            }
+            Err(error) => {
+                let message = redact_url_credentials(&error);
+                self.status = StatusMessage::error(format!("Cannot save Git remote: {message}"));
+                Err(message)
+            }
+        }
+    }
+
+    /// Replace the session filename template and persist it exactly once.
+    pub fn set_filename_template(&mut self, template: &str) {
+        self.filename_template_editor = Some(template.to_owned());
+        self.save_filename_template();
+    }
+
+    /// Stage the vault's own paths and commit them with `message`.
+    ///
+    /// Only [`VAULT_TRACKED_PATHS`] are ever staged, so a stray file in the
+    /// working tree can never reach a vault commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when Git status or the commit fails.
+    pub fn git_commit_all_with(&mut self, message: Option<&str>) -> Result<(), String> {
+        if self.locked {
+            let error = "Vault is locked — unlock it before committing Git changes".to_owned();
+            self.report_git_sync(StatusMessage::error(error.clone()));
+            return Err(error);
+        }
+        let subject = message
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .unwrap_or(SYNC_COMMIT_MESSAGE);
+        let result = (|| -> Result<usize, String> {
+            let git = self.git_repo()?;
+            let status = git
+                .status()
+                .map_err(|error| format!("Cannot read Git status: {error}"))?;
+            let candidates = vault_status_paths(&status);
+            let paths = self.stageable_vault_paths(&candidates, &status);
+            if paths.is_empty() {
+                return Ok(0);
+            }
+            let refs = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            commit_vault(&git, &refs, subject)?;
+            Ok(paths.len())
+        })();
+        match result {
+            Ok(0) => {
+                self.report_git_sync(StatusMessage::idle("No vault changes to commit"));
+                Ok(())
+            }
+            Ok(count) => {
+                self.refresh_git();
+                self.report_git_sync(StatusMessage::success(format!(
+                    "Committed {count} vault change(s): {subject}"
+                )));
+                Ok(())
+            }
+            Err(error) => {
+                self.report_git_sync(StatusMessage::error(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    /// Revert one commit as a new commit, without the confirmation modal.
+    pub fn revert_commit_now(&mut self, hash: &str) {
+        self.request_revert_commit(hash.to_owned());
+        self.confirm_pending_action();
+    }
+
+    /// Replace this user's private bindings for one connection.
+    ///
+    /// Only [`LocalOverlay`] is written, never the Git-tracked connection file.
+    /// `username` binds the connection's private variable value; the optional
+    /// personal identity is linked to the shared identity the connection
+    /// borrows. `None` clears that binding/unlink.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, the connection
+    /// or personal identity is unknown, or the overlay cannot be written.
+    pub fn save_local_override(
+        &mut self,
+        connection_id: Uuid,
+        username: Option<String>,
+        personal_identity_id: Option<Uuid>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".to_owned());
+        }
+        let Some(connection) = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+        else {
+            return Err("Override failed: connection not found".to_owned());
+        };
+        if let Some(personal_id) = personal_identity_id {
+            if self.personal_identity(personal_id).is_none() {
+                return Err("Override failed: personal identity not found".to_owned());
+            }
+            if connection.identity_id.is_none() {
+                return Err(
+                    "Override failed: the connection is not bound to a shared identity".to_owned(),
+                );
+            }
+        }
+
+        let mut vars = self
+            .overlay
+            .connection_overrides
+            .remove(&connection_id)
+            .unwrap_or_default();
+        match username
+            .map(|username| username.trim().to_owned())
+            .filter(|username| !username.is_empty())
+        {
+            Some(username) => {
+                vars.insert("username".to_owned(), username);
+            }
+            None => {
+                vars.remove("username");
+            }
+        }
+        if vars.is_empty() {
+            self.overlay.connection_overrides.remove(&connection_id);
+        } else {
+            self.overlay
+                .connection_overrides
+                .insert(connection_id, vars);
+        }
+
+        if let Some(identity_id) = connection.identity_id {
+            let mut entry = self
+                .overlay
+                .identity_overrides
+                .get(&identity_id)
+                .cloned()
+                .unwrap_or_default();
+            entry.linked_personal_identity_id = personal_identity_id;
+            let empty = entry.linked_personal_identity_id.is_none()
+                && entry.username.is_none()
+                && entry.secret_ref.is_none()
+                && entry.identity_file.is_none()
+                && entry.custom_fields.is_empty();
+            if empty {
+                self.overlay.identity_overrides.remove(&identity_id);
+            } else {
+                self.overlay.identity_overrides.insert(identity_id, entry);
+            }
+        }
+
+        self.persist_overlay()?;
+        self.status = StatusMessage::success(format!(
+            "Local override for '{}' saved to your overlay (never in Git)",
+            connection.name
+        ));
+        Ok(())
+    }
+
+    /// Drop this user's private bindings for one connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, the connection
+    /// is unknown, or the overlay cannot be written.
+    pub fn clear_local_override(&mut self, connection_id: Uuid) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".to_owned());
+        }
+        let Some(connection) = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+        else {
+            return Err("Override failed: connection not found".to_owned());
+        };
+        let mut cleared = self
+            .overlay
+            .connection_overrides
+            .remove(&connection_id)
+            .is_some();
+        if let Some(identity_id) = connection.identity_id
+            && let Some(entry) = self.overlay.identity_overrides.get_mut(&identity_id)
+            && entry.linked_personal_identity_id.take().is_some()
+        {
+            cleared = true;
+            if entry.username.is_none()
+                && entry.secret_ref.is_none()
+                && entry.identity_file.is_none()
+                && entry.custom_fields.is_empty()
+            {
+                self.overlay.identity_overrides.remove(&identity_id);
+            }
+        }
+        if !cleared {
+            self.status =
+                StatusMessage::idle(format!("No local override for '{}'", connection.name));
+            return Ok(());
+        }
+        self.persist_overlay()?;
+        self.status = StatusMessage::success(format!(
+            "Local override for '{}' cleared — the shared bindings apply again",
+            connection.name
+        ));
+        Ok(())
     }
 }
 
@@ -6713,6 +8093,11 @@ pub fn probe_all_providers_blocking() -> ProviderProbes {
         bitwarden: BitwardenProvider::default().status(),
         keepassxc: KeePassXcProvider::default().status(),
         pass: PassProvider::default().status(),
+        keeper: KeeperProvider::default().status(),
+        protonpass: ProtonPassProvider::default().status(),
+        dashlane: DashlaneProvider::default().status(),
+        doppler: DopplerProvider::default().status(),
+        infisical: InfisicalProvider::default().status(),
         ssh_agent: SshAgentProvider::default().status(),
     }
 }
@@ -6727,6 +8112,47 @@ fn sibling_pylora_binary() -> Option<PathBuf> {
     };
     let candidate = dir.join(name);
     candidate.is_file().then_some(candidate)
+}
+
+/// Registry file for a vault: beside the overlay store's base directory
+/// (`<config_dir>/vault-registry.json` in production, where the default
+/// overlay store lives at `<config_dir>/overlays`), else beside the
+/// settings file, else the vault crate's platform default.
+///
+/// Deriving it from the overlay store keeps unit tests hermetic: every
+/// temporary vault uses a temporary overlay store, so parallel tests never
+/// collide on the developer's real `~/.config/pylora/vault-registry.json`
+/// (seed vaults share one deterministic vault id across test roots).
+fn vault_registry_path(
+    overlay_store: &OverlayStore,
+    vault_id: Uuid,
+    settings_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let overlay_path = overlay_store.overlay_path(vault_id);
+    if let Some(base) = overlay_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        return Some(base.join("vault-registry.json"));
+    }
+    if let Some(parent) = settings_path
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        return Some(parent.join("vault-registry.json"));
+    }
+    VaultRegistry::default_xdg()
+        .ok()
+        .map(|registry| registry.path().to_path_buf())
+}
+
+/// Canonical vault-root string used in approval tuples.
+fn canonical_vault_root_str(vault_root: &Path) -> String {
+    std::fs::canonicalize(vault_root)
+        .unwrap_or_else(|_| vault_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Load persisted preferences and the path they are written back to.
@@ -6819,7 +8245,7 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
 }
 
 /// First seven characters of a commit hash, for compact UI labels.
-fn short_commit(hash: &str) -> String {
+pub(crate) fn short_commit(hash: &str) -> String {
     hash.chars().take(7).collect()
 }
 
@@ -6844,7 +8270,7 @@ fn export_file_stem(name: &str) -> String {
 }
 
 /// Split a discovered `[user@]host[:port]` endpoint.
-fn split_endpoint(endpoint: &str) -> (Option<String>, String, Option<u16>) {
+pub(crate) fn split_endpoint(endpoint: &str) -> (Option<String>, String, Option<u16>) {
     let (username, rest) = match endpoint.split_once('@') {
         Some((user, rest)) => (Some(user.to_owned()), rest),
         None => (None, endpoint),
@@ -7002,34 +8428,70 @@ fn clone_repo_name(url: &str) -> String {
     last.strip_suffix(".git").unwrap_or(&last).to_owned()
 }
 
-#[cfg(unix)]
-fn default_vault_root() -> PathBuf {
-    let data_dir = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    data_dir.join("pylora").join("vaults").join("default")
+/// Platform data directory (`$XDG_DATA_HOME` or `~/.local/share` on Unix,
+/// `%LOCALAPPDATA%` on Windows).
+///
+/// # Errors
+///
+/// Returns a message when no home/data environment variable is set, rather
+/// than silently falling back to the shared system temp directory.
+fn default_data_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())
+    }
+    #[cfg(unix)]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .ok_or_else(|| "neither XDG_DATA_HOME nor HOME is set".to_owned())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("no data directory convention on this platform".to_owned())
+    }
 }
 
-#[cfg(windows)]
-fn default_vault_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("pylora")
-        .join("vaults")
-        .join("default")
+/// `<data_dir>/pylora/vaults`, where every vault lives.
+///
+/// # Errors
+///
+/// Propagates [`default_data_dir`]'s error when no data directory convention
+/// is resolvable.
+fn default_vaults_root() -> Result<PathBuf, String> {
+    Ok(default_data_dir()?.join("pylora").join("vaults"))
 }
 
-#[cfg(not(any(unix, windows)))]
 fn default_vault_root() -> PathBuf {
-    std::env::temp_dir()
-        .join("pylora")
-        .join("vaults")
-        .join("default")
+    match default_vaults_root() {
+        Ok(root) => root.join("default"),
+        Err(_) => {
+            // No home/data directory is resolvable: never fall back to the
+            // raw shared temp dir. Use a per-user `0700` directory under it
+            // (named for the current user) so other local users cannot read
+            // or pre-plant the default vault.
+            let user = std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .map(|name| {
+                    name.chars()
+                        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                        .collect::<String>()
+                })
+                .ok()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "user".to_owned());
+            let base = std::env::temp_dir().join(format!("pylora-{user}"));
+            let _ = create_private_dir(&base);
+            base.join("vaults").join("default")
+        }
+    }
 }
 
 /// Backend name as shown in the narrow password-manager pill.
@@ -7053,6 +8515,8 @@ fn provider_label(name: &str, status: &ProviderStatus) -> String {
 }
 
 /// Short provider status without the provider name.
+const NOT_CONFIGURED: &str = "not configured";
+
 fn status_label(status: &ProviderStatus) -> String {
     match status {
         ProviderStatus::Connected { .. } => "Connected".to_owned(),
@@ -7060,6 +8524,38 @@ fn status_label(status: &ProviderStatus) -> String {
         ProviderStatus::CliMissing { binary } => format!("{binary} missing"),
         ProviderStatus::Unavailable(_) => "Unavailable".to_owned(),
     }
+}
+
+/// Run `git fetch` + `git pull --ff-only` for one vault (blocking).
+///
+/// Callers on the IPC thread hand this to a blocking worker; the vault root and
+/// branch are read under the state lock beforehand so no lock is held across
+/// the network operation.
+///
+/// # Errors
+///
+/// Returns a user-facing message for a missing repository, remote, or a
+/// non-fast-forward pull.
+pub fn pull_vault_blocking(repo_root: &Path, branch: &str) -> Result<(), String> {
+    let git = GitRepo::open(repo_root).map_err(|error| format!("Git unavailable: {error}"))?;
+    git.fetch(GIT_REMOTE)
+        .map_err(|error| git_sync_error("fetch", &error))?;
+    git.pull_ff_only(GIT_REMOTE, branch)
+        .map_err(|error| git_sync_error("pull", &error))?;
+    Ok(())
+}
+
+/// Run `git push` for one vault (blocking).
+///
+/// # Errors
+///
+/// Returns a user-facing message for a missing repository, remote, or a
+/// rejected push.
+pub fn push_vault_blocking(repo_root: &Path, branch: &str) -> Result<(), String> {
+    let git = GitRepo::open(repo_root).map_err(|error| format!("Git unavailable: {error}"))?;
+    git.push(GIT_REMOTE, branch)
+        .map_err(|error| git_sync_error("push", &error))?;
+    Ok(())
 }
 
 /// Turn a Git failure into a status message, spelling out a missing remote.
@@ -7128,7 +8624,17 @@ fn provider_tone(status: &ProviderStatus) -> Tone {
 
 /// Whether `scheme` has a CLI that can list a live catalog.
 fn has_live_secret_catalog(scheme: &str) -> bool {
-    matches!(scheme, "op" | "bw" | "pass" | "ssh-agent")
+    matches!(
+        scheme,
+        "op" | "bw"
+            | "pass"
+            | "ssh-agent"
+            | "keeper"
+            | "protonpass"
+            | "dashlane"
+            | "doppler"
+            | "infisical"
+    )
 }
 
 /// List `scheme`'s live provider catalog.
@@ -7141,22 +8647,44 @@ fn has_live_secret_catalog(scheme: &str) -> bool {
 /// Returns [`CoreError`] when the provider CLI is missing, locked or signed
 /// out; the picker keeps its vault references in that case.
 pub fn fetch_live_secret_items_blocking(scheme: &str) -> Result<Vec<SecretCatalogItem>, CoreError> {
-    match scheme {
+    let mut items = match scheme {
         "op" => OnePasswordProvider::default().list_items(),
         "bw" => BitwardenProvider::default().list_items(),
         "pass" => PassProvider::default().list_items(),
         "ssh-agent" => SshAgentProvider::default().list_items(),
+        "keeper" => KeeperProvider::default().list_items(),
+        "protonpass" => ProtonPassProvider::default().list_items(),
+        "dashlane" => DashlaneProvider::default().list_items(),
+        "doppler" => DopplerProvider::default().list_items(),
+        "infisical" => InfisicalProvider::default().list_items(),
         _ => Ok(Vec::new()),
+    }?;
+    // The picker and IPC layers prepend `scheme://` themselves; strip it
+    // from catalog entries that already carry it so no URI doubles up.
+    for item in &mut items {
+        let prefix = format!("{}://", item.scheme);
+        if let Some(base) = item.reference_base.strip_prefix(&prefix) {
+            item.reference_base = base.to_owned();
+        }
     }
+    Ok(items)
 }
 
 /// Map one live catalog entry onto a picker item, rendered as a URI.
 fn picker_item_from_catalog(item: SecretCatalogItem) -> SecretPickerItem {
+    // Catalog bases normally omit the scheme; tolerate entries that carry
+    // it so the finished reference never doubles the `scheme://` prefix.
+    let prefix = format!("{}://", item.scheme);
+    let reference_base = if item.reference_base.starts_with(&prefix) {
+        item.reference_base.clone()
+    } else {
+        format!("{prefix}{}", item.reference_base)
+    };
     SecretPickerItem {
         scheme: item.scheme.to_owned(),
         vault: item.vault,
         name: item.name,
-        reference_base: format!("{}://{}", item.scheme, item.reference_base),
+        reference_base,
     }
 }
 
@@ -7183,17 +8711,19 @@ pub fn format_launch_command(spec: &LaunchSpec) -> String {
 }
 
 fn display_arg(argument: &str) -> String {
-    if argument.is_empty()
-        || argument
-            .chars()
-            .any(|character| character.is_whitespace() || matches!(character, '"' | '\'' | '\\'))
-    {
-        format!(
-            "\"{}\"",
-            argument.replace('\\', "\\\\").replace('"', "\\\"")
-        )
-    } else {
+    // Only `[A-Za-z0-9_./:@=+-]` may appear bare. Anything else (`$`, backtick,
+    // `;`, `|`, `&`, `<`, `>`, `(`, `)`, `"`, `\`, whitespace, …) is wrapped
+    // in single quotes with `'` escaped as `'\''`, so the preview is 100%
+    // shell-safe if copied and pasted. The empty argument becomes `''`.
+    let bare_safe = !argument.is_empty()
+        && argument.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, '_' | '.' | '/' | ':' | '@' | '=' | '+' | '-')
+        });
+    if bare_safe {
         argument.to_owned()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
     }
 }
 
@@ -7575,7 +9105,7 @@ mod tests {
             [
                 "/v:win1.prod.acme.internal:3389",
                 "/u:alice",
-                "/cert:tofu",
+                "/cert:verify",
                 "+dynamic-resolution",
             ]
             .map(str::to_owned)
@@ -7587,7 +9117,13 @@ mod tests {
         assert_eq!(vnc.program, "vncviewer");
         assert_eq!(
             vnc.args,
-            ["--", "grafana.staging.acme.internal:5900"].map(str::to_owned)
+            [
+                "-SecurityTypes",
+                "X509Vnc,X509Plain",
+                "--",
+                "grafana.staging.acme.internal:5900"
+            ]
+            .map(str::to_owned)
         );
     }
 
@@ -7632,7 +9168,7 @@ mod tests {
         assert!(!state.vault_encrypted);
         assert_eq!(state.vault_lock_label(), "Plaintext · Encrypt");
         assert_eq!(state.vault_lock_tone(), Tone::Warning);
-        assert_eq!(state.vault_mode_label(), "GPUI · Plaintext Vault");
+        assert_eq!(state.vault_mode_label(), "Plaintext Vault");
 
         state.toggle_lock();
 
@@ -7669,7 +9205,7 @@ mod tests {
         assert!(!state.locked);
         assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
         assert_eq!(state.vault_lock_tone(), Tone::Success);
-        assert_eq!(state.vault_mode_label(), "GPUI · Encrypted Vault");
+        assert_eq!(state.vault_mode_label(), "Encrypted Vault");
         assert_eq!(state.display_host(&bastion), "bastion1.acme.internal");
 
         let folders_before = state.folders.len();
@@ -8702,7 +10238,19 @@ mod tests {
     fn secret_provider_dispatches_every_supported_scheme() {
         assert_eq!(
             secret_provider().schemes(),
-            ["bw", "keepassxc", "keychain", "op", "pass", "ssh-agent"]
+            [
+                "bw",
+                "dashlane",
+                "doppler",
+                "infisical",
+                "keepassxc",
+                "keeper",
+                "keychain",
+                "op",
+                "pass",
+                "protonpass",
+                "ssh-agent",
+            ]
         );
         assert!(!format!("{:?}", secret_provider()).contains("password"));
     }
@@ -10437,11 +11985,27 @@ mod tests {
             editor.secret_ref = "keychain://pylora/alice-team".to_owned();
             editor.identity_file = "~/.ssh/id_alice".to_owned();
         }
+        // A shared (remote-backed) vault with a host referencing this
+        // identity: saving the override must NOT bulk-approve its secret.
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        let overriding_host = {
+            let conn = state
+                .connections
+                .iter_mut()
+                .find(|conn| conn.name == "prod-bastion-1")
+                .expect("prod-bastion-1");
+            conn.identity_id = Some(identity_id);
+            conn.host.clone()
+        };
         state.save_identity_override();
 
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert!(state.identity_override.is_none());
         assert!(state.has_identity_override(identity_id));
+        assert!(
+            !state.is_secret_approved_for_host("keychain://pylora/alice-team", &overriding_host),
+            "saving an identity override must not bulk-approve its secret per host"
+        );
         assert!(state.git_status.is_empty(), "{:?}", state.git_status);
         let overlay = store
             .load(state.active_vault.id)
@@ -10568,19 +12132,22 @@ mod tests {
         );
         assert!(!raw.contains("bob"), "{raw}");
 
-        // Bob's personal binding is untouched by the shared edit.
+        // Saving the shared identity invalidates stale local overlay copies
+        // of its bindings, so shared rotations take effect instead of being
+        // shadowed by an old overlay entry (the personal identity link and
+        // custom fields, absent here, would survive).
         let overlay = store
             .load(state.active_vault.id)
             .expect("overlay")
             .expect("overlay file");
-        let local = overlay
-            .identity_overrides
-            .get(&shared_id)
-            .expect("local override");
-        assert_eq!(
-            local.secret_ref.as_ref().map(SecretRef::as_uri).as_deref(),
-            Some("keepassxc://~/bob.kdbx#prod")
-        );
+        if let Some(local) = overlay.identity_overrides.get(&shared_id) {
+            assert!(local.username.is_none(), "stale overlay username cleared");
+            assert!(
+                local.secret_ref.is_none(),
+                "stale overlay secret_ref cleared"
+            );
+            assert!(local.identity_file.is_none(), "stale overlay key cleared");
+        }
     }
 
     #[test]
@@ -10645,6 +12212,12 @@ mod tests {
                 .map(SecretRef::as_uri)
                 .as_deref(),
             Some("ssh-agent://pylora/team-admin")
+        );
+        // The resolved identity's auth method maps onto the connection.
+        assert_eq!(
+            effective.auth_method,
+            Some(AuthMethod::SshAgent),
+            "IdentityAuthMethod::SshAgent maps to AuthMethod::SshAgent"
         );
         // An agent-held key is key-based auth: it never becomes a password.
         assert!(
@@ -11054,8 +12627,25 @@ mod tests {
         let personal_id = state.personal_identities[0].id;
         assert_eq!(state.personal_identities[0].name, "My Enterprise LDAP");
 
+        // A shared (remote-backed) vault with a host referencing the slot:
+        // linking must NOT bulk-approve the personal secret for that host.
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        let linked_host = {
+            let conn = state
+                .connections
+                .iter_mut()
+                .find(|conn| conn.name == "prod-bastion-1")
+                .expect("prod-bastion-1");
+            conn.identity_id = Some(slot_id);
+            conn.host.clone()
+        };
+
         state.link_vault_identity_to_personal(slot_id, Some(personal_id));
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            !state.is_secret_approved_for_host("op://Personal/Corp LDAP/password", &linked_host),
+            "linking a personal identity must not bulk-approve its secret per host"
+        );
         assert!(
             state.git_status.is_empty(),
             "linking must not dirty Git: {:?}",
@@ -11159,6 +12749,9 @@ mod tests {
             effective.identity_file.as_deref(),
             Some("~/.ssh/id_enterprise")
         );
+        // A directly referenced personal identity's auth method (Password
+        // in this fixture) maps onto the effective connection too.
+        assert_eq!(effective.auth_method, Some(AuthMethod::Password));
     }
 
     #[test]
@@ -11508,6 +13101,176 @@ mod tests {
     }
 
     #[test]
+    fn reparenting_a_root_folder_into_another_folder_persists() {
+        let temp = TempDir::new("folder-reparent-into");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        state.settings_path = None;
+
+        let staging = folder_id(&state, "Staging");
+        let production = folder_id(&state, "Production");
+        state.collapsed_folders.insert(production);
+
+        state
+            .reparent_folder(staging, Some(production))
+            .expect("reparent Staging into Production");
+        let moved = state
+            .folders
+            .iter()
+            .find(|folder| folder.id == staging)
+            .expect("moved folder");
+        assert_eq!(moved.parent_id, Some(production));
+        assert!(!state.collapsed_folders.contains(&production));
+        assert_eq!(state.status.tone, Tone::Success);
+        assert_eq!(
+            state
+                .git_history
+                .first()
+                .map(|commit| commit.subject.clone()),
+            Some("vault: move folder Staging".to_owned())
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(
+            reloaded
+                .folders
+                .iter()
+                .find(|folder| folder.id == staging)
+                .expect("folder after reload")
+                .parent_id,
+            Some(production)
+        );
+    }
+
+    #[test]
+    fn reparenting_a_subfolder_back_to_root_persists() {
+        let temp = TempDir::new("folder-reparent-root");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        state.settings_path = None;
+
+        let bastions = folder_id(&state, "Bastions");
+        assert_eq!(
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.id == bastions)
+                .expect("folder")
+                .parent_id,
+            Some(folder_id(&state, "Production"))
+        );
+
+        state
+            .reparent_folder(bastions, None)
+            .expect("reparent Bastions to root");
+        assert_eq!(
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.id == bastions)
+                .expect("moved folder")
+                .parent_id,
+            None
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(
+            reloaded
+                .folders
+                .iter()
+                .find(|folder| folder.id == bastions)
+                .expect("folder after reload")
+                .parent_id,
+            None
+        );
+    }
+
+    #[test]
+    fn moving_a_folder_into_itself_or_a_subfolder_is_rejected() {
+        let temp = TempDir::new("folder-reparent-cycle");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        state.settings_path = None;
+
+        let production = folder_id(&state, "Production");
+        let bastions = folder_id(&state, "Bastions");
+        state
+            .create_folder_entry("Bastion Sub", Some(bastions))
+            .expect("create grandchild folder");
+        let grandchild = folder_id(&state, "Bastion Sub");
+        let commits = state.git_history.len();
+
+        for target in [production, bastions, grandchild] {
+            assert_eq!(
+                state.reparent_folder(production, Some(target)),
+                Err("Cannot move a folder into itself or one of its subfolders".to_owned()),
+                "target {target} is Production or inside its subtree"
+            );
+        }
+        assert_eq!(
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.id == production)
+                .expect("folder")
+                .parent_id,
+            None
+        );
+        assert_eq!(
+            state.git_history.len(),
+            commits,
+            "rejected moves never commit"
+        );
+    }
+
+    #[test]
+    fn reparenting_into_a_duplicate_sibling_name_is_rejected() {
+        let temp = TempDir::new("folder-reparent-duplicate");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        state.settings_path = None;
+
+        // Folder creation rejects duplicate names vault-wide, so seed the
+        // colliding sibling directly, as a hand-edited shared vault could.
+        let lab = folder_id(&state, "Lab");
+        let staging_in_lab = FolderEntry {
+            id: Uuid::new_v4(),
+            name: "staging".to_owned(),
+            parent_id: Some(lab),
+            sort_order: 0,
+            defaults: BTreeMap::new(),
+        };
+        state
+            .persist_folder(&staging_in_lab, "vault: add folder staging")
+            .expect("seed duplicate sibling");
+
+        let staging = folder_id(&state, "Staging");
+        let commits = state.git_history.len();
+        assert_eq!(
+            state.reparent_folder(staging, Some(lab)),
+            Err("A folder with that name already exists in the destination".to_owned())
+        );
+        assert_eq!(
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.id == staging)
+                .expect("folder")
+                .parent_id,
+            None
+        );
+        assert_eq!(
+            state.git_history.len(),
+            commits,
+            "rejected moves never commit"
+        );
+    }
+
+    #[test]
     fn vault_git_history_modal_auto_loads_the_latest_commit_patch() {
         let temp = TempDir::new("vault-git-modal");
         let vault_root = temp.join("vault");
@@ -11721,5 +13484,789 @@ mod tests {
             "team vaults open on the Vault tab"
         );
         state.close_identities_modal();
+    }
+
+    #[test]
+    fn shared_vault_unapproved_secret_launch_blocked_until_approved() {
+        let mut state = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        let id = connection(&state, "prod-bastion-1").id;
+        for conn in &mut state.connections {
+            if conn.id == id {
+                conn.secret_ref = Some(SecretRef::Variable("prod.password".to_owned()));
+                conn.host = "{{ var.target_host }}".to_owned();
+            }
+        }
+        // Local bindings resolve both templates to concrete values: the
+        // approval gate must be checked against those, never the raw
+        // `var://` URI or the `{{ ... }}` host template.
+        state.overlay.vault_vars.insert(
+            "prod.password".to_owned(),
+            "op://Personal/Prod/password".to_owned(),
+        );
+        state
+            .overlay
+            .vault_vars
+            .insert("target_host".to_owned(), "resolved.example.com".to_owned());
+
+        // Unapproved: refused before any secret resolution, naming the
+        // resolved reference and resolved host it would have been sent to.
+        state.launch(id);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(
+            state.status.text.contains(
+                "Shared vault secret 'op://Personal/Prod/password' is not approved for host 'resolved.example.com'"
+            ),
+            "{}",
+            state.status.text
+        );
+
+        // Approving the unresolved `var://` URI or the host template, or a
+        // different host, does not authorize this launch.
+        for (secret_ref, host) in [
+            ("var://prod.password", "resolved.example.com"),
+            ("op://Personal/Prod/password", "{{ var.target_host }}"),
+            ("op://Personal/Prod/password", "other.example.com"),
+            ("var://prod.password", "other.example.com"),
+        ] {
+            state.approve_secret_for_host(secret_ref, host);
+            state.launch(id);
+            assert!(
+                state.status.text.contains("not approved for host"),
+                "{secret_ref}@{host}: {}",
+                state.status.text
+            );
+        }
+
+        // Approving the exact resolved (secret_ref, host) pair opens the
+        // gate: the launch now reaches secret resolution (which fails here
+        // because no `op` item resolves in tests, without spawning a
+        // client).
+        state.approve_secret_for_host("op://Personal/Prod/password", "resolved.example.com");
+        assert!(
+            state
+                .is_secret_approved_for_host("op://Personal/Prod/password", "resolved.example.com")
+        );
+        state.launch(id);
+        assert!(
+            !state.status.text.contains("not approved"),
+            "{}",
+            state.status.text
+        );
+        assert!(
+            state.status.text.contains("cannot resolve the var secret"),
+            "{}",
+            state.status.text
+        );
+    }
+
+    #[test]
+    fn saving_a_connection_does_not_silently_approve_secret() {
+        let temp = TempDir::new("approve-on-save");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.secret_ref = Some(SecretRef::Variable("prod.password".to_owned()));
+        conn.host = "{{ var.target_host }}".to_owned();
+        state.overlay.vault_vars.insert(
+            "prod.password".to_owned(),
+            "op://Personal/Prod/password".to_owned(),
+        );
+        state
+            .overlay
+            .vault_vars
+            .insert("target_host".to_owned(), "resolved.example.com".to_owned());
+        assert!(
+            !state
+                .is_secret_approved_for_host("op://Personal/Prod/password", "resolved.example.com"),
+            "not approved before the local save"
+        );
+        state.save_connection_entry(&conn).expect("save connection");
+        // Saving must NOT silently approve the resolved (secret, host) pair:
+        // approval requires an explicit, reviewed confirmation.
+        assert!(
+            !state
+                .is_secret_approved_for_host("op://Personal/Prod/password", "resolved.example.com"),
+            "saving a connection does not silently approve its secret for its host"
+        );
+        // Launch remains blocked until explicit approval. (Saving reloads
+        // Git state from the temp repo, which has no remote, so restore the
+        // remote-backed setup before exercising the launch gate.)
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        state.launch(conn.id);
+        assert!(
+            state.status.text.contains("not approved for host"),
+            "launch blocked until explicit approval: {}",
+            state.status.text
+        );
+        state.approve_secret_for_host("op://Personal/Prod/password", "resolved.example.com");
+        assert!(
+            state
+                .is_secret_approved_for_host("op://Personal/Prod/password", "resolved.example.com"),
+            "explicit approval records the resolved (secret_ref, host)"
+        );
+        state.launch(conn.id);
+        assert!(
+            !state.status.text.contains("not approved"),
+            "launch gate opens after explicit approval: {}",
+            state.status.text
+        );
+        assert!(
+            !state.is_secret_approved_for_host("var://prod.password", "resolved.example.com"),
+            "the unresolved var:// URI is never approved"
+        );
+        assert!(
+            !state.is_secret_approved_for_host(
+                "op://Personal/Prod/password",
+                "{{ var.target_host }}"
+            ),
+            "the unresolved host template is never approved"
+        );
+    }
+
+    #[test]
+    fn shared_identity_secret_ref_username_and_key_are_rejected_at_launch() {
+        let mut state = state();
+        let identity_id = Uuid::new_v4();
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.auth_method = Some(AuthMethod::SharedIdentity);
+        conn.identity_id = Some(identity_id);
+
+        state.identities = vec![IdentityEntry {
+            id: identity_id,
+            name: "team-admin".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::SecretRef(SecretRef::OnePassword(
+                "acme-infra/team-admin/username".to_owned(),
+            ))),
+            secret_ref: None,
+            identity_file: Some(FieldValue::Text("~/.ssh/id_team".to_owned())),
+            custom_fields: BTreeMap::new(),
+        }];
+        let error = state
+            .effective_connection(&conn)
+            .expect_err("secret username");
+        assert!(
+            error.contains("refusing to resolve secrets into username") && error.contains("argv"),
+            "{error}"
+        );
+
+        state.identities[0].username = Some(FieldValue::Text("deploy".to_owned()));
+        state.identities[0].identity_file = Some(FieldValue::SecretRef(SecretRef::OnePassword(
+            "acme-infra/team-admin/key".to_owned(),
+        )));
+        let error = state.effective_connection(&conn).expect_err("secret key");
+        assert!(
+            error.contains("refusing to resolve secrets into identity_file")
+                && error.contains("argv"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn shared_identity_local_overlay_secret_overrides_connection_secret() {
+        let mut state = state();
+        let identity_id = Uuid::new_v4();
+        state.identities = vec![IdentityEntry {
+            id: identity_id,
+            name: "team-admin".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("deploy".to_owned())),
+            secret_ref: Some(SecretRef::SshAgent("pylora/team-admin".to_owned())),
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        }];
+        state.overlay.identity_overrides.insert(
+            identity_id,
+            IdentityLocalOverride {
+                linked_personal_identity_id: None,
+                username: None,
+                secret_ref: Some(SecretRef::Keychain("pylora/bob-local".to_owned())),
+                identity_file: None,
+                custom_fields: BTreeMap::new(),
+            },
+        );
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.auth_method = Some(AuthMethod::SharedIdentity);
+        conn.identity_id = Some(identity_id);
+        conn.secret_ref = Some(SecretRef::SshAgent("pylora/vault-authored".to_owned()));
+
+        let effective = state.effective_connection(&conn).expect("effective");
+        assert_eq!(
+            effective
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("keychain://pylora/bob-local"),
+            "the locally bound identity secret wins over the connection-level one"
+        );
+    }
+
+    #[test]
+    fn shared_folder_default_cannot_supply_var_secret() {
+        let mut state = state();
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.secret_ref = Some(SecretRef::Variable("prod.password".to_owned()));
+        let folder_id = conn.folder_id.expect("folder");
+        for folder in &mut state.folders {
+            if folder.id == folder_id {
+                folder.defaults.insert(
+                    "prod.password".to_owned(),
+                    "op://Team/shared/password".to_owned(),
+                );
+            }
+        }
+
+        // The shared default *is* visible to ordinary template resolution
+        // (it may name a host), but it must never supply a `var://` secret.
+        assert_eq!(
+            state.variable_layers(&conn).get("prod.password"),
+            Some("op://Team/shared/password")
+        );
+        let error = state
+            .resolve_launch_secret(&conn)
+            .expect_err("shared default must not supply a var secret");
+        assert!(error.contains("no local variable is bound"), "{error}");
+        let error = state
+            .resolve_secret_ref(&conn, conn.secret_ref.as_ref().expect("var ref"))
+            .expect_err("shared default must not resolve for approval");
+        assert!(error.contains("no local variable is bound"), "{error}");
+
+        // This user's local binding *can* supply it, and resolves to the
+        // concrete provider reference.
+        state.overlay.vault_vars.insert(
+            "prod.password".to_owned(),
+            "op://Personal/prod/password".to_owned(),
+        );
+        assert_eq!(
+            state
+                .resolve_secret_ref(&conn, conn.secret_ref.as_ref().expect("var ref"))
+                .expect("local binding resolves"),
+            SecretRef::OnePassword("Personal/prod/password".to_owned())
+        );
+    }
+
+    #[test]
+    fn effective_connection_maps_every_identity_auth_method() {
+        for (identity_method, expected) in [
+            (IdentityAuthMethod::SshKey, AuthMethod::SshKey),
+            (IdentityAuthMethod::Password, AuthMethod::Password),
+            (IdentityAuthMethod::SshAgent, AuthMethod::SshAgent),
+        ] {
+            let mut state = state();
+            let identity_id = Uuid::new_v4();
+            state.identities = vec![IdentityEntry {
+                id: identity_id,
+                name: "team-admin".to_owned(),
+                auth_method: identity_method,
+                share_bindings: true,
+                username: Some(FieldValue::Text("deploy".to_owned())),
+                secret_ref: None,
+                identity_file: None,
+                custom_fields: BTreeMap::new(),
+            }];
+            let mut conn = connection(&state, "prod-bastion-1").clone();
+            conn.auth_method = Some(AuthMethod::SharedIdentity);
+            conn.identity_id = Some(identity_id);
+            conn.username = None;
+            conn.secret_ref = None;
+            conn.identity_file = None;
+
+            let effective = state.effective_connection(&conn).expect("effective");
+            assert_eq!(
+                effective.auth_method,
+                Some(expected),
+                "{identity_method:?} must map to {expected:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_askpass_expectation_uses_resolved_values_and_auth_method() {
+        let state = state();
+        let layers = VariableLayers {
+            local_connection_overrides: BTreeMap::from([
+                ("host".to_owned(), "resolved.example.com".to_owned()),
+                ("user".to_owned(), "alice".to_owned()),
+                ("key".to_owned(), "/home/alice/.ssh/id_x".to_owned()),
+            ]),
+            ..VariableLayers::default()
+        };
+        let base = connection(&state, "prod-bastion-1").clone();
+
+        // Explicit SshKey: key passphrase for the resolved key path.
+        let mut conn = base.clone();
+        conn.auth_method = Some(AuthMethod::SshKey);
+        conn.identity_file = Some("{{ var.key }}".to_owned());
+        assert_eq!(
+            AppState::ssh_askpass_expectation(&conn, &layers).expect("expectation"),
+            AskpassExpectation::KeyPassphrase {
+                key_path: Some("/home/alice/.ssh/id_x".to_owned()),
+            }
+        );
+
+        // No explicit auth method but an identity file: also key passphrase.
+        let mut conn = base.clone();
+        conn.auth_method = None;
+        conn.identity_file = Some("{{ var.key }}".to_owned());
+        assert_eq!(
+            AppState::ssh_askpass_expectation(&conn, &layers).expect("expectation"),
+            AskpassExpectation::KeyPassphrase {
+                key_path: Some("/home/alice/.ssh/id_x".to_owned()),
+            }
+        );
+
+        // Password auth: target host password with resolved host/user.
+        let mut conn = base.clone();
+        conn.auth_method = Some(AuthMethod::Password);
+        conn.identity_file = Some("{{ var.key }}".to_owned());
+        conn.host = "{{ var.host }}".to_owned();
+        conn.username = Some("{{ var.user }}".to_owned());
+        assert_eq!(
+            AppState::ssh_askpass_expectation(&conn, &layers).expect("expectation"),
+            AskpassExpectation::TargetPassword {
+                host: "resolved.example.com".to_owned(),
+                username: Some("alice".to_owned()),
+            }
+        );
+
+        // No auth method and no identity file: target host password.
+        let mut conn = base;
+        conn.auth_method = None;
+        conn.identity_file = None;
+        conn.host = "{{ var.host }}".to_owned();
+        conn.username = Some("{{ var.user }}".to_owned());
+        assert_eq!(
+            AppState::ssh_askpass_expectation(&conn, &layers).expect("expectation"),
+            AskpassExpectation::TargetPassword {
+                host: "resolved.example.com".to_owned(),
+                username: Some("alice".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn locked_vault_blocks_git_sync_remote_commit_approval_selection_and_history() {
+        let mut state = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        let first = state.connections[0].id;
+        let second = state.connections[1].id;
+        state.select_connection(first);
+        assert_eq!(state.selected, Some(first));
+        state.connection_git_history.push(CommitSummary {
+            hash: "stale".to_owned(),
+            author: "mallory".to_owned(),
+            timestamp: "now".to_owned(),
+            subject: "stale".to_owned(),
+        });
+
+        state.locked = true;
+
+        let error = state.begin_git_sync("pull").expect_err("locked sync");
+        assert!(error.contains("locked"), "{error}");
+
+        let error = state
+            .set_git_remote_url("https://example.com/other.git")
+            .expect_err("locked remote");
+        assert!(error.contains("locked"), "{error}");
+        assert_eq!(
+            state.git_remote_url.as_deref(),
+            Some("https://example.com/team-infra.git"),
+            "locked vault keeps its previous remote"
+        );
+
+        let error = state.git_commit_all_with(None).expect_err("locked commit");
+        assert!(error.contains("locked"), "{error}");
+
+        state.approve_secret_for_host("op://Personal/Prod/password", "host.example.com");
+        assert!(
+            state.status.text.contains("locked"),
+            "{}",
+            state.status.text
+        );
+        assert!(
+            !state.is_secret_approved_for_host("op://Personal/Prod/password", "host.example.com"),
+            "nothing is approved while locked"
+        );
+
+        state.select_connection(second);
+        assert_eq!(
+            state.selected,
+            Some(first),
+            "selection is ignored while locked"
+        );
+
+        state.refresh_selected_connection_git();
+        assert!(
+            state.connection_git_history.is_empty(),
+            "per-connection Git history is cleared while locked"
+        );
+    }
+
+    #[test]
+    fn finish_ssh_probe_obsolete_result_does_not_clobber_newer_probe() {
+        let temp = TempDir::new("probe-obsolete");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        let bastion = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .clone();
+        state.select_connection(bastion.id);
+        assert!(state.begin_ssh_probe().is_some());
+
+        // A newer probe (for another connection) is now in flight.
+        let other = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "staging-web")
+            .expect("staging-web")
+            .clone();
+        let root = state.vault_root.clone();
+        state.probing_connection_id = Some(other.id);
+        state.probing_target = Some((root.clone(), other.id, "staging.example.com".to_owned()));
+        let history_before = state.git_history.len();
+
+        // The obsolete probe finishes last: discarded, newer probe intact.
+        state.finish_ssh_probe(
+            bastion.id,
+            Ok(SshProbeResult {
+                host: "bastion1.acme.internal".to_owned(),
+                port: 22,
+                profile: security_profiles()[1].clone(),
+                warnings: Vec::new(),
+            }),
+        );
+        assert_eq!(state.probing_connection_id, Some(other.id));
+        assert_eq!(
+            state.probing_target,
+            Some((root, other.id, "staging.example.com".to_owned()))
+        );
+        assert!(
+            state.status.text.contains("discarded"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(state.git_history.len(), history_before);
+
+        // An obsolete failure likewise preserves the in-flight probe.
+        state.finish_ssh_probe(
+            bastion.id,
+            Err(CoreError::Adapter("late failure".to_owned())),
+        );
+        assert_eq!(state.probing_connection_id, Some(other.id));
+        assert!(state.probing_target.is_some());
+    }
+
+    #[test]
+    fn corrupt_vault_registry_fails_closed_on_reload() {
+        let temp = TempDir::new("registry-corrupt");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store.clone());
+        let path = vault_registry_path(&store, state.active_vault.id, None).expect("registry path");
+        assert!(path.is_file(), "the pin is persisted on first load");
+
+        std::fs::write(&path, "{ not json").expect("corrupt registry");
+        state.vault_registry = None;
+        let error = state
+            .verify_vault_registry(state.active_vault.id, false)
+            .expect_err("corrupt registry must fail closed");
+        assert!(error.contains("cannot load vault registry"), "{error}");
+        assert!(
+            state.vault_registry.is_none(),
+            "no empty registry is substituted for a corrupt one"
+        );
+
+        // The reload path surfaces the same failure instead of proceeding.
+        let error = state.reload_catalog().expect_err("reload must fail closed");
+        assert!(error.contains("cannot load vault registry"), "{error}");
+    }
+
+    #[test]
+    fn var_resolving_to_ssh_agent_returns_none() {
+        let mut state = state();
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.secret_ref = Some(SecretRef::Variable("prod.password".to_owned()));
+        state.overlay.vault_vars.insert(
+            "prod.password".to_owned(),
+            "ssh-agent://pylora/team-admin".to_owned(),
+        );
+
+        assert!(
+            state
+                .resolve_variable_secret(&conn, "prod.password")
+                .expect("ssh-agent var")
+                .is_none()
+        );
+        assert!(
+            state
+                .resolve_launch_secret(&conn)
+                .expect("launch secret")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn locked_vault_blocks_git_inspect_and_logs_and_starts_empty() {
+        let temp = TempDir::new("locked-gates");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        assert!(
+            !state.git_history.is_empty(),
+            "plaintext vault loads Git history"
+        );
+
+        type_encryption(
+            &mut state,
+            EncryptionField::Password,
+            "correct horse battery",
+        );
+        type_encryption(
+            &mut state,
+            EncryptionField::Confirm,
+            "correct horse battery",
+        );
+        state.submit_vault_encryption();
+        assert!(state.vault_encrypted && !state.locked);
+
+        state.lock_vault();
+        assert!(state.locked);
+        assert!(state.git_history.is_empty());
+        assert!(state.git_status.is_empty());
+        assert!(state.sessions.is_empty());
+        assert!(state.git_remote_url.is_none());
+
+        // A freshly opened locked vault also starts with no Git/session data.
+        let reloaded = AppState::load_from_paths(vault_root.clone(), store.clone());
+        assert!(reloaded.locked);
+        assert!(reloaded.git_history.is_empty());
+        assert!(reloaded.git_status.is_empty());
+        assert!(reloaded.sessions.is_empty());
+        assert!(reloaded.git_remote_url.is_none());
+
+        // Git refresh on a locked vault clears stale rows and refuses.
+        state.git_history.push(CommitSummary {
+            hash: "deadbeef".to_owned(),
+            author: "mallory".to_owned(),
+            timestamp: "now".to_owned(),
+            subject: "stale".to_owned(),
+        });
+        state.expanded_commit_files.push("stale".to_owned());
+        state.git_refresh();
+        assert!(state.git_history.is_empty() && state.expanded_commit_files.is_empty());
+        assert!(
+            state.status.text.contains("locked"),
+            "{}",
+            state.status.text
+        );
+
+        state.toggle_inspect_commit("deadbeef".to_owned());
+        assert!(
+            state.status.text.contains("locked"),
+            "{}",
+            state.status.text
+        );
+        assert!(state.expanded_commit_hash.is_none());
+
+        state.open_session_log(Path::new("/logs/session.log"));
+        assert!(
+            state.status.text.contains("locked"),
+            "{}",
+            state.status.text
+        );
+
+        state.open_logs_folder();
+        assert!(
+            state.status.text.contains("locked"),
+            "{}",
+            state.status.text
+        );
+    }
+
+    #[test]
+    fn display_arg_single_quotes_shell_metacharacters() {
+        assert_eq!(display_arg("$(id)"), "'$(id)'");
+        assert_eq!(display_arg("`id`"), "'`id`'");
+        assert_eq!(display_arg("a;b"), "'a;b'");
+        assert_eq!(display_arg("a|b"), "'a|b'");
+        assert_eq!(display_arg("a b"), "'a b'");
+        assert_eq!(display_arg("it's"), "'it'\\''s'");
+        assert_eq!(display_arg(""), "''");
+        assert_eq!(
+            display_arg("alice@host-1.example.com:22"),
+            "alice@host-1.example.com:22"
+        );
+        assert_eq!(
+            display_arg("StrictHostKeyChecking=yes"),
+            "StrictHostKeyChecking=yes"
+        );
+    }
+
+    #[test]
+    fn finish_ssh_probe_discards_results_when_host_or_vault_changed() {
+        let temp = TempDir::new("probe-race");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        let bastion = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .clone();
+        state.select_connection(bastion.id);
+        let modern = security_profiles()[1].clone();
+
+        // Host changed while the probe was in flight: result is discarded.
+        assert!(state.begin_ssh_probe().is_some());
+        let history_before = state.git_history.len();
+        for conn in &mut state.connections {
+            if conn.id == bastion.id {
+                conn.host = "other.example.com".to_owned();
+            }
+        }
+        state.finish_ssh_probe(
+            bastion.id,
+            Ok(SshProbeResult {
+                host: "bastion1.acme.internal".to_owned(),
+                port: 22,
+                profile: modern.clone(),
+                warnings: Vec::new(),
+            }),
+        );
+        assert_eq!(state.probing_connection_id, None);
+        assert!(state.probing_target.is_none());
+        assert!(
+            state.status.text.contains("discarded"),
+            "{}",
+            state.status.text
+        );
+        let saved = state
+            .connections
+            .iter()
+            .find(|conn| conn.id == bastion.id)
+            .expect("saved");
+        assert!(
+            !saved.extra.contains_key("ssh_security_tier"),
+            "stale probe not persisted"
+        );
+        assert_eq!(state.git_history.len(), history_before);
+
+        // Vault changed while probing: result is discarded too.
+        assert!(state.begin_ssh_probe().is_some());
+        state.vault_root = temp.join("elsewhere");
+        state.finish_ssh_probe(
+            bastion.id,
+            Ok(SshProbeResult {
+                host: "other.example.com".to_owned(),
+                port: 22,
+                profile: modern,
+                warnings: Vec::new(),
+            }),
+        );
+        assert!(
+            state.status.text.contains("discarded"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(state.git_history.len(), history_before);
+        state.vault_root = vault_root;
+    }
+
+    #[test]
+    fn vault_registry_rejects_silent_encryption_downgrade_on_reload() {
+        let temp = TempDir::new("registry-downgrade");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        type_encryption(
+            &mut state,
+            EncryptionField::Password,
+            "correct horse battery",
+        );
+        type_encryption(
+            &mut state,
+            EncryptionField::Confirm,
+            "correct horse battery",
+        );
+        state.submit_vault_encryption();
+        assert!(state.vault_encrypted);
+
+        // A shared commit fully reverts the encryption upgrade: manifest
+        // flips back to plaintext and the encrypted artifacts disappear
+        // (so the vault crate's own open-time downgrade guard sees a clean
+        // plaintext vault). The local registry pin must still reject it.
+        let manifest_path = vault_root.join("vault.json");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("manifest");
+        let downgraded = manifest.replace("\"encrypted\": true", "\"encrypted\": false");
+        assert_ne!(downgraded, manifest, "manifest carries encrypted=true");
+        std::fs::write(&manifest_path, downgraded).expect("tamper manifest");
+        let _ = std::fs::remove_file(vault_root.join("vault.key.json"));
+        for dir in ["folders", "connections", "identities"] {
+            if let Ok(entries) = std::fs::read_dir(vault_root.join(dir)) {
+                for entry in entries.flatten() {
+                    if entry.path().extension().is_some_and(|ext| ext == "enc") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+
+        let error = state
+            .reload_catalog()
+            .expect_err("downgrade must be rejected");
+        assert!(error.contains("registry"), "{error}");
+        assert!(error.to_lowercase().contains("downgrade"), "{error}");
+    }
+
+    #[test]
+    fn shared_identity_save_clears_stale_overlay_bindings_but_keeps_link() {
+        let mut state = state();
+        let identity_id = Uuid::new_v4();
+        let personal_id = Uuid::new_v4();
+        state.overlay.identity_overrides.insert(
+            identity_id,
+            IdentityLocalOverride {
+                linked_personal_identity_id: Some(personal_id),
+                username: Some(FieldValue::Text("stale-user".to_owned())),
+                secret_ref: Some(SecretRef::SshAgent("pylora/stale".to_owned())),
+                identity_file: Some(FieldValue::Text("~/.ssh/stale".to_owned())),
+                custom_fields: BTreeMap::new(),
+            },
+        );
+        let identity = IdentityEntry {
+            id: identity_id,
+            name: "team-admin".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("deploy".to_owned())),
+            secret_ref: None,
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        };
+        // The in-memory demo state has no overlay store to persist to; the
+        // clearing itself happens before that write is attempted.
+        let _ = state.persist_identity_bindings(&identity, false);
+        let local = state
+            .overlay
+            .identity_overrides
+            .get(&identity_id)
+            .expect("entry kept for link");
+        assert!(
+            local.username.is_none() && local.secret_ref.is_none() && local.identity_file.is_none()
+        );
+        assert_eq!(local.linked_personal_identity_id, Some(personal_id));
     }
 }

@@ -1,0 +1,2899 @@
+/**
+ * Stateful in-memory stand-in for the Rust `AppState` behind `ipc.rs`.
+ *
+ * The browser preview (plain Vite, headless Chromium) uses this module so every
+ * navigator action, modal, launch, Git operation, theme switch and settings
+ * toggle behaves live without a Tauri runtime. It intentionally mirrors the
+ * same DTOs and command names; nothing here is shipped in the desktop binary's
+ * IPC path.
+ */
+
+import type {
+  AppSnapshot,
+  BindingDto,
+  CommitDto,
+  ConnectionDto,
+  DiscoveredDto,
+  FolderDto,
+  GitScopeId,
+  GitSyncModeId,
+  IdentityDto,
+  IdentitiesDto,
+  InspectorDto,
+  LogLayoutId,
+  NoticeDto,
+  PasswordManagerDto,
+  ProtocolFilterId,
+  ProtocolId,
+  ProvidersDto,
+  SaveConnectionInput,
+  SaveIdentityInput,
+  SecretCatalogItemDto,
+  SessionDto,
+  SettingsDto,
+  SettingsPatchInput,
+  TagDto,
+  ThemePaletteDto,
+  ThemePresetDto,
+  ToneId,
+  TourStepDto,
+  VaultDto,
+  VaultFolderTreeDto,
+} from './types'
+
+// ---------------------------------------------------------------------------
+// Static catalogs
+// ---------------------------------------------------------------------------
+
+const VAULTS_ROOT = '/home/alice/.local/share/pylora/vaults'
+const LOG_ROOT = '/home/alice/.local/state/pylora/logs'
+
+const FONT_FAMILIES = [
+  'JetBrains Mono',
+  'Inter',
+  'Fira Code',
+  'Cascadia Code',
+  'SF Mono',
+  'Ubuntu Mono',
+]
+
+const AVAILABLE_TERMINALS = [
+  { id: 'ghostty', label: 'Ghostty' },
+  { id: 'wezterm', label: 'WezTerm' },
+  { id: 'kitty', label: 'Kitty' },
+  { id: 'alacritty', label: 'Alacritty' },
+  { id: 'foot', label: 'Foot' },
+]
+
+const PASSWORD_MANAGERS: PasswordManagerDto[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'keychain', label: 'OS Keychain' },
+  { id: 'one-password', label: '1Password' },
+  { id: 'bitwarden', label: 'Bitwarden' },
+  { id: 'keepassxc', label: 'KeePassXC' },
+  { id: 'pass', label: 'pass' },
+  { id: 'keeper', label: 'Keeper' },
+  { id: 'proton-pass', label: 'Proton Pass' },
+  { id: 'dashlane', label: 'Dashlane' },
+  { id: 'doppler', label: 'Doppler' },
+  { id: 'infisical', label: 'Infisical' },
+]
+
+const TOUR_STEPS: TourStepDto[] = [
+  {
+    title: 'Git-Backed PQC Vaults',
+    body: 'Personal and shared vaults are real Git repositories, so every connection change has history, branches and pull-request review. Each connection is one pretty-printed canonical JSON file, and with encryption at rest enabled every file is sealed on its own with XChaCha20-Poly1305 under a hybrid ML-KEM-1024 + X25519 wrapped key — post-quantum, tamper-evident, and still diff-friendly when left unencrypted.',
+  },
+  {
+    title: 'Local Overlays & Zero Plaintext Secrets',
+    body: 'Shared vaults never carry your secrets. Personal usernames, keys and per-connection overrides live in a local overlay outside the working tree (0700 directory, 0600 file) that is never pushed. Passwords and keys stay in a password manager, the OS Keychain or ssh-agent and are referenced as op://, keychain:// or ssh-agent:// — nothing plaintext in Git, nothing in argv.',
+  },
+  {
+    title: 'Discovered Hosts & Cipher Probing',
+    body: 'Hosts already configured in ~/.ssh/config appear under Discovered (SSH) with one-click Import to Vault and Launch. SSH probes negotiate modern post-quantum hybrid KEX (mlkem768x25519-sha256, sntrup761x25519-sha512) and CNSA-compliant ciphers, so weak or legacy server algorithms surface as warnings before you connect.',
+  },
+  {
+    title: 'External Terminal & Native Client Handoff',
+    body: 'SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, Foot or Windows Terminal — while RDP and VNC go to FreeRDP, mstsc, Windows App, Remmina or TigerVNC. Pylora never embeds a terminal emulator: it builds an argument-only launch spec and hands the session off.',
+  },
+  {
+    title: 'Live Session Logging & Git History',
+    body: 'While a logged session is open, the raw PTY stream is captured live to .raw and rendered through a VT100 state machine into a readable .log, with optional asciicast v2 .cast — secrets redacted automatically. Logs stay 0600 outside every vault, and the Git inspector tab shows commits and working-tree status.',
+  },
+]
+
+function palette(
+  canvas: string,
+  panel: string,
+  surface: string,
+  border: string,
+  text: string,
+  muted: string,
+  accent: string,
+  green: string,
+  amber: string,
+  red: string,
+): ThemePaletteDto {
+  return { canvas, panel, surface, border, text, muted, accent, green, amber, red }
+}
+
+/** The 12 bundled themes, copied from `crates/pylora-gui/src/theme.rs`. */
+const PRESETS: ThemePresetDto[] = [
+  {
+    id: 'pylora-dark',
+    label: 'Pylora Dark',
+    palette: palette('#0d1117', '#161b22', '#1f2630', '#2b333f', '#e6edf3', '#8b949e', '#58a6ff', '#3fb950', '#d29922', '#f85149'),
+  },
+  {
+    id: 'catppuccin-mocha',
+    label: 'Catppuccin Mocha',
+    palette: palette('#1e1e2e', '#181825', '#313244', '#45475a', '#cdd6f4', '#a6adc8', '#89b4fa', '#a6e3a1', '#f9e2af', '#f38ba8'),
+  },
+  {
+    id: 'catppuccin-latte',
+    label: 'Catppuccin Latte',
+    palette: palette('#eff1f5', '#e6e9ef', '#ccd0da', '#bcc0cc', '#4c4f69', '#6c6f85', '#1e66f5', '#40a02b', '#df8e1d', '#d20f39'),
+  },
+  {
+    id: 'tokyo-night',
+    label: 'Tokyo Night',
+    palette: palette('#1a1b26', '#16161e', '#292e42', '#3b4261', '#c0caf5', '#737aa2', '#7aa2f7', '#9ece6a', '#e0af68', '#f7768e'),
+  },
+  {
+    id: 'dracula',
+    label: 'Dracula',
+    palette: palette('#282a36', '#21222c', '#44475a', '#6272a4', '#f8f8f2', '#6272a4', '#8be9fd', '#50fa7b', '#f1fa8c', '#ff5555'),
+  },
+  {
+    id: 'nord',
+    label: 'Nord',
+    palette: palette('#2e3440', '#3b4252', '#434c5e', '#4c566a', '#d8dee9', '#81a1c1', '#88c0d0', '#a3be8c', '#ebcb8b', '#bf616a'),
+  },
+  {
+    id: 'gruvbox-dark',
+    label: 'Gruvbox Dark',
+    palette: palette('#282828', '#1d2021', '#3c3836', '#504945', '#ebdbb2', '#a89984', '#83a598', '#b8bb26', '#fabd2f', '#fb4934'),
+  },
+  {
+    id: 'one-dark',
+    label: 'One Dark',
+    palette: palette('#282c34', '#21252b', '#3e4451', '#4b5263', '#abb2bf', '#5c6370', '#61afef', '#98c379', '#e5c07b', '#e06c75'),
+  },
+  {
+    id: 'solarized-dark',
+    label: 'Solarized Dark',
+    palette: palette('#002b36', '#073642', '#0d424f', '#586e75', '#93a1a1', '#657b83', '#268bd2', '#859900', '#b58900', '#dc322f'),
+  },
+  {
+    id: 'kanagawa',
+    label: 'Kanagawa',
+    palette: palette('#1f1f28', '#16161d', '#2a2a37', '#54546d', '#dcd7ba', '#727169', '#7e9cd8', '#76946a', '#c0a36e', '#c34343'),
+  },
+  {
+    id: 'rose-pine',
+    label: 'Rose Pine',
+    palette: palette('#191724', '#1f1d2e', '#26233a', '#403d52', '#e0def4', '#6e6a86', '#c4a7e7', '#9ccfd8', '#f6c177', '#eb6f92'),
+  },
+  {
+    id: 'git-hub-light',
+    label: 'GitHub Light',
+    palette: palette('#ffffff', '#f6f8fa', '#eaeef2', '#d0d7de', '#1f2328', '#656d76', '#0969da', '#1a7f37', '#9a6700', '#cf222e'),
+  },
+]
+
+const DEFAULT_THEME = 'pylora-dark'
+
+// ---------------------------------------------------------------------------
+// Internal models
+// ---------------------------------------------------------------------------
+
+interface FolderRow {
+  id: string
+  name: string
+  parentId: string | null
+  sortOrder: number
+  defaults: Record<string, string>
+}
+
+interface ConnRow {
+  id: string
+  name: string
+  protocol: ProtocolId
+  host: string
+  port: number
+  username: string | null
+  folderId: string | null
+  tags: string[]
+  authMethod: string | null
+  identityId: string | null
+  secretRef: string | null
+  jumpHost: string | null
+  identityFile: string | null
+  loggingEnabled: boolean
+  extra: Record<string, string>
+}
+
+interface IdentityRow {
+  id: string
+  name: string
+  authMethod: string
+  shareBindings: boolean
+  username: string
+  secretRef: string
+  identityFile: string
+}
+
+interface Overlay {
+  vaultVars: Record<string, string>
+  folderVars: Record<string, Record<string, string>>
+  tagVars: Record<string, Record<string, string>>
+  connectionOverrides: Record<string, Record<string, string>>
+  /** Vault identity id -> linked personal identity id. */
+  identityOverrides: Record<string, string>
+}
+
+interface GitCommitRow {
+  hash: string
+  author: string
+  timestamp: string
+  subject: string
+  affected: string[]
+  diff: string[]
+}
+
+interface GitState {
+  remote: string
+  commits: GitCommitRow[]
+  status: string[]
+  inspectedHash: string | null
+}
+
+interface SessionRow {
+  id: string
+  connectionName: string
+  startedAt: number | null
+  durationMs: number | null
+  exitCode: number | null
+  logPath: string | null
+  rawPath: string | null
+  castPath: string | null
+  sizeBytes: number
+}
+
+interface VaultState {
+  id: string
+  name: string
+  root: string
+  branch: string
+  encrypted: boolean
+  locked: boolean
+  /** Whether the vault passphrase is cached in the OS keychain. */
+  keychainPassphrase: boolean
+  folders: FolderRow[]
+  connections: ConnRow[]
+  identities: IdentityRow[]
+  overlay: Overlay
+  git: GitState
+  gitStatusScope: GitScopeId
+  sessions: SessionRow[]
+  logDir: string
+}
+
+interface ProviderRow {
+  id: string
+  name: string
+  label: string
+  scheme: string
+  tone: ToneId
+  detail: string
+}
+
+interface MockDb {
+  vaults: VaultState[]
+  activeIndex: number
+  discovered: DiscoveredRow[]
+  protocolFilter: ProtocolFilterId
+  folderFilter: string | null
+  tagFilters: Set<string>
+  searchQuery: string
+  showDiscovered: boolean
+  selectedConnectionId: string | null
+  selectedDiscoveredId: string | null
+  collapsedFolders: Set<string>
+  collapsedVaults: Set<string>
+  /** Locally approved `<vaultId>:<secretRef>@<host>` secret-host pairs. */
+  approvedSecretHosts: Set<string>
+  probingConnectionId: string | null
+  notice: NoticeDto
+  providers: ProviderRow[]
+  // Settings
+  themePreset: string
+  fontFamily: string | null
+  fontSize: number
+  customBg: string | null
+  customText: string | null
+  preferredTerminal: string | null
+  logLayout: LogLayoutId
+  recordCast: boolean
+  defaultLogging: boolean
+  storeRaw: boolean
+  storeClean: boolean
+  filenameTemplate: string
+  redactSecrets: boolean
+  passwordManager: string
+  gitSyncMode: GitSyncModeId
+  gitAutoPullMins: number
+  tour: { open: boolean; step: number }
+}
+
+interface DiscoveredRow {
+  id: string
+  name: string
+  host: string
+  port: number
+  username: string | null
+  source: string
+}
+
+// ---------------------------------------------------------------------------
+// Seed data
+// ---------------------------------------------------------------------------
+
+const FOLDER_PROD = 'ace00000-0000-0000-0000-000000000010'
+const FOLDER_STAGING = 'ace00000-0000-0000-0000-000000000011'
+const FOLDER_LAB = 'ace00000-0000-0000-0000-000000000012'
+const FOLDER_BASTIONS = 'ace00000-0000-0000-0000-000000000013'
+const FOLDER_DATABASES = 'ace00000-0000-0000-0000-000000000014'
+const FOLDER_SWITCHES = 'ace00000-0000-0000-0000-000000000015'
+
+const CONN_BASTION = 'ace00000-0000-0000-0000-000000000101'
+const CONN_DATABASE = 'ace00000-0000-0000-0000-000000000102'
+const CONN_WIN_JUMP = 'ace00000-0000-0000-0000-000000000103'
+const CONN_STAGING_WEB = 'ace00000-0000-0000-0000-000000000104'
+const CONN_STAGING_GRAFANA = 'ace00000-0000-0000-0000-000000000105'
+const CONN_LAB_SERIAL = 'ace00000-0000-0000-0000-000000000106'
+const CONN_METRICS = 'ace00000-0000-0000-0000-000000000107'
+
+const IDENTITY_PROD_DEPLOY = '1de00000-0000-0000-0000-000000000001'
+const IDENTITY_DB_DBA = '1de00000-0000-0000-0000-000000000002'
+const IDENTITY_PROD_YUBIKEY = '1de00000-0000-0000-0000-000000000003'
+const IDENTITY_ALICE_LAPTOP = '1de00000-0000-0000-0000-000000000011'
+const IDENTITY_ALICE_YUBIKEY = '1de00000-0000-0000-0000-000000000012'
+
+let personalIdentities: IdentityRow[] = [
+  {
+    id: IDENTITY_ALICE_LAPTOP,
+    name: 'alice-laptop',
+    authMethod: 'ssh-key',
+    shareBindings: true,
+    username: 'alice',
+    secretRef: '',
+    identityFile: '~/.ssh/id_ed25519',
+  },
+  {
+    id: IDENTITY_ALICE_YUBIKEY,
+    name: 'yubikey-5c',
+    authMethod: 'ssh-agent',
+    shareBindings: true,
+    username: 'alice',
+    secretRef: 'ssh-agent://alice-yubikey',
+    identityFile: '',
+  },
+]
+
+function acmeFolders(): FolderRow[] {
+  return [
+    { id: FOLDER_PROD, name: 'Production', parentId: null, sortOrder: 0, defaults: { user: 'deploy' } },
+    { id: FOLDER_BASTIONS, name: 'Bastions', parentId: FOLDER_PROD, sortOrder: 0, defaults: {} },
+    { id: FOLDER_DATABASES, name: 'Databases', parentId: FOLDER_PROD, sortOrder: 1, defaults: {} },
+    { id: FOLDER_STAGING, name: 'Staging', parentId: null, sortOrder: 1, defaults: {} },
+    { id: FOLDER_LAB, name: 'Lab', parentId: null, sortOrder: 2, defaults: {} },
+    { id: FOLDER_SWITCHES, name: 'Switches', parentId: FOLDER_LAB, sortOrder: 0, defaults: {} },
+  ]
+}
+
+function acmeConnections(): ConnRow[] {
+  return [
+    {
+      id: CONN_BASTION,
+      name: 'prod-bastion-1',
+      protocol: 'ssh',
+      host: 'bastion1.acme.internal',
+      port: 22,
+      username: '{{ user }}',
+      folderId: FOLDER_BASTIONS,
+      tags: ['prod', 'bastion'],
+      authMethod: null,
+      identityId: IDENTITY_PROD_DEPLOY,
+      secretRef: 'op://acme-infra/prod-bastion/ssh',
+      jumpHost: null,
+      identityFile: null,
+      loggingEnabled: true,
+      extra: {},
+    },
+    {
+      id: CONN_DATABASE,
+      name: 'prod-db-primary',
+      protocol: 'ssh',
+      host: 'db1.prod.acme.internal',
+      port: 22,
+      username: '{{ user }}',
+      folderId: FOLDER_DATABASES,
+      tags: ['prod', 'db'],
+      authMethod: null,
+      identityId: IDENTITY_DB_DBA,
+      secretRef: 'ssh-agent://pylora/prod-db',
+      jumpHost: null,
+      identityFile: null,
+      loggingEnabled: true,
+      extra: {},
+    },
+    {
+      id: CONN_WIN_JUMP,
+      name: 'prod-win-jump',
+      protocol: 'rdp',
+      host: 'win1.prod.acme.internal',
+      port: 3389,
+      username: '{{ user }}',
+      folderId: FOLDER_PROD,
+      tags: ['prod', 'windows'],
+      authMethod: 'password',
+      identityId: null,
+      secretRef: 'op://acme-infra/prod-win-jump/password',
+      jumpHost: null,
+      identityFile: null,
+      loggingEnabled: false,
+      extra: {},
+    },
+    {
+      id: CONN_STAGING_WEB,
+      name: 'staging-web',
+      protocol: 'ssh',
+      host: 'web.staging.acme.internal',
+      port: 22,
+      username: '{{ user }}',
+      folderId: FOLDER_STAGING,
+      tags: ['staging'],
+      authMethod: 'ssh-agent',
+      identityId: null,
+      secretRef: 'keychain://pylora/staging-web',
+      jumpHost: null,
+      identityFile: null,
+      loggingEnabled: true,
+      extra: {},
+    },
+    {
+      id: CONN_STAGING_GRAFANA,
+      name: 'staging-grafana',
+      protocol: 'vnc',
+      host: 'grafana.staging.acme.internal',
+      port: 5900,
+      username: null,
+      folderId: FOLDER_STAGING,
+      tags: ['staging', 'windows'],
+      authMethod: 'password',
+      identityId: null,
+      secretRef: 'keychain://pylora/staging-grafana',
+      jumpHost: null,
+      identityFile: null,
+      loggingEnabled: false,
+      extra: {},
+    },
+    {
+      id: CONN_LAB_SERIAL,
+      name: 'lab-serial-01',
+      protocol: 'ssh',
+      host: '10.0.9.14',
+      port: 22,
+      username: '{{ user }}',
+      folderId: FOLDER_SWITCHES,
+      tags: ['lab', 'bastion'],
+      authMethod: 'ssh-key',
+      identityId: null,
+      secretRef: 'ssh-agent://pylora/lab-serial',
+      jumpHost: 'bastion1.acme.internal',
+      identityFile: '~/.ssh/id_ed25519_lab',
+      loggingEnabled: true,
+      extra: { ssh_security_tier: 'Legacy — review' },
+    },
+    {
+      id: CONN_METRICS,
+      name: 'prod-metrics',
+      protocol: 'ssh',
+      host: 'metrics.prod.acme.internal',
+      port: 22,
+      username: '{{ user }}',
+      folderId: FOLDER_DATABASES,
+      tags: ['prod', 'db'],
+      authMethod: 'ssh-key',
+      identityId: IDENTITY_PROD_YUBIKEY,
+      secretRef: 'op://acme-infra/prod-metrics/ssh',
+      jumpHost: 'db1.prod.acme.internal',
+      identityFile: '~/.ssh/id_ed25519_metrics',
+      loggingEnabled: true,
+      extra: { ssh_security_tier: 'CNSA 2.0' },
+    },
+  ]
+}
+
+function acmeIdentities(): IdentityRow[] {
+  return [
+    {
+      id: IDENTITY_PROD_DEPLOY,
+      name: 'prod-deploy-key',
+      authMethod: 'ssh-key',
+      shareBindings: true,
+      username: 'deploy',
+      secretRef: 'op://acme-infra/prod-deploy-key',
+      identityFile: '~/.ssh/acme_prod',
+    },
+    {
+      id: IDENTITY_DB_DBA,
+      name: 'db-dba-key',
+      authMethod: 'ssh-key',
+      shareBindings: false,
+      username: 'dba',
+      secretRef: '',
+      identityFile: '~/.ssh/dba_ed25519',
+    },
+    {
+      id: IDENTITY_PROD_YUBIKEY,
+      name: 'prod-yubikey',
+      authMethod: 'ssh-agent',
+      shareBindings: true,
+      username: 'deploy',
+      secretRef: 'ssh-agent://acme-prod',
+      identityFile: '',
+    },
+  ]
+}
+
+function genericDiff(path: string, subject: string): string[] {
+  return [
+    `commit ${randomHash()}`,
+    `Author: Alice Chen <alice@acme.dev>`,
+    `Date:   ${new Date().toISOString()}`,
+    '',
+    `    ${subject}`,
+    '',
+    `diff --git a/${path} b/${path}`,
+    `index 3c9f1a2..8de4b70 100644`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    '@@ -1,8 +1,9 @@',
+    ' {',
+    '   "kind": "connection",',
+    '   "id": "ace00000-0000-0000-0000-000000000106",',
+    '-  "updated_at": "2025-12-09T16:22:10Z",',
+    '+  "updated_at": "2025-12-11T09:14:03Z",',
+    '   "name": "lab-serial-01",',
+    '   "protocol": "ssh",',
+    '   "host": "10.0.9.14",',
+  ]
+}
+
+function acmeGit(): GitState {
+  return {
+    remote: 'git@github.com:acme-infra/pylora-vault.git',
+    status: ['M connections/ace00000-0000-0000-0000-000000000106.json'],
+    inspectedHash: null,
+    commits: [
+      {
+        hash: '4f8d2c19ab7e5d6032b8c4f6a1d9e0b3c5f7a2d8',
+        author: 'Maya Ortiz',
+        timestamp: '2025-12-11T09:12:44Z',
+        subject: 'connections: rotate prod-db-primary key reference',
+        affected: [CONN_DATABASE],
+        diff: [
+          'commit 4f8d2c19ab7e5d6032b8c4f6a1d9e0b3c5f7a2d8',
+          'Author: Maya Ortiz <maya@acme.dev>',
+          'Date:   Thu Dec 11 09:12:44 2025 +0000',
+          '',
+          '    connections: rotate prod-db-primary key reference',
+          '',
+          'diff --git a/connections/ace00000-0000-0000-0000-000000000102.json b/connections/ace00000-0000-0000-0000-000000000102.json',
+          'index 6b1e9f2..c40a78d 100644',
+          '--- a/connections/ace00000-0000-0000-0000-000000000102.json',
+          '+++ b/connections/ace00000-0000-0000-0000-000000000102.json',
+          '@@ -8,9 +8,9 @@',
+          '   "name": "prod-db-primary",',
+          '   "protocol": "ssh",',
+          '   "host": "db1.prod.acme.internal",',
+          '   "port": 22,',
+          '-  "secret_ref": "keychain://pylora/prod-db-old",',
+          '+  "secret_ref": "ssh-agent://pylora/prod-db",',
+          '   "tags": ["prod", "db"],',
+          '   "logging_enabled": true',
+          ' }',
+        ],
+      },
+      {
+        hash: '9a2e7b4c1d8f3056a4c2e9d7b1f6c3a8e5d0b2f4',
+        author: 'Alice Chen',
+        timestamp: '2025-12-10T17:41:09Z',
+        subject: 'identities: add prod-yubikey',
+        affected: ['*'],
+        diff: genericDiff('identities/1de00000-0000-0000-0000-000000000003.json', 'identities: add prod-yubikey'),
+      },
+      {
+        hash: 'c7b3e0d5a9f14c628d5e7a0b3f8c2d6e9a1b4c7f',
+        author: 'Alice Chen',
+        timestamp: '2025-12-09T16:22:10Z',
+        subject: 'folders: add Databases',
+        affected: ['*'],
+        diff: genericDiff('folders/ace00000-0000-0000-0000-000000000014.json', 'folders: add Databases'),
+      },
+      {
+        hash: '2d8f5a1c9e3b7046f1a8c5d2b9e6f3a0c7d4b1e8',
+        author: 'Maya Ortiz',
+        timestamp: '2025-12-08T11:03:55Z',
+        subject: 'connections: update prod-bastion-1',
+        affected: [CONN_BASTION],
+        diff: genericDiff('connections/ace00000-0000-0000-0000-000000000101.json', 'connections: update prod-bastion-1'),
+      },
+      {
+        hash: '8e1b6c3a0f9d247b5c8e1a4d7f0b3c6e9a2d5b8f',
+        author: 'Alice Chen',
+        timestamp: '2025-12-06T08:15:31Z',
+        subject: 'Initial vault import',
+        affected: ['*'],
+        diff: genericDiff('vault.json', 'Initial vault import'),
+      },
+    ],
+  }
+}
+
+function acmeSessions(logDir: string): SessionRow[] {
+  const session = (
+    id: string,
+    connectionName: string,
+    startedAt: number,
+    durationMs: number,
+    exitCode: number | null,
+    sizeBytes: number,
+    cast: boolean,
+  ): SessionRow => ({
+    id,
+    connectionName,
+    startedAt,
+    durationMs,
+    exitCode,
+    logPath: `${logDir}/2025/12/${id}.log`,
+    rawPath: `${logDir}/2025/12/${id}.raw`,
+    castPath: cast ? `${logDir}/2025/12/${id}.cast` : null,
+    sizeBytes,
+  })
+  return [
+    session('20251211_prod-bastion-1_bastion1.acme.internal_a1b2c3', 'prod-bastion-1', 1765444440, 1845000, 0, 48213, false),
+    session('20251211_prod-db-primary_db1.prod.acme.internal_d4e5f6', 'prod-db-primary', 1765451100, 932000, 0, 20481, true),
+    session('20251210_lab-serial-01_10.0.9.14_g7h8i9', 'lab-serial-01', 1765382400, 12400, 130, 5120, false),
+    session('20251209_staging-web_web.staging.acme.internal_j1k2l3', 'staging-web', 1765299300, 64000, 255, 8300, false),
+  ]
+}
+
+function personalVault(): VaultState {
+  const id = 'ace00000-0000-0000-0000-000000000002'
+  const logDir = `${LOG_ROOT}/${id}`
+  return {
+    id,
+    name: 'personal',
+    root: `${VAULTS_ROOT}/personal`,
+    branch: 'main',
+    encrypted: false,
+    locked: false,
+    keychainPassphrase: false,
+    folders: [
+      { id: 'ace00000-0000-0000-0000-000000001001', name: 'Homelab', parentId: null, sortOrder: 0, defaults: {} },
+      { id: 'ace00000-0000-0000-0000-000000001002', name: 'Cloud', parentId: null, sortOrder: 1, defaults: {} },
+    ],
+    connections: [
+      {
+        id: 'ace00000-0000-0000-0000-000000002001',
+        name: 'homelab-nas',
+        protocol: 'ssh',
+        host: 'nas.home.arpa',
+        port: 22,
+        username: 'alice',
+        folderId: 'ace00000-0000-0000-0000-000000001001',
+        tags: ['home', 'nas'],
+        authMethod: 'ssh-key',
+        identityId: null,
+        secretRef: 'keychain://homelab-nas',
+        jumpHost: null,
+        identityFile: '~/.ssh/home_ed25519',
+        loggingEnabled: true,
+        extra: {},
+      },
+      {
+        id: 'ace00000-0000-0000-0000-000000002002',
+        name: 'home-router',
+        protocol: 'rdp',
+        host: '192.168.1.1',
+        port: 3389,
+        username: 'admin',
+        folderId: 'ace00000-0000-0000-0000-000000001001',
+        tags: ['home', 'router'],
+        authMethod: 'password',
+        identityId: null,
+        secretRef: 'keychain://home-router',
+        jumpHost: null,
+        identityFile: null,
+        loggingEnabled: false,
+        extra: {},
+      },
+      {
+        id: 'ace00000-0000-0000-0000-000000002003',
+        name: 'vps-edge',
+        protocol: 'ssh',
+        host: 'edge.example.net',
+        port: 2222,
+        username: 'alice',
+        folderId: 'ace00000-0000-0000-0000-000000001002',
+        tags: ['cloud'],
+        authMethod: 'ssh-key',
+        identityId: null,
+        secretRef: 'ssh-agent://vps-edge',
+        jumpHost: null,
+        identityFile: '~/.ssh/id_ed25519',
+        loggingEnabled: true,
+        extra: {},
+      },
+    ],
+    identities: [],
+    overlay: {
+      vaultVars: { user: 'alice' },
+      folderVars: {},
+      tagVars: {},
+      connectionOverrides: {},
+      identityOverrides: {},
+    },
+    gitStatusScope: 'selected-connection',
+    git: {
+      remote: 'git@github.com:alice/pylora-personal.git',
+      status: [],
+      inspectedHash: null,
+      commits: [
+        {
+          hash: 'b6a1d9e4c7f2035a8d1e4b7c0f3a6d9e2b5c8f1a',
+          author: 'Alice Chen',
+          timestamp: '2025-12-07T20:11:02Z',
+          subject: 'connections: add vps-edge',
+          affected: ['*'],
+          diff: genericDiff('connections/ace00000-0000-0000-0000-000000002003.json', 'connections: add vps-edge'),
+        },
+        {
+          hash: 'e3c8a5f1d9b6042e7a1c4f8d2b5e9a6c3f0d7b1e',
+          author: 'Alice Chen',
+          timestamp: '2025-12-05T13:42:18Z',
+          subject: 'Initial personal vault',
+          affected: ['*'],
+          diff: genericDiff('vault.json', 'Initial personal vault'),
+        },
+      ],
+    },
+    sessions: [
+      {
+        id: '20251208_homelab-nas_nas.home.arpa_m4n5o6',
+        connectionName: 'homelab-nas',
+        startedAt: 1765202100,
+        durationMs: 412000,
+        exitCode: 0,
+        logPath: `${logDir}/2025/12/20251208_homelab-nas_nas.home.arpa_m4n5o6.log`,
+        rawPath: `${logDir}/2025/12/20251208_homelab-nas_nas.home.arpa_m4n5o6.raw`,
+        castPath: null,
+        sizeBytes: 11904,
+      },
+    ],
+    logDir,
+  }
+}
+
+function acmeVault(): VaultState {
+  const id = 'ace00000-0000-0000-0000-000000000001'
+  const logDir = `${LOG_ROOT}/${id}`
+  return {
+    id,
+    name: 'acme-infra',
+    root: `${VAULTS_ROOT}/acme-infra`,
+    branch: 'main',
+    encrypted: true,
+    locked: false,
+    keychainPassphrase: true,
+    folders: acmeFolders(),
+    connections: acmeConnections(),
+    identities: acmeIdentities(),
+    overlay: {
+      vaultVars: { user: 'alice' },
+      folderVars: {
+        [FOLDER_PROD]: { env: 'production' },
+        [FOLDER_STAGING]: { env: 'staging' },
+      },
+      tagVars: {
+        prod: { identity_file: 'keychain://acme-infra/prod-ssh-key' },
+      },
+      connectionOverrides: {
+        [CONN_DATABASE]: { user: 'dba' },
+        [CONN_METRICS]: { username: 'alice.metrics' },
+      },
+      identityOverrides: {
+        [IDENTITY_DB_DBA]: IDENTITY_ALICE_YUBIKEY,
+      },
+    },
+    git: acmeGit(),
+    gitStatusScope: 'selected-connection',
+    sessions: acmeSessions(logDir),
+    logDir,
+  }
+}
+
+function discoveredHosts(): DiscoveredRow[] {
+  return [
+    { id: 'ssh-config:0', name: 'homelab-router', host: '192.168.1.1', port: 22, username: 'admin', source: '~/.ssh/config' },
+    { id: 'ssh-config:1', name: 'edge-gw', host: 'edge.acme.internal', port: 22, username: 'deploy', source: '~/.ssh/config' },
+    { id: 'ssh-config:2', name: 'nas', host: '10.0.9.2', port: 22, username: 'alice', source: '~/.ssh/config' },
+    { id: 'ssh-config:3', name: 'k8s-node-3', host: '10.0.9.23', port: 22, username: 'ops', source: '~/.ssh/config' },
+    { id: 'ssh-config:4', name: 'staging-jump', host: 'jump.staging.acme.internal', port: 2222, username: 'root', source: '~/.ssh/config' },
+  ]
+}
+
+function initialDb(): MockDb {
+  return {
+    vaults: [acmeVault(), personalVault()],
+    activeIndex: 0,
+    discovered: discoveredHosts(),
+    protocolFilter: 'all',
+    folderFilter: null,
+    tagFilters: new Set(),
+    searchQuery: '',
+    showDiscovered: false,
+    selectedConnectionId: CONN_BASTION,
+    selectedDiscoveredId: null,
+    collapsedFolders: new Set(),
+    collapsedVaults: new Set(),
+    approvedSecretHosts: new Set(),
+    probingConnectionId: null,
+    notice: {
+      message: 'Ready — pick a connection and launch it into Ghostty / FreeRDP / TigerVNC',
+      tone: 'idle',
+    },
+    providers: [
+      { id: 'keychain', name: 'OS Keychain', label: 'Connected', scheme: 'keychain://', tone: 'success', detail: 'Connected — Secret Service via secret-tool' },
+      { id: 'op', name: '1Password', label: 'Connected', scheme: 'op://', tone: 'success', detail: 'Connected — op CLI 2.30.0, account alice@acme.dev' },
+      { id: 'bw', name: 'Bitwarden', label: 'bw missing', scheme: 'bw://', tone: 'error', detail: 'bw missing — install the Bitwarden CLI to resolve bw:// references' },
+      { id: 'keepassxc', name: 'KeePassXC', label: 'Locked', scheme: 'keepassxc://', tone: 'warning', detail: 'Locked — unlock the KeePassXC database to resolve keepassxc:// references' },
+      { id: 'pass', name: 'pass', label: 'Unavailable', scheme: 'pass://', tone: 'error', detail: 'Unavailable — no pass store at ~/.password-store' },
+      { id: 'keeper', name: 'Keeper', label: 'keeper missing', scheme: 'keeper://', tone: 'error', detail: 'keeper missing — install Keeper Commander to resolve keeper:// references' },
+      { id: 'protonpass', name: 'Proton Pass', label: 'pass-cli missing', scheme: 'protonpass://', tone: 'error', detail: 'pass-cli missing — install the Proton Pass CLI to resolve protonpass:// references' },
+      { id: 'dashlane', name: 'Dashlane', label: 'dcli missing', scheme: 'dashlane://', tone: 'error', detail: 'dcli missing — install the Dashlane CLI to resolve dashlane:// references' },
+      { id: 'doppler', name: 'Doppler', label: 'doppler missing', scheme: 'doppler://', tone: 'error', detail: 'doppler missing — install the Doppler CLI to resolve doppler:// references' },
+      { id: 'infisical', name: 'Infisical', label: 'infisical missing', scheme: 'infisical://', tone: 'error', detail: 'infisical missing — install the Infisical CLI to resolve infisical:// references' },
+      { id: 'ssh-agent', name: 'SSH Agent', label: 'Connected', scheme: 'ssh-agent://', tone: 'success', detail: 'Connected — 2 keys loaded in ssh-agent' },
+    ],
+    themePreset: DEFAULT_THEME,
+    fontFamily: null,
+    fontSize: 13,
+    customBg: null,
+    customText: null,
+    preferredTerminal: null,
+    logLayout: 'year-month',
+    recordCast: false,
+    defaultLogging: true,
+    storeRaw: true,
+    storeClean: true,
+    filenameTemplate: '{timestamp}_{name}_{host}_{id}',
+    redactSecrets: true,
+    passwordManager: 'auto',
+    gitSyncMode: 'instant',
+    gitAutoPullMins: 5,
+    tour: { open: false, step: 0 },
+  }
+}
+
+let db: MockDb = initialDb()
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function active(): VaultState {
+  return db.vaults[db.activeIndex] ?? db.vaults[0]
+}
+
+function newId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `mock-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`
+}
+
+function randomHash(): string {
+  let hash = ''
+  while (hash.length < 40) {
+    hash += Math.floor(Math.random() * 16).toString(16)
+  }
+  return hash
+}
+
+function shortHash(hash: string): string {
+  return hash.slice(0, 7)
+}
+
+function setNotice(message: string, tone: ToneId = 'idle'): void {
+  db.notice = { message, tone }
+}
+
+function protocolLabel(protocol: ProtocolId): string {
+  return protocol === 'ssh' ? 'SSH' : protocol === 'rdp' ? 'RDP' : 'VNC'
+}
+
+function authMethodLabel(method: string | null): string {
+  switch (method) {
+    case 'ssh-agent':
+      return 'SSH Agent'
+    case 'ssh-key':
+      return 'SSH Key'
+    case 'password':
+      return 'Password'
+    case 'shared-identity':
+      return 'Shared Identity'
+    default:
+      return 'Default — inferred at launch'
+  }
+}
+
+function identityAuthLabel(method: string): string {
+  switch (method) {
+    case 'password':
+      return 'Password'
+    case 'ssh-agent':
+      return 'SSH Agent'
+    default:
+      return 'SSH Key'
+  }
+}
+
+function defaultPort(protocol: ProtocolId): number {
+  return protocol === 'rdp' ? 3389 : protocol === 'vnc' ? 5900 : 22
+}
+
+function folderById(vault: VaultState, id: string | null): FolderRow | undefined {
+  return id ? vault.folders.find(folder => folder.id === id) : undefined
+}
+
+function folderPath(vault: VaultState, id: string | null): string {
+  const names: string[] = []
+  const seen = new Set<string>()
+  let cursor = id
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor)
+    const folder = folderById(vault, cursor)
+    if (!folder) break
+    names.push(folder.name)
+    cursor = folder.parentId
+  }
+  if (names.length === 0) return id ? 'missing folder' : 'Root'
+  return names.reverse().join(' / ')
+}
+
+function folderChain(vault: VaultState, conn: ConnRow): FolderRow[] {
+  const chain: FolderRow[] = []
+  const seen = new Set<string>()
+  let cursor = conn.folderId
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor)
+    const folder = folderById(vault, cursor)
+    if (!folder) break
+    chain.push(folder)
+    cursor = folder.parentId
+  }
+  return chain.reverse()
+}
+
+function folderSubtree(vault: VaultState, rootId: string): Set<string> {
+  const scope = new Set([rootId])
+  const pending = [rootId]
+  while (pending.length > 0) {
+    const current = pending.pop()
+    for (const folder of vault.folders) {
+      if (folder.parentId === current && !scope.has(folder.id)) {
+        scope.add(folder.id)
+        pending.push(folder.id)
+      }
+    }
+  }
+  return scope
+}
+
+function variableMap(vault: VaultState, conn: ConnRow): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const folder of folderChain(vault, conn)) {
+    for (const [key, value] of Object.entries(folder.defaults)) {
+      map.set(key, value)
+    }
+  }
+  for (const [key, value] of Object.entries(vault.overlay.vaultVars)) {
+    map.set(key, value)
+  }
+  for (const folder of folderChain(vault, conn)) {
+    for (const [key, value] of Object.entries(vault.overlay.folderVars[folder.id] ?? {})) {
+      map.set(key, value)
+    }
+  }
+  for (const tag of conn.tags) {
+    for (const [key, value] of Object.entries(vault.overlay.tagVars[tag] ?? {})) {
+      map.set(key, value)
+    }
+  }
+  for (const [key, value] of Object.entries(vault.overlay.connectionOverrides[conn.id] ?? {})) {
+    map.set(key, value)
+  }
+  return map
+}
+
+function resolveTemplate(template: string, variables: Map<string, string>): string {
+  let unresolved = false
+  const resolved = template.replace(/\{\{\s*(?:var\.)?([\w.-]+)\s*\}\}/g, (_match, key: string) => {
+    const value = variables.get(key)
+    if (value === undefined) {
+      unresolved = true
+      return `{{ ${key} }}`
+    }
+    return value
+  })
+  return unresolved ? `unresolved: ${template}` : resolved
+}
+
+function resolvedUsername(vault: VaultState, conn: ConnRow): string | null {
+  if (!conn.username) return null
+  return resolveTemplate(conn.username, variableMap(vault, conn))
+}
+
+function hasLocalOverride(vault: VaultState, conn: ConnRow): boolean {
+  return (
+    Boolean(vault.overlay.connectionOverrides[conn.id]) ||
+    folderChain(vault, conn).some(folder => Boolean(vault.overlay.folderVars[folder.id])) ||
+    conn.tags.some(tag => Boolean(vault.overlay.tagVars[tag]))
+  )
+}
+
+function localBindings(vault: VaultState, conn: ConnRow): BindingDto[] {
+  const bindings = new Map<string, BindingDto>()
+  const put = (key: string, value: string, provenance: string) => {
+    bindings.set(key, { key, value, provenance })
+  }
+  for (const [key, value] of Object.entries(vault.overlay.vaultVars)) {
+    put(key, value, 'vault')
+  }
+  for (const folder of folderChain(vault, conn)) {
+    for (const [key, value] of Object.entries(vault.overlay.folderVars[folder.id] ?? {})) {
+      put(key, value, `folder ${folder.name}`)
+    }
+  }
+  for (const tag of conn.tags) {
+    for (const [key, value] of Object.entries(vault.overlay.tagVars[tag] ?? {})) {
+      put(key, value, `tag #${tag}`)
+    }
+  }
+  for (const [key, value] of Object.entries(vault.overlay.connectionOverrides[conn.id] ?? {})) {
+    put(key, value, 'connection override')
+  }
+  return [...bindings.values()]
+    .sort((left, right) => left.key.localeCompare(right.key))
+    .map(binding => ({
+      ...binding,
+      value: vault.locked ? '[locked]' : binding.value,
+    }))
+}
+
+function bashQuote(value: string): string {
+  return /\s/.test(value) ? `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"` : value
+}
+
+function launchPreview(vault: VaultState, conn: ConnRow): string {
+  if (vault.locked) return '[locked] — unlock the vault to inspect argv'
+  const username = resolvedUsername(vault, conn)
+  const user = username ? `${username}@` : ''
+  let base: string
+  if (conn.protocol === 'ssh') {
+    base = [
+      'ghostty',
+      '-e',
+      'ssh',
+      '-o',
+      'StrictHostKeyChecking=accept-new',
+      '-o',
+      'ServerAliveInterval=30',
+      '-p',
+      String(conn.port),
+      `${user}${conn.host}`,
+    ].join(' ')
+  } else if (conn.protocol === 'rdp') {
+    base = [
+      'xfreerdp3',
+      `/v:${conn.host}:${conn.port}`,
+      ...(username ? [`/u:${username}`] : []),
+      '/size:1600x900',
+      '/dynamic-resolution',
+      '+clipboard',
+    ].join(' ')
+  } else {
+    base = ['vncviewer', '-SecurityTypes', 'VeNCrypt,TLSVnc', `${conn.host}:${conn.port}`].join(' ')
+  }
+  if (conn.loggingEnabled && db.defaultLogging) {
+    return ['pylora', 'record', '--vault-root', bashQuote(vault.root), '--', base].join(' ')
+  }
+  return base
+}
+
+/** Overlay-only variable map (no shared folder defaults), for `var://` secrets. */
+function localVariableMap(vault: VaultState, conn: ConnRow): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const [key, value] of Object.entries(vault.overlay.vaultVars)) {
+    map.set(key, value)
+  }
+  for (const folder of folderChain(vault, conn)) {
+    for (const [key, value] of Object.entries(vault.overlay.folderVars[folder.id] ?? {})) {
+      map.set(key, value)
+    }
+  }
+  for (const tag of conn.tags) {
+    for (const [key, value] of Object.entries(vault.overlay.tagVars[tag] ?? {})) {
+      map.set(key, value)
+    }
+  }
+  for (const [key, value] of Object.entries(vault.overlay.connectionOverrides[conn.id] ?? {})) {
+    map.set(key, value)
+  }
+  return map
+}
+
+function tryResolveTemplate(template: string, variables: Map<string, string>): string | null {
+  let unresolved = false
+  const resolved = template.replace(/\{\{\s*(?:var\.)?([\w.-]+)\s*\}\}/g, (_match, key: string) => {
+    const value = variables.get(key)
+    if (value === undefined) {
+      unresolved = true
+      return `{{ ${key} }}`
+    }
+    return value
+  })
+  return unresolved ? null : resolved
+}
+
+function resolvedSecretRefForPending(vault: VaultState, conn: ConnRow): string | null {
+  if (!conn.secretRef) return null
+  if (!conn.secretRef.startsWith('var://')) return conn.secretRef
+  const name = conn.secretRef.slice('var://'.length)
+  const value = localVariableMap(vault, conn).get(name)
+  if (!value || value.startsWith('var://')) return null
+  return value
+}
+
+function pendingSecretApproval(
+  vault: VaultState,
+  conn: ConnRow,
+): { secretRef: string; host: string } | null {
+  if (vault.locked || !vault.git.remote || !conn.secretRef) return null
+  const secretRef = resolvedSecretRefForPending(vault, conn)
+  const host = tryResolveTemplate(conn.host, variableMap(vault, conn))
+  if (!secretRef || !host) return null
+  if (db.approvedSecretHosts.has(`${vault.id}:${secretRef}@${host}`)) return null
+  return { secretRef, host }
+}
+
+function connectionDto(vault: VaultState, conn: ConnRow): ConnectionDto {
+  const username = resolvedUsername(vault, conn)
+  const pendingSecret = pendingSecretApproval(vault, conn)
+  const identity =
+    vault.identities.find(row => row.id === conn.identityId) ??
+    personalIdentities.find(row => row.id === conn.identityId)
+  return {
+    id: conn.id,
+    name: conn.name,
+    protocol: protocolLabel(conn.protocol),
+    host: vault.locked ? '[locked]' : conn.host,
+    port: conn.port,
+    username: conn.username,
+    resolvedUsername: vault.locked ? (conn.username ? '[locked]' : null) : username,
+    folderId: conn.folderId,
+    folderPath: folderPath(vault, conn.folderId),
+    tags: [...conn.tags],
+    authMethod: conn.authMethod,
+    authMethodLabel: authMethodLabel(conn.authMethod),
+    identityId: conn.identityId,
+    identityName: identity?.name ?? null,
+    secretRef: conn.secretRef,
+    jumpHost: conn.jumpHost ? (vault.locked ? '[locked]' : conn.jumpHost) : null,
+    identityFile: conn.identityFile ? (vault.locked ? '[locked]' : conn.identityFile) : null,
+    loggingEnabled: conn.loggingEnabled,
+    hasLocalOverride: hasLocalOverride(vault, conn),
+    secretApprovalRequired: pendingSecret !== null,
+    pendingSecretRef: pendingSecret?.secretRef ?? null,
+    pendingSecretHost: pendingSecret?.host ?? null,
+    localOverrideUsername: vault.locked
+      ? null
+      : (vault.overlay.connectionOverrides[conn.id]?.username ??
+        vault.overlay.connectionOverrides[conn.id]?.user ??
+        null),
+    localOverrideIdentityId: vault.locked
+      ? null
+      : conn.identityId
+        ? (vault.overlay.identityOverrides[conn.identityId] ?? null)
+        : null,
+    sshCipherTier: conn.extra.ssh_security_tier ?? null,
+    launchPreview: launchPreview(vault, conn),
+  }
+}
+
+function compareFolders(left: FolderRow, right: FolderRow): number {
+  return left.sortOrder - right.sortOrder || left.name.toLowerCase().localeCompare(right.name.toLowerCase())
+}
+
+function folderDtos(vault: VaultState): FolderDto[] {
+  const byParent = new Map<string | null, FolderRow[]>()
+  for (const folder of vault.folders) {
+    const parent = folder.parentId && vault.folders.some(row => row.id === folder.parentId) ? folder.parentId : null
+    const siblings = byParent.get(parent) ?? []
+    siblings.push(folder)
+    byParent.set(parent, siblings)
+  }
+  for (const siblings of byParent.values()) siblings.sort(compareFolders)
+
+  const directCount = (id: string) => vault.connections.filter(conn => conn.folderId === id).length
+  const totalCount = (id: string): number =>
+    directCount(id) +
+    vault.folders.filter(folder => folder.parentId === id).reduce((sum, folder) => sum + totalCount(folder.id), 0)
+
+  const nodes: FolderDto[] = []
+  const visit = (folder: FolderRow, depth: number) => {
+    const children = byParent.get(folder.id) ?? []
+    const expanded = !db.collapsedFolders.has(folder.id)
+    nodes.push({
+      id: folder.id,
+      name: folder.name,
+      parentId: folder.parentId,
+      depth,
+      hasChildren: children.length > 0,
+      expanded,
+      count: totalCount(folder.id),
+    })
+    if (expanded) {
+      for (const child of children) visit(child, depth + 1)
+    }
+  }
+  for (const root of byParent.get(null) ?? []) visit(root, 0)
+  return nodes
+}
+
+/** Complete folder tree ignoring collapsed state, for the folder picker. */
+function fullFolderDtos(vault: VaultState): FolderDto[] {
+  const byParent = new Map<string | null, FolderRow[]>()
+  for (const folder of vault.folders) {
+    const parent =
+      folder.parentId && vault.folders.some(row => row.id === folder.parentId)
+        ? folder.parentId
+        : null
+    const siblings = byParent.get(parent) ?? []
+    siblings.push(folder)
+    byParent.set(parent, siblings)
+  }
+  for (const siblings of byParent.values()) siblings.sort(compareFolders)
+
+  const nodes: FolderDto[] = []
+  const visit = (folder: FolderRow, depth: number) => {
+    const children = byParent.get(folder.id) ?? []
+    nodes.push({
+      id: folder.id,
+      name: folder.name,
+      parentId: folder.parentId,
+      depth,
+      hasChildren: children.length > 0,
+      expanded: true,
+      count: 0,
+    })
+    for (const child of children) visit(child, depth + 1)
+  }
+  for (const root of byParent.get(null) ?? []) visit(root, 0)
+  return nodes
+}
+
+function vaultFolderTreeDtos(): VaultFolderTreeDto[] {
+  const current = active()
+  return db.vaults.map(row => {
+    const isActive = row === current
+    const locked = isActive ? row.locked : row.encrypted
+    return {
+      vaultName: row.name,
+      vaultRoot: row.root,
+      branch: row.branch,
+      active: isActive,
+      locked,
+      encrypted: row.encrypted,
+      folders: locked && !isActive ? [] : fullFolderDtos(row),
+    }
+  })
+}
+
+function matchesSearch(vault: VaultState, conn: ConnRow): boolean {
+  const query = db.searchQuery.trim().toLowerCase()
+  if (!query) return true
+  const needle = query.startsWith('#') ? query.slice(1) : query
+  const folderName = folderById(vault, conn.folderId)?.name.toLowerCase() ?? ''
+  const username = (conn.username ?? '').toLowerCase()
+  return (
+    conn.name.toLowerCase().includes(needle) ||
+    conn.host.toLowerCase().includes(needle) ||
+    username.includes(needle) ||
+    folderName.includes(needle) ||
+    conn.tags.some(tag => tag.toLowerCase().includes(needle))
+  )
+}
+
+function visibleConnections(): ConnRow[] {
+  const vault = active()
+  if (db.showDiscovered) return []
+  let list = [...vault.connections]
+  if (db.folderFilter) {
+    const scope = folderSubtree(vault, db.folderFilter)
+    list = list.filter(conn => conn.folderId !== null && scope.has(conn.folderId))
+  }
+  if (db.protocolFilter !== 'all') {
+    list = list.filter(conn => conn.protocol === db.protocolFilter)
+  }
+  if (db.tagFilters.size > 0) {
+    list = list.filter(conn => [...db.tagFilters].every(tag => conn.tags.includes(tag)))
+  }
+  return list.filter(conn => matchesSearch(vault, conn))
+}
+
+function syncSelection(): void {
+  const vault = active()
+  if (db.showDiscovered) {
+    db.selectedConnectionId = null
+    if (!db.discovered.some(host => host.id === db.selectedDiscoveredId)) {
+      db.selectedDiscoveredId = db.discovered[0]?.id ?? null
+    }
+    return
+  }
+  const visible = visibleConnections()
+  if (!visible.some(conn => conn.id === db.selectedConnectionId)) {
+    db.selectedConnectionId = visible[0]?.id ?? null
+  }
+  if (db.selectedConnectionId) db.selectedDiscoveredId = null
+  if (vault.git.inspectedHash && !commitList(vault).some(commit => commit.hash === vault.git.inspectedHash)) {
+    vault.git.inspectedHash = null
+  }
+}
+
+function tagDtos(vault: VaultState): TagDto[] {
+  const counts = new Map<string, number>()
+  for (const conn of vault.connections) {
+    for (const tag of conn.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, count]) => ({ name, count, active: db.tagFilters.has(name) }))
+}
+
+function commitList(vault: VaultState): GitCommitRow[] {
+  if (db.selectedConnectionId == null) return vault.git.commits
+  if (vault.gitStatusScope === 'entire-vault') return vault.git.commits
+  return vault.git.commits.filter(
+    commit => commit.affected.includes('*') || commit.affected.includes(db.selectedConnectionId as string),
+  )
+}
+
+function commitDto(commit: GitCommitRow): CommitDto {
+  return {
+    hash: commit.hash,
+    shortHash: shortHash(commit.hash),
+    subject: commit.subject,
+    author: commit.author,
+    timestamp: commit.timestamp,
+  }
+}
+
+function sessionDto(session: SessionRow): SessionDto {
+  return {
+    id: session.id,
+    connectionName: session.connectionName,
+    startedAt: session.startedAt,
+    durationMs: session.durationMs,
+    exitCode: session.exitCode,
+    logPath: session.logPath,
+    rawPath: session.rawPath,
+    castPath: session.castPath,
+    sizeBytes: session.sizeBytes,
+  }
+}
+
+function identityDto(row: IdentityRow, personal: boolean, vault: VaultState): IdentityDto {
+  const linkedId = personal ? undefined : vault.overlay.identityOverrides[row.id]
+  const linked = linkedId ? personalIdentities.find(identity => identity.id === linkedId) : undefined
+  const resolve = (value: string, fallback: string) => value || fallback || '—'
+  return {
+    id: row.id,
+    name: row.name,
+    authMethod: row.authMethod,
+    authMethodLabel: identityAuthLabel(row.authMethod),
+    shareBindings: row.shareBindings,
+    personal,
+    username: row.username || '—',
+    secretRef: row.secretRef || '—',
+    identityFile: row.identityFile || '—',
+    resolvedUsername: resolve(linked?.username ?? '', row.username),
+    resolvedSecretRef: resolve(linked?.secretRef ?? '', row.secretRef),
+    resolvedIdentityFile: resolve(linked?.identityFile ?? '', row.identityFile),
+    hasLocalOverride: Boolean(linked),
+    linkedPersonalIdentity: linked?.name ?? null,
+  }
+}
+
+function identitiesDto(vault: VaultState): IdentitiesDto {
+  const personal = personalIdentities
+  return {
+    summary: `Identities · ${personal.length} personal · ${vault.identities.length} vault`,
+    vaultIdentities: vault.identities.map(row => identityDto(row, false, vault)),
+    personalIdentities: personal.map(row => identityDto(row, true, vault)),
+  }
+}
+
+function providerById(id: string): ProviderRow | undefined {
+  return db.providers.find(provider => provider.id === id)
+}
+
+function passwordManagerLabel(): string {
+  const choice = db.passwordManager
+  const resolved = choice === 'auto' ? 'keychain' : choice
+  const provider = providerById(resolved)
+  if (!provider) return 'Password Mgr: Not configured'
+  const label = provider.label.startsWith('Connected') ? provider.name : `${provider.name} · ${provider.label}`
+  return `Password Mgr: ${label}`
+}
+
+function passwordManagerTone(): ToneId {
+  const resolved = db.passwordManager === 'auto' ? 'keychain' : db.passwordManager
+  return providerById(resolved)?.tone ?? 'idle'
+}
+
+function providersDto(): ProvidersDto {
+  const ssh = providerById('ssh-agent')
+  return {
+    items: db.providers.map(provider => ({
+      id: provider.id,
+      name: provider.name,
+      label: provider.label,
+      scheme: provider.scheme,
+      tone: provider.tone,
+      detail: provider.detail,
+    })),
+    passwordManagerLabel: passwordManagerLabel(),
+    passwordManagerTone: passwordManagerTone(),
+    sshAgentLabel: ssh ? `SSH Agent: ${ssh.label.toLowerCase()}` : 'SSH Agent: unavailable',
+    sshAgentTone: ssh?.tone ?? 'idle',
+  }
+}
+
+function presetFor(id: string): ThemePresetDto {
+  return PRESETS.find(preset => preset.id === id) ?? PRESETS[0]
+}
+
+function activePalette(): ThemePaletteDto {
+  const base = presetFor(db.themePreset).palette
+  return {
+    ...base,
+    canvas: db.customBg ?? base.canvas,
+    text: db.customText ?? base.text,
+  }
+}
+
+function settingsDto(): SettingsDto {
+  return {
+    themePreset: db.themePreset,
+    activePalette: activePalette(),
+    presets: PRESETS.map(preset => ({ ...preset, palette: { ...preset.palette } })),
+    fontFamily: db.fontFamily,
+    fontSize: db.fontSize,
+    fontFamilies: [...FONT_FAMILIES],
+    customBg: db.customBg,
+    customText: db.customText,
+    preferredTerminal: db.preferredTerminal,
+    availableTerminals: AVAILABLE_TERMINALS.map(terminal => ({ ...terminal })),
+    logLayout: db.logLayout,
+    recordCast: db.recordCast,
+    defaultLogging: db.defaultLogging,
+    storeRaw: db.storeRaw,
+    storeClean: db.storeClean,
+    filenameTemplate: db.filenameTemplate,
+    redactSecrets: db.redactSecrets,
+    logDir: active().logDir,
+    passwordManager: db.passwordManager,
+    passwordManagers: PASSWORD_MANAGERS.map(choice => ({ ...choice })),
+    gitSyncMode: db.gitSyncMode,
+    gitAutoPullMins: db.gitAutoPullMins,
+  }
+}
+
+function workingTreeSummary(vault: VaultState): string {
+  return vault.git.status.length === 0 ? 'Working tree clean' : `${vault.git.status.length} changed file(s)`
+}
+
+function logLayoutLabel(layout: LogLayoutId): string {
+  return layout === 'flat' ? 'Flat' : 'Year / Month (YYYY/MM)'
+}
+
+function inspectorDto(vault: VaultState): InspectorDto {
+  const selected = vault.connections.find(conn => conn.id === db.selectedConnectionId)
+  const commits = selected ? commitList(vault) : vault.git.commits
+  const inspected = commits.find(commit => commit.hash === vault.git.inspectedHash)
+  const allVaultSessions = vault.sessions.map(sessionDto)
+  return {
+    localBindings: selected ? localBindings(vault, selected) : [],
+    gitScope: vault.gitStatusScope,
+    gitCommits: commits.map(commitDto),
+    inspectedCommitHash: inspected ? inspected.hash : null,
+    inspectedDiff: inspected ? inspected.diff : [],
+    sessions: selected
+      ? allVaultSessions.filter(session => sessionBelongsTo(session.id, selected.name))
+      : [],
+    allVaultSessions,
+    logDir: vault.logDir,
+    logLayout: logLayoutLabel(db.logLayout),
+  }
+}
+
+/** Slug the log writer derives from a connection name (mirrors `pylora-logging`). */
+function sessionNameSlug(name: string): string {
+  return name
+    .replace(/[^A-Za-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase()
+}
+
+/** Whether a session id belongs to the named connection (whole slug fragments). */
+function sessionBelongsTo(sessionId: string, connectionName: string): boolean {
+  const slug = sessionNameSlug(connectionName)
+  if (!slug) return false
+  const haystack = sessionId.toLowerCase()
+  const delimiter = (character: string | undefined) =>
+    character === undefined || character === '-' || character === '_'
+  let from = 0
+  for (;;) {
+    const start = haystack.indexOf(slug, from)
+    if (start < 0) return false
+    const end = start + slug.length
+    if (delimiter(haystack[start - 1]) && delimiter(haystack[end])) return true
+    from = end
+  }
+}
+
+function snapshot(): AppSnapshot {
+  const vault = active()
+  const selected = vault.connections.find(conn => conn.id === db.selectedConnectionId)
+  const discoveredIndex = db.discovered.findIndex(host => host.id === db.selectedDiscoveredId)
+  return {
+    vaults: db.vaults.map<VaultDto>(row => ({
+      name: row.name,
+      root: row.root,
+      branch: row.branch,
+      encrypted: row.encrypted,
+      active: row === vault,
+      expanded: !db.collapsedVaults.has(row.root),
+      connectionCount: row === vault ? row.connections.length : 0,
+    })),
+    activeVault: {
+      name: vault.name,
+      root: vault.root,
+      branch: vault.branch,
+      encrypted: vault.encrypted,
+      locked: vault.locked,
+      lockLabel: vault.locked
+        ? 'Locked · Unlock'
+        : vault.encrypted
+          ? 'Unlocked · XChaCha20'
+          : 'Plaintext · Encrypt',
+      lockTone: vault.encrypted && !vault.locked ? 'success' : 'warning',
+      modeLabel: vault.encrypted ? 'PQC · Encrypted Vault' : 'Local · Plaintext Vault',
+      gitRemote: vault.git.remote || 'No remote configured',
+      workingTreeSummary: workingTreeSummary(vault),
+      hasKeychainPassphrase: vault.keychainPassphrase,
+    },
+    folders: folderDtos(vault),
+    vaultFolderTrees: vaultFolderTreeDtos(),
+    connections: visibleConnections().map(conn => connectionDto(vault, conn)),
+    totalConnections: vault.connections.length,
+    discovered: db.discovered.map<DiscoveredDto>((host, index) => ({
+      index,
+      name: host.name,
+      host: host.host,
+      port: host.port,
+      username: host.username,
+      source: host.source,
+      identityFile: null,
+    })),
+    tags: tagDtos(vault),
+    selection: {
+      connectionId: selected?.id ?? null,
+      discoveredIndex: discoveredIndex >= 0 ? discoveredIndex : null,
+      showDiscoveredFolder: db.showDiscovered,
+      folderFilter: db.folderFilter,
+      protocolFilter: db.protocolFilter,
+      searchQuery: db.searchQuery,
+    },
+    inspector: inspectorDto(vault),
+    identities: identitiesDto(vault),
+    providers: providersDto(),
+    settings: settingsDto(),
+    notice: { ...db.notice },
+    probingConnectionId: db.probingConnectionId,
+    currentOsUser: 'alice',
+    tour: { open: db.tour.open, step: db.tour.step, steps: TOUR_STEPS.map(step => ({ ...step })) },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers
+// ---------------------------------------------------------------------------
+
+type Args = Record<string, unknown> | undefined
+
+function stringArg(args: Args, key: string): string {
+  const value = args?.[key]
+  return typeof value === 'string' ? value : ''
+}
+
+function optionalStringArg(args: Args, key: string): string | null {
+  const value = args?.[key]
+  return typeof value === 'string' && value.trim() ? value : null
+}
+
+function numberArg(args: Args, key: string): number | null {
+  const value = args?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function boolArg(args: Args, key: string): boolean {
+  return args?.[key] === true
+}
+
+/** Keychain preference: absent means "remember" (the UI switch is on). */
+function rememberArg(args: Args): boolean {
+  const value = args?.rememberInKeychain
+  return typeof value === 'boolean' ? value : true
+}
+
+function payloadArg<T>(args: Args, key: string): T {
+  return args?.[key] as T
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => {
+    window.setTimeout(resolve, ms)
+  })
+}
+
+function nowIso(): string {
+  return new Date().toISOString()
+}
+
+function pushCommit(
+  vault: VaultState,
+  subject: string,
+  affected: string[],
+  path: string,
+): void {
+  const hash = randomHash()
+  vault.git.commits.unshift({
+    hash,
+    author: 'Alice Chen',
+    timestamp: nowIso(),
+    subject,
+    affected,
+    diff: [
+      `commit ${hash}`,
+      'Author: Alice Chen <alice@acme.dev>',
+      `Date:   ${nowIso()}`,
+      '',
+      `    ${subject}`,
+      '',
+      `diff --git a/${path} b/${path}`,
+      'index 1a2b3c4..5d6e7f8 100644',
+      `--- a/${path}`,
+      `+++ b/${path}`,
+      '@@ -1,6 +1,6 @@',
+      ' {',
+      '   "kind": "connection",',
+      '-  "updated_at": "2025-12-11T09:12:44Z",',
+      `+  "updated_at": "${nowIso()}",`,
+      '   "logging_enabled": true',
+      ' }',
+    ],
+  })
+  vault.git.commits = vault.git.commits.slice(0, 30)
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+export async function mockInvoke(command: string, rawArgs?: Record<string, unknown>): Promise<AppSnapshot> {
+  const args = rawArgs as Args
+  let vault = active()
+
+  switch (command) {
+    case 'get_snapshot':
+      return snapshot()
+
+    case 'probe_providers': {
+      await delay(420)
+      setNotice(`${passwordManagerLabel()} · ${providersDto().sshAgentLabel}`, 'success')
+      return snapshot()
+    }
+
+    case 'set_search': {
+      db.searchQuery = stringArg(args, 'query')
+      syncSelection()
+      return snapshot()
+    }
+
+    case 'set_protocol_filter': {
+      const filter = stringArg(args, 'filter') as ProtocolFilterId
+      db.protocolFilter = ['all', 'ssh', 'rdp', 'vnc'].includes(filter) ? filter : 'all'
+      syncSelection()
+      return snapshot()
+    }
+
+    case 'select_vault': {
+      const root = stringArg(args, 'root')
+      const index = db.vaults.findIndex(row => row.root === root)
+      if (index < 0) {
+        setNotice(`Cannot switch vault: '${root}' is not mounted`, 'error')
+        return snapshot()
+      }
+      if (index === db.activeIndex) {
+        // Clicking the active vault row shows every connection it holds.
+        db.folderFilter = null
+        db.showDiscovered = false
+        db.selectedDiscoveredId = null
+        syncSelection()
+        setNotice(`Showing every connection in '${active().name}'`)
+        return snapshot()
+      }
+      db.activeIndex = index
+      const next = active()
+      db.folderFilter = null
+      db.tagFilters.clear()
+      db.searchQuery = ''
+      db.showDiscovered = false
+      db.selectedDiscoveredId = null
+      db.selectedConnectionId = next.connections[0]?.id ?? null
+      next.git.inspectedHash = null
+      if (next.encrypted) next.locked = true
+      setNotice(
+        next.locked
+          ? `Switched to vault '${next.name}' — unlock it to inspect entities`
+          : `Switched to vault '${next.name}'`,
+        next.locked ? 'warning' : 'success',
+      )
+      return snapshot()
+    }
+
+    case 'toggle_vault_expanded': {
+      const root = stringArg(args, 'root')
+      if (db.collapsedVaults.has(root)) db.collapsedVaults.delete(root)
+      else db.collapsedVaults.add(root)
+      return snapshot()
+    }
+
+    case 'select_folder': {
+      const folderId = optionalStringArg(args, 'folderId')
+      if (folderId && !folderById(vault, folderId)) {
+        setNotice('Cannot select folder: not found', 'error')
+        return snapshot()
+      }
+      db.folderFilter = folderId
+      db.showDiscovered = false
+      db.selectedDiscoveredId = null
+      syncSelection()
+      setNotice(folderId ? `Filtering by folder '${folderPath(vault, folderId)}'` : 'Showing all connections')
+      return snapshot()
+    }
+
+    case 'toggle_folder_expanded': {
+      const folderId = stringArg(args, 'folderId')
+      if (db.collapsedFolders.has(folderId)) db.collapsedFolders.delete(folderId)
+      else db.collapsedFolders.add(folderId)
+      return snapshot()
+    }
+
+    case 'select_discovered_folder': {
+      db.showDiscovered = true
+      db.folderFilter = null
+      db.selectedConnectionId = null
+      db.selectedDiscoveredId = db.discovered[0]?.id ?? null
+      setNotice(`Discovered ${db.discovered.length} host(s) from ~/.ssh/config — import or launch`)
+      return snapshot()
+    }
+
+    case 'toggle_tag': {
+      const tag = stringArg(args, 'tag')
+      const multi = boolArg(args, 'multi')
+      if (multi) {
+        if (!db.tagFilters.delete(tag)) db.tagFilters.add(tag)
+      } else {
+        const onlyThis = db.tagFilters.size === 1 && db.tagFilters.has(tag)
+        db.tagFilters.clear()
+        if (!onlyThis) db.tagFilters.add(tag)
+      }
+      db.showDiscovered = false
+      syncSelection()
+      return snapshot()
+    }
+
+    case 'clear_filters': {
+      db.folderFilter = null
+      db.tagFilters.clear()
+      db.searchQuery = ''
+      db.protocolFilter = 'all'
+      db.showDiscovered = false
+      syncSelection()
+      setNotice('Filters cleared')
+      return snapshot()
+    }
+
+    case 'select_connection': {
+      const id = stringArg(args, 'id')
+      const connection = vault.connections.find(conn => conn.id === id)
+      if (!connection) {
+        setNotice('Connection not found', 'error')
+        return snapshot()
+      }
+      db.selectedConnectionId = id
+      db.selectedDiscoveredId = null
+      db.showDiscovered = false
+      vault.git.inspectedHash = null
+      return snapshot()
+    }
+
+    case 'select_discovered': {
+      const index = numberArg(args, 'index')
+      const host = index === null ? undefined : db.discovered[index]
+      if (!host) {
+        setNotice(`No discovered host at index ${index ?? '?'}`, 'error')
+        return snapshot()
+      }
+      db.selectedDiscoveredId = host.id
+      db.selectedConnectionId = null
+      db.showDiscovered = true
+      setNotice(`Previewing discovered host '${host.name}' — not yet in vault`)
+      return snapshot()
+    }
+
+    case 'launch_connection': {
+      const id = stringArg(args, 'id')
+      const connection = vault.connections.find(conn => conn.id === id)
+      if (!connection) {
+        setNotice('Launch failed: connection not found', 'error')
+        return snapshot()
+      }
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before launching', 'warning')
+        return snapshot()
+      }
+      const pending = pendingSecretApproval(vault, connection)
+      if (pending) {
+        setNotice(
+          `Shared vault secret '${pending.secretRef}' is not approved for host '${pending.host}'; approve it before launching`,
+          'error',
+        )
+        return snapshot()
+      }
+      const target =
+        connection.protocol === 'ssh'
+          ? db.preferredTerminal
+            ? AVAILABLE_TERMINALS.find(terminal => terminal.id === db.preferredTerminal)?.label ?? 'Ghostty'
+            : 'Ghostty'
+          : connection.protocol === 'rdp'
+            ? 'FreeRDP'
+            : 'TigerVNC'
+      setNotice(`Launching '${connection.name}' into ${target}`, 'success')
+      return snapshot()
+    }
+
+    case 'launch_discovered': {
+      const index = numberArg(args, 'index')
+      const host = index === null ? undefined : db.discovered[index]
+      if (!host) {
+        setNotice('Launch failed: no discovered host at that index', 'error')
+        return snapshot()
+      }
+      db.selectedDiscoveredId = host.id
+      setNotice(`Launching '${host.name}' — ${host.host}:${host.port}`, 'success')
+      return snapshot()
+    }
+
+    case 'import_discovered': {
+      const index = numberArg(args, 'index')
+      const host = index === null ? undefined : db.discovered[index]
+      if (!host) {
+        setNotice('Import failed: no discovered host at that index', 'error')
+        return snapshot()
+      }
+      const existing = vault.connections.find(conn => conn.name === host.name)
+      if (existing) {
+        db.selectedConnectionId = existing.id
+        setNotice(`'${host.name}' is already in this vault`, 'warning')
+        return snapshot()
+      }
+      const connection: ConnRow = {
+        id: newId(),
+        name: host.name,
+        protocol: 'ssh',
+        host: host.host,
+        port: host.port,
+        username: host.username,
+        folderId: null,
+        tags: ['ssh', 'imported'],
+        authMethod: null,
+        identityId: null,
+        secretRef: null,
+        jumpHost: null,
+        identityFile: null,
+        loggingEnabled: true,
+        extra: {},
+      }
+      vault.connections.push(connection)
+      db.selectedConnectionId = connection.id
+      db.showDiscovered = false
+      pushCommit(vault, `vault: import ${connection.name}`, [connection.id], `connections/${connection.id}.json`)
+      setNotice(`Imported '${connection.name}' into ${vault.name}`, 'success')
+      return snapshot()
+    }
+
+    case 'probe_ssh_ciphers': {
+      const id = stringArg(args, 'id')
+      const connection = vault.connections.find(conn => conn.id === id)
+      if (!connection) {
+        setNotice('SSH probe failed: connection not found', 'error')
+        return snapshot()
+      }
+      db.selectedConnectionId = connection.id
+      db.probingConnectionId = connection.id
+      await delay(650)
+      connection.extra.ssh_security_tier =
+        connection.extra.ssh_security_tier === 'CNSA 2.0' ? 'Hybrid PQC · CNSA 2.0' : 'CNSA 2.0'
+      db.probingConnectionId = null
+      setNotice(
+        `SSH algorithms probed for '${connection.name}' — mlkem768x25519-sha256 available`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'save_connection': {
+      const input = payloadArg<SaveConnectionInput>(args, 'payload')
+      if (input.vaultRoot && input.vaultRoot !== vault.root) {
+        const index = db.vaults.findIndex(row => row.root === input.vaultRoot)
+        if (index < 0) {
+          setNotice(`Save failed: unknown vault '${input.vaultRoot}'`, 'error')
+          return snapshot()
+        }
+        db.activeIndex = index
+        vault = active()
+        db.folderFilter = null
+        db.tagFilters.clear()
+        db.searchQuery = ''
+        db.showDiscovered = false
+        db.selectedDiscoveredId = null
+      }
+      const name = input.name.trim()
+      const host = input.host.trim()
+      if (!name) {
+        setNotice('Connection name cannot be empty', 'error')
+        return snapshot()
+      }
+      if (!host) {
+        setNotice('Host cannot be empty', 'error')
+        return snapshot()
+      }
+      if (input.folderId && !folderById(vault, input.folderId)) {
+        setNotice('Save failed: folder not found', 'error')
+        return snapshot()
+      }
+      const existing = input.id ? vault.connections.find(conn => conn.id === input.id) : undefined
+      const port = input.port && input.port > 0 ? input.port : defaultPort(input.protocol)
+      const trimmed = (value: string | null | undefined) => (value && value.trim() ? value.trim() : null)
+      const connection: ConnRow = existing ?? {
+        id: newId(),
+        name,
+        protocol: input.protocol,
+        host,
+        port,
+        username: null,
+        folderId: null,
+        tags: [],
+        authMethod: null,
+        identityId: null,
+        secretRef: null,
+        jumpHost: null,
+        identityFile: null,
+        loggingEnabled: false,
+        extra: {},
+      }
+      connection.name = name
+      connection.protocol = input.protocol
+      connection.host = host
+      connection.port = port
+      connection.username = trimmed(input.username)
+      connection.folderId = input.folderId ?? null
+      connection.tags = input.tags.map(tag => tag.trim()).filter(Boolean)
+      connection.authMethod = trimmed(input.authMethod)
+      connection.identityId = trimmed(input.identityId)
+      connection.secretRef = trimmed(input.secretRef)
+      connection.jumpHost = trimmed(input.jumpHost)
+      connection.identityFile = trimmed(input.identityFile)
+      connection.loggingEnabled = input.loggingEnabled
+      if (!existing) vault.connections.push(connection)
+      db.selectedConnectionId = connection.id
+      db.showDiscovered = false
+      pushCommit(
+        vault,
+        `connections: ${existing ? 'update' : 'add'} ${connection.name}`,
+        [connection.id],
+        `connections/${connection.id}.json`,
+      )
+      setNotice(`Saved connection '${connection.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'delete_connection': {
+      const id = stringArg(args, 'id')
+      const connection = vault.connections.find(conn => conn.id === id)
+      if (!connection) {
+        setNotice('Delete failed: connection not found', 'error')
+        return snapshot()
+      }
+      vault.connections = vault.connections.filter(conn => conn.id !== id)
+      delete vault.overlay.connectionOverrides[id]
+      db.selectedConnectionId = null
+      syncSelection()
+      pushCommit(vault, `connections: remove ${connection.name}`, ['*'], `connections/${id}.json`)
+      setNotice(`Deleted connection '${connection.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'create_folder': {
+      const name = stringArg(args, 'name').trim()
+      const parentId = optionalStringArg(args, 'parentId')
+      if (!name) {
+        setNotice('Folder name cannot be empty', 'error')
+        return snapshot()
+      }
+      if (parentId && !folderById(vault, parentId)) {
+        setNotice('Create folder failed: parent folder not found', 'error')
+        return snapshot()
+      }
+      const duplicate = vault.folders.some(
+        folder => folder.parentId === parentId && folder.name.toLowerCase() === name.toLowerCase(),
+      )
+      if (duplicate) {
+        setNotice(`A folder named '${name}' already exists here`, 'warning')
+        return snapshot()
+      }
+      const folder: FolderRow = {
+        id: newId(),
+        name,
+        parentId,
+        sortOrder: vault.folders.filter(row => row.parentId === parentId).length,
+        defaults: {},
+      }
+      vault.folders.push(folder)
+      if (parentId) db.collapsedFolders.delete(parentId)
+      pushCommit(vault, `folders: add ${folder.name}`, ['*'], `folders/${folder.id}.json`)
+      setNotice(`Created folder '${folder.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'move_folder': {
+      const id = stringArg(args, 'id')
+      const up = boolArg(args, 'up')
+      const folder = folderById(vault, id)
+      if (!folder) {
+        setNotice('Move failed: folder not found', 'error')
+        return snapshot()
+      }
+      const siblings = vault.folders
+        .filter(row => row.parentId === folder.parentId)
+        .sort(compareFolders)
+      const index = siblings.findIndex(row => row.id === folder.id)
+      const target = index + (up ? -1 : 1)
+      if (index < 0 || target < 0 || target >= siblings.length) {
+        setNotice(`Folder '${folder.name}' is already at the ${up ? 'top' : 'bottom'}`, 'idle')
+        return snapshot()
+      }
+      const reordered = [...siblings]
+      const [moved] = reordered.splice(index, 1)
+      reordered.splice(target, 0, moved)
+      reordered.forEach((row, position) => {
+        row.sortOrder = position
+      })
+      setNotice(`Moved folder '${folder.name}' ${up ? 'up' : 'down'}`, 'success')
+      return snapshot()
+    }
+
+    case 'reorder_folder': {
+      const draggedId = stringArg(args, 'draggedId')
+      const targetId = stringArg(args, 'targetId')
+      const dragged = folderById(vault, draggedId)
+      const target = folderById(vault, targetId)
+      if (!dragged || !target) {
+        setNotice('Reorder failed: folder not found', 'error')
+        return snapshot()
+      }
+      if (dragged.id === target.id) return snapshot()
+      if (dragged.parentId !== target.parentId) {
+        setNotice('Reorder failed: folders must share a parent', 'error')
+        return snapshot()
+      }
+      const siblings = vault.folders
+        .filter(row => row.parentId === dragged.parentId)
+        .sort(compareFolders)
+      const from = siblings.findIndex(row => row.id === dragged.id)
+      const to = siblings.findIndex(row => row.id === target.id)
+      if (from < 0 || to < 0) {
+        setNotice('Reorder failed: folder not found', 'error')
+        return snapshot()
+      }
+      const reordered = siblings.filter(row => row.id !== dragged.id)
+      // Indices shift left once the dragged folder leaves the list.
+      reordered.splice(from < to ? to - 1 : to, 0, dragged)
+      reordered.forEach((row, position) => {
+        row.sortOrder = position
+      })
+      setNotice(`Moved folder '${dragged.name}' before '${target.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'move_folder_to_parent': {
+      const folderId = stringArg(args, 'folderId')
+      const parentId = optionalStringArg(args, 'parentId')
+      const folder = folderById(vault, folderId)
+      if (!folder) {
+        setNotice('Folder not found', 'error')
+        return snapshot()
+      }
+      if (folder.parentId === parentId) return snapshot()
+      if (parentId) {
+        const target = folderById(vault, parentId)
+        if (!target) {
+          setNotice('Target folder not found', 'error')
+          return snapshot()
+        }
+        // Walk the target's ancestor chain: the folder can never land inside
+        // itself or one of its own subfolders.
+        const seen = new Set<string>()
+        let cursor: string | null = parentId
+        while (cursor && !seen.has(cursor)) {
+          if (cursor === folder.id) {
+            setNotice('Cannot move a folder into itself or one of its subfolders', 'error')
+            return snapshot()
+          }
+          seen.add(cursor)
+          cursor = folderById(vault, cursor)?.parentId ?? null
+        }
+      }
+      const duplicate = vault.folders.some(
+        row =>
+          row.id !== folder.id &&
+          row.parentId === parentId &&
+          row.name.toLowerCase() === folder.name.toLowerCase(),
+      )
+      if (duplicate) {
+        setNotice('A folder with that name already exists in the destination', 'error')
+        return snapshot()
+      }
+      const siblings = vault.folders.filter(row => row.parentId === parentId)
+      folder.sortOrder =
+        siblings.length > 0 ? Math.max(...siblings.map(row => row.sortOrder)) + 1 : 0
+      folder.parentId = parentId
+      if (parentId) db.collapsedFolders.delete(parentId)
+      const destination = parentId ? (folderById(vault, parentId)?.name ?? 'Root') : 'Root'
+      setNotice(`Moved folder '${folder.name}' to ${parentId ? `'${destination}'` : destination}`, 'success')
+      return snapshot()
+    }
+
+    case 'delete_folder': {
+      const id = stringArg(args, 'id')
+      const folder = folderById(vault, id)
+      if (!folder) {
+        setNotice('Delete failed: folder not found', 'error')
+        return snapshot()
+      }
+      const parentId = folder.parentId
+      for (const row of vault.folders) {
+        if (row.parentId === id) row.parentId = parentId
+      }
+      for (const conn of vault.connections) {
+        if (conn.folderId === id) conn.folderId = parentId
+      }
+      delete vault.overlay.folderVars[id]
+      vault.folders = vault.folders.filter(row => row.id !== id)
+      if (db.folderFilter === id) db.folderFilter = null
+      syncSelection()
+      pushCommit(vault, `folders: remove ${folder.name}`, ['*'], `folders/${id}.json`)
+      setNotice(`Deleted folder '${folder.name}' — contents moved to ${folderPath(vault, parentId)}`, 'success')
+      return snapshot()
+    }
+
+    case 'create_vault': {
+      const name = stringArg(args, 'name').trim()
+      const encrypt = boolArg(args, 'encrypt')
+      const password = stringArg(args, 'password')
+      if (!name) {
+        setNotice('Vault name cannot be empty', 'error')
+        return snapshot()
+      }
+      if (db.vaults.some(row => row.name.toLowerCase() === name.toLowerCase())) {
+        setNotice(`A vault named '${name}' already exists`, 'error')
+        return snapshot()
+      }
+      if (encrypt && !password) {
+        setNotice('Encryption requires a vault password', 'error')
+        return snapshot()
+      }
+      const remember = rememberArg(args)
+      const id = newId()
+      const slug = name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+      const created: VaultState = {
+        id,
+        name,
+        root: `${VAULTS_ROOT}/${slug || 'vault'}`,
+        branch: 'main',
+        encrypted: encrypt,
+        locked: false,
+        keychainPassphrase: encrypt && remember,
+        folders: [],
+        connections: [],
+        identities: [],
+        overlay: {
+          vaultVars: {},
+          folderVars: {},
+          tagVars: {},
+          connectionOverrides: {},
+          identityOverrides: {},
+        },
+        gitStatusScope: 'selected-connection',
+        git: {
+          remote: '',
+          status: [],
+          inspectedHash: null,
+          commits: [
+            {
+              hash: randomHash(),
+              author: 'Alice Chen',
+              timestamp: nowIso(),
+              subject: 'Initialise vault',
+              affected: ['*'],
+              diff: genericDiff('vault.json', 'Initialise vault'),
+            },
+          ],
+        },
+        sessions: [],
+        logDir: `${LOG_ROOT}/${id}`,
+      }
+      db.vaults.push(created)
+      db.activeIndex = db.vaults.length - 1
+      db.folderFilter = null
+      db.tagFilters.clear()
+      db.searchQuery = ''
+      db.showDiscovered = false
+      db.selectedConnectionId = null
+      db.selectedDiscoveredId = null
+      setNotice(
+        encrypt
+          ? `Created encrypted vault '${name}' — ML-KEM-1024 + X25519${
+              remember ? ' · passphrase saved in the OS keychain' : ''
+            }`
+          : `Created vault '${name}'`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'clone_vault': {
+      const name = stringArg(args, 'name').trim()
+      const url = stringArg(args, 'url').trim()
+      if (!name) {
+        setNotice('Vault name cannot be empty', 'error')
+        return snapshot()
+      }
+      if (!/^(https?:\/\/|ssh:\/\/|git@)/.test(url)) {
+        setNotice('Enter a Git URL (https://…, ssh://… or git@host:repo.git)', 'error')
+        return snapshot()
+      }
+      if (db.vaults.some(row => row.name.toLowerCase() === name.toLowerCase())) {
+        setNotice(`A vault named '${name}' already exists`, 'error')
+        return snapshot()
+      }
+      const id = newId()
+      const slug = name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+      const created: VaultState = {
+        id,
+        name,
+        root: `${VAULTS_ROOT}/${slug || 'vault'}`,
+        branch: 'main',
+        encrypted: false,
+        locked: false,
+        keychainPassphrase: false,
+        folders: [],
+        connections: [],
+        identities: [],
+        overlay: {
+          vaultVars: {},
+          folderVars: {},
+          tagVars: {},
+          connectionOverrides: {},
+          identityOverrides: {},
+        },
+        gitStatusScope: 'selected-connection',
+        git: {
+          remote: url,
+          status: [],
+          inspectedHash: null,
+          commits: [
+            {
+              hash: randomHash(),
+              author: 'Git',
+              timestamp: nowIso(),
+              subject: `Initial clone from ${url.replace(/\/\/[^/]*@/, '//***@')}`,
+              affected: ['*'],
+              diff: genericDiff('vault.json', 'Initial clone'),
+            },
+          ],
+        },
+        sessions: [],
+        logDir: `${LOG_ROOT}/${id}`,
+      }
+      db.vaults.push(created)
+      db.activeIndex = db.vaults.length - 1
+      db.folderFilter = null
+      db.tagFilters.clear()
+      db.searchQuery = ''
+      db.showDiscovered = false
+      db.selectedConnectionId = null
+      db.selectedDiscoveredId = null
+      setNotice(`Cloned vault '${name}' from origin`, 'success')
+      return snapshot()
+    }
+
+    case 'unlock_vault': {
+      const password = stringArg(args, 'password')
+      if (!vault.encrypted) {
+        setNotice('This vault is not encrypted — nothing to unlock')
+        return snapshot()
+      }
+      if (!password) {
+        setNotice('Enter the vault password to unlock', 'error')
+        return snapshot()
+      }
+      const remember = rememberArg(args)
+      vault.locked = false
+      vault.keychainPassphrase = remember
+      setNotice(
+        `Vault '${vault.name}' unlocked — XChaCha20 key held in memory${
+          remember ? ' · passphrase saved in the OS keychain' : ''
+        }`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'unlock_vault_from_keychain': {
+      if (!vault.locked) return snapshot()
+      if (!vault.keychainPassphrase) {
+        throw new Error('No saved passphrase found in OS Keychain for this vault')
+      }
+      vault.locked = false
+      setNotice(`Vault '${vault.name}' unlocked from the OS keychain`, 'success')
+      return snapshot()
+    }
+
+    case 'lock_vault': {
+      if (!vault.encrypted) {
+        setNotice('Vault is plaintext — enable encryption to lock it', 'warning')
+        return snapshot()
+      }
+      vault.locked = true
+      setNotice(`Vault '${vault.name}' locked — keys dropped from memory`, 'success')
+      return snapshot()
+    }
+
+    case 'encrypt_vault': {
+      const password = stringArg(args, 'password')
+      if (!password) {
+        setNotice('Enter a vault password to encrypt', 'error')
+        return snapshot()
+      }
+      const remember = rememberArg(args)
+      vault.encrypted = true
+      vault.locked = false
+      vault.keychainPassphrase = remember
+      setNotice(
+        `Vault encrypted at rest — Argon2id + ML-KEM-1024 + X25519${
+          remember ? ' · passphrase saved in the OS keychain' : ''
+        }`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'forget_vault_passphrase': {
+      if (!vault.keychainPassphrase) {
+        setNotice(`No saved passphrase for '${vault.name}'`, 'idle')
+        return snapshot()
+      }
+      vault.keychainPassphrase = false
+      setNotice(`Removed the saved passphrase for '${vault.name}' from the OS keychain`, 'success')
+      return snapshot()
+    }
+
+    case 'git_refresh':
+      vault.git.inspectedHash = null
+      setNotice(`Git refreshed — ${vault.git.status.length} changed file(s)`, 'success')
+      return snapshot()
+
+    case 'git_pull': {
+      if (!vault.git.remote) {
+        setNotice('Cannot pull: no Git remote configured — add one in Vault Settings', 'error')
+        return snapshot()
+      }
+      pushCommit(vault, 'chore(vault): fast-forward from origin', ['*'], 'vault.json')
+      setNotice(`Pulled origin/${vault.branch} — ${vault.connections.length} connection(s) loaded`, 'success')
+      return snapshot()
+    }
+
+    case 'git_push': {
+      if (!vault.git.remote) {
+        setNotice('Cannot push: no Git remote configured — add one in Vault Settings', 'error')
+        return snapshot()
+      }
+      setNotice(`Pushed origin/${vault.branch}`, 'success')
+      return snapshot()
+    }
+
+    case 'git_sync_now': {
+      // No remote means there is nothing to sync: stay quiet instead of
+      // raising an error on every automatic sync after an edit.
+      if (!vault.git.remote) return snapshot()
+      setNotice(`Synced origin/${vault.branch} — pulled and pushed`, 'success')
+      return snapshot()
+    }
+
+    case 'git_commit_all': {
+      const message = optionalStringArg(args, 'message')
+      if (vault.git.status.length === 0) {
+        setNotice('Working tree is already clean')
+        return snapshot()
+      }
+      const subject = message ?? 'chore(vault): sync changes from Pylora'
+      vault.git.status = []
+      pushCommit(vault, subject, ['*'], 'vault.json')
+      setNotice(`Committed vault changes: ${subject}`, 'success')
+      return snapshot()
+    }
+
+    case 'git_set_scope': {
+      const scope = stringArg(args, 'scope')
+      if (scope !== 'selected-connection' && scope !== 'entire-vault') {
+        setNotice(`Unknown Git scope '${scope}'`, 'error')
+        return snapshot()
+      }
+      vault.gitStatusScope = scope
+      vault.git.inspectedHash = null
+      return snapshot()
+    }
+
+    case 'git_inspect_commit': {
+      const hash = stringArg(args, 'hash')
+      vault.git.inspectedHash = vault.git.inspectedHash === hash ? null : hash
+      return snapshot()
+    }
+
+    case 'git_revert_commit': {
+      const hash = stringArg(args, 'hash')
+      const commit = vault.git.commits.find(row => row.hash === hash)
+      if (!commit) {
+        setNotice('Revert failed: commit not found', 'error')
+        return snapshot()
+      }
+      vault.git.inspectedHash = null
+      pushCommit(vault, `Revert "${commit.subject}"`, ['*'], 'vault.json')
+      setNotice(`Reverted ${shortHash(hash)} as a new commit`, 'success')
+      return snapshot()
+    }
+
+    case 'set_git_remote': {
+      const url = stringArg(args, 'url').trim()
+      if (url && !/^(https?:\/\/|ssh:\/\/|git@|\/|file:\/\/)/.test(url)) {
+        setNotice('Enter a Git URL (https://…, ssh://…, git@host:repo.git or a local path)', 'error')
+        return snapshot()
+      }
+      vault.git.remote = url
+      setNotice(url ? 'Git remote updated' : 'Git remote cleared', 'success')
+      return snapshot()
+    }
+
+    case 'save_identity': {
+      const input = payloadArg<SaveIdentityInput>(args, 'payload')
+      const name = input.name.trim()
+      if (!name) {
+        setNotice('Identity name cannot be empty', 'error')
+        return snapshot()
+      }
+      const list = input.personal ? personalIdentities : vault.identities
+      const existing = input.id ? list.find(row => row.id === input.id) : undefined
+      const identity: IdentityRow = existing ?? {
+        id: newId(),
+        name,
+        authMethod: input.authMethod || 'ssh-key',
+        shareBindings: input.shareBindings,
+        username: '',
+        secretRef: '',
+        identityFile: '',
+      }
+      identity.name = name
+      identity.authMethod = input.authMethod || 'ssh-key'
+      identity.shareBindings = input.shareBindings
+      identity.username = input.username?.trim() ?? ''
+      identity.secretRef = input.secretRef?.trim() ?? ''
+      identity.identityFile = input.identityFile?.trim() ?? ''
+      if (!existing) {
+        if (input.personal) {
+          // Personal identities are global and never committed to a vault.
+          personalIdentities.push(identity)
+        } else {
+          vault.identities.push(identity)
+          pushCommit(vault, `identities: ${existing ? 'update' : 'add'} ${name}`, ['*'], `identities/${identity.id}.json`)
+        }
+      } else if (!input.personal) {
+        pushCommit(vault, `identities: update ${name}`, ['*'], `identities/${identity.id}.json`)
+      }
+      setNotice(`Saved ${input.personal ? 'personal' : 'vault'} identity '${name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'delete_identity': {
+      const id = stringArg(args, 'id')
+      const personal = boolArg(args, 'personal')
+      if (personal) {
+        const index = personalIdentities.findIndex(row => row.id === id)
+        if (index < 0) {
+          setNotice('Delete failed: personal identity not found', 'error')
+          return snapshot()
+        }
+        const [removed] = personalIdentities.splice(index, 1)
+        setNotice(`Deleted personal identity '${removed.name}'`, 'success')
+      } else {
+        const identity = vault.identities.find(row => row.id === id)
+        if (!identity) {
+          setNotice('Delete failed: identity not found', 'error')
+          return snapshot()
+        }
+        vault.identities = vault.identities.filter(row => row.id !== id)
+        delete vault.overlay.identityOverrides[id]
+        for (const conn of vault.connections) {
+          if (conn.identityId === id) conn.identityId = null
+        }
+        pushCommit(vault, `identities: remove ${identity.name}`, ['*'], `identities/${id}.json`)
+        setNotice(`Deleted vault identity '${identity.name}'`, 'success')
+      }
+      return snapshot()
+    }
+
+    case 'save_local_override': {
+      const connectionId = stringArg(args, 'connectionId')
+      const username = optionalStringArg(args, 'username')
+      const identityId = optionalStringArg(args, 'identityId')
+      if (vault.locked) {
+        setNotice('Unlock the vault first', 'error')
+        return snapshot()
+      }
+      const connection = vault.connections.find(conn => conn.id === connectionId)
+      if (!connection) {
+        setNotice('Override failed: connection not found', 'error')
+        return snapshot()
+      }
+      if (identityId && !personalIdentities.some(row => row.id === identityId)) {
+        setNotice('Override failed: personal identity not found', 'error')
+        return snapshot()
+      }
+      if (identityId && !connection.identityId) {
+        setNotice('Override failed: the connection is not bound to a shared identity', 'error')
+        return snapshot()
+      }
+      const vars = { ...(vault.overlay.connectionOverrides[connectionId] ?? {}) }
+      if (username) vars.username = username
+      else delete vars.username
+      if (Object.keys(vars).length > 0) vault.overlay.connectionOverrides[connectionId] = vars
+      else delete vault.overlay.connectionOverrides[connectionId]
+      if (identityId && connection.identityId) {
+        vault.overlay.identityOverrides[connection.identityId] = identityId
+      } else if (connection.identityId) {
+        delete vault.overlay.identityOverrides[connection.identityId]
+      }
+      setNotice(`Saved local override for '${connection.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'clear_local_override': {
+      const connectionId = stringArg(args, 'connectionId')
+      if (vault.locked) {
+        setNotice('Unlock the vault first', 'error')
+        return snapshot()
+      }
+      const connection = vault.connections.find(conn => conn.id === connectionId)
+      if (!connection) {
+        setNotice('Override failed: connection not found', 'error')
+        return snapshot()
+      }
+      const existed = Boolean(vault.overlay.connectionOverrides[connectionId])
+      delete vault.overlay.connectionOverrides[connectionId]
+      if (connection.identityId) delete vault.overlay.identityOverrides[connection.identityId]
+      setNotice(
+        existed
+          ? `Local override for '${connection.name}' cleared — shared bindings apply again`
+          : `No local override for '${connection.name}'`,
+        existed ? 'success' : 'idle',
+      )
+      return snapshot()
+    }
+
+    case 'approve_secret_host': {
+      const connectionId = stringArg(args, 'connectionId')
+      const secretRef = stringArg(args, 'secretRef')
+      const host = stringArg(args, 'host')
+      if (!connectionId || !secretRef || !host) {
+        setNotice('Approve secret host requires connectionId, secretRef and host', 'error')
+        return snapshot()
+      }
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before approving a secret host', 'error')
+        return snapshot()
+      }
+      if (!vault.git.remote) {
+        setNotice('Secret-host approval only applies to remote-backed shared vaults', 'error')
+        return snapshot()
+      }
+      const connection = vault.connections.find(conn => conn.id === connectionId)
+      if (!connection) {
+        setNotice('Connection not found', 'error')
+        return snapshot()
+      }
+      const pending = pendingSecretApproval(vault, connection)
+      if (!pending) {
+        setNotice('No pending secret approval for this connection', 'error')
+        return snapshot()
+      }
+      if (pending.secretRef !== secretRef || pending.host !== host) {
+        setNotice(
+          'Pending secret or host has changed — refresh and review before approving',
+          'error',
+        )
+        return snapshot()
+      }
+      // Approving the pair clears `secretApprovalRequired` / `pendingSecretRef`
+      // / `pendingSecretHost` on every matching connection in the next DTO.
+      db.approvedSecretHosts.add(`${vault.id}:${secretRef}@${host}`)
+      setNotice(`Approved secret '${secretRef}' for host '${host}'`, 'success')
+      return snapshot()
+    }
+
+    case 'open_session_log': {
+      const sessionId = stringArg(args, 'sessionId')
+      const artifact = stringArg(args, 'artifact')
+      if (!sessionId || !artifact) {
+        setNotice('No session artifact to open', 'error')
+        return snapshot()
+      }
+      if (artifact !== 'log' && artifact !== 'raw' && artifact !== 'cast') {
+        setNotice(`Unknown session artifact '${artifact}'`, 'error')
+        return snapshot()
+      }
+      const session = active().sessions.find(row => row.id === sessionId)
+      if (!session) {
+        setNotice(`Unknown session '${sessionId}'`, 'error')
+        return snapshot()
+      }
+      const path = artifact === 'log' ? session.logPath : artifact === 'raw' ? session.rawPath : session.castPath
+      if (!path) {
+        setNotice(`Session '${sessionId}' has no .${artifact} artifact`, 'error')
+        return snapshot()
+      }
+      const name = path.split('/').pop() ?? path
+      setNotice(`Opened '${name}' in the system handler`, 'success')
+      return snapshot()
+    }
+
+    case 'open_logs_folder':
+      setNotice(`Opened ${active().logDir}`, 'success')
+      return snapshot()
+
+    case 'update_settings': {
+      const patch = payloadArg<SettingsPatchInput>(args, 'patch')
+      let themeChanged = false
+      if (patch.themePreset !== undefined) {
+        const preset = PRESETS.find(
+          row => row.id.toLowerCase() === patch.themePreset?.toLowerCase() || row.label.toLowerCase() === patch.themePreset?.toLowerCase(),
+        )
+        if (!preset) {
+          setNotice(`Unknown theme preset '${patch.themePreset}'`, 'error')
+          return snapshot()
+        }
+        db.themePreset = preset.id
+        themeChanged = true
+      }
+      if (patch.fontFamily !== undefined) db.fontFamily = patch.fontFamily.trim() || null
+      if (patch.fontSize !== undefined) db.fontSize = Math.min(20, Math.max(10, patch.fontSize))
+      if (patch.customBg !== undefined) {
+        const color = patch.customBg.trim()
+        if (!color) db.customBg = null
+        else if (/^#?[0-9a-f]{6}$/i.test(color)) db.customBg = `#${color.replace(/^#/, '').toLowerCase()}`
+        else {
+          setNotice(`'${color}' is not a #rrggbb colour`, 'error')
+          return snapshot()
+        }
+      }
+      if (patch.customText !== undefined) {
+        const color = patch.customText.trim()
+        if (!color) db.customText = null
+        else if (/^#?[0-9a-f]{6}$/i.test(color)) db.customText = `#${color.replace(/^#/, '').toLowerCase()}`
+        else {
+          setNotice(`'${color}' is not a #rrggbb colour`, 'error')
+          return snapshot()
+        }
+      }
+      if (patch.preferredTerminal !== undefined) {
+        const terminal = patch.preferredTerminal.trim()
+        if (!terminal) db.preferredTerminal = null
+        else if (AVAILABLE_TERMINALS.some(row => row.id === terminal)) db.preferredTerminal = terminal
+        else {
+          setNotice(`Terminal '${terminal}' is not available on this host`, 'error')
+          return snapshot()
+        }
+      }
+      if (patch.logLayout !== undefined) db.logLayout = patch.logLayout
+      if (patch.recordCast !== undefined) db.recordCast = patch.recordCast
+      if (patch.defaultLogging !== undefined) db.defaultLogging = patch.defaultLogging
+      if (patch.storeRaw !== undefined) db.storeRaw = patch.storeRaw
+      if (patch.storeClean !== undefined) db.storeClean = patch.storeClean
+      if (patch.redactSecrets !== undefined) db.redactSecrets = patch.redactSecrets
+      if (patch.filenameTemplate !== undefined) {
+        if (!patch.filenameTemplate.trim()) {
+          setNotice('Filename template cannot be empty', 'error')
+          return snapshot()
+        }
+        db.filenameTemplate = patch.filenameTemplate
+      }
+      if (patch.passwordManager !== undefined) {
+        if (!PASSWORD_MANAGERS.some(choice => choice.id === patch.passwordManager)) {
+          setNotice(`Unknown password manager '${patch.passwordManager}'`, 'error')
+          return snapshot()
+        }
+        db.passwordManager = patch.passwordManager
+      }
+      if (patch.gitSyncMode !== undefined) {
+        if (patch.gitSyncMode !== 'instant' && patch.gitSyncMode !== 'manual') {
+          setNotice(`Unknown git sync mode '${patch.gitSyncMode}'`, 'error')
+          return snapshot()
+        }
+        db.gitSyncMode = patch.gitSyncMode
+      }
+      if (patch.gitAutoPullMins !== undefined) {
+        db.gitAutoPullMins = Math.max(0, Math.round(patch.gitAutoPullMins))
+      }
+      if (themeChanged) setNotice(`Theme: ${presetFor(db.themePreset).label}`, 'success')
+      else setNotice('Settings saved', 'success')
+      return snapshot()
+    }
+
+    case 'tour_action': {
+      const action = stringArg(args, 'action')
+      if (action === 'open') {
+        db.tour = { open: true, step: 0 }
+      } else if (action === 'next') {
+        db.tour.step = Math.min(db.tour.step + 1, TOUR_STEPS.length - 1)
+      } else if (action === 'prev') {
+        db.tour.step = Math.max(db.tour.step - 1, 0)
+      } else if (action === 'dismiss') {
+        db.tour = { open: false, step: 0 }
+        setNotice('Welcome guide dismissed — replay it any time from Settings')
+      } else {
+        setNotice(`Unknown tour action '${action}'`, 'error')
+      }
+      return snapshot()
+    }
+
+    // `api.listSecretItems` bypasses `mockInvoke` (see `mockListSecretItems`
+    // below); this case only keeps the command recognised as handled.
+    case 'list_secret_items':
+      return snapshot()
+
+    default:
+      throw new Error(`mock IPC: unknown command '${command}'`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Secret browser catalog
+// ---------------------------------------------------------------------------
+
+/**
+ * Live-looking provider catalogs for the secret browser.
+ *
+ * Metadata and reference bases only — a mock value would normalise shipping
+ * secrets through IPC, so the map stays deliberately secret-free.
+ */
+const SECRET_CATALOG: Record<string, SecretCatalogItemDto[]> = {
+  op: [
+    { scheme: 'op', vaultOrGroup: 'acme-infra', itemName: 'prod-bastion', defaultAttribute: 'password', secretRef: 'op://acme-infra/prod-bastion' },
+    { scheme: 'op', vaultOrGroup: 'acme-infra', itemName: 'prod-deploy-key', defaultAttribute: 'private key', secretRef: 'op://acme-infra/prod-deploy-key' },
+    { scheme: 'op', vaultOrGroup: 'acme-infra', itemName: 'staging-web', defaultAttribute: 'password', secretRef: 'op://acme-infra/staging-web' },
+    { scheme: 'op', vaultOrGroup: 'acme-infra', itemName: 'prod-db-primary', defaultAttribute: 'password', secretRef: 'op://acme-infra/prod-db-primary' },
+    { scheme: 'op', vaultOrGroup: 'Personal', itemName: 'homelab-router', defaultAttribute: 'password', secretRef: 'op://Personal/homelab-router' },
+    { scheme: 'op', vaultOrGroup: 'Personal', itemName: 'yubikey-passphrase', defaultAttribute: 'passphrase', secretRef: 'op://Personal/yubikey-passphrase' },
+  ],
+  bw: [
+    { scheme: 'bw', vaultOrGroup: 'Acme Infra', itemName: 'edge-gateway', defaultAttribute: 'password', secretRef: 'bw://edge-gateway' },
+    { scheme: 'bw', vaultOrGroup: 'Acme Infra', itemName: 'rdp-winapp', defaultAttribute: 'password', secretRef: 'bw://rdp-winapp' },
+    { scheme: 'bw', vaultOrGroup: 'Acme Infra', itemName: 'vnc-noc-wall', defaultAttribute: 'password', secretRef: 'bw://vnc-noc-wall' },
+    { scheme: 'bw', vaultOrGroup: 'Homelab', itemName: 'nas-admin', defaultAttribute: 'password', secretRef: 'bw://nas-admin' },
+  ],
+  pass: [
+    { scheme: 'pass', vaultOrGroup: 'work', itemName: 'prod-ssh', defaultAttribute: 'password', secretRef: 'pass://work/prod-ssh' },
+    { scheme: 'pass', vaultOrGroup: 'work', itemName: 'staging-ssh', defaultAttribute: 'password', secretRef: 'pass://work/staging-ssh' },
+    { scheme: 'pass', vaultOrGroup: 'servers', itemName: 'k8s-node-3', defaultAttribute: 'password', secretRef: 'pass://servers/k8s-node-3' },
+  ],
+  'ssh-agent': [
+    { scheme: 'ssh-agent', vaultOrGroup: 'ssh-agent', itemName: 'alice@acme (ED25519)', defaultAttribute: 'private key', secretRef: 'ssh-agent://alice@acme' },
+    { scheme: 'ssh-agent', vaultOrGroup: 'ssh-agent', itemName: 'alice@yubikey (ED25519-SK)', defaultAttribute: 'private key', secretRef: 'ssh-agent://alice@yubikey' },
+    { scheme: 'ssh-agent', vaultOrGroup: 'ssh-agent', itemName: 'deploy@acme (ECDSA)', defaultAttribute: 'private key', secretRef: 'ssh-agent://deploy@acme' },
+  ],
+  keychain: [
+    { scheme: 'keychain', vaultOrGroup: 'login', itemName: 'acme-prod-ssh', defaultAttribute: 'password', secretRef: 'keychain://login/acme-prod-ssh' },
+    { scheme: 'keychain', vaultOrGroup: 'login', itemName: 'acme-prod-ssh-key', defaultAttribute: 'private key', secretRef: 'keychain://login/acme-prod-ssh-key' },
+  ],
+  keeper: [
+    { scheme: 'keeper', vaultOrGroup: 'Finance', itemName: 'prod-db', defaultAttribute: 'password', secretRef: 'keeper://prod-db-uid' },
+    { scheme: 'keeper', vaultOrGroup: 'Infrastructure', itemName: 'edge-gateway', defaultAttribute: 'password', secretRef: 'keeper://edge-gateway-uid' },
+  ],
+  protonpass: [
+    { scheme: 'protonpass', vaultOrGroup: 'Private', itemName: 'prod-db', defaultAttribute: 'password', secretRef: 'protonpass://Private/prod-db' },
+    { scheme: 'protonpass', vaultOrGroup: 'Private', itemName: 'edge-gateway', defaultAttribute: 'password', secretRef: 'protonpass://Private/edge-gateway' },
+  ],
+  dashlane: [
+    { scheme: 'dashlane', vaultOrGroup: '', itemName: 'prod-db', defaultAttribute: 'password', secretRef: 'dashlane://prod-db' },
+    { scheme: 'dashlane', vaultOrGroup: '', itemName: 'edge-gateway', defaultAttribute: 'password', secretRef: 'dashlane://edge-gateway' },
+  ],
+  doppler: [
+    { scheme: 'doppler', vaultOrGroup: 'acme-infra/prod', itemName: 'DATABASE_URL', defaultAttribute: 'password', secretRef: 'doppler://acme-infra/prod/DATABASE_URL' },
+    { scheme: 'doppler', vaultOrGroup: 'acme-infra/prod', itemName: 'API_KEY', defaultAttribute: 'password', secretRef: 'doppler://acme-infra/prod/API_KEY' },
+  ],
+  infisical: [
+    { scheme: 'infisical', vaultOrGroup: 'prod', itemName: 'DATABASE_URL', defaultAttribute: 'password', secretRef: 'infisical://project-id/prod/DATABASE_URL' },
+    { scheme: 'infisical', vaultOrGroup: 'prod/services', itemName: 'API_KEY', defaultAttribute: 'password', secretRef: 'infisical://project-id/prod/services/API_KEY' },
+  ],
+}
+
+/** Browser-preview stand-in for the `list_secret_items` IPC command. */
+export async function mockListSecretItems(scheme: string): Promise<SecretCatalogItemDto[]> {
+  await delay(260)
+  const items = SECRET_CATALOG[scheme]
+  if (!items) throw new Error(`mock IPC: unknown secret provider '${scheme}'`)
+  return items.map(item => ({ ...item }))
+}

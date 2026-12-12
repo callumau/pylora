@@ -22,3 +22,10 @@ local-vault/
 *.log
 *.raw
 *.cast
+
+# Tauri generated capability schemas (recreated by tauri-build)
+/crates/pylora-gui/gen/schemas/
+
+# Frontend toolchain (Vite / Tauri)
+/crates/pylora-gui/ui/node_modules/
+/crates/pylora-gui/ui/dist/

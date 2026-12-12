@@ -31,7 +31,7 @@ pub const STEPS: [TourStep; 5] = [
         description: "Shared vaults never carry your secrets. Personal usernames, keys and \
                       per-connection overrides live in a local overlay outside the working tree \
                       (0700 directory, 0600 file) that is never pushed. Passwords and keys stay in \
-                      1Password, the OS Keychain or ssh-agent and are referenced as op://, \
+                      a password manager, the OS Keychain or ssh-agent and are referenced as op://, \
                       keychain:// or ssh-agent:// — nothing plaintext in Git, nothing in argv.",
     },
     TourStep {

@@ -1,0 +1,2989 @@
+//! Tauri v2 IPC surface for the Pylora desktop shell.
+//!
+//! Every command is a thin adapter over [`AppState`]: the headless state keeps
+//! owning filtering, variable resolution, launch specs, the vault writers, the
+//! local overlay and Git, and this module only translates structured IPC input
+//! into those calls and the resulting state into serializable DTOs.
+//!
+//! Two rules hold for the whole surface:
+//!
+//! * **No secret ever leaves this module.** DTOs carry secret *references*
+//!   (`op://…`, `keychain://…`) and provider status labels only. Passwords that
+//!   arrive over IPC are moved straight into `SecretString`/`Zeroizing`
+//!   buffers, handed to the vault once, and dropped without logging.
+//! * **Commands only fail on malformed payloads.** Unknown ids, filters or
+//!   actions return `Err` so the caller can correct the request; vault, Git and
+//!   provider failures land in `notice` so the UI always receives a fresh
+//!   snapshot of the state it just changed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use pylora_core::{
+    AuthMethod, ConnectionEntry, CoreError, FieldValue, FolderEntry, IdentityAuthMethod,
+    IdentityEntry, ProtocolKind, SecretRef,
+};
+use pylora_git::GitRepo;
+use pylora_logging::{LogFolderLayout, SessionLogSummary};
+use pylora_secrets::SecretCatalogItem;
+use pylora_vault::VaultRepository;
+
+use crate::dialogs::{
+    ConnectionFormState, IdentityFormState, auth_method_label, identity_auth_label,
+};
+use crate::settings::{FONT_FAMILIES, GitSyncMode, PasswordManagerChoice};
+use crate::state::{
+    AppState, GitHistoryScope, ProtocolFilter, StatusMessage, Tone, log_layout_label,
+    probe_all_providers_blocking, protocol_label, pull_vault_blocking, push_vault_blocking,
+    short_commit, split_endpoint,
+};
+use crate::theme::{ThemePalette, ThemePreset};
+use crate::tour::STEPS;
+use crate::vault_keychain;
+
+/// Application state shared by every Tauri command handler.
+///
+/// Key material, decrypted catalogs and the local overlay stay inside this
+/// mutex; commands borrow it for the duration of one call and hand back plain
+/// DTOs.
+pub struct SharedState(pub Mutex<AppState>);
+
+fn lock<'a>(
+    state: &'a State<'_, SharedState>,
+) -> Result<std::sync::MutexGuard<'a, AppState>, String> {
+    state
+        .0
+        .lock()
+        .map_err(|_| "the application state is unavailable (poisoned lock)".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// DTOs
+// ---------------------------------------------------------------------------
+
+/// One mounted vault row in the navigator.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultDto {
+    pub name: String,
+    pub root: String,
+    pub branch: String,
+    pub encrypted: bool,
+    pub active: bool,
+    pub expanded: bool,
+    pub connection_count: usize,
+}
+
+/// Header and status-bar summary of the active vault.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveVaultDto {
+    pub name: String,
+    pub root: String,
+    pub branch: String,
+    pub encrypted: bool,
+    pub locked: bool,
+    pub lock_label: String,
+    pub lock_tone: String,
+    pub mode_label: String,
+    pub git_remote: String,
+    pub working_tree_summary: String,
+    /// Whether this vault's passphrase is cached in the OS keychain.
+    pub has_keychain_passphrase: bool,
+}
+
+/// One row of the navigator's folder tree.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderDto {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub depth: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+    pub count: usize,
+}
+
+/// Complete folder tree for one vault, for the folder picker.
+///
+/// Unlike [`AppSnapshot::folders`] (the navigator tree, which omits children
+/// of collapsed folders), `folders` here is the full preorder tree of every
+/// folder in the vault. Encrypted inactive vaults report `locked: true` with
+/// an empty tree.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFolderTreeDto {
+    pub vault_name: String,
+    pub vault_root: String,
+    pub branch: String,
+    pub active: bool,
+    pub locked: bool,
+    pub encrypted: bool,
+    pub folders: Vec<FolderDto>,
+}
+
+/// One connection row in the center table.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDto {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    /// Username *template* as stored in the vault.
+    pub username: Option<String>,
+    /// Template resolved through the four variable layers.
+    pub resolved_username: Option<String>,
+    pub folder_id: Option<String>,
+    pub folder_path: String,
+    pub tags: Vec<String>,
+    /// Auth-method identifier (`ssh-agent`, `ssh-key`, `password`, …).
+    pub auth_method: Option<String>,
+    pub auth_method_label: String,
+    pub identity_id: Option<String>,
+    pub identity_name: Option<String>,
+    /// Secret *reference* (`op://…`), never a secret value.
+    pub secret_ref: Option<String>,
+    pub jump_host: Option<String>,
+    pub identity_file: Option<String>,
+    pub logging_enabled: bool,
+    pub has_local_override: bool,
+    /// `true` when a shared (remote-backed) vault secret still needs a
+    /// one-time local approval for this connection's resolved host.
+    pub secret_approval_required: bool,
+    /// Resolved secret *reference* URI awaiting approval, never a value.
+    pub pending_secret_ref: Option<String>,
+    /// Resolved host the pending secret reference would be used against.
+    pub pending_secret_host: Option<String>,
+    /// Local per-connection username override (`None` while locked).
+    pub local_override_username: Option<String>,
+    /// Local per-connection identity override UUID (`None` while locked).
+    pub local_override_identity_id: Option<String>,
+    pub ssh_cipher_tier: Option<String>,
+    pub launch_preview: String,
+}
+
+/// One host discovered outside the vault (`~/.ssh/config`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredDto {
+    pub index: usize,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub source: String,
+    pub identity_file: Option<String>,
+}
+
+/// One tag chip with its catalog-wide count.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagDto {
+    pub name: String,
+    pub count: usize,
+    pub active: bool,
+}
+
+/// Everything the table, navigator and command bar need to know about the
+/// current selection and filters.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionDto {
+    pub connection_id: Option<String>,
+    pub discovered_index: Option<usize>,
+    pub show_discovered_folder: bool,
+    pub folder_filter: Option<String>,
+    /// `all`, `ssh`, `rdp` or `vnc`.
+    pub protocol_filter: String,
+    pub search_query: String,
+}
+
+/// One effective local-overlay binding and the layer it won at.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingDto {
+    pub key: String,
+    pub value: String,
+    pub provenance: String,
+}
+
+/// One Git commit row.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDto {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author: String,
+    pub timestamp: String,
+}
+
+/// One recorded session artifact set.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDto {
+    /// Session identifier shared by the artifacts (the connection name is
+    /// embedded in it by the filename template).
+    pub id: String,
+    pub connection_name: String,
+    pub started_at: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub log_path: Option<String>,
+    pub raw_path: Option<String>,
+    pub cast_path: Option<String>,
+    pub size_bytes: u64,
+}
+
+/// Right-hand inspector payload: overlay bindings, Git, sessions.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectorDto {
+    pub local_bindings: Vec<BindingDto>,
+    /// `selected-connection` or `entire-vault`.
+    pub git_scope: String,
+    pub git_commits: Vec<CommitDto>,
+    pub inspected_commit_hash: Option<String>,
+    pub inspected_diff: Vec<String>,
+    /// Recordings of the selected connection only.
+    pub sessions: Vec<SessionDto>,
+    /// Every recording in the active vault, for the optional "All vault" view.
+    pub all_vault_sessions: Vec<SessionDto>,
+    pub log_dir: String,
+    pub log_layout: String,
+}
+
+/// One identity row (personal or vault-scoped).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityDto {
+    pub id: String,
+    pub name: String,
+    /// Auth-method identifier (`ssh-key`, `password`, `ssh-agent`).
+    pub auth_method: String,
+    pub auth_method_label: String,
+    pub share_bindings: bool,
+    pub personal: bool,
+    /// Shared (Git-tracked) bindings, as stored.
+    pub username: String,
+    pub secret_ref: String,
+    pub identity_file: String,
+    /// Bindings after this user's local overlay and personal link apply.
+    pub resolved_username: String,
+    pub resolved_secret_ref: String,
+    pub resolved_identity_file: String,
+    pub has_local_override: bool,
+    pub linked_personal_identity: Option<String>,
+}
+
+/// Both identity tabs of the Identities modal.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentitiesDto {
+    pub summary: String,
+    pub vault_identities: Vec<IdentityDto>,
+    pub personal_identities: Vec<IdentityDto>,
+}
+
+/// One secret-backend status row (labels and metadata only).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDto {
+    pub id: String,
+    pub name: String,
+    /// Short status word (`Connected`, `Locked`, `bw missing`, …).
+    pub label: String,
+    /// Secret-reference URI scheme the provider resolves.
+    pub scheme: String,
+    pub tone: String,
+    /// Full status line, never clipped in the UI.
+    pub detail: String,
+}
+
+/// One live catalog entry of a password manager.
+///
+/// Metadata only: the item name, its vault/group and the reference base the
+/// user can complete with an attribute. Values never cross IPC.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretCatalogItemDto {
+    pub scheme: String,
+    pub vault_or_group: String,
+    pub item_name: String,
+    pub default_attribute: String,
+    pub secret_ref: String,
+}
+
+/// Password-manager backends plus the SSH agent.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvidersDto {
+    pub items: Vec<ProviderDto>,
+    pub password_manager_label: String,
+    pub password_manager_tone: String,
+    pub ssh_agent_label: String,
+    pub ssh_agent_tone: String,
+}
+
+/// The ten colour roles of a theme preset, as `#rrggbb`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePaletteDto {
+    pub canvas: String,
+    pub panel: String,
+    pub surface: String,
+    pub border: String,
+    pub text: String,
+    pub muted: String,
+    pub accent: String,
+    pub green: String,
+    pub amber: String,
+    pub red: String,
+}
+
+/// One bundled theme preset with its palette.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePresetDto {
+    pub id: String,
+    pub label: String,
+    pub palette: ThemePaletteDto,
+}
+
+/// One selectable terminal emulator.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalDto {
+    pub id: String,
+    pub label: String,
+}
+
+/// One password-manager choice pill.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordManagerDto {
+    pub id: String,
+    pub label: String,
+}
+
+/// Persisted, non-secret desktop preferences.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDto {
+    pub theme_preset: String,
+    pub active_palette: ThemePaletteDto,
+    pub presets: Vec<ThemePresetDto>,
+    pub font_family: Option<String>,
+    pub font_size: u16,
+    pub font_families: Vec<String>,
+    pub custom_bg: Option<String>,
+    pub custom_text: Option<String>,
+    pub preferred_terminal: Option<String>,
+    pub available_terminals: Vec<TerminalDto>,
+    pub log_layout: String,
+    pub record_cast: bool,
+    pub default_logging: bool,
+    pub store_raw: bool,
+    pub store_clean: bool,
+    pub filename_template: String,
+    pub redact_secrets: bool,
+    pub log_dir: String,
+    pub password_manager: String,
+    pub password_managers: Vec<PasswordManagerDto>,
+    /// `instant` or `manual`.
+    pub git_sync_mode: String,
+    /// Background pull interval in minutes; `0` disables it.
+    pub git_auto_pull_mins: u32,
+}
+
+/// Ambient status-bar line.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeDto {
+    pub message: String,
+    pub tone: String,
+}
+
+/// One welcome-guide step.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TourStepDto {
+    pub title: String,
+    pub body: String,
+}
+
+/// First-launch welcome guide state.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TourDto {
+    pub open: bool,
+    pub step: usize,
+    pub steps: Vec<TourStepDto>,
+}
+
+/// Complete render model of the desktop shell.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSnapshot {
+    pub vaults: Vec<VaultDto>,
+    pub active_vault: ActiveVaultDto,
+    pub folders: Vec<FolderDto>,
+    pub vault_folder_trees: Vec<VaultFolderTreeDto>,
+    pub connections: Vec<ConnectionDto>,
+    pub total_connections: usize,
+    pub discovered: Vec<DiscoveredDto>,
+    pub tags: Vec<TagDto>,
+    pub selection: SelectionDto,
+    pub inspector: InspectorDto,
+    pub identities: IdentitiesDto,
+    pub providers: ProvidersDto,
+    pub settings: SettingsDto,
+    pub notice: NoticeDto,
+    pub probing_connection_id: Option<String>,
+    /// Login name of the user running the shell, for prefilled usernames.
+    pub current_os_user: Option<String>,
+    pub tour: TourDto,
+}
+
+// ---------------------------------------------------------------------------
+// Command payloads
+// ---------------------------------------------------------------------------
+
+/// Full connection payload sent by the add/edit connection form.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConnectionInput {
+    /// Existing connection id when editing, `None` when adding.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    /// `ssh`, `rdp` or `vnc`.
+    pub protocol: String,
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// Vault the connection should be saved into; switches vaults first when
+    /// it differs from the active vault root.
+    #[serde(default)]
+    pub vault_root: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Auth-method identifier, `None` leaves it to detection.
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub identity_id: Option<String>,
+    #[serde(default)]
+    pub secret_ref: Option<String>,
+    #[serde(default)]
+    pub jump_host: Option<String>,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    #[serde(default)]
+    pub logging_enabled: bool,
+}
+
+/// Full identity payload sent by the Identities modal.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveIdentityInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub share_bindings: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub secret_ref: Option<String>,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    /// `true` writes to the owner-only personal store instead of the vault.
+    #[serde(default)]
+    pub personal: bool,
+}
+
+/// Partial settings update; absent fields are left untouched and an empty
+/// string clears an optional value.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsPatchInput {
+    pub theme_preset: Option<String>,
+    pub font_family: Option<String>,
+    pub font_size: Option<u16>,
+    pub custom_bg: Option<String>,
+    pub custom_text: Option<String>,
+    pub preferred_terminal: Option<String>,
+    pub log_layout: Option<String>,
+    pub record_cast: Option<bool>,
+    pub default_logging: Option<bool>,
+    pub store_raw: Option<bool>,
+    pub store_clean: Option<bool>,
+    pub filename_template: Option<String>,
+    pub redact_secrets: Option<bool>,
+    pub password_manager: Option<String>,
+    pub git_sync_mode: Option<String>,
+    pub git_auto_pull_mins: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot
+// ---------------------------------------------------------------------------
+
+/// Complete preorder DTO tree for `folders`, ignoring any collapsed state.
+///
+/// Siblings are sorted by `(sort_order, name)` at every level, `expanded` is
+/// always `true` and `count` is always `0` (the picker only needs placement,
+/// not connection counts). Orphaned folders and cycles are handled the same
+/// way as the navigator tree: orphans become roots and visited folders are
+/// emitted once.
+fn full_folder_tree_dtos(folders: &[FolderEntry]) -> Vec<FolderDto> {
+    let index: BTreeMap<Uuid, &FolderEntry> =
+        folders.iter().map(|folder| (folder.id, folder)).collect();
+    let mut children: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for folder in folders {
+        match folder
+            .parent_id
+            .filter(|parent| *parent != folder.id && index.contains_key(parent))
+        {
+            Some(parent) => children.entry(parent).or_default().push(folder.id),
+            None => roots.push(folder.id),
+        }
+    }
+    let by_display_order = |ids: &mut Vec<Uuid>| {
+        ids.sort_by_key(|id| {
+            index
+                .get(id)
+                .map(|folder| (folder.sort_order, folder.name.to_lowercase()))
+        });
+    };
+    by_display_order(&mut roots);
+    for ids in children.values_mut() {
+        by_display_order(ids);
+    }
+
+    fn walk(
+        id: Uuid,
+        depth: usize,
+        children: &BTreeMap<Uuid, Vec<Uuid>>,
+        index: &BTreeMap<Uuid, &FolderEntry>,
+        visited: &mut BTreeSet<Uuid>,
+        nodes: &mut Vec<FolderDto>,
+    ) {
+        let Some(folder) = index.get(&id) else {
+            return;
+        };
+        if !visited.insert(id) {
+            return;
+        }
+        let child_ids = children.get(&id).map(Vec::as_slice).unwrap_or_default();
+        nodes.push(FolderDto {
+            id: folder.id.to_string(),
+            name: folder.name.clone(),
+            parent_id: folder.parent_id.map(|parent| parent.to_string()),
+            depth,
+            has_children: !child_ids.is_empty(),
+            expanded: true,
+            count: 0,
+        });
+        for child in child_ids {
+            walk(*child, depth + 1, children, index, visited, nodes);
+        }
+    }
+
+    let mut nodes = Vec::new();
+    let mut visited = BTreeSet::new();
+    for root in roots {
+        walk(root, 0, &children, &index, &mut visited, &mut nodes);
+    }
+    nodes
+}
+
+/// Full folder tree for every known vault, for the folder picker.
+///
+/// The active vault reuses the in-memory folders; inactive plaintext vaults
+/// are opened read-only (`load_all(None)` — there is no `list_folders`) with
+/// any failure falling back to an empty tree, and inactive encrypted vaults
+/// are reported locked with no folders.
+fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
+    state
+        .vaults
+        .iter()
+        .map(|vault| {
+            let active = vault.root == state.vault_root;
+            let (locked, encrypted, folders) = if active {
+                (
+                    state.locked,
+                    state.vault_encrypted,
+                    full_folder_tree_dtos(&state.folders),
+                )
+            } else if vault.encrypted {
+                (true, true, Vec::new())
+            } else {
+                let folders = VaultRepository::open(&vault.root)
+                    .and_then(|repository| repository.load_all(None))
+                    .map(|catalog| full_folder_tree_dtos(&catalog.folders))
+                    .unwrap_or_default();
+                (false, false, folders)
+            };
+            VaultFolderTreeDto {
+                vault_name: vault.name.clone(),
+                vault_root: vault.root.display().to_string(),
+                branch: vault.branch.clone(),
+                active,
+                locked,
+                encrypted,
+                folders,
+            }
+        })
+        .collect()
+}
+
+fn snapshot(state: &AppState) -> AppSnapshot {
+    AppSnapshot {
+        vaults: state
+            .vaults
+            .iter()
+            .map(|vault| VaultDto {
+                name: vault.name.clone(),
+                root: vault.root.display().to_string(),
+                branch: vault.branch.clone(),
+                encrypted: vault.encrypted,
+                active: vault.active,
+                expanded: state.vault_expanded(&vault.root),
+                connection_count: if vault.active {
+                    state.connections.len()
+                } else {
+                    0
+                },
+            })
+            .collect(),
+        active_vault: ActiveVaultDto {
+            name: state.active_vault.name.clone(),
+            root: state.vault_root.display().to_string(),
+            branch: state.active_vault.branch.clone(),
+            encrypted: state.vault_encrypted,
+            locked: state.locked,
+            lock_label: state.vault_lock_label().to_owned(),
+            lock_tone: tone_id(state.vault_lock_tone()).to_owned(),
+            mode_label: state.vault_mode_label().to_owned(),
+            git_remote: state.git_remote_display(),
+            working_tree_summary: working_tree_summary(state),
+            has_keychain_passphrase: state.keychain_passphrase,
+        },
+        folders: state
+            .folder_tree()
+            .iter()
+            .map(|node| FolderDto {
+                id: node.folder.id.to_string(),
+                name: node.folder.name.clone(),
+                parent_id: node.folder.parent_id.map(|id| id.to_string()),
+                depth: node.depth,
+                has_children: node.has_children,
+                expanded: node.expanded,
+                count: node.count,
+            })
+            .collect(),
+        vault_folder_trees: vault_folder_trees(state),
+        connections: state
+            .visible_connections()
+            .iter()
+            .map(|connection| connection_dto(state, connection))
+            .collect(),
+        total_connections: state.connections.len(),
+        discovered: state
+            .discovered
+            .iter()
+            .enumerate()
+            .map(|(index, device)| {
+                let (username, host, port) = split_endpoint(&device.endpoint);
+                DiscoveredDto {
+                    index,
+                    name: device.label.clone(),
+                    host,
+                    port: port.unwrap_or(22),
+                    username,
+                    source: device.source.clone(),
+                    identity_file: None,
+                }
+            })
+            .collect(),
+        tags: state
+            .tag_counts()
+            .into_iter()
+            .map(|(name, count)| TagDto {
+                active: state.tag_filters.contains(&name),
+                name,
+                count,
+            })
+            .collect(),
+        selection: SelectionDto {
+            connection_id: state.selected.map(|id| id.to_string()),
+            discovered_index: state
+                .selected_discovered
+                .as_deref()
+                .and_then(|id| state.discovered.iter().position(|device| device.id == id)),
+            show_discovered_folder: state.show_discovered_folder,
+            folder_filter: state.folder_filter.map(|id| id.to_string()),
+            protocol_filter: protocol_filter_id(state.protocol_filter).to_owned(),
+            search_query: state.search_query.clone(),
+        },
+        inspector: inspector_dto(state),
+        identities: identities_dto(state),
+        providers: providers_dto(state),
+        settings: settings_dto(state),
+        notice: NoticeDto {
+            message: state.status.text.clone(),
+            tone: tone_id(state.status.tone).to_owned(),
+        },
+        probing_connection_id: state.probing_connection_id.map(|id| id.to_string()),
+        current_os_user: current_os_user(),
+        tour: TourDto {
+            open: state.tour.open,
+            step: state.tour.step,
+            steps: STEPS
+                .iter()
+                .map(|step| TourStepDto {
+                    title: step.title.to_owned(),
+                    body: step.description.to_owned(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionDto {
+    let locked = state.locked;
+    let pending_secret = state.pending_secret_approval(connection);
+    let (local_override_username, local_override_identity_id) = if locked {
+        (None, None)
+    } else {
+        let (username, identity_id) = state.local_override_for(connection.id);
+        (username, identity_id.map(|id| id.to_string()))
+    };
+    ConnectionDto {
+        id: connection.id.to_string(),
+        name: connection.name.clone(),
+        protocol: protocol_label(&connection.protocol).to_owned(),
+        host: state.display_host(connection),
+        port: state.effective_port(connection),
+        username: mask_when_locked(locked, connection.username.as_deref()),
+        resolved_username: state.display_username(connection),
+        folder_id: connection.folder_id.map(|id| id.to_string()),
+        folder_path: connection
+            .folder_id
+            .map_or_else(|| "Root".to_owned(), |id| state.folder_path(id)),
+        tags: connection.tags.clone(),
+        auth_method: connection
+            .auth_method
+            .map(auth_method_id)
+            .map(str::to_owned),
+        auth_method_label: connection.auth_method.map_or_else(
+            || "Default — inferred at launch".to_owned(),
+            |method| auth_method_label(method).to_owned(),
+        ),
+        identity_id: connection.identity_id.map(|id| id.to_string()),
+        identity_name: connection
+            .identity_id
+            .and_then(|id| identity_display_name(state, id)),
+        secret_ref: mask_when_locked(
+            locked,
+            connection
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+        ),
+        jump_host: mask_when_locked(locked, connection.jump_host.as_deref()),
+        identity_file: mask_when_locked(locked, connection.identity_file.as_deref()),
+        logging_enabled: connection.logging_enabled,
+        has_local_override: !locked && state.has_local_override(connection),
+        secret_approval_required: pending_secret.is_some(),
+        pending_secret_ref: pending_secret
+            .as_ref()
+            .map(|(secret_ref, _host)| secret_ref.clone()),
+        pending_secret_host: pending_secret
+            .as_ref()
+            .map(|(_secret_ref, host)| host.clone()),
+        local_override_username,
+        local_override_identity_id,
+        ssh_cipher_tier: connection
+            .extra
+            .get("ssh_security_tier")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        launch_preview: state.launch_command_preview(connection),
+    }
+}
+
+fn inspector_dto(state: &AppState) -> InspectorDto {
+    let selected = state.selected_connection();
+    let local_bindings = selected
+        .map(|connection| {
+            state
+                .local_bindings(connection)
+                .into_iter()
+                .map(|binding| BindingDto {
+                    key: binding.key,
+                    value: binding.value,
+                    provenance: binding.provenance,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let all_vault_sessions = state.sessions.iter().map(session_dto).collect::<Vec<_>>();
+    let sessions = selected.map_or_else(Vec::new, |connection| {
+        all_vault_sessions
+            .iter()
+            .filter(|session| session_matches_connection(&session.id, &connection.name))
+            .cloned()
+            .collect()
+    });
+    InspectorDto {
+        local_bindings,
+        git_scope: git_scope_id(state.git_scope).to_owned(),
+        git_commits: state
+            .active_git_history()
+            .iter()
+            .map(|commit| CommitDto {
+                hash: commit.hash.clone(),
+                short_hash: short_commit(&commit.hash),
+                subject: commit.subject.clone(),
+                author: commit.author.clone(),
+                timestamp: commit.timestamp.clone(),
+            })
+            .collect(),
+        inspected_commit_hash: state.expanded_commit_hash.clone(),
+        inspected_diff: state.expanded_commit_files.clone(),
+        sessions,
+        all_vault_sessions,
+        log_dir: state.log_dir_display.clone(),
+        log_layout: log_layout_label(state.settings.logging.layout).to_owned(),
+    }
+}
+
+fn session_dto(session: &SessionLogSummary) -> SessionDto {
+    SessionDto {
+        id: session.session_id.clone(),
+        connection_name: session.session_id.clone(),
+        started_at: session.started_at_unix,
+        duration_ms: session.duration_ms,
+        exit_code: session.exit_code,
+        log_path: session
+            .clean_path
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        raw_path: session
+            .raw_path
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        cast_path: session
+            .cast_path
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        size_bytes: session
+            .raw_bytes
+            .or(session.clean_bytes)
+            .unwrap_or_default(),
+    }
+}
+
+/// Slug `pylora-logging` derives from a connection name when it renders the
+/// session id (`[A-Za-z0-9-]`, every other run collapsed into one dash).
+///
+/// Lowercased so the comparison against a session id is case-insensitive.
+fn session_name_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+/// Whether one session id was produced for `connection_name`.
+///
+/// The name lands in the id as a whole slug fragment, delimited by the `-`/`_`
+/// separators the filename template keeps, so `prod` never claims the
+/// recordings of `prod-2`.
+fn session_matches_connection(session_id: &str, connection_name: &str) -> bool {
+    let slug = session_name_slug(connection_name);
+    if slug.is_empty() {
+        return false;
+    }
+    let haystack = session_id.to_ascii_lowercase();
+    let bytes = haystack.as_bytes();
+    let delimiter = |byte: u8| byte == b'-' || byte == b'_';
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(&slug) {
+        let start = from + offset;
+        let end = start + slug.len();
+        let left_delimited = start == 0 || delimiter(bytes[start - 1]);
+        let right_delimited = end == bytes.len() || delimiter(bytes[end]);
+        if left_delimited && right_delimited {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn identities_dto(state: &AppState) -> IdentitiesDto {
+    IdentitiesDto {
+        summary: state.identities_summary(),
+        vault_identities: state
+            .identities
+            .iter()
+            .map(|identity| vault_identity_dto(state, identity))
+            .collect(),
+        personal_identities: state
+            .personal_identities
+            .iter()
+            .map(personal_identity_dto)
+            .collect(),
+    }
+}
+
+fn vault_identity_dto(state: &AppState, identity: &IdentityEntry) -> IdentityDto {
+    let resolved = state.resolved_identity(identity.id);
+    IdentityDto {
+        id: identity.id.to_string(),
+        name: identity.name.clone(),
+        auth_method: identity_auth_id(identity.auth_method).to_owned(),
+        auth_method_label: identity_auth_label(identity.auth_method).to_owned(),
+        share_bindings: identity.share_bindings,
+        personal: false,
+        username: field_text(identity.username.as_ref()),
+        secret_ref: secret_text(identity.secret_ref.as_ref()),
+        identity_file: field_text(identity.identity_file.as_ref()),
+        resolved_username: resolved
+            .as_ref()
+            .map(|resolved| field_text(resolved.username.as_ref()))
+            .unwrap_or_else(|| UNKNOWN.to_owned()),
+        resolved_secret_ref: resolved
+            .as_ref()
+            .map(|resolved| secret_text(resolved.secret_ref.as_ref()))
+            .unwrap_or_else(|| UNKNOWN.to_owned()),
+        resolved_identity_file: resolved
+            .as_ref()
+            .map(|resolved| field_text(resolved.identity_file.as_ref()))
+            .unwrap_or_else(|| UNKNOWN.to_owned()),
+        has_local_override: resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.has_local_override),
+        linked_personal_identity: resolved
+            .as_ref()
+            .and_then(|resolved| resolved.linked_personal_identity_name.clone()),
+    }
+}
+
+fn personal_identity_dto(identity: &IdentityEntry) -> IdentityDto {
+    IdentityDto {
+        id: identity.id.to_string(),
+        name: identity.name.clone(),
+        auth_method: identity_auth_id(identity.auth_method).to_owned(),
+        auth_method_label: identity_auth_label(identity.auth_method).to_owned(),
+        share_bindings: identity.share_bindings,
+        personal: true,
+        username: field_text(identity.username.as_ref()),
+        secret_ref: secret_text(identity.secret_ref.as_ref()),
+        identity_file: field_text(identity.identity_file.as_ref()),
+        resolved_username: field_text(identity.username.as_ref()),
+        resolved_secret_ref: secret_text(identity.secret_ref.as_ref()),
+        resolved_identity_file: field_text(identity.identity_file.as_ref()),
+        has_local_override: false,
+        linked_personal_identity: None,
+    }
+}
+
+fn providers_dto(state: &AppState) -> ProvidersDto {
+    ProvidersDto {
+        items: state
+            .provider_summaries()
+            .into_iter()
+            .map(|provider| ProviderDto {
+                id: provider_id(provider.scheme),
+                name: provider.name.to_owned(),
+                label: provider.label,
+                scheme: provider.scheme.to_owned(),
+                tone: tone_id(provider.tone).to_owned(),
+                detail: provider.status,
+            })
+            .collect(),
+        password_manager_label: state.password_manager_label(),
+        password_manager_tone: tone_id(state.password_manager_tone()).to_owned(),
+        ssh_agent_label: state.ssh_agent_label(),
+        ssh_agent_tone: tone_id(state.ssh_agent_tone()).to_owned(),
+    }
+}
+
+fn settings_dto(state: &AppState) -> SettingsDto {
+    let appearance = &state.settings.appearance;
+    let logging = &state.settings.logging;
+    SettingsDto {
+        theme_preset: preset_id(appearance.theme),
+        active_palette: palette_dto(state.palette()),
+        presets: ThemePreset::ALL
+            .iter()
+            .map(|preset| ThemePresetDto {
+                id: preset_id(*preset),
+                label: preset.label().to_owned(),
+                palette: palette_dto(preset.palette()),
+            })
+            .collect(),
+        font_family: appearance.font_family.clone(),
+        font_size: appearance.font_size,
+        font_families: FONT_FAMILIES
+            .iter()
+            .map(|family| (*family).to_owned())
+            .collect(),
+        custom_bg: appearance.custom_bg.map(hex_color),
+        custom_text: appearance.custom_text.map(hex_color),
+        preferred_terminal: state.settings.preferred_terminal.clone(),
+        available_terminals: state
+            .available_terminals
+            .iter()
+            .map(|terminal| TerminalDto {
+                id: terminal.binary().to_owned(),
+                label: terminal.display_name().to_owned(),
+            })
+            .collect(),
+        log_layout: log_layout_id(logging.layout).to_owned(),
+        record_cast: logging.enable_cast,
+        default_logging: logging.enabled,
+        store_raw: logging.store_raw,
+        store_clean: logging.store_clean,
+        filename_template: logging.filename_template.clone(),
+        redact_secrets: logging.redact_secrets,
+        log_dir: state.log_dir_display.clone(),
+        password_manager: password_manager_id(state.settings.password_manager).to_owned(),
+        password_managers: PasswordManagerChoice::ALL
+            .iter()
+            .map(|choice| PasswordManagerDto {
+                id: password_manager_id(*choice).to_owned(),
+                label: choice.label().to_owned(),
+            })
+            .collect(),
+        git_sync_mode: state.settings.git_sync_mode.id().to_owned(),
+        git_auto_pull_mins: state.settings.git_auto_pull_mins,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands: read
+// ---------------------------------------------------------------------------
+
+/// Complete render model of the shell.
+#[tauri::command]
+pub fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let state = lock(&state)?;
+    Ok(snapshot(&state))
+}
+
+/// Probe every secret backend off the UI thread.
+#[tauri::command]
+pub async fn probe_providers(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    {
+        let mut state = lock(&state)?;
+        state.provider_probe_started();
+    }
+    let probes = tauri::async_runtime::spawn_blocking(probe_all_providers_blocking)
+        .await
+        .map_err(|error| format!("provider probe failed: {error}"))?;
+    let mut state = lock(&state)?;
+    state.apply_provider_probes(probes);
+    state.provider_notice();
+    Ok(snapshot(&state))
+}
+
+/// List one password manager's live catalog for the secret browser.
+///
+/// Only metadata crosses IPC: item names, vault/group labels and the reference
+/// base. Values stay in the provider; the UI inserts a reference such as
+/// `op://vault/item/password` into the form.
+#[tauri::command]
+pub async fn list_secret_items(scheme: String) -> Result<Vec<SecretCatalogItemDto>, String> {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "op" | "bw"
+            | "pass"
+            | "ssh-agent"
+            | "keychain"
+            | "keeper"
+            | "protonpass"
+            | "dashlane"
+            | "doppler"
+            | "infisical"
+    ) {
+        return Err(format!("unknown secret provider '{scheme}'"));
+    }
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        crate::state::fetch_live_secret_items_blocking(&scheme)
+    })
+    .await
+    .map_err(|error| format!("secret listing failed: {error}"))?
+    .map_err(|error| error.to_string())?;
+    Ok(items.into_iter().map(secret_catalog_item_dto).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Commands: navigator, filters and selection
+// ---------------------------------------------------------------------------
+
+/// Apply the navigator search query.
+#[tauri::command]
+pub fn set_search(state: State<'_, SharedState>, query: String) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.set_search_query(&query);
+    Ok(snapshot(&state))
+}
+
+/// Apply a protocol filter pill (`all`, `ssh`, `rdp` or `vnc`).
+#[tauri::command]
+pub fn set_protocol_filter(
+    state: State<'_, SharedState>,
+    filter: String,
+) -> Result<AppSnapshot, String> {
+    let filter = parse_protocol_filter(&filter)?;
+    let mut state = lock(&state)?;
+    state.set_protocol_filter(filter);
+    Ok(snapshot(&state))
+}
+
+/// Click a vault row by its on-disk root.
+///
+/// Only roots the managed vault registry knows about are accepted, so the
+/// webview can never point the vault loader at an arbitrary directory. An
+/// inactive vault is switched to; either way every filter is dropped so the
+/// table lists all of that vault's connections (the vault row doubles as the
+/// tree's `All Connections` row).
+#[tauri::command]
+pub fn select_vault(state: State<'_, SharedState>, root: String) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    let root = managed_vault_root(&mut state, &root)?;
+    state.select_vault_all_connections(root);
+    Ok(snapshot(&state))
+}
+
+/// Fold or unfold one vault's folder tree.
+#[tauri::command]
+pub fn toggle_vault_expanded(
+    state: State<'_, SharedState>,
+    root: String,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.toggle_vault_expanded(PathBuf::from(root));
+    Ok(snapshot(&state))
+}
+
+/// Filter the table to one folder, or show every connection.
+#[tauri::command]
+pub fn select_folder(
+    state: State<'_, SharedState>,
+    folder_id: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let folder_id = folder_id.as_deref().map(parse_uuid).transpose()?;
+    let mut state = lock(&state)?;
+    match folder_id {
+        Some(id) => state.select_folder(id),
+        None => state.select_all_connections(),
+    }
+    Ok(snapshot(&state))
+}
+
+/// Fold or unfold one folder's subtree.
+#[tauri::command]
+pub fn toggle_folder_expanded(
+    state: State<'_, SharedState>,
+    folder_id: String,
+) -> Result<AppSnapshot, String> {
+    let folder_id = parse_uuid(&folder_id)?;
+    let mut state = lock(&state)?;
+    state.toggle_folder_expanded(folder_id);
+    Ok(snapshot(&state))
+}
+
+/// Switch the table to the virtual `Discovered (SSH)` folder.
+#[tauri::command]
+pub fn select_discovered_folder(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.select_discovered_folder();
+    Ok(snapshot(&state))
+}
+
+/// Toggle one tag chip (`multi` keeps the other chips selected).
+#[tauri::command]
+pub fn toggle_tag(
+    state: State<'_, SharedState>,
+    tag: String,
+    multi: bool,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.select_tag(&tag, multi);
+    Ok(snapshot(&state))
+}
+
+/// Clear the folder, tag and search filters.
+#[tauri::command]
+pub fn clear_filters(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.clear_filters();
+    Ok(snapshot(&state))
+}
+
+/// Select one vault connection.
+#[tauri::command]
+pub fn select_connection(state: State<'_, SharedState>, id: String) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.select_connection(id);
+    Ok(snapshot(&state))
+}
+
+/// Preview one discovered host by its table index.
+#[tauri::command]
+pub fn select_discovered(
+    state: State<'_, SharedState>,
+    index: usize,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    let device_id = state
+        .discovered
+        .get(index)
+        .map(|device| device.id.clone())
+        .ok_or_else(|| format!("no discovered host at index {index}"))?;
+    state.select_discovered(&device_id);
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Commands: launch and probing
+// ---------------------------------------------------------------------------
+
+/// Launch one vault connection into its external client.
+///
+/// Runs on a blocking worker: resolving an `op://`/keychain secret reference
+/// shells out to a password-manager CLI and must never stall the IPC thread.
+#[tauri::command(async)]
+pub fn launch_connection(state: State<'_, SharedState>, id: String) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.launch(id);
+    Ok(snapshot(&state))
+}
+
+/// Launch one discovered host without importing it.
+///
+/// Runs on a blocking worker for the same reason as [`launch_connection`].
+#[tauri::command(async)]
+pub fn launch_discovered(
+    state: State<'_, SharedState>,
+    index: usize,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.launch_discovered(index);
+    Ok(snapshot(&state))
+}
+
+/// Import one discovered host as a real vault connection.
+#[tauri::command]
+pub fn import_discovered(
+    state: State<'_, SharedState>,
+    index: usize,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.import_discovered(index);
+    Ok(snapshot(&state))
+}
+
+/// Probe one SSH connection's negotiated algorithms off the UI thread.
+#[tauri::command]
+pub async fn probe_ssh_ciphers(
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    let connection_id = parse_uuid(&id)?;
+    let started = {
+        let mut state = lock(&state)?;
+        state.select_connection(connection_id);
+        state.begin_ssh_probe()
+    };
+    let Some((connection_id, host, port)) = started else {
+        let state = lock(&state)?;
+        return Ok(snapshot(&state));
+    };
+    let result = match tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::probe_ssh_algorithms(&host, port)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join_error) => {
+            // A panicked worker must still clear `probingConnectionId`.
+            let mut state = lock(&state)?;
+            state.finish_ssh_probe(
+                connection_id,
+                Err(CoreError::Adapter(join_error.to_string())),
+            );
+            return Ok(snapshot(&state));
+        }
+    };
+    let mut state = lock(&state)?;
+    state.finish_ssh_probe(connection_id, result);
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Commands: connections and folders
+// ---------------------------------------------------------------------------
+
+/// Create or update one connection, commit it, and select it.
+#[tauri::command]
+pub fn save_connection(
+    state: State<'_, SharedState>,
+    payload: SaveConnectionInput,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    if let Some(target_root) = payload.vault_root.as_deref() {
+        let managed_root = managed_vault_root(&mut state, target_root)?;
+        if managed_root != state.vault_root {
+            state.select_vault_all_connections(managed_root);
+        }
+    }
+    let connection = connection_from_input(&state, payload)?;
+    state.save_connection_entry(&connection)?;
+    Ok(snapshot(&state))
+}
+
+/// Delete one connection and commit the removal.
+#[tauri::command]
+pub fn delete_connection(state: State<'_, SharedState>, id: String) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.delete_connection(id);
+    Ok(snapshot(&state))
+}
+
+/// Create one folder and commit it.
+#[tauri::command]
+pub fn create_folder(
+    state: State<'_, SharedState>,
+    name: String,
+    parent_id: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let parent_id = parent_id.as_deref().map(parse_uuid).transpose()?;
+    let mut state = lock(&state)?;
+    state.create_folder_entry(&name, parent_id)?;
+    Ok(snapshot(&state))
+}
+
+/// Move one folder up or down among its siblings.
+#[tauri::command]
+pub fn move_folder(
+    state: State<'_, SharedState>,
+    id: String,
+    up: bool,
+) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.move_folder(id, up);
+    Ok(snapshot(&state))
+}
+
+/// Delete one folder, reparenting its contents to its parent.
+#[tauri::command]
+pub fn delete_folder(state: State<'_, SharedState>, id: String) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.delete_folder(id);
+    Ok(snapshot(&state))
+}
+
+/// Drag-and-drop reorder: drop `dragged_id` into `target_id`'s sibling slot.
+#[tauri::command]
+pub fn reorder_folder(
+    state: State<'_, SharedState>,
+    dragged_id: String,
+    target_id: String,
+) -> Result<AppSnapshot, String> {
+    let dragged_id = parse_uuid(&dragged_id)?;
+    let target_id = parse_uuid(&target_id)?;
+    let mut state = lock(&state)?;
+    state.reorder_folder_before(dragged_id, target_id);
+    Ok(snapshot(&state))
+}
+
+/// Drag-and-drop reparenting: drop `folder_id` into `parent_id` (`null` = root).
+#[tauri::command]
+pub fn move_folder_to_parent(
+    folder_id: String,
+    parent_id: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<AppSnapshot, String> {
+    let folder_id = parse_uuid(&folder_id)?;
+    let parent_id = parent_id.as_deref().map(parse_uuid).transpose()?;
+    let mut state = lock(&state)?;
+    state.reparent_folder(folder_id, parent_id)?;
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Commands: vaults
+// ---------------------------------------------------------------------------
+
+/// Create a new vault (`encrypt` requires a password) and switch to it.
+#[tauri::command]
+pub async fn create_vault(
+    state: State<'_, SharedState>,
+    name: String,
+    encrypt: bool,
+    password: Option<String>,
+    remember_in_keychain: Option<bool>,
+) -> Result<AppSnapshot, String> {
+    // Zeroize the incoming allocation as soon as the password is copied into
+    // the secret buffer.
+    let password = password.map(Zeroizing::new);
+    let secret = password
+        .as_ref()
+        .map(|password| SecretString::from(password.as_str()));
+    let remember = remember_in_keychain.unwrap_or(true);
+    let mut state = lock(&state)?;
+    state.create_vault_with_password(&name, encrypt, secret)?;
+    if remember
+        && state.vault_encrypted
+        && let Some(password) = password.as_ref()
+    {
+        remember_passphrase(&mut state, &SecretString::from(password.as_str()));
+    }
+    Ok(snapshot(&state))
+}
+
+/// Clone a Git vault off the UI thread and switch to it.
+#[tauri::command]
+pub async fn clone_vault(
+    state: State<'_, SharedState>,
+    name: String,
+    url: String,
+) -> Result<AppSnapshot, String> {
+    let prepared = {
+        let mut state = lock(&state)?;
+        state.begin_clone_vault_with(&name, &url)
+    };
+    let Ok((url, destination)) = prepared else {
+        let state = lock(&state)?;
+        return Ok(snapshot(&state));
+    };
+    let clone_destination = destination.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        GitRepo::clone_repo(&url, &clone_destination).map(|_repo| ())
+    })
+    .await
+    .map_err(|error| format!("git clone task failed: {error}"))?;
+    let mut state = lock(&state)?;
+    state.finish_clone_vault(destination, result);
+    Ok(snapshot(&state))
+}
+
+/// Unlock an encrypted vault with its password.
+#[tauri::command]
+pub async fn unlock_vault(
+    state: State<'_, SharedState>,
+    password: String,
+    remember_in_keychain: Option<bool>,
+) -> Result<AppSnapshot, String> {
+    // Zeroize the incoming allocation as soon as the password is copied into
+    // the secret buffer.
+    let password = Zeroizing::new(password);
+    let remember = remember_in_keychain.unwrap_or(true);
+    let mut state = lock(&state)?;
+    state.unlock_with_password(SecretString::from(password.as_str()))?;
+    if remember {
+        remember_passphrase(&mut state, &SecretString::from(password.as_str()));
+    }
+    Ok(snapshot(&state))
+}
+
+/// Unlock the active vault with the passphrase saved in the OS keychain.
+///
+/// The keychain lookup runs off the IPC thread (it shells out to the
+/// platform credential store); the state lock is only held to read the
+/// vault id and to apply the unlock.
+#[tauri::command(async)]
+pub async fn unlock_vault_from_keychain(
+    state: State<'_, SharedState>,
+) -> Result<AppSnapshot, String> {
+    let vault_id = {
+        let state = lock(&state)?;
+        if !state.locked {
+            return Ok(snapshot(&state));
+        }
+        state.active_vault.id
+    };
+    let secret = tauri::async_runtime::spawn_blocking(move || {
+        crate::vault_keychain::load_vault_passphrase(vault_id)
+    })
+    .await
+    .map_err(|error| format!("keychain lookup task failed: {error}"))?;
+    let Some(secret) = secret else {
+        return Err("No saved passphrase found in OS Keychain for this vault".to_owned());
+    };
+    let mut state = lock(&state)?;
+    // The vault may have been switched while the keychain lookup ran: the
+    // saved passphrase is only valid for the vault it was fetched for.
+    if state.active_vault.id != vault_id {
+        return Err("Vault changed while loading the saved passphrase".to_owned());
+    }
+    if !state.locked {
+        return Ok(snapshot(&state));
+    }
+    state.unlock_with_password(secret)?;
+    Ok(snapshot(&state))
+}
+
+/// Lock the active vault, dropping the VMK and every decrypted entity.
+#[tauri::command]
+pub fn lock_vault(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.lock_vault();
+    Ok(snapshot(&state))
+}
+
+/// Seal every entity of a plaintext vault with a new password.
+#[tauri::command]
+pub async fn encrypt_vault(
+    state: State<'_, SharedState>,
+    password: String,
+    remember_in_keychain: Option<bool>,
+) -> Result<AppSnapshot, String> {
+    // Zeroize the incoming allocation as soon as the password is copied into
+    // the secret buffer.
+    let password = Zeroizing::new(password);
+    let remember = remember_in_keychain.unwrap_or(true);
+    let mut state = lock(&state)?;
+    state.encrypt_with_password(SecretString::from(password.as_str()))?;
+    if remember {
+        remember_passphrase(&mut state, &SecretString::from(password.as_str()));
+    }
+    Ok(snapshot(&state))
+}
+
+/// Delete the active vault's passphrase from the OS keychain.
+#[tauri::command]
+pub fn forget_vault_passphrase(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    let vault_id = state.active_vault.id;
+    let vault_name = state.active_vault.name.clone();
+    match vault_keychain::delete_vault_passphrase(vault_id) {
+        Ok(()) => {
+            state.keychain_passphrase = false;
+            state.status = StatusMessage {
+                text: format!(
+                    "Removed the saved passphrase for '{vault_name}' from the OS keychain"
+                ),
+                tone: Tone::Success,
+            };
+        }
+        Err(error) => {
+            state.status = StatusMessage {
+                text: format!("Cannot remove the saved passphrase: {error}"),
+                tone: Tone::Error,
+            };
+        }
+    }
+    Ok(snapshot(&state))
+}
+
+/// Cache the active vault's passphrase without failing the vault operation.
+///
+/// An absent CLI or a locked keychain only produces a warning: the unlock or
+/// encrypt already succeeded and must stay successful.
+fn remember_passphrase(state: &mut AppState, password: &SecretString) {
+    let vault_id = state.active_vault.id;
+    let vault_name = state.active_vault.name.clone();
+    match vault_keychain::store_vault_passphrase(vault_id, &vault_name, password) {
+        Ok(()) => state.keychain_passphrase = true,
+        Err(error) => {
+            state.status = StatusMessage {
+                text: format!("The OS keychain was not updated: {error}"),
+                tone: Tone::Warning,
+            };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands: Git
+// ---------------------------------------------------------------------------
+
+/// Re-read commit history and working-tree status.
+#[tauri::command]
+pub fn git_refresh(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.git_refresh();
+    Ok(snapshot(&state))
+}
+
+/// Fetch and fast-forward the vault from `origin` off the IPC thread.
+///
+/// The state lock is released before the network operation: only the vault root
+/// and branch are read under lock, and the state is re-locked afterwards to
+/// refresh the catalog and Git status.
+#[tauri::command(async)]
+pub async fn git_pull(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let prepared = {
+        let state = lock(&state)?;
+        state.begin_git_sync("pull")
+    };
+    let (repo_root, branch) = match prepared {
+        Ok(target) => target,
+        Err(message) => {
+            let mut state = lock(&state)?;
+            state.finish_git_pull(String::new(), Err(message));
+            return Ok(snapshot(&state));
+        }
+    };
+    let pull_branch = branch.clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || pull_vault_blocking(&repo_root, &pull_branch))
+            .await
+            .map_err(|error| format!("git pull task failed: {error}"))?;
+    let mut state = lock(&state)?;
+    state.finish_git_pull(branch, result);
+    Ok(snapshot(&state))
+}
+
+/// Push the current branch to `origin` off the IPC thread.
+#[tauri::command(async)]
+pub async fn git_push(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let prepared = {
+        let state = lock(&state)?;
+        state.begin_git_sync("push")
+    };
+    let (repo_root, branch) = match prepared {
+        Ok(target) => target,
+        Err(message) => {
+            let mut state = lock(&state)?;
+            state.finish_git_push(String::new(), Err(message));
+            return Ok(snapshot(&state));
+        }
+    };
+    let push_branch = branch.clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || push_vault_blocking(&repo_root, &push_branch))
+            .await
+            .map_err(|error| format!("git push task failed: {error}"))?;
+    let mut state = lock(&state)?;
+    state.finish_git_push(branch, result);
+    Ok(snapshot(&state))
+}
+
+/// Pull then push the vault in one background round trip.
+///
+/// Used by instant auto-sync after a vault edit and by the explicit `Sync`
+/// button. A vault without a configured remote is left untouched and reported
+/// quietly: there is nothing to sync and no error to raise.
+#[tauri::command(async)]
+pub async fn git_sync_now(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let prepared = {
+        let state = lock(&state)?;
+        if state.locked {
+            return Err("Vault is locked — unlock it before Git sync".to_owned());
+        }
+        if state
+            .git_remote_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            return Ok(snapshot(&state));
+        }
+        state.begin_git_sync("sync")
+    };
+    let (repo_root, branch) = match prepared {
+        Ok(target) => target,
+        Err(message) => {
+            let mut state = lock(&state)?;
+            state.finish_git_pull(String::new(), Err(message));
+            return Ok(snapshot(&state));
+        }
+    };
+    let pull_branch = branch.clone();
+    let push_branch = branch.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        pull_vault_blocking(&repo_root, &pull_branch)?;
+        push_vault_blocking(&repo_root, &push_branch)
+    })
+    .await
+    .map_err(|error| format!("git sync task failed: {error}"))?;
+    let mut state = lock(&state)?;
+    match result {
+        Ok(()) => {
+            state.finish_git_pull(branch.clone(), Ok(()));
+            state.finish_git_push(branch, Ok(()));
+        }
+        Err(message) => state.finish_git_pull(branch, Err(message)),
+    }
+    Ok(snapshot(&state))
+}
+
+/// Stage and commit the vault's own paths with an optional subject.
+#[tauri::command]
+pub fn git_commit_all(
+    state: State<'_, SharedState>,
+    message: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.git_commit_all_with(message.as_deref())?;
+    Ok(snapshot(&state))
+}
+
+/// Scope the Git inspector to the selected connection or the whole vault.
+#[tauri::command]
+pub fn git_set_scope(state: State<'_, SharedState>, scope: String) -> Result<AppSnapshot, String> {
+    let scope = parse_git_scope(&scope)?;
+    let mut state = lock(&state)?;
+    state.set_git_scope(scope);
+    Ok(snapshot(&state))
+}
+
+/// Expand or collapse one commit's patch in the inspector.
+#[tauri::command]
+pub fn git_inspect_commit(
+    state: State<'_, SharedState>,
+    hash: String,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.toggle_inspect_commit(hash);
+    Ok(snapshot(&state))
+}
+
+/// Revert one commit as a new commit.
+#[tauri::command]
+pub fn git_revert_commit(
+    state: State<'_, SharedState>,
+    hash: String,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.revert_commit_now(&hash);
+    Ok(snapshot(&state))
+}
+
+/// Point the vault's `origin` remote at a new URL.
+#[tauri::command]
+pub fn set_git_remote(state: State<'_, SharedState>, url: String) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.set_git_remote_url(&url)?;
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Commands: identities and local overlay
+// ---------------------------------------------------------------------------
+
+/// Create or update a shared vault identity or a personal identity.
+#[tauri::command]
+pub fn save_identity(
+    state: State<'_, SharedState>,
+    payload: SaveIdentityInput,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    let personal = payload.personal;
+    let identity = identity_from_input(&state, payload)?;
+    state.save_identity_entry(&identity, personal)?;
+    Ok(snapshot(&state))
+}
+
+/// Delete one shared vault identity or one personal identity.
+#[tauri::command]
+pub fn delete_identity(
+    state: State<'_, SharedState>,
+    id: String,
+    personal: bool,
+) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    if personal {
+        state.delete_personal_identity(id);
+    } else {
+        state.delete_identity(id);
+    }
+    Ok(snapshot(&state))
+}
+
+/// Write this user's private bindings for one connection (never to Git).
+#[tauri::command]
+pub fn save_local_override(
+    state: State<'_, SharedState>,
+    connection_id: String,
+    username: Option<String>,
+    identity_id: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let connection_id = parse_uuid(&connection_id)?;
+    let identity_id = identity_id.as_deref().map(parse_uuid).transpose()?;
+    let mut state = lock(&state)?;
+    state.save_local_override(connection_id, username, identity_id)?;
+    Ok(snapshot(&state))
+}
+
+/// Drop this user's private bindings for one connection.
+#[tauri::command]
+pub fn clear_local_override(
+    state: State<'_, SharedState>,
+    connection_id: String,
+) -> Result<AppSnapshot, String> {
+    let connection_id = parse_uuid(&connection_id)?;
+    let mut state = lock(&state)?;
+    state.clear_local_override(connection_id)?;
+    Ok(snapshot(&state))
+}
+
+/// Approve one `(secret_ref, host)` pair for the active shared vault.
+///
+/// The approval is stored locally (owner-only, outside Git) keyed by the
+/// canonical vault root, so a later launch may resolve that exact reference
+/// against that exact host.
+#[tauri::command]
+pub fn approve_secret_host(
+    state: State<'_, SharedState>,
+    connection_id: String,
+    secret_ref: String,
+    host: String,
+) -> Result<AppSnapshot, String> {
+    let connection_id = parse_uuid(&connection_id)?;
+    let mut state = lock(&state)?;
+    state.approve_secret_for_connection(connection_id, &secret_ref, &host)?;
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Commands: session logs
+// ---------------------------------------------------------------------------
+
+/// Open one recorded session artifact in the OS handler.
+///
+/// The webview names a session id and an artifact kind only; the path is always
+/// resolved from the managed session list, so a crafted request can never open
+/// an arbitrary file.
+#[tauri::command]
+pub fn open_session_log(
+    state: State<'_, SharedState>,
+    session_id: String,
+    artifact: String,
+) -> Result<AppSnapshot, String> {
+    let artifact = SessionArtifact::parse(&artifact)?;
+    let mut state = lock(&state)?;
+    if state.locked {
+        state.status =
+            StatusMessage::error("Cannot open session log: vault is locked — unlock it first");
+        return Ok(snapshot(&state));
+    }
+    let path = session_artifact_path(&state, &session_id, artifact)?;
+    state.open_session_log(&path);
+    Ok(snapshot(&state))
+}
+
+/// Open this vault's log directory in the OS file manager.
+#[tauri::command]
+pub fn open_logs_folder(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    if state.locked {
+        state.status =
+            StatusMessage::error("Cannot open logs folder: vault is locked — unlock it first");
+        return Ok(snapshot(&state));
+    }
+    state.open_logs_folder();
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Commands: settings and tour
+// ---------------------------------------------------------------------------
+
+/// Apply a partial settings update and persist it.
+#[tauri::command]
+pub fn update_settings(
+    state: State<'_, SharedState>,
+    patch: SettingsPatchInput,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    apply_settings_patch(&mut state, patch)?;
+    Ok(snapshot(&state))
+}
+
+/// Drive the welcome guide (`open`, `next`, `prev`, `dismiss`).
+#[tauri::command]
+pub fn tour_action(state: State<'_, SharedState>, action: String) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    match action.as_str() {
+        "open" => state.open_tour(),
+        "next" => state.tour_next(),
+        "prev" => state.tour_prev(),
+        "dismiss" => state.dismiss_tour(),
+        other => return Err(format!("unknown tour action '{other}'")),
+    }
+    Ok(snapshot(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Input translation
+// ---------------------------------------------------------------------------
+
+/// Map one live catalog entry onto its IPC DTO.
+///
+/// `default_attribute` is the attribute the provider's reference resolves by
+/// default; the browser lets the user change it before inserting the reference.
+fn secret_catalog_item_dto(item: SecretCatalogItem) -> SecretCatalogItemDto {
+    let scheme = item.scheme.to_owned();
+    let default_attribute = if scheme == "ssh-agent" {
+        "private key"
+    } else {
+        "password"
+    };
+    // Catalog bases normally omit the scheme; tolerate entries that carry
+    // it so the finished reference never doubles the `scheme://` prefix.
+    let reference_base = item
+        .reference_base
+        .strip_prefix(&format!("{scheme}://"))
+        .unwrap_or(&item.reference_base)
+        .to_owned();
+    SecretCatalogItemDto {
+        secret_ref: format!("{scheme}://{reference_base}"),
+        scheme,
+        vault_or_group: item.vault.unwrap_or_default(),
+        item_name: item.name,
+        default_attribute: default_attribute.to_owned(),
+    }
+}
+
+/// Artifact kinds a session-log request may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionArtifact {
+    Log,
+    Raw,
+    Cast,
+}
+
+impl SessionArtifact {
+    /// Extension of the artifact on disk.
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Raw => "raw",
+            Self::Cast => "cast",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "log" => Ok(Self::Log),
+            "raw" => Ok(Self::Raw),
+            "cast" => Ok(Self::Cast),
+            other => Err(format!("unknown session artifact '{other}'")),
+        }
+    }
+}
+
+/// Resolve one artifact path from the managed session list.
+///
+/// The path never comes from the request: an unknown session id or a missing
+/// artifact is an error instead.
+fn session_artifact_path(
+    state: &AppState,
+    session_id: &str,
+    artifact: SessionArtifact,
+) -> Result<PathBuf, String> {
+    let session = state
+        .sessions
+        .iter()
+        .find(|session| session.session_id == session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    let path = match artifact {
+        SessionArtifact::Log => session.clean_path.clone(),
+        SessionArtifact::Raw => session.raw_path.clone(),
+        SessionArtifact::Cast => session.cast_path.clone(),
+    };
+    path.ok_or_else(|| {
+        format!(
+            "session '{session_id}' has no .{} artifact",
+            artifact.extension()
+        )
+    })
+}
+
+/// Accept only vault roots the managed registry knows about.
+///
+/// A rescan runs once before rejecting, so a vault created outside the UI is
+/// picked up while a path outside `vaults_root` never reaches the loader.
+fn managed_vault_root(state: &mut AppState, root: &str) -> Result<PathBuf, String> {
+    let root = PathBuf::from(root);
+    if !state.vaults.iter().any(|vault| vault.root == root) {
+        state.refresh_vaults();
+        if !state.vaults.iter().any(|vault| vault.root == root) {
+            return Err("unknown vault".to_owned());
+        }
+    }
+    Ok(root)
+}
+
+/// Validate an IPC connection payload through the shared form rules and
+/// materialise it as a [`ConnectionEntry`].
+fn connection_from_input(
+    state: &AppState,
+    input: SaveConnectionInput,
+) -> Result<ConnectionEntry, String> {
+    let existing = match input.id.as_deref() {
+        Some(raw) => {
+            let id = parse_uuid(raw)?;
+            Some(
+                state
+                    .connections
+                    .iter()
+                    .find(|connection| connection.id == id)
+                    .cloned()
+                    .ok_or_else(|| "connection not found".to_owned())?,
+            )
+        }
+        None => None,
+    };
+
+    let protocol = parse_protocol(&input.protocol)?;
+    let folder_id = input.folder_id.as_deref().map(parse_uuid).transpose()?;
+    if let Some(folder_id) = folder_id
+        && !state.folders.iter().any(|folder| folder.id == folder_id)
+    {
+        return Err("folder not found".to_owned());
+    }
+    let auth_method = match input.auth_method.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(parse_auth_method(raw)?),
+        _ => None,
+    };
+
+    let mut form = match existing.as_ref() {
+        Some(connection) => ConnectionFormState::new_edit(connection),
+        None => ConnectionFormState::new_add(folder_id),
+    };
+    form.name = input.name;
+    form.host = input.host;
+    form.protocol = protocol.clone();
+    form.port = input.port.map_or_else(
+        || ConnectionFormState::default_port(&protocol).to_owned(),
+        |port| port.to_string(),
+    );
+    form.username = input.username.unwrap_or_default();
+    form.folder_id = folder_id;
+    form.secret_ref = input.secret_ref.unwrap_or_default();
+    form.jump_host = input.jump_host.unwrap_or_default();
+    form.identity_file = input.identity_file.unwrap_or_default();
+    form.tags = input.tags.join(", ");
+    form.logging_enabled = input.logging_enabled;
+    form.auth_method = auth_method;
+    form.identity_id = input.identity_id.as_deref().map(parse_uuid).transpose()?;
+    form.to_connection(existing.as_ref())
+}
+
+/// Validate an IPC identity payload through the shared form rules.
+fn identity_from_input(
+    state: &AppState,
+    input: SaveIdentityInput,
+) -> Result<IdentityEntry, String> {
+    let existing = match input.id.as_deref() {
+        Some(raw) => {
+            let id = parse_uuid(raw)?;
+            let found = if input.personal {
+                state.personal_identity(id)
+            } else {
+                state.identity(id)
+            };
+            Some(
+                found
+                    .cloned()
+                    .ok_or_else(|| "identity not found".to_owned())?,
+            )
+        }
+        None => None,
+    };
+
+    let mut form = IdentityFormState::new_add();
+    form.editing_id = existing.as_ref().map(|identity| identity.id);
+    form.name = input.name;
+    form.auth_method = match input.auth_method.as_deref() {
+        Some(raw) if !raw.is_empty() => parse_identity_auth(raw)?,
+        _ => existing
+            .as_ref()
+            .map_or(IdentityAuthMethod::SshKey, |identity| identity.auth_method),
+    };
+    form.share_bindings = input.share_bindings;
+    form.username = input.username.unwrap_or_default();
+    form.secret_ref = input.secret_ref.unwrap_or_default();
+    form.identity_file = input.identity_file.unwrap_or_default();
+    form.custom_fields = existing
+        .as_ref()
+        .map_or_else(BTreeMap::new, |identity| identity.custom_fields.clone());
+    form.to_identity(existing.as_ref())
+}
+
+/// Apply a partial settings patch, touching only the fields that are present.
+fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Result<(), String> {
+    if let Some(theme) = patch.theme_preset {
+        state.set_theme(parse_theme(&theme)?);
+    }
+    if let Some(family) = patch.font_family {
+        state.set_font_family(non_empty(&family));
+    }
+    if let Some(size) = patch.font_size {
+        state.set_font_size(size);
+    }
+    if let Some(color) = patch.custom_bg {
+        state.set_custom_bg(parse_optional_color(&color)?);
+    }
+    if let Some(color) = patch.custom_text {
+        state.set_custom_text(parse_optional_color(&color)?);
+    }
+    if let Some(terminal) = patch.preferred_terminal {
+        state.set_preferred_terminal(non_empty(&terminal));
+    }
+    if let Some(choice) = patch.password_manager {
+        state.set_password_manager(parse_password_manager(&choice)?);
+    }
+    if let Some(mode) = patch.git_sync_mode {
+        let mode = parse_git_sync_mode(&mode)?;
+        if state.settings.git_sync_mode != mode {
+            state.settings.git_sync_mode = mode;
+            persist_git_sync_settings(state, format!("Git sync: {}", mode.label()));
+        }
+    }
+    if let Some(mins) = patch.git_auto_pull_mins
+        && state.settings.git_auto_pull_mins != mins
+    {
+        state.settings.git_auto_pull_mins = mins;
+        let message = if mins == 0 {
+            "Automatic Git pull disabled".to_owned()
+        } else {
+            format!("Automatic Git pull every {mins} min")
+        };
+        persist_git_sync_settings(state, message);
+    }
+    if let Some(layout) = patch.log_layout {
+        state.set_log_layout(parse_log_layout(&layout)?);
+    }
+    if let Some(template) = patch.filename_template {
+        state.set_filename_template(&template);
+    }
+    // Each switch persists itself, so only real changes are written.
+    if let Some(enabled) = patch.default_logging
+        && state.settings.logging.enabled != enabled
+    {
+        state.toggle_logging_enabled();
+    }
+    if let Some(enabled) = patch.record_cast
+        && state.settings.logging.enable_cast != enabled
+    {
+        state.toggle_log_cast();
+    }
+    if let Some(enabled) = patch.store_raw
+        && state.settings.logging.store_raw != enabled
+    {
+        state.toggle_store_raw();
+    }
+    if let Some(enabled) = patch.store_clean
+        && state.settings.logging.store_clean != enabled
+    {
+        state.toggle_store_clean();
+    }
+    if let Some(enabled) = patch.redact_secrets
+        && state.settings.logging.redact_secrets != enabled
+    {
+        state.toggle_redact_secrets();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Parsers and formatting helpers
+// ---------------------------------------------------------------------------
+
+/// Persist the Git sync preferences after a patch and report the outcome.
+///
+/// Mirrors `AppState`'s settings setters: the status bar carries the message,
+/// and a settings file that cannot be written is reported instead of lost.
+fn persist_git_sync_settings(state: &mut AppState, message: String) {
+    let error = state
+        .settings_path
+        .as_ref()
+        .and_then(|path| state.settings.save_to_path(path).err());
+    state.status = match error {
+        Some(error) => StatusMessage {
+            text: format!("Cannot save settings: {error}"),
+            tone: Tone::Error,
+        },
+        None => StatusMessage {
+            text: message,
+            tone: Tone::Success,
+        },
+    };
+}
+
+const UNKNOWN: &str = "—";
+
+fn tone_id(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Idle => "idle",
+        Tone::Success => "success",
+        Tone::Warning => "warning",
+        Tone::Error => "error",
+    }
+}
+
+fn protocol_filter_id(filter: ProtocolFilter) -> &'static str {
+    match filter {
+        ProtocolFilter::All => "all",
+        ProtocolFilter::Ssh => "ssh",
+        ProtocolFilter::Rdp => "rdp",
+        ProtocolFilter::Vnc => "vnc",
+    }
+}
+
+fn parse_protocol_filter(raw: &str) -> Result<ProtocolFilter, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok(ProtocolFilter::All),
+        "ssh" => Ok(ProtocolFilter::Ssh),
+        "rdp" => Ok(ProtocolFilter::Rdp),
+        "vnc" => Ok(ProtocolFilter::Vnc),
+        other => Err(format!("unknown protocol filter '{other}'")),
+    }
+}
+
+fn parse_protocol(raw: &str) -> Result<ProtocolKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ssh" => Ok(ProtocolKind::Ssh),
+        "rdp" => Ok(ProtocolKind::Rdp),
+        "vnc" => Ok(ProtocolKind::Vnc),
+        other => Err(format!("unknown protocol '{other}'")),
+    }
+}
+
+fn auth_method_id(method: AuthMethod) -> &'static str {
+    match method {
+        AuthMethod::SshAgent => "ssh-agent",
+        AuthMethod::SshKey => "ssh-key",
+        AuthMethod::Password => "password",
+        AuthMethod::SharedIdentity => "shared-identity",
+    }
+}
+
+fn parse_auth_method(raw: &str) -> Result<AuthMethod, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ssh-agent" => Ok(AuthMethod::SshAgent),
+        "ssh-key" => Ok(AuthMethod::SshKey),
+        "password" => Ok(AuthMethod::Password),
+        "shared-identity" => Ok(AuthMethod::SharedIdentity),
+        other => Err(format!("unknown auth method '{other}'")),
+    }
+}
+
+fn identity_auth_id(method: IdentityAuthMethod) -> &'static str {
+    match method {
+        IdentityAuthMethod::SshKey => "ssh-key",
+        IdentityAuthMethod::Password => "password",
+        IdentityAuthMethod::SshAgent => "ssh-agent",
+    }
+}
+
+fn parse_identity_auth(raw: &str) -> Result<IdentityAuthMethod, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ssh-key" => Ok(IdentityAuthMethod::SshKey),
+        "password" => Ok(IdentityAuthMethod::Password),
+        "ssh-agent" => Ok(IdentityAuthMethod::SshAgent),
+        other => Err(format!("unknown identity auth method '{other}'")),
+    }
+}
+
+fn git_scope_id(scope: GitHistoryScope) -> &'static str {
+    match scope {
+        GitHistoryScope::SelectedConnection => "selected-connection",
+        GitHistoryScope::EntireVault => "entire-vault",
+    }
+}
+
+fn parse_git_scope(raw: &str) -> Result<GitHistoryScope, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "selected-connection" | "selected" => Ok(GitHistoryScope::SelectedConnection),
+        "entire-vault" | "vault" => Ok(GitHistoryScope::EntireVault),
+        other => Err(format!("unknown Git scope '{other}'")),
+    }
+}
+
+fn log_layout_id(layout: LogFolderLayout) -> &'static str {
+    match layout {
+        LogFolderLayout::YearMonth => "year-month",
+        LogFolderLayout::Flat => "flat",
+    }
+}
+
+fn parse_log_layout(raw: &str) -> Result<LogFolderLayout, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "year-month" => Ok(LogFolderLayout::YearMonth),
+        "flat" => Ok(LogFolderLayout::Flat),
+        other => Err(format!("unknown log layout '{other}'")),
+    }
+}
+
+fn password_manager_id(choice: PasswordManagerChoice) -> &'static str {
+    match choice {
+        PasswordManagerChoice::Auto => "auto",
+        PasswordManagerChoice::Keychain => "keychain",
+        PasswordManagerChoice::OnePassword => "one-password",
+        PasswordManagerChoice::Bitwarden => "bitwarden",
+        PasswordManagerChoice::KeePassXc => "keepassxc",
+        PasswordManagerChoice::Pass => "pass",
+        PasswordManagerChoice::Keeper => "keeper",
+        PasswordManagerChoice::ProtonPass => "proton-pass",
+        PasswordManagerChoice::Dashlane => "dashlane",
+        PasswordManagerChoice::Doppler => "doppler",
+        PasswordManagerChoice::Infisical => "infisical",
+    }
+}
+
+fn parse_git_sync_mode(raw: &str) -> Result<GitSyncMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "instant" => Ok(GitSyncMode::Instant),
+        "manual" => Ok(GitSyncMode::Manual),
+        other => Err(format!("unknown git sync mode '{other}'")),
+    }
+}
+
+fn parse_password_manager(raw: &str) -> Result<PasswordManagerChoice, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(PasswordManagerChoice::Auto),
+        "keychain" => Ok(PasswordManagerChoice::Keychain),
+        "one-password" | "onepassword" | "1password" => Ok(PasswordManagerChoice::OnePassword),
+        "bitwarden" => Ok(PasswordManagerChoice::Bitwarden),
+        "keepassxc" => Ok(PasswordManagerChoice::KeePassXc),
+        "pass" => Ok(PasswordManagerChoice::Pass),
+        "keeper" => Ok(PasswordManagerChoice::Keeper),
+        "proton-pass" | "protonpass" => Ok(PasswordManagerChoice::ProtonPass),
+        "dashlane" => Ok(PasswordManagerChoice::Dashlane),
+        "doppler" => Ok(PasswordManagerChoice::Doppler),
+        "infisical" => Ok(PasswordManagerChoice::Infisical),
+        other => Err(format!("unknown password manager '{other}'")),
+    }
+}
+
+fn preset_id(preset: ThemePreset) -> String {
+    serde_json::to_value(preset)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| preset.label().to_owned())
+}
+
+fn parse_theme(raw: &str) -> Result<ThemePreset, String> {
+    let wanted = raw.trim();
+    ThemePreset::ALL
+        .iter()
+        .copied()
+        .find(|preset| {
+            preset_id(*preset).eq_ignore_ascii_case(wanted)
+                || preset.label().eq_ignore_ascii_case(wanted)
+        })
+        .ok_or_else(|| format!("unknown theme preset '{wanted}'"))
+}
+
+/// Parse `#rrggbb` / `rrggbb`, where an empty string clears the override.
+fn parse_optional_color(raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::theme::parse_hex_color(trimmed)
+        .map(Some)
+        .ok_or_else(|| format!("'{trimmed}' is not a #rrggbb colour"))
+}
+
+fn palette_dto(palette: ThemePalette) -> ThemePaletteDto {
+    ThemePaletteDto {
+        canvas: hex_color(palette.canvas),
+        panel: hex_color(palette.panel),
+        surface: hex_color(palette.surface),
+        border: hex_color(palette.border),
+        text: hex_color(palette.text),
+        muted: hex_color(palette.muted),
+        accent: hex_color(palette.accent),
+        green: hex_color(palette.green),
+        amber: hex_color(palette.amber),
+        red: hex_color(palette.red),
+    }
+}
+
+fn hex_color(color: u32) -> String {
+    format!("#{:06x}", color & 0x00ff_ffff)
+}
+
+fn provider_id(scheme: &str) -> String {
+    // Provider DTO ids are the bare secret-reference schemes (the
+    // `scheme://` label minus its separator), spelled out per backend.
+    match scheme.trim_end_matches("://") {
+        "keychain" => "keychain".to_owned(),
+        "op" => "op".to_owned(),
+        "bw" => "bw".to_owned(),
+        "keepassxc" => "keepassxc".to_owned(),
+        "pass" => "pass".to_owned(),
+        "keeper" => "keeper".to_owned(),
+        "protonpass" => "protonpass".to_owned(),
+        "dashlane" => "dashlane".to_owned(),
+        "doppler" => "doppler".to_owned(),
+        "infisical" => "infisical".to_owned(),
+        "ssh-agent" => "ssh-agent".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_uuid(raw: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(raw.trim()).map_err(|_| format!("'{raw}' is not a valid identifier"))
+}
+
+fn non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Login name of the user running the shell.
+fn current_os_user() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+}
+
+fn mask_when_locked(locked: bool, value: Option<&str>) -> Option<String> {
+    value.map(|value| {
+        if locked {
+            "[locked]".to_owned()
+        } else {
+            value.to_owned()
+        }
+    })
+}
+
+fn field_text(value: Option<&FieldValue>) -> String {
+    match value {
+        Some(FieldValue::Text(text)) => text.clone(),
+        Some(FieldValue::SecretRef(reference)) => reference.as_uri(),
+        None => UNKNOWN.to_owned(),
+    }
+}
+
+fn secret_text(reference: Option<&SecretRef>) -> String {
+    reference.map_or_else(|| UNKNOWN.to_owned(), SecretRef::as_uri)
+}
+
+fn identity_display_name(state: &AppState, id: Uuid) -> Option<String> {
+    state.identity_name(id).map(str::to_owned).or_else(|| {
+        state
+            .personal_identity(id)
+            .map(|identity| identity.name.clone())
+    })
+}
+
+fn working_tree_summary(state: &AppState) -> String {
+    if state.git_status.is_empty() {
+        "Working tree clean".to_owned()
+    } else {
+        format!("{} changed file(s)", state.git_status.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pylora_logging::SessionLogSummary;
+    use pylora_vault::OverlayStore;
+
+    /// Minimal RAII temporary directory (no extra crates).
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "pylora-ipc-{tag}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn join(&self, relative: &str) -> PathBuf {
+            self.path.join(relative)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Real vault plus one recorded session that only has `.log` and `.raw`.
+    fn state() -> (TempDir, AppState) {
+        let temp = TempDir::new("commands");
+        let mut state =
+            AppState::load_from_paths(temp.join("vault"), OverlayStore::new(temp.join("overlays")));
+        state.sessions.push(SessionLogSummary {
+            session_id: "session-1".to_owned(),
+            raw_path: Some(PathBuf::from("/logs/session-1.raw")),
+            clean_path: Some(PathBuf::from("/logs/session-1.log")),
+            cast_path: None,
+            raw_bytes: Some(1024),
+            clean_bytes: Some(512),
+            exit_code: Some(0),
+            duration_ms: Some(1500),
+            started_at_unix: Some(1_700_000_000),
+        });
+        (temp, state)
+    }
+
+    #[test]
+    fn open_session_log_rejects_unknown_sessions_and_artifacts() {
+        let (_temp, state) = state();
+
+        for valid in ["log", "raw", "cast"] {
+            assert!(SessionArtifact::parse(valid).is_ok(), "{valid} must parse");
+        }
+        let error = SessionArtifact::parse("meta").expect_err("unknown artifact");
+        assert!(error.contains("unknown session artifact"), "{error}");
+
+        let error = session_artifact_path(&state, "no-such-session", SessionArtifact::Log)
+            .expect_err("unknown session must be rejected");
+        assert!(error.contains("unknown session"), "{error}");
+
+        let error = session_artifact_path(&state, "session-1", SessionArtifact::Cast)
+            .expect_err("missing artifact must be rejected");
+        assert!(error.contains("no .cast artifact"), "{error}");
+
+        let path = session_artifact_path(&state, "session-1", SessionArtifact::Log)
+            .expect("managed log path");
+        assert_eq!(path, PathBuf::from("/logs/session-1.log"));
+    }
+
+    #[test]
+    fn sessions_are_matched_to_the_connection_that_produced_them() {
+        assert!(session_matches_connection(
+            "20251211-120000_prod-bastion-1_bastion1.acme.internal_a1b2c3",
+            "prod-bastion-1"
+        ));
+        assert!(session_matches_connection(
+            "20251211-120000_prod-bastion-1-a1b2c3",
+            "Prod Bastion 1"
+        ));
+        // Substring of a longer name never claims another connection's log.
+        assert!(!session_matches_connection(
+            "20251211-120000_prod-bastion-11_bastion1_a1b2c3",
+            "prod-bastion-1"
+        ));
+        assert!(!session_matches_connection("session-1", "prod-bastion-1"));
+        assert!(!session_matches_connection("session-1", " "));
+    }
+
+    #[test]
+    fn select_vault_rejects_unmanaged_roots() {
+        let (_temp, mut state) = state();
+        let active_root = state.vault_root.clone();
+        assert_eq!(
+            managed_vault_root(&mut state, &active_root.display().to_string())
+                .expect("the active vault is managed"),
+            active_root
+        );
+
+        let error = managed_vault_root(&mut state, "/tmp/not-a-pylora-vault")
+            .expect_err("unmanaged roots must be rejected");
+        assert_eq!(error, "unknown vault");
+    }
+
+    fn dto_for(state: &AppState, name: &str) -> ConnectionDto {
+        let connection = state
+            .connections
+            .iter()
+            .find(|connection| connection.name == name)
+            .expect("named connection")
+            .clone();
+        connection_dto(state, &connection)
+    }
+
+    fn set_secret_ref(state: &mut AppState, name: &str, uri: &str) {
+        let secret_ref = SecretRef::parse(uri).expect("parse secret ref");
+        for connection in &mut state.connections {
+            if connection.name == name {
+                connection.secret_ref = Some(secret_ref.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn remote_vault_secret_needs_approval_until_approved() {
+        let (_temp, mut state) = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        set_secret_ref(&mut state, "prod-bastion-1", "op://vault/item/password");
+
+        let dto = dto_for(&state, "prod-bastion-1");
+        assert!(dto.secret_approval_required);
+        assert_eq!(
+            dto.pending_secret_ref.as_deref(),
+            Some("op://vault/item/password")
+        );
+        assert_eq!(
+            dto.pending_secret_host.as_deref(),
+            Some("bastion1.acme.internal")
+        );
+
+        state.approve_secret_for_host("op://vault/item/password", "bastion1.acme.internal");
+        let dto = dto_for(&state, "prod-bastion-1");
+        assert!(!dto.secret_approval_required);
+        assert_eq!(dto.pending_secret_ref, None);
+        assert_eq!(dto.pending_secret_host, None);
+    }
+
+    #[test]
+    fn approve_secret_for_connection_requires_matching_pending_pair() {
+        let (_temp, mut state) = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        set_secret_ref(&mut state, "prod-bastion-1", "op://vault/item/password");
+        let connection_id = state
+            .connections
+            .iter()
+            .find(|connection| connection.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .id;
+
+        // Mismatched host and mismatched secret are both rejected and
+        // record no approval.
+        for (secret_ref, host) in [
+            ("op://vault/item/password", "other.example.com"),
+            ("op://vault/other/password", "bastion1.acme.internal"),
+        ] {
+            let error = state
+                .approve_secret_for_connection(connection_id, secret_ref, host)
+                .expect_err("mismatched pair must be rejected");
+            assert!(
+                error.contains("Pending secret or host has changed"),
+                "{error}"
+            );
+            assert!(
+                !state.is_secret_approved_for_host(secret_ref, host),
+                "mismatched approval is not recorded"
+            );
+        }
+
+        // The exact recomputed pending pair succeeds.
+        state
+            .approve_secret_for_connection(
+                connection_id,
+                "op://vault/item/password",
+                "bastion1.acme.internal",
+            )
+            .expect("matching pending pair approves");
+        assert!(
+            state.is_secret_approved_for_host("op://vault/item/password", "bastion1.acme.internal")
+        );
+        // Once approved there is no pending pair left to approve.
+        let error = state
+            .approve_secret_for_connection(
+                connection_id,
+                "op://vault/item/password",
+                "bastion1.acme.internal",
+            )
+            .expect_err("no pending approval remains");
+        assert!(error.contains("No pending secret approval"), "{error}");
+
+        // Unknown connection is rejected.
+        let error = state
+            .approve_secret_for_connection(
+                Uuid::new_v4(),
+                "op://vault/item/password",
+                "bastion1.acme.internal",
+            )
+            .expect_err("unknown connection");
+        assert_eq!(error, "Connection not found");
+    }
+
+    #[test]
+    fn approve_secret_for_connection_rejects_local_only_and_locked_vaults() {
+        // Local-only vault: no remote, so approval does not apply (and no
+        // pending pair is ever reported).
+        let (_temp, mut local) = state();
+        assert_eq!(local.git_remote_url, None);
+        set_secret_ref(&mut local, "prod-bastion-1", "op://vault/item/password");
+        let local_id = local
+            .connections
+            .iter()
+            .find(|connection| connection.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .id;
+        let error = local
+            .approve_secret_for_connection(
+                local_id,
+                "op://vault/item/password",
+                "bastion1.acme.internal",
+            )
+            .expect_err("local-only vault rejects approval");
+        assert!(
+            error.contains("only applies to remote-backed shared vaults"),
+            "{error}"
+        );
+        assert!(
+            !local
+                .is_secret_approved_for_host("op://vault/item/password", "bastion1.acme.internal")
+        );
+
+        // Locked vault: approval is refused even on a remote-backed vault.
+        let (_temp, mut locked_state) = state();
+        locked_state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        set_secret_ref(
+            &mut locked_state,
+            "prod-bastion-1",
+            "op://vault/item/password",
+        );
+        let locked_id = locked_state
+            .connections
+            .iter()
+            .find(|connection| connection.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .id;
+        locked_state.locked = true;
+        let error = locked_state
+            .approve_secret_for_connection(
+                locked_id,
+                "op://vault/item/password",
+                "bastion1.acme.internal",
+            )
+            .expect_err("locked vault rejects approval");
+        assert!(error.contains("locked"), "{error}");
+        assert!(
+            !locked_state
+                .is_secret_approved_for_host("op://vault/item/password", "bastion1.acme.internal")
+        );
+    }
+
+    #[test]
+    fn shared_identity_secret_reports_pending_approval_in_dto() {
+        let (_temp, mut state) = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+
+        // Shared identity supplies the secret: the raw connection has no
+        // secret_ref, but the effective (launch-time) connection does, so
+        // the DTO must report the pending approval with the identity URI.
+        let identity_id = Uuid::new_v4();
+        state.identities = vec![IdentityEntry {
+            id: identity_id,
+            name: "team-admin".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("deploy".to_owned())),
+            secret_ref: Some(SecretRef::OnePassword(
+                "acme-infra/team-admin/password".to_owned(),
+            )),
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        }];
+        for connection in &mut state.connections {
+            if connection.name == "prod-bastion-1" {
+                connection.auth_method = Some(AuthMethod::SharedIdentity);
+                connection.identity_id = Some(identity_id);
+                connection.secret_ref = None;
+            }
+        }
+        let dto = dto_for(&state, "prod-bastion-1");
+        assert!(dto.secret_approval_required);
+        assert_eq!(
+            dto.pending_secret_ref.as_deref(),
+            Some("op://acme-infra/team-admin/password")
+        );
+        assert_eq!(
+            dto.pending_secret_host.as_deref(),
+            Some("bastion1.acme.internal")
+        );
+
+        // A directly-bound personal identity likewise supplies the secret
+        // for the effective connection, even though the raw connection
+        // names none.
+        let personal_id = Uuid::new_v4();
+        state.personal_identities.push(IdentityEntry {
+            id: personal_id,
+            name: "alice-laptop".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("alice".to_owned())),
+            secret_ref: Some(SecretRef::Keychain("pylora/alice-staging".to_owned())),
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        });
+        for connection in &mut state.connections {
+            if connection.name == "staging-web" {
+                connection.auth_method = Some(AuthMethod::SharedIdentity);
+                connection.identity_id = Some(personal_id);
+                connection.secret_ref = None;
+            }
+        }
+        let dto = dto_for(&state, "staging-web");
+        assert!(dto.secret_approval_required);
+        assert_eq!(
+            dto.pending_secret_ref.as_deref(),
+            Some("keychain://pylora/alice-staging")
+        );
+        assert_eq!(
+            dto.pending_secret_host.as_deref(),
+            Some("web.staging.acme.internal")
+        );
+    }
+
+    #[test]
+    fn locked_vault_masks_username_secret_ref_and_local_override_in_dto() {
+        let (_temp, mut state) = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        set_secret_ref(&mut state, "prod-bastion-1", "op://vault/item/password");
+        let connection_id = state
+            .connections
+            .iter()
+            .find(|connection| connection.name == "prod-bastion-1")
+            .expect("prod-bastion-1")
+            .id;
+        state
+            .save_local_override(connection_id, Some("alice.local".to_owned()), None)
+            .expect("save local override");
+        let dto = dto_for(&state, "prod-bastion-1");
+        assert!(dto.has_local_override, "override present before locking");
+        assert_eq!(dto.local_override_username.as_deref(), Some("alice.local"));
+
+        state.locked = true;
+        let dto = dto_for(&state, "prod-bastion-1");
+        assert_eq!(dto.username.as_deref(), Some("[locked]"), "username masked");
+        assert_eq!(
+            dto.secret_ref.as_deref(),
+            Some("[locked]"),
+            "secret ref masked"
+        );
+        assert!(!dto.has_local_override);
+        assert!(!dto.secret_approval_required);
+        assert_eq!(dto.pending_secret_ref, None);
+        assert_eq!(dto.pending_secret_host, None);
+        assert_eq!(dto.local_override_username, None);
+        assert_eq!(dto.local_override_identity_id, None);
+    }
+
+    #[test]
+    fn locked_vault_never_reports_pending_secret_approval() {
+        let (_temp, mut state) = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        set_secret_ref(&mut state, "prod-bastion-1", "op://vault/item/password");
+        state.locked = true;
+
+        let dto = dto_for(&state, "prod-bastion-1");
+        assert!(!dto.secret_approval_required);
+        assert_eq!(dto.pending_secret_ref, None);
+        assert_eq!(dto.pending_secret_host, None);
+
+        state.approve_secret_for_host("op://vault/item/password", "bastion1.acme.internal");
+        assert!(
+            !state
+                .is_secret_approved_for_host("op://vault/item/password", "bastion1.acme.internal"),
+            "approval must be refused while locked"
+        );
+    }
+
+    #[test]
+    fn local_override_save_and_clear_are_reported_in_the_dto() {
+        let (_temp, mut state) = state();
+        let personal_id = Uuid::new_v4();
+        let shared_identity_id = Uuid::new_v4();
+        state.personal_identities.push(IdentityEntry {
+            id: personal_id,
+            name: "alice-laptop".to_owned(),
+            auth_method: IdentityAuthMethod::SshKey,
+            share_bindings: true,
+            username: Some(FieldValue::Text("alice".to_owned())),
+            secret_ref: None,
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        });
+        let connection_id = {
+            let connection = state
+                .connections
+                .iter_mut()
+                .find(|connection| connection.name == "staging-web")
+                .expect("staging-web connection");
+            connection.identity_id = Some(shared_identity_id);
+            connection.id
+        };
+
+        let dto = dto_for(&state, "staging-web");
+        assert!(!dto.has_local_override);
+        assert_eq!(dto.local_override_username, None);
+        assert_eq!(dto.local_override_identity_id, None);
+
+        state
+            .save_local_override(
+                connection_id,
+                Some("alice.local".to_owned()),
+                Some(personal_id),
+            )
+            .expect("save local override");
+        let dto = dto_for(&state, "staging-web");
+        assert!(dto.has_local_override);
+        assert_eq!(dto.local_override_username.as_deref(), Some("alice.local"));
+        assert_eq!(
+            dto.local_override_identity_id.as_deref(),
+            Some(personal_id.to_string().as_str())
+        );
+
+        state
+            .clear_local_override(connection_id)
+            .expect("clear local override");
+        let dto = dto_for(&state, "staging-web");
+        assert!(!dto.has_local_override);
+        assert_eq!(dto.local_override_username, None);
+        assert_eq!(dto.local_override_identity_id, None);
+    }
+
+    #[test]
+    fn snapshot_serialization_carries_only_the_secret_reference() {
+        let (_temp, mut state) = state();
+        state.git_remote_url = Some("https://example.com/team-infra.git".to_owned());
+        set_secret_ref(&mut state, "prod-bastion-1", "op://vault/item/password");
+
+        let json = serde_json::to_string(&snapshot(&state)).expect("serialize snapshot");
+        assert!(
+            json.contains("\"secretRef\":\"op://vault/item/password\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"pendingSecretRef\":\"op://vault/item/password\""),
+            "{json}"
+        );
+        assert!(
+            !json.contains("hunter2"),
+            "secret values must never cross IPC: {json}"
+        );
+        assert!(!json.contains("secretValue"), "{json}");
+    }
+}

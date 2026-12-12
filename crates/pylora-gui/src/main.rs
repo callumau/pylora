@@ -1,36 +1,100 @@
-//! Pylora desktop GUI.
+//! Pylora desktop shell.
 //!
-//! A thin GPUI presentation layer over the headless Pylora crates. All domain
-//! logic lives in `pylora-core`, `pylora-vault`, `pylora-secrets`,
-//! `pylora-launcher` and `pylora-logging`; `state` adapts them into a view
-//! model and `view` renders it.
+//! A thin Tauri v2 presentation layer over the headless Pylora crates. All
+//! domain logic lives in `pylora-core`, `pylora-vault`, `pylora-secrets`,
+//! `pylora-launcher` and `pylora-logging`; `state` adapts them into an
+//! application model and `ipc` exposes it to the web UI.
+//!
+//! The Rust side owns every credential, key and filesystem write: the frontend
+//! only renders the DTO snapshots `ipc` returns and sends structured payloads
+//! back. Secrets never cross the IPC boundary — only secret references do.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
+// The UI-agnostic modules below keep the helpers the removed GPUI view used to
+// call: forms, the command palette, theme accessors and the folder-tree state
+// are still part of the tested application logic, so only the "never called"
+// half of their API is silenced here.
+#[allow(dead_code)]
 mod dialogs;
+mod ipc;
+#[allow(dead_code)]
 mod palette;
 mod settings;
+#[allow(dead_code)]
 mod state;
+#[allow(dead_code)]
 mod text_input;
+#[allow(dead_code)]
 mod theme;
+#[allow(dead_code)]
 mod tour;
-mod ui;
-mod view;
+#[allow(dead_code)]
+mod vault_keychain;
 
-use gpui::{App, AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use std::sync::Mutex;
+
+use state::AppState;
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(640.))),
-                ..Default::default()
-            },
-            |_, cx| cx.new(|_| view::PyloraApp::new()),
-        )
-        .expect("failed to open the Pylora window");
-        cx.activate(true);
-    });
+    let mut state = AppState::load_default();
+    state.load_sessions();
+
+    tauri::Builder::default()
+        .manage(ipc::SharedState(Mutex::new(state)))
+        .invoke_handler(tauri::generate_handler![
+            ipc::get_snapshot,
+            ipc::probe_providers,
+            ipc::list_secret_items,
+            ipc::set_search,
+            ipc::set_protocol_filter,
+            ipc::select_vault,
+            ipc::toggle_vault_expanded,
+            ipc::select_folder,
+            ipc::toggle_folder_expanded,
+            ipc::select_discovered_folder,
+            ipc::toggle_tag,
+            ipc::clear_filters,
+            ipc::select_connection,
+            ipc::select_discovered,
+            ipc::launch_connection,
+            ipc::launch_discovered,
+            ipc::import_discovered,
+            ipc::probe_ssh_ciphers,
+            ipc::save_connection,
+            ipc::delete_connection,
+            ipc::create_folder,
+            ipc::move_folder,
+            ipc::reorder_folder,
+            ipc::move_folder_to_parent,
+            ipc::delete_folder,
+            ipc::create_vault,
+            ipc::clone_vault,
+            ipc::unlock_vault,
+            ipc::unlock_vault_from_keychain,
+            ipc::lock_vault,
+            ipc::encrypt_vault,
+            ipc::forget_vault_passphrase,
+            ipc::git_refresh,
+            ipc::git_pull,
+            ipc::git_push,
+            ipc::git_sync_now,
+            ipc::git_commit_all,
+            ipc::git_set_scope,
+            ipc::git_inspect_commit,
+            ipc::git_revert_commit,
+            ipc::set_git_remote,
+            ipc::save_identity,
+            ipc::delete_identity,
+            ipc::save_local_override,
+            ipc::clear_local_override,
+            ipc::approve_secret_host,
+            ipc::open_session_log,
+            ipc::open_logs_folder,
+            ipc::update_settings,
+            ipc::tour_action,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run the Pylora desktop shell");
 }

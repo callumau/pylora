@@ -17,6 +17,10 @@ Build the Pylora workspace (pylora-gui, pylora CLI helper, and all workspace
 crates) and launch pylora-gui with the sibling pylora binary ready in the same
 target directory.
 
+The Tauri v2 frontend is built first (`npm --prefix crates/pylora-gui/ui run
+build`, with `npm ci` when `node_modules` is missing) because `cargo build`
+embeds `ui/dist` into the binary.
+
 Options:
   --release     Build and run in release mode (default: debug)
   --no-build    Skip cargo build and launch the existing binary
@@ -58,6 +62,13 @@ GUI_BIN="${BIN_DIR}/pylora-gui"
 CLI_BIN="${BIN_DIR}/pylora"
 
 if [[ "${SKIP_BUILD}" == false ]]; then
+    UI_DIR="${REPO_ROOT}/crates/pylora-gui/ui"
+    echo "Building desktop UI..." >&2
+    if [[ ! -d "${UI_DIR}/node_modules" ]]; then
+        npm --prefix "${UI_DIR}" ci
+    fi
+    npm --prefix "${UI_DIR}" run build
+
     echo "Building workspace (${PROFILE})..." >&2
     cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --workspace "${BUILD_FLAGS[@]}"
 fi
