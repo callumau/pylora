@@ -22,7 +22,10 @@ use pylora_launcher::{
     ASKPASS_HANDOFF_FLAG, RdpProtocolAdapter, SshConfigDiscovery, SshProtocolAdapter,
     VncProtocolAdapter, spawn_launch_spec,
 };
-use pylora_logging::{LogFolderLayout, PtyRecordConfig, SessionLogStore, run_pty_recorded};
+use pylora_logging::{
+    LogFolderLayout, PostSessionAction, PtyRecordConfig, SessionLogStore, read_post_session_key,
+    run_pty_recorded,
+};
 use pylora_secrets::{
     BitwardenProvider, KeePassXcProvider, KeychainProvider, OnePasswordProvider, PassProvider,
     ProviderStatus, SshAgentProvider,
@@ -72,7 +75,8 @@ Usage:
                                     Record a command's output into session logs
   pylora exec [--hold-on-error] [--askpass-handoff <path>] -- <cmd> [args...]
                                     Run a command in this TTY, optionally keeping the
-                                    tab open on failure so its output can be copied;
+                                    tab open on failure: Enter reconnects and Esc
+                                    closes, with the old session output still above;
                                     --askpass-handoff consumes a one-shot SSH_ASKPASS
                                     handoff file (never the secret itself)
   pylora connect [--vault <path>] [--dry-run] <query>
@@ -396,6 +400,11 @@ struct ExecArgs {
 }
 
 /// `pylora exec`: run the command in this TTY, inheriting stdio.
+///
+/// With `--hold-on-error` an interactive session never drops its output when the
+/// child fails (an SSH remote disconnect, a timeout, a broken pipe): the exit
+/// code and every line above stay on screen while Enter re-runs the same command
+/// and Esc closes the tab.
 fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
     let parsed = match parse_exec_args(args) {
         Ok(parsed) => parsed,
@@ -406,8 +415,9 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
     };
 
     let program = &parsed.command[0];
-    // Consume the one-shot handoff before spawning: the file is wiped and
-    // unlinked, and only this child sees the askpass variables.
+    // Consume the one-shot handoff exactly once, before the loop: the file is
+    // wiped and unlinked, so only the first child can ever see the askpass
+    // variables. Retries deliberately run without them.
     let askpass_env = match askpass_handoff_env(parsed.askpass_handoff.as_deref()) {
         Ok(env) => env,
         Err(message) => {
@@ -416,24 +426,104 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
         }
     };
 
-    // Inherited stdio, no shell and no pipes: the child owns the real TTY.
-    let mut command = Command::new(program);
-    command.args(&parsed.command[1..]).envs(&askpass_env);
-    let status = match command.status() {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!("pylora exec: failed to spawn '{program}': {error}");
-            if parsed.hold_on_error {
-                hold_on_error(-1);
-            }
-            return ExitCode::FAILURE;
-        }
-    };
+    // Only an interactive, held session may prompt: a piped or headless run must
+    // never wait for a key it cannot receive.
+    let interactive = parsed.hold_on_error && std::io::stdin().is_terminal();
+    let mut child_args = parsed.command[1..].to_vec();
+    let mut first_attempt = true;
 
-    if !status.success() && parsed.hold_on_error {
-        hold_on_error(status.code().unwrap_or(-1));
+    loop {
+        // Inherited stdio, no shell and no pipes: the child owns the real TTY.
+        let mut command = Command::new(program);
+        command.args(&child_args);
+        if first_attempt {
+            command.envs(&askpass_env);
+        }
+        first_attempt = false;
+
+        let status = command.status();
+        if let Err(error) = &status {
+            // Reported, but a held tab still offers the reconnect prompt so the
+            // error stays readable above it.
+            eprintln!("pylora exec: failed to spawn '{program}': {error}");
+        }
+
+        // A clean exit, an unheld session, or a non-interactive stdin: close the
+        // tab exactly like a normal command.
+        if status.as_ref().is_ok_and(std::process::ExitStatus::success) || !interactive {
+            return status.map_or(ExitCode::FAILURE, exit_code);
+        }
+
+        let code = status
+            .as_ref()
+            .map_or(-1, |status| status.code().unwrap_or(-1));
+        // No screen clearing: everything the session printed stays above this.
+        eprint!(
+            "\r\n[pylora] Session ended (exit {code}) — press Enter to reconnect, or Esc to close... "
+        );
+        let _ = std::io::stderr().flush();
+
+        match read_post_session_key() {
+            PostSessionAction::Reconnect => {
+                eprint!("\r\n[pylora] Reconnecting...\r\n");
+                let _ = std::io::stderr().flush();
+                child_args = strip_one_shot_flags_for_retry(&child_args);
+            }
+            PostSessionAction::Close => {
+                eprint!("\r\n");
+                let _ = std::io::stderr().flush();
+                return status.map_or(ExitCode::FAILURE, exit_code);
+            }
+        }
     }
-    exit_code(status)
+}
+
+/// Prepare a child argv for a reconnect retry.
+///
+/// A `pylora record` wrapper is rewritten so the retry neither re-reads the
+/// already-unlinked one-shot handoff nor overwrites the previous transcript:
+/// `--askpass-handoff <path>` is dropped and `--session-id` is bumped (`sess-1`
+/// → `sess-1-r2` → `sess-1-r3`). Everything after the `--` terminator is the
+/// child's own argv and stays verbatim; non-`record` commands are unchanged.
+fn strip_one_shot_flags_for_retry(args: &[String]) -> Vec<String> {
+    if args.first().map(String::as_str) != Some("record") {
+        return args.to_vec();
+    }
+
+    let terminator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut retried = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < terminator {
+        match args[index].as_str() {
+            "--askpass-handoff" if index + 1 < terminator => index += 2,
+            "--session-id" if index + 1 < terminator => {
+                retried.push(args[index].clone());
+                retried.push(bump_session_id(&args[index + 1]));
+                index += 2;
+            }
+            other => {
+                retried.push(other.to_owned());
+                index += 1;
+            }
+        }
+    }
+    retried.extend(args[terminator..].iter().cloned());
+    retried
+}
+
+/// Suffix a session id with its next retry number, or advance an existing one.
+fn bump_session_id(session_id: &str) -> String {
+    if let Some((base, attempt)) = session_id.rsplit_once("-r")
+        && !base.is_empty()
+        && let Ok(attempt) = attempt.parse::<u32>()
+        && attempt >= 2
+    {
+        return format!("{base}-r{}", attempt + 1);
+    }
+    format!("{session_id}-r2")
 }
 
 /// Parse `exec` flags and the `--` command, never reordering or guessing.
@@ -950,14 +1040,6 @@ fn shell_quote(argument: &str) -> String {
     }
 }
 
-/// Keep the terminal tab open after a failure until the user acknowledges it.
-fn hold_on_error(code: i32) {
-    eprintln!("\n[pylora] Command exited with status {code}. Press Enter to close...");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
-}
-
 /// Value following a flag, or an error naming the flag (never its value).
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next()
@@ -1430,6 +1512,78 @@ mod tests {
 
         let error = parse_exec_args(args(&["--askpass-handoff"])).expect_err("dangling flag");
         assert_eq!(error, "missing value for --askpass-handoff");
+    }
+
+    #[test]
+    fn retry_drops_the_one_shot_handoff_from_record_args() {
+        let record = [
+            "record",
+            "--vault-root",
+            "/tmp/vault",
+            "--session-id",
+            "sess-1",
+            "--askpass-handoff",
+            "/tmp/pa-123/h",
+            "--",
+            "ssh",
+            "--askpass-handoff",
+            "--",
+            "alice@example.com",
+        ]
+        .map(str::to_owned);
+
+        let retried = strip_one_shot_flags_for_retry(&record);
+        assert_eq!(
+            retried,
+            [
+                "record",
+                "--vault-root",
+                "/tmp/vault",
+                "--session-id",
+                "sess-1-r2",
+                "--",
+                "ssh",
+                // The handoff flag after the `--` belongs to the child.
+                "--askpass-handoff",
+                "--",
+                "alice@example.com",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn retry_bumps_the_session_id_so_logs_are_never_overwritten() {
+        let record = ["record", "--session-id", "sess-1", "--", "ssh", "host"].map(str::to_owned);
+
+        let second = strip_one_shot_flags_for_retry(&record);
+        assert_eq!(
+            second,
+            ["record", "--session-id", "sess-1-r2", "--", "ssh", "host"].map(str::to_owned)
+        );
+
+        let third = strip_one_shot_flags_for_retry(&second);
+        assert_eq!(
+            third,
+            ["record", "--session-id", "sess-1-r3", "--", "ssh", "host"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn retry_leaves_non_record_commands_untouched() {
+        let ssh = [
+            "ssh",
+            "--askpass-handoff",
+            "/tmp/pa-123/h",
+            "--",
+            "alice@example.com",
+        ]
+        .map(str::to_owned);
+        assert_eq!(strip_one_shot_flags_for_retry(&ssh), ssh);
+
+        let record_after_the_terminator = ["sh", "-c", "pylora record --session-id sess-1"];
+        let command = record_after_the_terminator.map(str::to_owned);
+        assert_eq!(strip_one_shot_flags_for_retry(&command), command);
     }
 
     #[test]

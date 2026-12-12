@@ -41,6 +41,15 @@ pub struct PtyRecordConfig {
     pub extra_env: BTreeMap<String, String>,
 }
 
+/// What the user chose after a session ended and its output stayed on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostSessionAction {
+    /// Run the command again (Enter).
+    Reconnect,
+    /// Close the terminal tab (Esc, Ctrl+C, Ctrl+D, `q`, EOF, or a non-TTY).
+    Close,
+}
+
 /// Result of one recorded PTY session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtyRecordOutcome {
@@ -180,6 +189,57 @@ pub fn run_pty_recorded(
             cast_path: summary.cast_path,
         },
     })
+}
+
+/// Wait for a single key after a session ended and map it onto an action.
+///
+/// Enter reconnects; Esc, Ctrl+C, Ctrl+D and `q` close. Every other key is
+/// ignored and the wait continues. A stdin that is not a terminal (or that
+/// reaches EOF) always closes, so a headless or piped invocation can never
+/// hang here. The exact prior terminal settings are restored before this
+/// function returns, whatever key was pressed.
+pub fn read_post_session_key() -> PostSessionAction {
+    platform_read_post_session_key()
+}
+
+/// Unix reads exactly one byte at a time in raw mode, so a lone Esc works too.
+#[cfg(unix)]
+fn platform_read_post_session_key() -> PostSessionAction {
+    if !std::io::stdin().is_terminal() {
+        return PostSessionAction::Close;
+    }
+
+    // RAII: the user's terminal is restored on every return path below.
+    let _raw = RawModeGuard::enter();
+
+    let mut stdin = std::io::stdin();
+    let mut byte = [0_u8; 1];
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(1) => match byte[0] {
+                b'\r' | b'\n' => return PostSessionAction::Reconnect,
+                0x1b | 0x03 | 0x04 | b'q' | b'Q' => return PostSessionAction::Close,
+                _ => {}
+            },
+            // EOF (Ok(0)) or a read error: never wait forever.
+            _ => return PostSessionAction::Close,
+        }
+    }
+}
+
+/// Windows has no `stty` raw mode; line input with Enter as the sole reconnect.
+#[cfg(not(unix))]
+fn platform_read_post_session_key() -> PostSessionAction {
+    if !std::io::stdin().is_terminal() {
+        return PostSessionAction::Close;
+    }
+
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => PostSessionAction::Close,
+        Ok(_) if line.trim().is_empty() => PostSessionAction::Reconnect,
+        Ok(_) => PostSessionAction::Close,
+    }
 }
 
 /// RAII raw-mode switch for the outer terminal (`stty`-based, Unix only).

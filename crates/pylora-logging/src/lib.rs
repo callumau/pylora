@@ -33,7 +33,9 @@ pub enum LoggingError {
     Pty(String),
 }
 
-pub use pty::{PtyRecordConfig, PtyRecordOutcome, run_pty_recorded};
+pub use pty::{
+    PostSessionAction, PtyRecordConfig, PtyRecordOutcome, read_post_session_key, run_pty_recorded,
+};
 pub use redact::{REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor};
 pub use store::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore,
