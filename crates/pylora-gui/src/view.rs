@@ -9,16 +9,16 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, div,
-    px, rgb, rgba, transparent_black,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful, div, px,
+    rgb, rgba, transparent_black,
 };
 
 use crate::dialogs::{
-    ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
-    IdentityOverrideState, SECRET_SCHEMES, SecretAttributeKind, SecretPickerInput,
-    SecretPickerState, UnlockDialogState, VaultCloneField, VaultCloneState, VaultCreateField,
-    VaultCreateState, VaultEncryptionState, auth_method_label, identity_auth_label,
-    secret_scheme_label,
+    ConfirmDialogState, ConnectionFormState, EncryptionField, FormField, IdentityFormField,
+    IdentityFormState, IdentityOverrideState, SECRET_SCHEMES, SecretAttributeKind,
+    SecretPickerInput, SecretPickerState, UnlockDialogState, VaultCloneField, VaultCloneState,
+    VaultCreateField, VaultCreateState, VaultEncryptionState, auth_method_label,
+    identity_auth_label, secret_scheme_label,
 };
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
@@ -29,6 +29,11 @@ use crate::state::{
 };
 use crate::text_input::split_at_cursor;
 use crate::theme::{self, ThemePreset};
+use crate::ui::{
+    btn_danger, btn_danger_subtle, btn_danger_subtle_sm, btn_ghost, btn_ghost_sm, btn_primary,
+    btn_primary_sm, btn_secondary, btn_secondary_sm, modal_card, modal_footer, modal_header,
+    modal_scrim, ui_badge, ui_card, ui_status_chip,
+};
 use pylora_git::GitRepo;
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogSummary, TimeBucket,
@@ -312,58 +317,18 @@ impl PyloraApp {
 
     /// Calm soft-tinted status chip: neutral text plus a coloured status dot.
     fn status_chip(&self, id: &'static str, label: String, tone: Tone) -> Stateful<Div> {
-        let color = tone_color(tone);
-        div()
-            .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .bg(rgb(theme::surface()))
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .text_xs()
-            .text_color(rgb(theme::text()))
-            .child(
-                div()
-                    .w(px(7.))
-                    .h(px(7.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(color),
-            )
-            .child(label)
+        ui_status_chip((id, 0), label, tone_color(tone))
     }
 
-    fn vault_pill(&self) -> Div {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .bg(rgb(theme::surface()))
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .text_xs()
-            .text_color(rgb(theme::text()))
-            .child(
-                div()
-                    .w(px(7.))
-                    .h(px(7.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(rgb(theme::accent())),
-            )
-            .child(format!(
+    fn vault_pill(&self) -> Stateful<Div> {
+        ui_status_chip(
+            ("vault-pill", 0),
+            format!(
                 "{} · {}",
                 self.state.active_vault.name, self.state.active_vault.branch
-            ))
+            ),
+            rgb(theme::accent()).into(),
+        )
     }
 
     fn lock_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -732,6 +697,7 @@ impl PyloraApp {
                         cx,
                         move |view| view.state.open_vault_new_folder(folder_root.clone()),
                     ))
+                    .child(context_menu_divider())
                     .child(context_menu_item(
                         ("ctx-vault-lock", 0),
                         "Lock / Encrypt Vault",
@@ -760,7 +726,8 @@ impl PyloraApp {
                         cx,
                         move |view| view.state.move_folder(folder_id, false),
                     ))
-                    .child(context_menu_item(
+                    .child(context_menu_divider())
+                    .child(context_menu_item_danger(
                         ("ctx-folder-delete", 0),
                         "Delete Folder",
                         cx,
@@ -796,13 +763,14 @@ impl PyloraApp {
                             view.state.set_inspector_tab(InspectorTab::Git);
                         },
                     ))
-                    .child(context_menu_item(
+                    .child(context_menu_divider())
+                    .child(context_menu_item_danger(
                         ("ctx-conn-delete", 0),
                         "Delete Connection",
                         cx,
                         move |view| {
                             view.state.select_connection(id);
-                            view.state.delete_selected_connection();
+                            view.state.request_delete_selected_connection();
                         },
                     ));
             }
@@ -832,17 +800,17 @@ impl PyloraApp {
                 div()
                     .id("context-menu")
                     .absolute()
-                    .left(px(menu.x))
-                    .top(px(menu.y))
-                    .w(px(220.))
-                    .py_1()
+                    .left(px(menu.x.max(8.0)))
+                    .top(px(menu.y.max(8.0)))
+                    .w(px(210.))
+                    .py_1p5()
                     .flex()
                     .flex_col()
-                    .rounded_md()
+                    .rounded_lg()
                     .bg(rgb(theme::panel()))
                     .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .shadow_md()
+                    .border_color(rgb(theme::border()))
+                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(items),
@@ -865,13 +833,11 @@ impl PyloraApp {
             tree = tree.child(self.folder_editor_row(0, cx));
         }
 
-        let locked = self.state.locked;
         for (index, node) in self.state.folder_tree().into_iter().enumerate() {
             let folder_id = node.folder.id;
             let active =
                 self.state.folder_filter == Some(folder_id) && !self.state.show_discovered_folder;
             let depth = node.depth;
-            let pending_delete = self.state.pending_delete_folder_id == Some(folder_id);
 
             let drag = self.folder_drag;
             let dragging = drag.is_some_and(|drag| drag.active && drag.folder_id == folder_id);
@@ -904,33 +870,13 @@ impl PyloraApp {
                     .child(if node.expanded { "▾" } else { "▸" });
             }
 
-            let mut actions = div()
+            let actions = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .flex_none()
                 .child(count_badge_width(node.count.to_string()));
-            if !locked && pending_delete {
-                actions =
-                    actions
-                        .child(
-                            settings_pill(("folder-delete-confirm", index), "Confirm", false)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.request_delete_folder(folder_id);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            settings_pill(("folder-delete-cancel", index), "Cancel", false)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.cancel_pending_delete_folder();
-                                    cx.notify();
-                                })),
-                        );
-            }
 
             let row = div()
                 .id(("folder", index))
@@ -1138,7 +1084,7 @@ impl PyloraApp {
                 self.cursor_visible,
             ))
             .child(
-                settings_pill(("folder-save", 0), "Save", true).on_click(cx.listener(
+                btn_primary_sm(("folder-save", 0), "Save").on_click(cx.listener(
                     |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.save_new_folder();
@@ -1147,7 +1093,7 @@ impl PyloraApp {
                 )),
             )
             .child(
-                settings_pill(("folder-cancel", 0), "Cancel", false).on_click(cx.listener(
+                btn_ghost_sm(("folder-cancel", 0), "Cancel").on_click(cx.listener(
                     |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.cancel_new_folder();
@@ -1396,60 +1342,28 @@ impl PyloraApp {
                     .child(device.endpoint.clone()),
             )
             .child(
-                div()
-                    .id(("import-discovered-row", index))
+                btn_secondary_sm(("import-discovered-row", index), "Import")
                     .w(px(72.))
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::surface()))
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .text_color(rgb(theme::accent()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_xs()
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.import_discovered(index);
                         cx.notify();
-                    }))
-                    .child("Import"),
+                    })),
             )
             .child(
-                div()
-                    .id(("launch-discovered-row", index))
-                    .w(px(72.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(if locked {
-                        rgb(theme::surface())
-                    } else {
-                        rgb(theme::accent())
-                    })
-                    .text_color(if locked {
-                        rgb(theme::muted())
-                    } else {
-                        rgb(theme::canvas())
-                    })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_xs()
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.85))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.state.launch_discovered(index);
-                        cx.notify();
-                    }))
-                    .child(if locked { "Locked" } else { "Launch" }),
+                if locked {
+                    btn_secondary_sm(("launch-discovered-row", index), "Locked")
+                } else {
+                    btn_primary_sm(("launch-discovered-row", index), "Launch")
+                }
+                .w(px(72.))
+                .flex_none()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.state.launch_discovered(index);
+                    cx.notify();
+                })),
             )
     }
     fn table_header(&self) -> Div {
@@ -1605,34 +1519,17 @@ impl PyloraApp {
                     )
                     .child(tags)
                     .child(
-                        div()
-                            .id(("launch", index))
-                            .w(px(72.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(if locked {
-                                rgb(theme::surface())
-                            } else {
-                                rgb(theme::accent())
-                            })
-                            .text_color(if locked {
-                                rgb(theme::muted())
-                            } else {
-                                rgb(theme::canvas())
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.85))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.launch(launch_id);
-                                cx.notify();
-                            }))
-                            .child(if locked { "Locked" } else { "Launch" }),
+                        if locked {
+                            btn_secondary_sm(("launch", index), "Locked")
+                        } else {
+                            btn_primary_sm(("launch", index), "Launch")
+                        }
+                        .w(px(72.))
+                        .flex_none()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.launch(launch_id);
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -1659,31 +1556,10 @@ impl PyloraApp {
     }
 
     fn new_connection_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let locked = self.state.locked;
-        div()
-            .id("new-connection")
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_xs()
-            .bg(if locked {
-                rgb(theme::surface())
-            } else {
-                rgb(theme::accent())
-            })
-            .text_color(if locked {
-                rgb(theme::muted())
-            } else {
-                rgb(theme::canvas())
-            })
-            .font_weight(FontWeight::SEMIBOLD)
-            .hover(|style| style.opacity(0.88))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.open_add_connection();
-                cx.notify();
-            }))
-            .child("+ New")
+        btn_primary_sm(("new-connection", 0), "+ New").on_click(cx.listener(|this, _, _, cx| {
+            this.state.open_add_connection();
+            cx.notify();
+        }))
     }
 
     fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2016,15 +1892,7 @@ impl PyloraApp {
 
     /// Centered Settings popup: left category rail, right scrolling content.
     fn settings_modal(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .bg(gpui::black().opacity(0.72))
+        modal_scrim()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2033,25 +1901,38 @@ impl PyloraApp {
                 }),
             )
             .child(
-                div()
+                modal_card(1240., 860.)
                     .id("settings-modal")
-                    .w_full()
-                    .h_full()
-                    .max_w(px(1240.))
-                    .max_h(px(860.))
                     .min_w(px(620.))
                     .min_h(px(460.))
-                    .flex()
-                    .flex_row()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .bg(rgb(theme::panel()))
-                    .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.settings_rail(cx))
-                    .child(self.settings_pane(cx)),
+                    .child(modal_header(
+                        "Settings",
+                        "Preferences · never in Git",
+                        btn_ghost(("close-settings", 0), "✕").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.state.close_settings();
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(self.settings_rail(cx))
+                            .child(self.settings_pane(cx)),
+                    )
+                    .child(modal_footer(vec![
+                        btn_secondary(("settings-footer-close", 0), "Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.close_settings();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ])),
             )
     }
 
@@ -2068,28 +1949,7 @@ impl PyloraApp {
             .gap_1()
             .bg(rgb(theme::canvas()))
             .border_r_1()
-            .border_color(rgb(theme::border()))
-            .child(
-                div()
-                    .px_1()
-                    .pb_2()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::text()))
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::muted()))
-                            .child("Preferences · never in Git"),
-                    ),
-            );
+            .border_color(rgb(theme::border()));
 
         for (index, section) in SettingsSection::ALL.into_iter().enumerate() {
             let active = self.state.settings_section == section;
@@ -2167,36 +2027,20 @@ impl PyloraApp {
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
+                    .flex_col()
+                    .gap_0p5()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::text()))
-                                    .child(section.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::muted()))
-                                    .child(section.subtitle()),
-                            ),
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(section.label()),
                     )
                     .child(
-                        settings_pill(("close-settings", 0), "Close (Esc)", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.state.close_settings();
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::muted()))
+                            .child(section.subtitle()),
                     ),
             )
             .child(content)
@@ -2302,36 +2146,47 @@ impl PyloraApp {
 
     /// Workspace Identities modal: personal identities plus active-vault ones.
     fn identities_modal(&self, cx: &mut Context<Self>) -> Div {
+        let tab = self.state.identities_tab;
         let mut tabs = div().flex().flex_row().items_center().gap_2().flex_wrap();
-        for (index, tab) in IdentitiesTab::ALL.into_iter().enumerate() {
-            let active = self.state.identities_tab == tab;
+        for (index, candidate) in IdentitiesTab::ALL.into_iter().enumerate() {
+            let active = tab == candidate;
             tabs = tabs.child(
                 settings_pill(
                     ("identities-tab", index),
-                    &tab.label(&self.state.active_vault.name),
+                    &candidate.label(&self.state.active_vault.name),
                     active,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.set_identities_tab(tab);
+                    this.state.set_identities_tab(candidate);
                     cx.notify();
                 })),
             );
         }
 
-        let content = match self.state.identities_tab {
+        let content = match tab {
             IdentitiesTab::Personal => self.identities_personal_tab(cx),
             IdentitiesTab::Vault => self.identities_vault_tab(cx),
         };
+        let primary = match tab {
+            IdentitiesTab::Personal => {
+                btn_primary(("identities-footer-new", 0), "+ New Personal Identity").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.state.open_personal_identity_form_add();
+                        cx.notify();
+                    }),
+                )
+            }
+            IdentitiesTab::Vault => {
+                btn_primary(("identities-footer-new", 1), "+ New Vault Identity").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.state.open_identity_form_add();
+                        cx.notify();
+                    }),
+                )
+            }
+        };
 
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .bg(gpui::black().opacity(0.72))
+        modal_scrim()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2340,61 +2195,30 @@ impl PyloraApp {
                 }),
             )
             .child(
-                div()
+                modal_card(1080., 780.)
                     .id("identities-modal")
-                    .w_full()
-                    .h_full()
-                    .max_w(px(1080.))
-                    .max_h(px(780.))
                     .min_w(px(620.))
                     .min_h(px(420.))
-                    .flex()
-                    .flex_col()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .bg(rgb(theme::panel()))
-                    .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(modal_header(
+                        "Identities",
+                        "Personal identities stay local; vault identities stay in Git.",
+                        btn_ghost(("close-identities", 0), "✕").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.state.close_identities_modal();
+                                cx.notify();
+                            },
+                        )),
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
                             .px_5()
-                            .py_4()
+                            .py_3()
                             .flex_none()
                             .border_b_1()
                             .border_color(rgb(theme::border()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme::text()))
-                                            .child("Identities"),
-                                    )
-                                    .child(div().text_xs().text_color(rgb(theme::muted())).child(
-                                        "Personal identities stay local; vault identities \
-                                                 stay in Git.",
-                                    )),
-                            )
-                            .child(
-                                settings_pill(("close-identities", 0), "Close (Esc)", false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.close_identities_modal();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(tabs),
                     )
-                    .child(div().px_5().py_3().flex_none().child(tabs))
                     .child(
                         div()
                             .id("identities-content")
@@ -2407,31 +2231,27 @@ impl PyloraApp {
                             .flex_col()
                             .gap_3()
                             .child(content),
-                    ),
+                    )
+                    .child(modal_footer(vec![
+                        btn_secondary(("identities-footer-close", 0), "Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.close_identities_modal();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        primary.into_any_element(),
+                    ])),
             )
     }
 
     /// Personal identities: reusable across every vault, never in Git.
     fn identities_personal_tab(&self, cx: &mut Context<Self>) -> Div {
-        let mut tab = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+        let mut tab = div().flex().flex_col().gap_3().child(
+            div().text_xs().text_color(rgb(theme::muted())).child(
                 "Stored locally (~/.config/pylora/identities.json, 0600) — never pushed to \
                  Git. Reusable across your Personal Vault and every Shared Team Vault.",
-            ))
-            .child(
-                settings_pill(
-                    ("personal-identity-new", 0),
-                    "+ New Personal Identity",
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.open_personal_identity_form_add();
-                    cx.notify();
-                })),
-            );
+            ),
+        );
 
         if self.state.personal_identities.is_empty() {
             tab = tab.child(empty_state(
@@ -2450,22 +2270,12 @@ impl PyloraApp {
 
     /// Vault identities: one-click personal linking, Git-safe editing.
     fn identities_vault_tab(&self, cx: &mut Context<Self>) -> Div {
-        let mut tab = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+        let mut tab = div().flex().flex_col().gap_3().child(
+            div().text_xs().text_color(rgb(theme::muted())).child(
                 "Scoped to this vault. Link any Team Slot to one of your Personal Identities \
                  in 1 click — zero personal data enters Git.",
-            ))
-            .child(
-                settings_pill(("identity-new", 0), "+ New Vault Identity", false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.state.open_identity_form_add();
-                        cx.notify();
-                    }),
-                ),
-            );
+            ),
+        );
 
         if self.state.identities.is_empty() {
             tab = tab.child(empty_state(
@@ -2493,7 +2303,6 @@ impl PyloraApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = identity.id;
-        let confirming = self.state.pending_delete_personal_identity_id == Some(id);
         let surface: Hsla = rgb(theme::surface()).into();
         let badges = div()
             .flex()
@@ -2511,48 +2320,28 @@ impl PyloraApp {
                 surface,
             ));
 
-        let mut actions = div()
+        let actions = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_1()
             .flex_none()
             .child(
-                settings_pill(("personal-identity-edit", index), "Edit", false).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                btn_secondary_sm(("personal-identity-edit", index), "Edit").on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.state.open_personal_identity_form_edit(id);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                btn_danger_subtle_sm(("personal-identity-delete", index), "Delete").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.request_delete_personal_identity(id);
                         cx.notify();
                     }),
                 ),
-            )
-            .child(
-                settings_pill(
-                    ("personal-identity-delete", index),
-                    if confirming {
-                        "Confirm Delete"
-                    } else {
-                        "Delete"
-                    },
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.state.pending_delete_personal_identity_id == Some(id) {
-                        this.state.delete_personal_identity(id);
-                    } else {
-                        this.state.request_delete_personal_identity(id);
-                    }
-                    cx.notify();
-                })),
             );
-        if confirming {
-            actions = actions.child(
-                settings_pill(("personal-identity-delete-cancel", index), "Cancel", false)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.cancel_delete_personal_identity();
-                        cx.notify();
-                    })),
-            );
-        }
 
         div()
             .id(("personal-identity", index))
@@ -2594,7 +2383,6 @@ impl PyloraApp {
     ) -> Stateful<Div> {
         let id = identity.id;
         let overridden = self.state.has_identity_override(id);
-        let confirming = self.state.pending_delete_identity_id == Some(id);
         let resolved = self.state.resolved_identity(id);
         let surface: Hsla = rgb(theme::surface()).into();
 
@@ -2685,7 +2473,7 @@ impl PyloraApp {
             .gap_1()
             .flex_none()
             .child(
-                settings_pill(("identity-edit", index), "Edit", false).on_click(cx.listener(
+                btn_secondary_sm(("identity-edit", index), "Edit").on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.state.open_identity_form_edit(id);
                         cx.notify();
@@ -2693,7 +2481,7 @@ impl PyloraApp {
                 )),
             )
             .child(
-                settings_pill(("identity-override", index), "Override Locally", false).on_click(
+                btn_secondary_sm(("identity-override", index), "Override Locally").on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.state.open_identity_override(id);
                         cx.notify();
@@ -2702,42 +2490,22 @@ impl PyloraApp {
             );
         if overridden {
             actions = actions.child(
-                settings_pill(("identity-clear-override", index), "Clear Override", false)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.clear_identity_override(id);
-                        cx.notify();
-                    })),
-            );
-        }
-        actions = actions.child(
-            settings_pill(
-                ("identity-delete", index),
-                if confirming {
-                    "Confirm Delete"
-                } else {
-                    "Delete"
-                },
-                false,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.state.pending_delete_identity_id == Some(id) {
-                    this.state.delete_identity(id);
-                } else {
-                    this.state.request_delete_identity(id);
-                }
-                cx.notify();
-            })),
-        );
-        if confirming {
-            actions = actions.child(
-                settings_pill(("identity-delete-cancel", index), "Cancel", false).on_click(
+                btn_ghost_sm(("identity-clear-override", index), "Clear Override").on_click(
                     cx.listener(move |this, _, _, cx| {
-                        this.state.cancel_delete_identity();
+                        this.state.clear_identity_override(id);
                         cx.notify();
                     }),
                 ),
             );
         }
+        actions = actions.child(
+            btn_danger_subtle_sm(("identity-delete", index), "Delete").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.request_delete_identity(id);
+                    cx.notify();
+                },
+            )),
+        );
 
         div()
             .id(("identity", index))
@@ -2820,7 +2588,7 @@ impl PyloraApp {
                 .items_center()
                 .gap_2()
                 .child(
-                    settings_pill(("identity-override-save", 0), "Save Override", true).on_click(
+                    btn_primary_sm(("identity-override-save", 0), "Save Override").on_click(
                         cx.listener(|this, _, _, cx| {
                             this.state.save_identity_override();
                             cx.notify();
@@ -2949,7 +2717,7 @@ impl PyloraApp {
                 .items_center()
                 .gap_2()
                 .child(
-                    settings_pill((save_id, 0), "Save Identity", true).on_click(cx.listener(
+                    btn_primary((save_id, 0), "Save Identity").on_click(cx.listener(
                         move |this, _, _, cx| {
                             match scope {
                                 IdentityFormScope::Vault => this.state.save_identity_form(),
@@ -2962,7 +2730,7 @@ impl PyloraApp {
                     )),
                 )
                 .child(
-                    settings_pill((cancel_id, 0), "Cancel", false).on_click(cx.listener(
+                    btn_secondary((cancel_id, 0), "Cancel").on_click(cx.listener(
                         move |this, _, _, cx| {
                             match scope {
                                 IdentityFormScope::Vault => this.state.cancel_identity_form(),
@@ -3223,11 +2991,12 @@ impl PyloraApp {
                             .gap_2()
                             .when(remote_active, |this| {
                                 this.child(
-                                    settings_pill(("git-remote-save", 0), "Save Remote", true)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    btn_primary_sm(("git-remote-save", 0), "Save Remote").on_click(
+                                        cx.listener(|this, _, _, cx| {
                                             this.state.save_git_remote();
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 )
                                 .child(
                                     settings_pill(("git-remote-cancel", 0), "Cancel", false)
@@ -3404,15 +3173,12 @@ impl PyloraApp {
         }
 
         card.child(
-            settings_pill(
-                ("encrypt-vault", 0),
-                "Encrypt Vault",
-                encryption.is_active(),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.submit_vault_encryption();
-                cx.notify();
-            })),
+            btn_primary(("encrypt-vault", 0), "Encrypt Vault").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.state.submit_vault_encryption();
+                    cx.notify();
+                },
+            )),
         )
         .child(div().text_xs().text_color(rgb(theme::muted())).child(
             "Enter encrypts · Esc clears both fields · the password is zeroized right after \
@@ -3455,25 +3221,30 @@ impl PyloraApp {
             .items_center()
             .gap_2()
             .child(
-                settings_pill((id, 0), "Pull", false).on_click(cx.listener(|this, _, _, cx| {
+                btn_secondary_sm((id, 0), "Pull").on_click(cx.listener(|this, _, _, cx| {
                     this.state.git_pull();
                     cx.notify();
                 })),
             )
             .child(
-                settings_pill((id, 1), "Push", false).on_click(cx.listener(|this, _, _, cx| {
+                btn_secondary_sm((id, 1), "Push").on_click(cx.listener(|this, _, _, cx| {
                     this.state.git_push();
                     cx.notify();
                 })),
             )
             .child(
-                settings_pill((id, 2), "Commit", dirty).on_click(cx.listener(|this, _, _, cx| {
+                if dirty {
+                    btn_primary_sm((id, 2), "Commit")
+                } else {
+                    btn_secondary_sm((id, 2), "Commit")
+                }
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.state.git_commit_all();
                     cx.notify();
                 })),
             )
             .child(
-                settings_pill((id, 3), "Refresh", false).on_click(cx.listener(|this, _, _, cx| {
+                btn_secondary_sm((id, 3), "Refresh").on_click(cx.listener(|this, _, _, cx| {
                     this.state.git_refresh();
                     cx.notify();
                 })),
@@ -3530,102 +3301,70 @@ impl PyloraApp {
         );
         let last = self.state.tour.is_last();
 
-        let mut nav = div().flex().flex_row().items_center().gap_2();
+        let mut nav = Vec::new();
+        nav.push(
+            btn_secondary(("tour-skip", 0), "Skip")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.dismiss_tour();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
         if self.state.tour.step > 0 {
-            nav = nav.child(
-                settings_pill(("tour-back", 0), "Back", false).on_click(cx.listener(
-                    |this, _, _, cx| {
+            nav.push(
+                btn_secondary(("tour-back", 0), "Back")
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.state.tour_prev();
                         cx.notify();
-                    },
-                )),
+                    }))
+                    .into_any_element(),
             );
         }
-        nav = nav.child(
-            settings_pill(("tour-next", 0), if last { "Finish" } else { "Next" }, true).on_click(
-                cx.listener(move |this, _, _, cx| {
+        nav.push(
+            btn_primary(("tour-next", 0), if last { "Finish" } else { "Next" })
+                .on_click(cx.listener(move |this, _, _, cx| {
                     if last {
                         this.state.dismiss_tour();
                     } else {
                         this.state.tour_next();
                     }
                     cx.notify();
-                }),
-            ),
+                }))
+                .into_any_element(),
         );
 
-        let actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                settings_pill(("tour-skip", 0), "Skip", false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.state.dismiss_tour();
-                        cx.notify();
-                    },
-                )),
+        modal_scrim()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.dismiss_tour();
+                    cx.notify();
+                }),
             )
-            .child(nav);
-
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().opacity(0.72))
             .child(
-                div()
+                modal_card(620., 560.)
                     .id("tour-modal")
-                    .w(px(620.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_6()
-                    .rounded_md()
-                    .bg(rgb(theme::panel()))
-                    .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .shadow_lg()
+                    .h_auto()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(modal_header(
+                        step.title,
+                        position,
+                        btn_ghost(("tour-close", 0), "✕").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.state.dismiss_tour();
+                                cx.notify();
+                            },
+                        )),
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::accent()))
-                                    .child(position),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::muted()))
-                                    .child("Esc to dismiss"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::text()))
-                            .child(step.title),
-                    )
-                    .child(
-                        div()
+                            .px_5()
+                            .py_4()
                             .text_sm()
                             .text_color(rgb(theme::muted()))
                             .child(step.description),
                     )
-                    .child(actions),
+                    .child(modal_footer(nav)),
             )
     }
 
@@ -4372,124 +4111,76 @@ impl PyloraApp {
             details = details.child(field_row("SSH tier", tier));
         }
 
-        if matches!(conn.protocol, pylora_core::ProtocolKind::Ssh) {
-            let is_probing = self.state.probing_connection_id == Some(conn.id);
-            let probe_color = if is_probing {
-                rgb(theme::amber())
-            } else {
-                rgb(theme::accent())
-            };
-            details = details.child(
-                div()
-                    .id("probe-ssh")
-                    .mt_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(theme::surface()))
-                    .border_1()
-                    .border_color(probe_color)
-                    .text_xs()
-                    .text_color(probe_color)
-                    .hover(|style| style.opacity(0.85))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let Some((conn_id, host, port)) = this.state.begin_ssh_probe() else {
-                            cx.notify();
-                            return;
-                        };
-                        // Repaint "Probing…" and the status bar before the probe runs.
+        let is_probing = self.state.probing_connection_id == Some(conn.id);
+        let conn_id = conn.id;
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .mt_3();
+        actions = actions
+            .child(
+                btn_primary_sm(
+                    ("launch-connection", 0),
+                    if locked { "Locked" } else { "Launch" },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.launch(conn_id);
+                    cx.notify();
+                })),
+            )
+            .child(
+                btn_secondary_sm(("edit-connection", 0), "Edit").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.open_edit_connection();
                         cx.notify();
-                        cx.spawn(async move |this, cx| {
-                            let result =
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        pylora_launcher::probe_ssh_algorithms(&host, port)
-                                    })
-                                    .await;
-                            let _ = this.update(cx, |view, cx| {
-                                view.state.finish_ssh_probe(conn_id, result);
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    }))
-                    .child(if is_probing {
+                    },
+                )),
+            );
+        if matches!(conn.protocol, pylora_core::ProtocolKind::Ssh) {
+            actions = actions.child(
+                btn_secondary_sm(
+                    ("probe-ssh", 0),
+                    if is_probing {
                         "Probing…"
                     } else {
-                        "Probe SSH Ciphers"
-                    }),
-            );
-        }
-
-        details = details.child(
-            div()
-                .id("edit-connection")
-                .mt_2()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(theme::surface()))
-                .border_1()
-                .border_color(rgb(theme::accent()))
-                .text_xs()
-                .text_color(rgb(theme::accent()))
-                .hover(|style| style.opacity(0.85))
+                        "Probe SSH"
+                    },
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.open_edit_connection();
-                    cx.notify();
-                }))
-                .child("Edit"),
-        );
-
-        let confirming = self.state.pending_delete_id == Some(conn.id);
-        let mut delete_row = div().flex().flex_row().items_center().gap_2().mt_2();
-        delete_row = delete_row.child(
-            div()
-                .id("delete-connection")
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(theme::panel()))
-                .border_1()
-                .border_color(rgb(theme::red()))
-                .text_xs()
-                .text_color(rgb(theme::red()))
-                .hover(|style| style.bg(rgb(theme::surface())))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.delete_selected_connection();
-                    cx.notify();
-                }))
-                .child(if confirming {
-                    "Confirm Delete"
-                } else {
-                    "Delete"
-                }),
-        );
-        if confirming {
-            delete_row = delete_row.child(
-                div()
-                    .id("cancel-delete")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(theme::surface()))
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .text_xs()
-                    .text_color(rgb(theme::muted()))
-                    .hover(|style| style.opacity(0.85))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.cancel_pending_delete();
+                    let Some((conn_id, host, port)) = this.state.begin_ssh_probe() else {
                         cx.notify();
-                    }))
-                    .child("Cancel"),
+                        return;
+                    };
+                    // Repaint "Probing…" and the status bar before the probe runs.
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(
+                                async move { pylora_launcher::probe_ssh_algorithms(&host, port) },
+                            )
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.state.finish_ssh_probe(conn_id, result);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                })),
             );
         }
-        details = details.child(delete_row);
+        actions = actions.child(
+            btn_danger_subtle(("delete-connection", 0), "Delete").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.state.request_delete_selected_connection();
+                    cx.notify();
+                },
+            )),
+        );
+        details = details.child(actions);
 
         if self.state.locked {
             details = details.child(
@@ -4676,10 +4367,8 @@ impl PyloraApp {
         for (index, commit) in history.iter().enumerate() {
             let short: String = commit.hash.chars().take(7).collect();
             let expanded = self.state.expanded_commit_hash.as_deref() == Some(commit.hash.as_str());
-            let pending = self.state.pending_revert_hash.as_deref() == Some(commit.hash.as_str());
             let inspect_hash = commit.hash.clone();
             let request_hash = commit.hash.clone();
-            let confirm_hash = commit.hash.clone();
 
             let mut card = div()
                 .id(("commit", index))
@@ -4761,37 +4450,13 @@ impl PyloraApp {
                             .items_center()
                             .gap_2()
                             .pt_1()
-                            .when(pending, |this| {
-                                this.child(
-                                    settings_pill(
-                                        ("revert-confirm", index),
-                                        "Confirm Revert",
-                                        true,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.state.confirm_revert_commit(&confirm_hash);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    settings_pill(("revert-cancel", index), "Cancel", false)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.cancel_revert_commit();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(!pending, |this| {
-                                this.child(
-                                    settings_pill(("revert-commit", index), "Revert Commit", false)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.request_revert_commit(request_hash.clone());
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .child(
+                                btn_danger_subtle_sm(("revert-commit", index), "Revert Commit")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.request_revert_commit(request_hash.clone());
+                                        cx.notify();
+                                    })),
+                            ),
                     );
                 }
             }
@@ -4806,14 +4471,10 @@ impl PyloraApp {
     fn vault_git_modal(&self, cx: &mut Context<Self>) -> Div {
         let locked = self.state.locked;
         let selected = self.state.vault_git_selected_hash.clone();
-        let pending = self.state.pending_revert_hash.is_some();
-        let (status_label, status_color) = if self.state.git_status.is_empty() {
-            ("Working tree clean".to_owned(), theme::green())
+        let status_label = if self.state.git_status.is_empty() {
+            "Working tree clean".to_owned()
         } else {
-            (
-                format!("{} changed file(s)", self.state.git_status.len()),
-                theme::amber(),
-            )
+            format!("{} changed file(s)", self.state.git_status.len())
         };
         let title = format!(
             "Vault Git History — {} ({})",
@@ -4931,28 +4592,9 @@ impl PyloraApp {
                     .text_color(rgb(theme::muted()))
                     .child("Locked"),
             );
-        } else if pending {
-            footer_actions = footer_actions
-                .child(
-                    settings_pill(("vault-git-revert-confirm", 0), "Confirm Revert", true)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(hash) = this.state.vault_git_selected_hash.clone() {
-                                this.state.confirm_revert_commit(&hash);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    settings_pill(("vault-git-revert-cancel", 0), "Cancel", false).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.state.cancel_revert_commit();
-                            cx.notify();
-                        }),
-                    ),
-                );
         } else if let Some(hash) = selected.clone() {
             footer_actions = footer_actions.child(
-                settings_pill(("vault-git-revert", 0), "Revert Commit", false).on_click(
+                btn_danger_subtle_sm(("vault-git-revert", 0), "Revert Commit").on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.state.request_revert_commit(hash.clone());
                         cx.notify();
@@ -4961,15 +4603,18 @@ impl PyloraApp {
             );
         }
 
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .bg(gpui::black().opacity(0.72))
+        let note = div()
+            .flex_1()
+            .min_w(px(0.))
+            .text_xs()
+            .text_color(rgb(theme::muted()))
+            .child(if locked {
+                "Vault locked — unlock it before reverting a commit"
+            } else {
+                "Click a commit to read its patch · revert restores it as a new commit"
+            });
+
+        modal_scrim()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -4978,86 +4623,30 @@ impl PyloraApp {
                 }),
             )
             .child(
-                div()
+                modal_card(1160., 820.)
                     .id("vault-git-modal")
-                    .w_full()
-                    .h_full()
-                    .max_w(px(1160.))
-                    .max_h(px(820.))
                     .min_w(px(640.))
                     .min_h(px(420.))
-                    .flex()
-                    .flex_col()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .bg(rgb(theme::panel()))
-                    .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child(modal_header(
+                        title,
+                        format!(
+                            "{status_label} · {} commit(s)",
+                            self.state.git_history.len()
+                        ),
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(rgb(theme::border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme::text()))
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .text_xs()
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(rgb(theme::surface()))
-                                                    .border_1()
-                                                    .border_color(rgb(status_color))
-                                                    .text_color(rgb(status_color))
-                                                    .child(status_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(theme::muted()))
-                                                    .child(format!(
-                                                        "{} commit(s)",
-                                                        self.state.git_history.len()
-                                                    )),
-                                            ),
-                                    ),
-                            )
                             .child(self.git_action_buttons("vault-git-action", cx))
-                            .child(
-                                settings_pill(("vault-git-close", 0), "Close", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.state.close_vault_git_modal();
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
+                            .child(btn_ghost(("vault-git-close", 0), "✕").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.state.close_vault_git_modal();
+                                    cx.notify();
+                                },
+                            ))),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -5067,30 +4656,10 @@ impl PyloraApp {
                             .child(commits)
                             .child(diff_pane),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .px_4()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(rgb(theme::border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_xs()
-                                    .text_color(rgb(theme::muted()))
-                                    .child(if locked {
-                                        "Vault locked — unlock it before reverting a commit"
-                                    } else {
-                                        "Click a commit to read its patch · revert restores it as a new commit"
-                                    }),
-                            )
-                            .child(footer_actions),
-                    ),
+                    .child(modal_footer(vec![
+                        note.into_any_element(),
+                        footer_actions.into_any_element(),
+                    ])),
             )
     }
 
@@ -5298,6 +4867,47 @@ impl PyloraApp {
         content
     }
 
+    /// Unified confirmation modal for every destructive action.
+    fn confirm_dialog_modal(&self, dialog: &ConfirmDialogState, cx: &mut Context<Self>) -> Div {
+        let footer = vec![
+            btn_secondary(("confirm-cancel", 0), "Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.cancel_confirm_dialog();
+                    cx.notify();
+                }))
+                .into_any_element(),
+            btn_danger(("confirm-accept", 0), dialog.confirm_label())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.confirm_pending_action();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ];
+
+        modal_scrim().child(
+            modal_card(460., 360.)
+                .id("confirm-dialog")
+                .h_auto()
+                .child(modal_header(
+                    dialog.title(),
+                    "Enter confirms · Escape cancels",
+                    btn_ghost(("confirm-close", 0), "✕").on_click(cx.listener(|this, _, _, cx| {
+                        this.state.cancel_confirm_dialog();
+                        cx.notify();
+                    })),
+                ))
+                .child(
+                    div()
+                        .px_5()
+                        .py_4()
+                        .text_sm()
+                        .text_color(rgb(theme::text()))
+                        .child(dialog.message()),
+                )
+                .child(modal_footer(footer)),
+        )
+    }
+
     /// Open modal, rendered above the three bands.
     fn modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(form) = self.state.connection_form.as_ref() {
@@ -5427,7 +5037,7 @@ impl PyloraApp {
             rows = rows.child(row);
         }
 
-        let mut content = div()
+        let mut body = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -5437,38 +5047,39 @@ impl PyloraApp {
             ))
             .child(rows);
         if let Some(error) = form.error.as_deref() {
-            content = content.child(banner(error, rgb(theme::red()).into()));
+            body = body.child(banner(error, rgb(theme::red()).into()));
         }
-        content = content.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    settings_pill(("vault-create-cancel", 0), "Cancel", false).on_click(
-                        cx.listener(|this, _, _, cx| {
+
+        modal_scrim().child(
+            modal_card(560., 760.)
+                .id("vault-create-modal")
+                .h_auto()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(modal_header(
+                    "New Vault",
+                    "A Git repository under the Pylora vaults folder",
+                    btn_ghost(("vault-create-close", 0), "✕").on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.state.cancel_vault_create();
                             cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    settings_pill(("vault-create-submit", 0), "Create Vault", true).on_click(
-                        cx.listener(|this, _, _, cx| {
+                        },
+                    )),
+                ))
+                .child(div().px_5().py_4().flex().flex_col().gap_2().child(body))
+                .child(modal_footer(vec![
+                    btn_secondary(("vault-create-cancel", 0), "Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.cancel_vault_create();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    btn_primary(("vault-create-submit", 0), "Create Vault")
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.state.create_vault();
                             cx.notify();
-                        }),
-                    ),
-                ),
-        );
-
-        modal_shell(
-            "New Vault",
-            "A Git repository under the Pylora vaults folder",
-            px(560.),
-            content,
+                        }))
+                        .into_any_element(),
+                ])),
         )
     }
 
@@ -5513,7 +5124,7 @@ impl PyloraApp {
             );
         }
 
-        let mut content = div()
+        let mut body = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -5523,7 +5134,7 @@ impl PyloraApp {
             ))
             .child(rows);
         if form.cloning {
-            content = content.child(
+            body = body.child(
                 div()
                     .px_2()
                     .py_1()
@@ -5537,45 +5148,46 @@ impl PyloraApp {
             );
         }
         if let Some(error) = form.error.as_deref() {
-            content = content.child(banner(error, rgb(theme::red()).into()));
+            body = body.child(banner(error, rgb(theme::red()).into()));
         }
-        content = content.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    settings_pill(("vault-clone-cancel", 0), "Cancel", false).on_click(
-                        cx.listener(|this, _, _, cx| {
+
+        modal_scrim().child(
+            modal_card(620., 640.)
+                .id("vault-clone-modal")
+                .h_auto()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(modal_header(
+                    "Clone Git Vault",
+                    "Clone a shared team vault from GitHub, GitLab or Gitea",
+                    btn_ghost(("vault-clone-close", 0), "✕").on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.state.cancel_vault_clone();
                             cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    settings_pill(
+                        },
+                    )),
+                ))
+                .child(div().px_5().py_4().flex().flex_col().gap_2().child(body))
+                .child(modal_footer(vec![
+                    btn_secondary(("vault-clone-cancel", 0), "Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.cancel_vault_clone();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    btn_primary(
                         ("vault-clone-submit", 0),
                         if form.cloning {
                             "Cloning…"
                         } else {
                             "Clone Git Vault"
                         },
-                        !form.cloning,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_clone_vault(cx);
                         cx.notify();
-                    })),
-                ),
-        );
-
-        modal_shell(
-            "Clone Git Vault",
-            "Clone a shared team vault from GitHub, GitLab or Gitea",
-            px(620.),
-            content,
+                    }))
+                    .into_any_element(),
+                ])),
         )
     }
 
@@ -5609,97 +5221,36 @@ impl PyloraApp {
             body = body.child(banner(error, rgb(theme::red()).into()));
         }
 
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_6()
-            .py_3()
-            .flex_none()
-            .bg(rgb(theme::canvas()))
-            .border_t_1()
-            .border_color(rgb(theme::border()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .text_color(rgb(theme::muted()))
-                    .child(
-                        "Enter saves · Esc cancels · Tab moves focus · Ctrl+V pastes · Ctrl+U clears",
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(self.form_button(form, FormField::Cancel, cx))
-                    .child(self.form_button(form, FormField::Save, cx)),
-            );
+        let footer = modal_footer(vec![
+            btn_secondary(("form-footer-cancel", 0), "Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.cancel_connection_form();
+                    cx.notify();
+                }))
+                .into_any_element(),
+            btn_primary(("form-footer-save", 0), "Save")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.save_connection_form();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ]);
 
-        let scrim: Hsla = rgb(theme::canvas()).into();
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .bg(scrim.alpha(0.86))
-            .child(
-                div()
-                    .id("connection-form-modal")
-                    .w_full()
-                    .h_full()
-                    .max_w(px(980.))
-                    .max_h(px(840.))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .bg(rgb(theme::panel()))
-                    .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .px_6()
-                            .py_4()
-                            .flex_none()
-                            .border_b_1()
-                            .border_color(rgb(theme::border()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::text()))
-                                    .child(form.title()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::muted()))
-                                    .child(
-                                        "Saved to the Git vault · secrets stay as references, never plaintext",
-                                    ),
-                            ),
-                    )
-                    .child(body)
-                    .child(footer),
-            )
+        modal_scrim().child(
+            modal_card(980., 840.)
+                .id("connection-form-modal")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(modal_header(
+                    form.title(),
+                    "Saved to the Git vault · secrets stay as references, never plaintext",
+                    btn_ghost(("form-close", 0), "✕").on_click(cx.listener(|this, _, _, cx| {
+                        this.state.cancel_connection_form();
+                        cx.notify();
+                    })),
+                ))
+                .child(body)
+                .child(footer),
+        )
     }
 
     fn form_field_row(
@@ -6721,47 +6272,6 @@ impl PyloraApp {
             ))
     }
 
-    fn form_button(
-        &self,
-        form: &ConnectionFormState,
-        field: FormField,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let save = field == FormField::Save;
-        let active = form.active_field == field;
-        let color = if save {
-            rgb(theme::accent())
-        } else {
-            rgb(theme::muted())
-        };
-        div()
-            .id(("form-button", field.index()))
-            .px_3()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(if save {
-                rgb(theme::accent())
-            } else {
-                rgb(theme::panel())
-            })
-            .text_color(if save { rgb(theme::canvas()) } else { color })
-            .border_1()
-            .border_color(if active { color } else { rgb(theme::border()) })
-            .hover(|style| style.opacity(0.85))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if save {
-                    this.state.save_connection_form();
-                } else {
-                    this.state.cancel_connection_form();
-                }
-                cx.notify();
-            }))
-            .child(field.label())
-    }
-
     fn unlock_modal(&self, dialog: &UnlockDialogState, cx: &mut Context<Self>) -> Div {
         let masked = if dialog.is_empty() {
             String::new()
@@ -6769,7 +6279,7 @@ impl PyloraApp {
             dialog.masked()
         };
 
-        let mut content = div()
+        let mut body = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -6784,60 +6294,37 @@ impl PyloraApp {
             ));
 
         if let Some(error) = dialog.error.as_deref() {
-            content = content.child(banner(error, rgb(theme::red()).into()));
+            body = body.child(banner(error, rgb(theme::red()).into()));
         }
 
-        content = content.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    div()
-                        .id("unlock-submit")
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(theme::accent()))
-                        .text_color(rgb(theme::canvas()))
-                        .hover(|style| style.opacity(0.85))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.submit_unlock();
-                            cx.notify();
-                        }))
-                        .child("Unlock"),
-                )
-                .child(
-                    div()
-                        .id("unlock-cancel")
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(rgb(theme::canvas()))
-                        .text_color(rgb(theme::muted()))
-                        .border_1()
-                        .border_color(rgb(theme::border()))
-                        .hover(|style| style.bg(rgb(theme::surface())))
+        modal_scrim().child(
+            modal_card(480., 420.)
+                .id("unlock-modal")
+                .h_auto()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(modal_header(
+                    "Unlock Vault",
+                    "ML-KEM-1024 + X25519 VMK · XChaCha20-Poly1305 per-file encryption at rest",
+                    btn_ghost(("unlock-close", 0), "✕").on_click(cx.listener(|this, _, _, cx| {
+                        this.state.cancel_unlock_dialog();
+                        cx.notify();
+                    })),
+                ))
+                .child(div().px_5().py_4().flex().flex_col().gap_2().child(body))
+                .child(modal_footer(vec![
+                    btn_secondary(("unlock-cancel", 0), "Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.cancel_unlock_dialog();
                             cx.notify();
                         }))
-                        .child("Cancel"),
-                ),
-        );
-
-        modal_shell(
-            "Unlock Vault",
-            "ML-KEM-1024 + X25519 VMK · XChaCha20-Poly1305 per-file encryption at rest",
-            px(480.),
-            content,
+                        .into_any_element(),
+                    btn_primary(("unlock-submit", 0), "Unlock")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.submit_unlock();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ])),
         )
     }
 
@@ -6954,6 +6441,18 @@ impl Render for PyloraApp {
                 if !this.cursor_visible {
                     this.cursor_visible = true;
                     cx.notify();
+                }
+                // The confirmation modal outranks every other layer: it owns
+                // Enter (confirm) and Escape (cancel), so a destructive action
+                // can never fire from a keystroke aimed at the modal below.
+                if this.state.confirm_dialog.is_some() {
+                    this.state.dialog_key(
+                        keystroke.key.as_str(),
+                        keystroke.key_char.as_deref(),
+                        keystroke.modifiers.shift,
+                    );
+                    cx.notify();
+                    return;
                 }
                 // Esc closes the Vault Git History modal and the floating
                 // context menu from anywhere.
@@ -7194,6 +6693,11 @@ impl Render for PyloraApp {
         if let Some(modal) = self.modal(cx) {
             root = root.child(modal);
         }
+        // The confirmation modal renders above every other modal, so a delete
+        // inside the Identities or Vault Git modal asks again on top of it.
+        if let Some(dialog) = self.state.confirm_dialog.clone() {
+            root = root.child(self.confirm_dialog_modal(&dialog, cx));
+        }
         // The floating context menu sits above every modal and closes on a
         // click-away backdrop.
         if let Some(menu) = self.state.context_menu.clone() {
@@ -7205,53 +6709,6 @@ impl Render for PyloraApp {
         }
         root
     }
-}
-
-/// Centered modal shell over a dimmed scrim.
-fn modal_shell(title: &str, subtitle: &str, width: Pixels, content: Div) -> Div {
-    let scrim: Hsla = rgb(theme::canvas()).into();
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(scrim.alpha(0.86))
-        .occlude()
-        .child(
-            div()
-                .w(width)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_sm()
-                .bg(rgb(theme::panel()))
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::text()))
-                                .child(title.to_owned()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::muted()))
-                                .child(subtitle.to_owned()),
-                        ),
-                )
-                .child(content),
-        )
 }
 
 /// Recessed single-line text box with a real, blinking cursor bar.
@@ -7531,6 +6988,38 @@ fn context_menu_item(
         .child(label)
 }
 
+/// Destructive menu row, tinted red so it never blends into safe actions.
+fn context_menu_item_danger(
+    id: (&'static str, usize),
+    label: &str,
+    cx: &mut Context<PyloraApp>,
+    action: impl Fn(&mut PyloraApp) + 'static,
+) -> Stateful<Div> {
+    let label = label.to_owned();
+    let red: Hsla = rgb(theme::red()).into();
+    div()
+        .id(id)
+        .px_3()
+        .py_1p5()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(theme::red()))
+        .hover(move |style| style.bg(red.alpha(0.12)).text_color(rgb(theme::red())))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.state.close_context_menu();
+            action(this);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+/// Hairline divider that separates destructive menu rows from safe ones.
+fn context_menu_divider() -> Div {
+    let border: Hsla = rgb(theme::border()).into();
+    div().h(px(1.)).my_1().mx_2().bg(border.alpha(0.6))
+}
+
 fn section_title(text: &str) -> Div {
     div()
         .text_xs()
@@ -7579,15 +7068,8 @@ fn field_row(label: &str, value: impl Into<SharedString>) -> Div {
         )
 }
 
-fn badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .bg(bg)
-        .text_color(fg)
-        .text_xs()
-        .child(label.into())
+fn badge(label: impl Into<SharedString>, fg: Hsla, _bg: Hsla) -> Div {
+    ui_badge(label, fg)
 }
 
 /// Colour one patch line of the Git inspector diff view.
@@ -7669,22 +7151,13 @@ fn banner(text: &str, color: Hsla) -> Div {
 }
 
 fn settings_card(title: &str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_sm()
-        .bg(rgb(theme::panel()))
-        .border_1()
-        .border_color(rgb(theme::border()))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::text()))
-                .child(title.to_owned()),
-        )
+    ui_card().child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::text()))
+            .child(title.to_owned()),
+    )
 }
 
 fn settings_pill(id: (&'static str, usize), label: &str, active: bool) -> Stateful<Div> {

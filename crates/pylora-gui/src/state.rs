@@ -40,10 +40,10 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::dialogs::{
-    ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
-    IdentityOverrideState, SecretAttributeKind, SecretPickerInput, SecretPickerItem,
-    SecretPickerState, UnlockDialogState, VaultCloneField, VaultCloneState, VaultCreateField,
-    VaultCreateState, VaultEncryptionState,
+    ConfirmAction, ConfirmDialogState, ConnectionFormState, EncryptionField, FormField,
+    IdentityFormField, IdentityFormState, IdentityOverrideState, SecretAttributeKind,
+    SecretPickerInput, SecretPickerItem, SecretPickerState, UnlockDialogState, VaultCloneField,
+    VaultCloneState, VaultCreateField, VaultCreateState, VaultEncryptionState,
 };
 use crate::palette::PaletteAction;
 use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
@@ -540,8 +540,8 @@ pub struct AppState {
     pub new_folder_input: Option<String>,
     /// Parent the inline folder editor creates under (`None` = top level).
     pub new_folder_parent_id: Option<Uuid>,
-    /// Folder whose inline `×` delete button awaits a second click.
-    pub pending_delete_folder_id: Option<Uuid>,
+    /// Open confirmation modal for one destructive action, if any.
+    pub confirm_dialog: Option<ConfirmDialogState>,
     /// Folders whose subtrees are folded shut in the navigator.
     pub collapsed_folders: BTreeSet<Uuid>,
     /// Vaults whose folder tree is folded shut in the navigator.
@@ -564,12 +564,6 @@ pub struct AppState {
     pub locked: bool,
     /// Whether the vault on disk is encrypted at rest.
     pub vault_encrypted: bool,
-    /// Connection whose inline `Delete` button awaits a second click.
-    pub pending_delete_id: Option<Uuid>,
-    /// Identity whose inline `Delete` button awaits a second click.
-    pub pending_delete_identity_id: Option<Uuid>,
-    /// Personal identity whose inline `Delete` button awaits a second click.
-    pub pending_delete_personal_identity_id: Option<Uuid>,
     /// Inline shared-identity editor inside the Identities modal, if open.
     pub identity_form: Option<IdentityFormState>,
     /// Inline personal-identity editor inside the Identities modal, if open.
@@ -627,8 +621,6 @@ pub struct AppState {
     pub expanded_commit_hash: Option<String>,
     /// `git show --stat` summary lines of [`Self::expanded_commit_hash`].
     pub expanded_commit_files: Vec<String>,
-    /// Commit whose `Revert Commit` button awaits a second click.
-    pub pending_revert_hash: Option<String>,
     /// Whether the dedicated Vault Git History modal is open.
     pub show_vault_git_modal: bool,
     /// Commit selected in the Vault Git History modal.
@@ -830,7 +822,7 @@ impl AppState {
             search_focused: false,
             new_folder_input: None,
             new_folder_parent_id: None,
-            pending_delete_folder_id: None,
+            confirm_dialog: None,
             collapsed_folders: BTreeSet::new(),
             collapsed_vaults: BTreeSet::new(),
             context_menu: None,
@@ -844,9 +836,6 @@ impl AppState {
             panes: PaneLayout::default(),
             locked,
             vault_encrypted,
-            pending_delete_id: None,
-            pending_delete_identity_id: None,
-            pending_delete_personal_identity_id: None,
             identity_form: None,
             personal_identity_form: None,
             identity_override: None,
@@ -884,7 +873,6 @@ impl AppState {
             git_remote_input: None,
             expanded_commit_hash: None,
             expanded_commit_files: Vec::new(),
-            pending_revert_hash: None,
             show_vault_git_modal: false,
             vault_git_selected_hash: None,
             vault_git_diff_lines: Vec::new(),
@@ -952,7 +940,7 @@ impl AppState {
             search_focused: false,
             new_folder_input: None,
             new_folder_parent_id: None,
-            pending_delete_folder_id: None,
+            confirm_dialog: None,
             collapsed_folders: BTreeSet::new(),
             collapsed_vaults: BTreeSet::new(),
             context_menu: None,
@@ -966,9 +954,6 @@ impl AppState {
             panes: PaneLayout::default(),
             locked: false,
             vault_encrypted: false,
-            pending_delete_id: None,
-            pending_delete_identity_id: None,
-            pending_delete_personal_identity_id: None,
             identity_form: None,
             personal_identity_form: None,
             identity_override: None,
@@ -1004,7 +989,6 @@ impl AppState {
             git_remote_input: None,
             expanded_commit_hash: None,
             expanded_commit_files: Vec::new(),
-            pending_revert_hash: None,
             show_vault_git_modal: false,
             vault_git_selected_hash: None,
             vault_git_diff_lines: Vec::new(),
@@ -1115,7 +1099,6 @@ impl AppState {
         self.git_remote_input = None;
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
-        self.pending_revert_hash = None;
         self.transfer_path_input.clear();
         self.transfer_input_active = false;
         self.transfer_feedback = None;
@@ -1128,7 +1111,7 @@ impl AppState {
         self.search_focused = false;
         self.new_folder_input = None;
         self.new_folder_parent_id = None;
-        self.pending_delete_folder_id = None;
+        self.confirm_dialog = None;
         self.context_menu = None;
         self.hovered_hint = None;
         self.show_vault_git_modal = false;
@@ -1145,9 +1128,6 @@ impl AppState {
         self.unlock_dialog = None;
         self.key_picker_open = false;
         self.encryption.reset();
-        self.pending_delete_id = None;
-        self.pending_delete_identity_id = None;
-        self.pending_delete_personal_identity_id = None;
         self.probing_connection_id = None;
         self.local_ssh_keys.clear();
         self.filename_template_editor = None;
@@ -1828,7 +1808,6 @@ impl AppState {
         self.show_vault_git_modal = false;
         self.vault_git_selected_hash = None;
         self.vault_git_diff_lines.clear();
-        self.pending_revert_hash = None;
     }
 
     /// Select one commit in the Vault Git History modal and load its patch.
@@ -1836,7 +1815,6 @@ impl AppState {
     /// The patch is read straight from `git show --no-color`, so ciphertext
     /// hunks of encrypted entities arrive as a placeholder and never as noise.
     pub fn select_vault_git_commit(&mut self, hash: Option<String>) {
-        self.pending_revert_hash = None;
         self.vault_git_diff_lines.clear();
         self.vault_git_selected_hash = hash.clone();
         let Some(hash) = hash else {
@@ -1929,8 +1907,6 @@ impl AppState {
         self.personal_identity_form = None;
         self.identity_form = None;
         self.identity_override = None;
-        self.pending_delete_identity_id = None;
-        self.pending_delete_personal_identity_id = None;
         self.show_settings = true;
         self.settings_section = section;
         self.git_remote_input = None;
@@ -1955,14 +1931,12 @@ impl AppState {
         self.git_remote_input = None;
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
-        self.pending_revert_hash = None;
         self.transfer_path_input.clear();
         self.transfer_input_active = false;
         self.transfer_feedback = None;
         self.identity_form = None;
         self.identity_override = None;
         self.encryption.reset();
-        self.pending_delete_identity_id = None;
     }
 
     /// Advance the welcome tour one step.
@@ -2351,9 +2325,6 @@ impl AppState {
             .filter(|id| visible.iter().any(|conn| conn.id == *id))
             .or_else(|| visible.first().map(|conn| conn.id));
         let changed = self.selected != next;
-        if changed {
-            self.pending_delete_id = None;
-        }
         self.selected = next;
         self.selected_discovered = None;
         if changed {
@@ -2452,7 +2423,6 @@ impl AppState {
     pub fn select_connection(&mut self, id: Uuid) {
         self.selected = Some(id);
         self.selected_discovered = None;
-        self.pending_delete_id = None;
         self.refresh_selected_connection_git();
     }
 
@@ -2461,7 +2431,6 @@ impl AppState {
         if let Some(device) = self.discovered.iter().find(|device| device.id == id) {
             self.selected = None;
             self.selected_discovered = Some(device.id.clone());
-            self.pending_delete_id = None;
             self.status = StatusMessage::idle(format!(
                 "Previewing discovered host '{}' — not yet in vault",
                 device.label
@@ -2599,30 +2568,45 @@ impl AppState {
         };
     }
 
-    /// Delete the selected connection from the vault and commit the removal.
-    ///
-    /// The first call only arms `pending_delete_id` and asks for a confirming
-    /// second click, so a stray click can never remove a vault entity.
-    pub fn delete_selected_connection(&mut self) {
+    /// Ask for confirmation before deleting one connection.
+    pub fn request_delete_connection(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
             return;
         }
+        let Some(connection) = self.connections.iter().find(|conn| conn.id == id) else {
+            self.status = StatusMessage::error("Delete failed: connection not found");
+            return;
+        };
+        self.confirm_dialog = Some(ConfirmDialogState::new(ConfirmAction::DeleteConnection {
+            id,
+            name: connection.name.clone(),
+        }));
+        self.status = StatusMessage::warning(format!(
+            "Confirm delete of '{}' — Enter or Delete Connection removes it",
+            connection.name
+        ));
+    }
 
+    /// Ask for confirmation before deleting the selected connection.
+    pub fn request_delete_selected_connection(&mut self) {
         let Some(connection) = self.selected_connection().cloned() else {
             self.status = StatusMessage::error("Delete failed: no vault connection selected");
             return;
         };
+        self.request_delete_connection(connection.id);
+    }
 
-        if self.pending_delete_id != Some(connection.id) {
-            self.pending_delete_id = Some(connection.id);
-            self.status = StatusMessage::warning(format!(
-                "Confirm delete of '{}' — click Delete again to remove it from the vault",
-                connection.name
-            ));
+    /// Delete one connection from the vault and commit the removal.
+    fn delete_connection(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
             return;
         }
-        self.pending_delete_id = None;
+        let Some(connection) = self.connections.iter().find(|conn| conn.id == id).cloned() else {
+            self.status = StatusMessage::error("Delete failed: connection not found");
+            return;
+        };
 
         let deleted = (|| -> Result<(), String> {
             let repository = self.repository()?;
@@ -2652,12 +2636,6 @@ impl AppState {
         }
     }
 
-    /// Drop an armed inline delete without touching the vault.
-    pub fn cancel_pending_delete(&mut self) {
-        self.pending_delete_id = None;
-        self.status = StatusMessage::idle("Delete cancelled");
-    }
-
     /// Open the inline `+ Folder` editor for a new top-level folder.
     pub fn open_new_folder(&mut self) {
         self.open_folder_editor(None);
@@ -2681,7 +2659,6 @@ impl AppState {
         }
         // A fresh editor always opens the parent that owns it.
         self.collapsed_folders.retain(|id| Some(*id) != parent_id);
-        self.pending_delete_folder_id = None;
         self.new_folder_parent_id = parent_id;
         self.new_folder_input = Some(String::new());
         let parent_name = parent_id
@@ -2979,11 +2956,10 @@ impl AppState {
         }
     }
 
-    /// Delete a folder on the second click, moving its connections to Root.
+    /// Ask for confirmation before deleting a folder.
     ///
-    /// The first call only arms `pending_delete_folder_id`, mirroring the
-    /// connection and identity delete guards so a stray click cannot destroy
-    /// vault data.
+    /// Subfolders and direct connections are reparented, never deleted, so the
+    /// confirmation states how many connections move up one level.
     pub fn request_delete_folder(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -2993,15 +2969,32 @@ impl AppState {
             self.status = StatusMessage::error("Delete failed: folder not found");
             return;
         };
-        if self.pending_delete_folder_id != Some(id) {
-            self.pending_delete_folder_id = Some(id);
-            self.status = StatusMessage::warning(format!(
-                "Confirm delete of folder '{}' — click × again to remove it",
-                folder.name
-            ));
+        let affected_connections = self
+            .connections
+            .iter()
+            .filter(|conn| conn.folder_id == Some(id))
+            .count();
+        self.confirm_dialog = Some(ConfirmDialogState::new(ConfirmAction::DeleteFolder {
+            id,
+            name: folder.name.clone(),
+            affected_connections,
+        }));
+        self.status = StatusMessage::warning(format!(
+            "Confirm delete of folder '{}' — Enter or Delete Folder reparents its contents",
+            folder.name
+        ));
+    }
+
+    /// Delete one folder, reparenting its contents to its own parent.
+    fn delete_folder(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
             return;
         }
-        self.pending_delete_folder_id = None;
+        let Some(folder) = self.folders.iter().find(|folder| folder.id == id).cloned() else {
+            self.status = StatusMessage::error("Delete failed: folder not found");
+            return;
+        };
 
         // Nothing may be orphaned: child subfolders and direct connections
         // both move up to the deleted folder's parent (Root for a top level).
@@ -3086,21 +3079,37 @@ impl AppState {
         }
     }
 
-    /// Drop an armed inline folder delete without touching the vault.
-    pub fn cancel_pending_delete_folder(&mut self) {
-        self.pending_delete_folder_id = None;
-        self.status = StatusMessage::idle("Folder delete cancelled");
-    }
-
     /// Switch inspector tab.
     pub fn set_inspector_tab(&mut self, tab: InspectorTab) {
         self.inspector_tab = tab;
     }
 
+    /// Accept the open confirmation modal and run its destructive action.
+    pub fn confirm_pending_action(&mut self) {
+        let Some(dialog) = self.confirm_dialog.take() else {
+            return;
+        };
+        match dialog.action {
+            ConfirmAction::DeleteConnection { id, .. } => self.delete_connection(id),
+            ConfirmAction::DeleteFolder { id, .. } => self.delete_folder(id),
+            ConfirmAction::DeleteVaultIdentity { id, .. } => self.delete_identity(id),
+            ConfirmAction::DeletePersonalIdentity { id, .. } => self.delete_personal_identity(id),
+            ConfirmAction::RevertCommit { hash, .. } => self.confirm_revert_commit(&hash),
+        }
+    }
+
+    /// Dismiss the confirmation modal without touching the vault or Git.
+    pub fn cancel_confirm_dialog(&mut self) {
+        if self.confirm_dialog.take().is_some() {
+            self.status = StatusMessage::idle("Cancelled — nothing was changed");
+        }
+    }
+
     /// True while a modal dialog owns the keyboard.
     #[must_use]
     pub fn dialog_open(&self) -> bool {
-        self.connection_form.is_some()
+        self.confirm_dialog.is_some()
+            || self.connection_form.is_some()
             || self.unlock_dialog.is_some()
             || self.vault_create.is_some()
             || self.vault_clone.is_some()
@@ -3672,8 +3681,6 @@ impl AppState {
         self.identity_form = None;
         self.personal_identity_form = None;
         self.identity_override = None;
-        self.pending_delete_identity_id = None;
-        self.pending_delete_personal_identity_id = None;
         self.status = StatusMessage::idle("Identities closed");
     }
 
@@ -3683,8 +3690,6 @@ impl AppState {
         self.identity_form = None;
         self.personal_identity_form = None;
         self.identity_override = None;
-        self.pending_delete_identity_id = None;
-        self.pending_delete_personal_identity_id = None;
         self.status = StatusMessage::idle(tab.label(&self.active_vault.name));
     }
 
@@ -3811,7 +3816,7 @@ impl AppState {
         }
     }
 
-    /// Arm the two-click delete for one personal identity.
+    /// Ask for confirmation before deleting one personal identity.
     pub fn request_delete_personal_identity(&mut self, id: Uuid) {
         let Some(name) = self
             .personal_identity(id)
@@ -3820,20 +3825,19 @@ impl AppState {
             self.status = StatusMessage::error("Delete failed: personal identity not found");
             return;
         };
-        self.pending_delete_personal_identity_id = Some(id);
+        self.confirm_dialog = Some(ConfirmDialogState::new(
+            ConfirmAction::DeletePersonalIdentity {
+                id,
+                name: name.clone(),
+            },
+        ));
         self.status = StatusMessage::warning(format!(
             "Confirm delete of '{name}' — this only touches your local identity file, never Git"
         ));
     }
 
-    /// Disarm a pending personal-identity delete.
-    pub fn cancel_delete_personal_identity(&mut self) {
-        self.pending_delete_personal_identity_id = None;
-        self.status = StatusMessage::idle("Delete cancelled");
-    }
-
     /// Delete one personal identity from its 0600 store (never from Git).
-    pub fn delete_personal_identity(&mut self, id: Uuid) {
+    fn delete_personal_identity(&mut self, id: Uuid) {
         let Some(name) = self
             .personal_identity(id)
             .map(|identity| identity.name.clone())
@@ -3846,7 +3850,6 @@ impl AppState {
                 StatusMessage::error("Delete failed: no personal identity store is configured");
             return;
         };
-        self.pending_delete_personal_identity_id = None;
         match store.delete(id) {
             Ok(identities) => {
                 self.personal_identities = identities;
@@ -4057,29 +4060,8 @@ impl AppState {
         self.status = StatusMessage::error(format!("Save failed: {error}"));
     }
 
-    /// Arm the two-click delete for one identity.
-    ///
-    /// The first click only arms [`Self::pending_delete_identity_id`], so a
-    /// stray click can never remove a vault entity.
+    /// Ask for confirmation before deleting one shared vault identity.
     pub fn request_delete_identity(&mut self, id: Uuid) {
-        let Some(name) = self.identity_name(id).map(str::to_owned) else {
-            self.status = StatusMessage::error("Delete failed: identity not found");
-            return;
-        };
-        self.pending_delete_identity_id = Some(id);
-        self.status = StatusMessage::warning(format!(
-            "Confirm delete of '{name}' — click Confirm Delete to remove it from the vault"
-        ));
-    }
-
-    /// Disarm a pending identity delete without touching the vault.
-    pub fn cancel_delete_identity(&mut self) {
-        self.pending_delete_identity_id = None;
-        self.status = StatusMessage::idle("Delete cancelled");
-    }
-
-    /// Delete one identity, its file, and this user's private bindings.
-    pub fn delete_identity(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
             return;
@@ -4088,7 +4070,27 @@ impl AppState {
             self.status = StatusMessage::error("Delete failed: identity not found");
             return;
         };
-        self.pending_delete_identity_id = None;
+        self.confirm_dialog = Some(ConfirmDialogState::new(
+            ConfirmAction::DeleteVaultIdentity {
+                id,
+                name: name.clone(),
+            },
+        ));
+        self.status = StatusMessage::warning(format!(
+            "Confirm delete of '{name}' — Enter or Delete Identity removes it from the vault"
+        ));
+    }
+
+    /// Delete one identity, its file, and this user's private bindings.
+    fn delete_identity(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(name) = self.identity_name(id).map(str::to_owned) else {
+            self.status = StatusMessage::error("Delete failed: identity not found");
+            return;
+        };
 
         let deleted = (|| -> Result<(), String> {
             let repository = self.repository()?;
@@ -4767,7 +4769,13 @@ impl AppState {
 
     /// Route one keystroke to the open modal.
     pub fn dialog_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
-        if self
+        if self.confirm_dialog.is_some() {
+            match key {
+                "enter" => self.confirm_pending_action(),
+                "escape" => self.cancel_confirm_dialog(),
+                _ => {}
+            }
+        } else if self
             .connection_form
             .as_ref()
             .is_some_and(|form| form.secret_picker.open)
@@ -5069,7 +5077,6 @@ impl AppState {
         self.git_status.clear();
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
-        self.pending_revert_hash = None;
         self.show_vault_git_modal = false;
         self.vault_git_selected_hash = None;
         self.vault_git_diff_lines.clear();
@@ -5080,9 +5087,7 @@ impl AppState {
         self.transfer_feedback = None;
         self.selected = None;
         self.selected_discovered = None;
-        self.pending_delete_id = None;
-        self.pending_delete_identity_id = None;
-        self.pending_delete_folder_id = None;
+        self.confirm_dialog = None;
         self.new_folder_input = None;
         self.search_query.clear();
         self.search_focused = false;
@@ -5395,7 +5400,6 @@ impl AppState {
         {
             self.expanded_commit_hash = None;
             self.expanded_commit_files.clear();
-            self.pending_revert_hash = None;
         }
         // The Vault Git History modal only lists the newest commits, so a
         // dropped commit can no longer stay selected there either.
@@ -5404,7 +5408,6 @@ impl AppState {
         {
             self.vault_git_selected_hash = None;
             self.vault_git_diff_lines.clear();
-            self.pending_revert_hash = None;
         }
     }
 
@@ -5445,7 +5448,6 @@ impl AppState {
         self.git_scope = scope;
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
-        self.pending_revert_hash = None;
         if scope == GitHistoryScope::SelectedConnection {
             self.refresh_selected_connection_git();
         }
@@ -5581,11 +5583,8 @@ impl AppState {
         if self.expanded_commit_hash.as_deref() == Some(hash.as_str()) {
             self.expanded_commit_hash = None;
             self.expanded_commit_files.clear();
-            self.pending_revert_hash = None;
             return;
         }
-        // Inspecting another commit disarms a revert armed on a different row.
-        self.pending_revert_hash = None;
         self.expanded_commit_files.clear();
         self.expanded_commit_hash = Some(hash.clone());
         let scoped_path = if self.git_scope == GitHistoryScope::SelectedConnection {
@@ -5602,7 +5601,7 @@ impl AppState {
         }
     }
 
-    /// First click of the Git inspector's 2-click revert.
+    /// Ask for confirmation before reverting one commit.
     pub fn request_revert_commit(&mut self, hash: String) {
         if self.locked {
             self.status =
@@ -5610,24 +5609,30 @@ impl AppState {
             return;
         }
         let short = short_commit(&hash);
-        self.pending_revert_hash = Some(hash);
+        let subject = self
+            .git_history
+            .iter()
+            .chain(self.connection_git_history.iter())
+            .find(|commit| commit.hash == hash)
+            .map_or_else(
+                || format!("commit {short}"),
+                |commit| commit.subject.clone(),
+            );
+        self.confirm_dialog = Some(ConfirmDialogState::new(ConfirmAction::RevertCommit {
+            hash,
+            subject,
+        }));
         self.status = StatusMessage::warning(format!(
             "Confirm revert of {short} — this restores the vault as a new commit"
         ));
     }
 
-    /// Disarm a pending revert without touching Git.
-    pub fn cancel_revert_commit(&mut self) {
-        self.pending_revert_hash = None;
-        self.status = StatusMessage::idle("Revert cancelled — no commit was created");
-    }
-
-    /// Second click of the 2-click revert: revert `hash` as a new commit.
+    /// Revert `hash` as a new commit once the confirmation modal is accepted.
     ///
     /// `GitRepo::revert_commit` always follows a failed revert with
     /// `git revert --abort`, so a conflict leaves the working tree usable and
     /// is reported instead of half-applying the reverse patch.
-    pub fn confirm_revert_commit(&mut self, hash: &str) {
+    fn confirm_revert_commit(&mut self, hash: &str) {
         if self.locked {
             self.status =
                 StatusMessage::error("Vault is locked — unlock it before reverting a commit");
@@ -5646,7 +5651,6 @@ impl AppState {
                 ),
             })
         });
-        self.pending_revert_hash = None;
         match result {
             Ok(()) => {
                 self.expanded_commit_hash = None;
@@ -7685,7 +7689,7 @@ mod tests {
         assert!(state.git_history.is_empty());
         assert!(state.selected.is_none());
         assert!(state.selected_discovered.is_none());
-        assert!(state.pending_delete_id.is_none());
+        assert!(state.confirm_dialog.is_none());
         assert!(state.connection_form.is_none());
 
         // A stale copy still renders masked, and launches are refused.
@@ -8009,29 +8013,27 @@ mod tests {
 
         state.select_connection(target.id);
 
-        // The first click only arms the confirmation and changes nothing.
-        state.delete_selected_connection();
-        assert_eq!(state.pending_delete_id, Some(target.id));
+        // Requesting the delete only opens the confirmation modal.
+        state.request_delete_selected_connection();
+        assert!(matches!(
+            state.confirm_dialog.as_ref().map(|dialog| &dialog.action),
+            Some(ConfirmAction::DeleteConnection { id, .. }) if *id == target.id
+        ));
         assert_eq!(state.status.tone, Tone::Warning);
         assert!(state.status.text.contains("Confirm delete"));
         assert_eq!(state.connections.len(), 6);
         assert_eq!(state.git_history.len(), history_before);
 
-        // Selecting another connection disarms it again.
-        let other = state
-            .connections
-            .iter()
-            .find(|conn| conn.name == "lab-serial-01")
-            .expect("lab-serial-01")
-            .id;
-        state.select_connection(other);
-        assert_eq!(state.pending_delete_id, None);
-        state.select_connection(target.id);
-        state.delete_selected_connection();
-        assert_eq!(state.pending_delete_id, Some(target.id));
+        // Cancelling leaves the catalog and Git untouched.
+        state.cancel_confirm_dialog();
+        assert!(state.confirm_dialog.is_none());
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.git_history.len(), history_before);
 
-        // The confirming second click deletes it.
-        state.delete_selected_connection();
+        // Confirming the modal deletes it.
+        state.request_delete_selected_connection();
+        state.confirm_pending_action();
+        assert!(state.confirm_dialog.is_none());
 
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert_eq!(state.connections.len(), 5);
@@ -8102,12 +8104,19 @@ mod tests {
         // Deleting Staging must move both of its connections to Root first.
         let staging = folder_id(&state, "Staging");
         state.request_delete_folder(staging);
-        assert_eq!(state.pending_delete_folder_id, Some(staging));
+        assert!(matches!(
+            state.confirm_dialog.as_ref().map(|dialog| &dialog.action),
+            Some(ConfirmAction::DeleteFolder {
+                id,
+                affected_connections: 2,
+                ..
+            }) if *id == staging
+        ));
         assert_eq!(state.status.tone, Tone::Warning);
         assert!(state.folders.iter().any(|folder| folder.id == staging));
         assert_eq!(state.git_history.len(), history_before + 1);
 
-        state.request_delete_folder(staging);
+        state.confirm_pending_action();
 
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert!(!state.folders.iter().any(|folder| folder.id == staging));
@@ -8156,9 +8165,9 @@ mod tests {
         assert!(!state.folders.iter().any(|folder| folder.name == "Blocked"));
 
         state.request_delete_folder(staging);
-        state.request_delete_folder(staging);
-        assert_eq!(state.pending_delete_folder_id, None);
+        assert!(state.confirm_dialog.is_none());
         assert_eq!(state.status.tone, Tone::Error);
+        state.confirm_pending_action();
         assert_eq!(state.folders.len(), folders_before);
         assert!(state.folders.iter().any(|folder| folder.id == staging));
     }
@@ -9670,8 +9679,8 @@ mod tests {
             .expect("staging-web")
             .id;
         state.select_connection(target);
-        state.delete_selected_connection();
-        state.delete_selected_connection();
+        state.request_delete_selected_connection();
+        state.confirm_pending_action();
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert_eq!(state.connections.len(), 5);
 
@@ -9696,32 +9705,35 @@ mod tests {
             "{:?}",
             state.expanded_commit_files
         );
-        assert!(state.pending_revert_hash.is_none());
+        assert!(state.confirm_dialog.is_none());
 
         // The second click collapses it again.
         state.toggle_inspect_commit(removal.clone());
         assert!(state.expanded_commit_hash.is_none());
         assert!(state.expanded_commit_files.is_empty());
 
-        // 2-click revert: the first click only arms the confirmation.
+        // Reverting opens the confirmation modal and changes nothing yet.
         state.toggle_inspect_commit(removal.clone());
         let history_before = state.git_history.len();
         state.request_revert_commit(removal.clone());
-        assert_eq!(state.pending_revert_hash.as_deref(), Some(removal.as_str()));
+        assert!(matches!(
+            state.confirm_dialog.as_ref().map(|dialog| &dialog.action),
+            Some(ConfirmAction::RevertCommit { hash, .. }) if hash == &removal
+        ));
         assert_eq!(state.status.tone, Tone::Warning);
         assert_eq!(state.connections.len(), 5);
         assert_eq!(state.git_history.len(), history_before);
 
-        state.cancel_revert_commit();
-        assert!(state.pending_revert_hash.is_none());
+        state.cancel_confirm_dialog();
+        assert!(state.confirm_dialog.is_none());
         assert_eq!(state.connections.len(), 5);
 
         state.request_revert_commit(removal.clone());
-        state.confirm_revert_commit(&removal);
+        state.confirm_pending_action();
 
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert!(state.git_sync_message.is_some());
-        assert!(state.pending_revert_hash.is_none());
+        assert!(state.confirm_dialog.is_none());
         assert!(state.expanded_commit_hash.is_none());
         assert_eq!(state.connections.len(), 6);
         assert!(state.connections.iter().any(|conn| conn.id == target));
@@ -9921,8 +9933,8 @@ mod tests {
                 .expect("connection to remove")
                 .id;
             state.select_connection(id);
-            state.delete_selected_connection();
-            state.delete_selected_connection();
+            state.request_delete_selected_connection();
+            state.confirm_pending_action();
             assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         }
         assert_eq!(state.connections.len(), 4);
@@ -9982,9 +9994,9 @@ mod tests {
 
         // Revert is blocked before Git is ever invoked.
         state.request_revert_commit(hash.clone());
-        assert!(state.pending_revert_hash.is_none());
+        assert!(state.confirm_dialog.is_none());
         assert_eq!(state.status.tone, Tone::Error);
-        state.confirm_revert_commit(&hash);
+        state.confirm_pending_action();
         assert_eq!(state.status.tone, Tone::Error);
         assert_eq!(state.git_history.len(), history_before);
 
@@ -10388,7 +10400,12 @@ mod tests {
 
         // Deleting drops the file, the commit, and the local bindings.
         let delete_before = state.git_history.len();
-        state.delete_identity(personal_id);
+        state.request_delete_identity(personal_id);
+        assert!(matches!(
+            state.confirm_dialog.as_ref().map(|dialog| &dialog.action),
+            Some(ConfirmAction::DeleteVaultIdentity { id, .. }) if *id == personal_id
+        ));
+        state.confirm_pending_action();
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert!(state.identities.iter().all(|entry| entry.id != personal_id));
         assert!(!personal_path.exists());
@@ -10584,7 +10601,6 @@ mod tests {
             EncryptionField::Password,
             "correct horse battery",
         );
-        state.pending_delete_identity_id = Some(Uuid::new_v4());
         assert!(state.settings_editor_active());
 
         state.close_settings();
@@ -10595,7 +10611,6 @@ mod tests {
         assert!(state.identity_override.is_none());
         assert!(state.encryption.is_empty(EncryptionField::Password));
         assert!(!state.encryption.is_active());
-        assert_eq!(state.pending_delete_identity_id, None);
         assert!(!state.settings_editor_active());
     }
 
@@ -10764,10 +10779,118 @@ mod tests {
         state.vault_root = PathBuf::new();
         state.locked = true;
         state.selected = Some(target);
-        state.delete_selected_connection();
+        state.request_delete_selected_connection();
         assert_eq!(state.status.tone, Tone::Error);
         assert_eq!(state.status.text, "Unlock the vault first");
-        assert_eq!(state.pending_delete_id, None);
+        assert!(state.confirm_dialog.is_none());
+    }
+
+    #[test]
+    fn confirm_dialog_covers_every_destructive_action() {
+        let temp = TempDir::new("confirm-dialog");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        // A connection request opens the modal and a cancel leaves it untouched.
+        let connection = state.connections[0].clone();
+        state.request_delete_connection(connection.id);
+        assert_eq!(
+            state.confirm_dialog.as_ref().map(ConfirmDialogState::title),
+            Some("Delete Connection")
+        );
+        state.cancel_confirm_dialog();
+        assert!(state.confirm_dialog.is_none());
+        assert!(
+            state
+                .connections
+                .iter()
+                .any(|conn| conn.id == connection.id)
+        );
+
+        // Folder requests state how many connections move up one level.
+        let folder = state.folders[0].clone();
+        state.request_delete_folder(folder.id);
+        assert_eq!(
+            state.confirm_dialog.as_ref().map(ConfirmDialogState::title),
+            Some("Delete Folder")
+        );
+        state.cancel_confirm_dialog();
+        assert!(
+            state
+                .folders
+                .iter()
+                .any(|candidate| candidate.id == folder.id)
+        );
+
+        // A shared vault identity opens the same modal.
+        let identity = IdentityEntry {
+            id: Uuid::new_v4(),
+            name: "team-admin".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::SshAgent,
+            share_bindings: true,
+            username: Some(FieldValue::Text("deploy".to_owned())),
+            secret_ref: Some(SecretRef::SshAgent("pylora/team-admin".to_owned())),
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        };
+        state.identities.push(identity.clone());
+        state.request_delete_identity(identity.id);
+        assert_eq!(
+            state.confirm_dialog.as_ref().map(ConfirmDialogState::title),
+            Some("Delete Identity")
+        );
+        state.cancel_confirm_dialog();
+        assert!(state.identities.iter().any(|entry| entry.id == identity.id));
+
+        // A personal identity confirms and deletes through the local store.
+        let store = PersonalIdentityStore::new(temp.join("identities.json"));
+        state.personal_identity_store = Some(store.clone());
+        let personal = IdentityEntry {
+            id: Uuid::new_v4(),
+            name: "laptop-key".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::SshKey,
+            share_bindings: false,
+            username: None,
+            secret_ref: None,
+            identity_file: Some(FieldValue::Text("~/.ssh/id_ed25519".to_owned())),
+            custom_fields: BTreeMap::new(),
+        };
+        state.personal_identities = store.upsert(personal.clone()).expect("personal identity");
+        state.request_delete_personal_identity(personal.id);
+        assert_eq!(
+            state.confirm_dialog.as_ref().map(ConfirmDialogState::title),
+            Some("Delete Identity")
+        );
+        state.confirm_pending_action();
+        assert!(state.confirm_dialog.is_none());
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.personal_identities.is_empty());
+
+        // Reverting opens the modal and cancel keeps history intact.
+        let head = state.git_history[0].hash.clone();
+        let history_before = state.git_history.len();
+        state.request_revert_commit(head.clone());
+        assert_eq!(
+            state.confirm_dialog.as_ref().map(ConfirmDialogState::title),
+            Some("Revert Commit")
+        );
+        state.cancel_confirm_dialog();
+        assert!(state.confirm_dialog.is_none());
+        assert_eq!(state.git_history.len(), history_before);
+        assert_eq!(state.git_history[0].hash, head);
+
+        // Confirming a connection delete executes cleanly and closes the modal.
+        state.request_delete_connection(connection.id);
+        state.confirm_pending_action();
+        assert!(state.confirm_dialog.is_none());
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            !state
+                .connections
+                .iter()
+                .any(|conn| conn.id == connection.id)
+        );
     }
 
     #[test]
@@ -11166,7 +11289,8 @@ mod tests {
         );
 
         state.request_delete_folder(staging);
-        state.request_delete_folder(staging);
+        assert!(state.confirm_dialog.is_some());
+        state.confirm_pending_action();
 
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert!(!state.folders.iter().any(|folder| folder.id == staging));

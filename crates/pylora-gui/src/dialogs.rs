@@ -23,6 +23,137 @@ use crate::text_input::{
     backspace_at, delete_at, delete_word_back, insert_str_at, move_home, move_left, move_right,
 };
 
+/// Destructive action awaiting one explicit confirmation.
+///
+/// Every right-click menu, inspector button and Git history row routes its
+/// destructive action through the same modal, so a stray click can never
+/// remove a vault entity or rewrite Git history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteConnection {
+        id: Uuid,
+        name: String,
+    },
+    DeleteFolder {
+        id: Uuid,
+        name: String,
+        affected_connections: usize,
+    },
+    DeleteVaultIdentity {
+        id: Uuid,
+        name: String,
+    },
+    DeletePersonalIdentity {
+        id: Uuid,
+        name: String,
+    },
+    RevertCommit {
+        hash: String,
+        subject: String,
+    },
+}
+
+impl ConfirmAction {
+    /// Modal heading.
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::DeleteConnection { .. } => "Delete Connection",
+            Self::DeleteFolder { .. } => "Delete Folder",
+            Self::DeleteVaultIdentity { .. } | Self::DeletePersonalIdentity { .. } => {
+                "Delete Identity"
+            }
+            Self::RevertCommit { .. } => "Revert Commit",
+        }
+    }
+
+    /// Body copy that spells out exactly what will happen.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::DeleteConnection { name, .. } => format!(
+                "Remove '{name}' from the vault? Its file is deleted and the removal is \
+                 committed to Git, so the history keeps a recoverable trail."
+            ),
+            Self::DeleteFolder {
+                name,
+                affected_connections,
+                ..
+            } => {
+                let connections = match affected_connections {
+                    0 => "No connections are affected.".to_owned(),
+                    1 => "1 connection moves up one level.".to_owned(),
+                    count => format!("{count} connections move up one level."),
+                };
+                format!(
+                    "Delete folder '{name}'? Its subfolders and connections are reparented, \
+                     never deleted. {connections} The folder removal is committed to Git."
+                )
+            }
+            Self::DeleteVaultIdentity { name, .. } => format!(
+                "Remove identity '{name}' from the vault? Its file is deleted, this user's \
+                 local bindings are dropped, and the removal is committed to Git."
+            ),
+            Self::DeletePersonalIdentity { name, .. } => format!(
+                "Remove personal identity '{name}'? Only your local 0600 file changes — \
+                 no vault file and nothing in Git is touched."
+            ),
+            Self::RevertCommit { hash, subject } => {
+                let short: String = hash.chars().take(8).collect();
+                format!(
+                    "Revert '{subject}' ({short})? The vault is restored as a new commit; \
+                     existing history is never rewritten."
+                )
+            }
+        }
+    }
+
+    /// Label of the confirming button.
+    #[must_use]
+    pub fn confirm_label(&self) -> &'static str {
+        match self {
+            Self::DeleteConnection { .. } => "Delete Connection",
+            Self::DeleteFolder { .. } => "Delete Folder",
+            Self::DeleteVaultIdentity { .. } | Self::DeletePersonalIdentity { .. } => {
+                "Delete Identity"
+            }
+            Self::RevertCommit { .. } => "Revert Commit",
+        }
+    }
+}
+
+/// Open confirmation modal; owning it makes the dialog own `Enter`/`Escape`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDialogState {
+    pub action: ConfirmAction,
+}
+
+impl ConfirmDialogState {
+    /// Modal asking to confirm `action`.
+    #[must_use]
+    pub fn new(action: ConfirmAction) -> Self {
+        Self { action }
+    }
+
+    /// Modal heading.
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        self.action.title()
+    }
+
+    /// Body copy that spells out exactly what will happen.
+    #[must_use]
+    pub fn message(&self) -> String {
+        self.action.message()
+    }
+
+    /// Label of the confirming button.
+    #[must_use]
+    pub fn confirm_label(&self) -> &'static str {
+        self.action.confirm_label()
+    }
+}
+
 /// Focusable rows of the add/edit connection form, in `Tab` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormField {

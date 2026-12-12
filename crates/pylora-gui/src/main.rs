@@ -14,6 +14,7 @@ mod state;
 mod text_input;
 mod theme;
 mod tour;
+mod ui;
 mod view;
 
 use gpui::{App, AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
