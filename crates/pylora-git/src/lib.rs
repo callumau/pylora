@@ -435,6 +435,22 @@ fn validate_url(url: &str) -> Result<(), GitError> {
     if unsafe_url {
         return Err(GitError::InvalidArgument(url.to_owned()));
     }
+
+    // HTTP(S) credentials in the URL authority travel as plaintext argv and
+    // end up in terminal scrollback, shell history and process listings.
+    let lowercase = url.to_ascii_lowercase();
+    if lowercase.starts_with("http://") || lowercase.starts_with("https://") {
+        let after_scheme = &url[url.find("://").map_or(url.len(), |index| index + 3)..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        if after_scheme[..authority_end].contains('@') {
+            return Err(GitError::InvalidArgument(
+                "Git HTTP(S) URLs must not contain embedded credentials — use SSH or a Git credential helper instead"
+                    .to_owned(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -870,6 +886,41 @@ mod tests {
                 "git@example.com:vault.git"
             ]
         );
+    }
+
+    #[test]
+    fn rejects_embedded_credentials_in_http_urls() {
+        for url in [
+            "https://user:token@github.com/org/repo.git",
+            "https://ghp_secret@github.com/org/repo.git",
+            "HTTPS://user:token@github.com/org/repo.git",
+            "http://user:token@github.com/org/repo.git",
+        ] {
+            assert_eq!(
+                GitInvocation::new().clone_repo(url, Path::new("/tmp/vault")),
+                Err(GitError::InvalidArgument(
+                    "Git HTTP(S) URLs must not contain embedded credentials — use SSH or a Git credential helper instead"
+                        .to_owned()
+                )),
+                "url {url:?}"
+            );
+        }
+
+        for url in [
+            "https://github.com/org/repo.git",
+            "http://github.com/org/repo.git",
+            "git@github.com:org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "file:///tmp/vault.git",
+            "/tmp/vault.git",
+        ] {
+            assert!(
+                GitInvocation::new()
+                    .clone_repo(url, Path::new("/tmp/vault"))
+                    .is_ok(),
+                "url {url:?}"
+            );
+        }
     }
 
     #[test]

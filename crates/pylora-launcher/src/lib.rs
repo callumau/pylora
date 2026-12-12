@@ -293,7 +293,9 @@ impl GhosttyAdapter {
 /// carry a one-shot askpass handoff argument), so wrapping again would only nest
 /// them.
 pub fn wrap_with_hold_on_error(inner: &LaunchSpec, pylora_bin: &Path) -> LaunchSpec {
-    if crate::autologin::is_pylora_wrapper(inner) {
+    // Only `pylora exec` already holds the tab open on error. `pylora record`,
+    // the SSH askpass handoff and any other wrapper still need the hold.
+    if inner.args.first().map(String::as_str) == Some("exec") {
         return inner.clone();
     }
 

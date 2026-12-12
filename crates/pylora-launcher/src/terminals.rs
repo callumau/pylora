@@ -520,7 +520,8 @@ mod tests {
         let held = wrap_with_hold_on_error(&spec, Path::new("/opt/pylora/pylora"));
         assert_eq!(held, spec);
 
-        // The same holds for an existing recorded-session wrapper.
+        // A recorded session does not hold the tab open by itself, so it must
+        // be wrapped in `pylora exec --hold-on-error`.
         let record = LaunchSpec {
             program: "/opt/pylora/pylora".to_owned(),
             args: ["record", "--vault-root", "/tmp/vault", "--", "ssh"]
@@ -529,9 +530,23 @@ mod tests {
             env: inner_spec().env,
         };
         assert!(should_use_new_tab_ipc(&record));
+        let held_record = wrap_with_hold_on_error(&record, Path::new("/opt/pylora/pylora"));
+        assert_eq!(held_record.program, "/opt/pylora/pylora");
         assert_eq!(
-            wrap_with_hold_on_error(&record, Path::new("/opt/pylora/pylora")),
-            record
+            held_record.args,
+            [
+                "exec",
+                "--hold-on-error",
+                "--",
+                "/opt/pylora/pylora",
+                "record",
+                "--vault-root",
+                "/tmp/vault",
+                "--",
+                "ssh",
+            ]
+            .map(str::to_owned)
+            .to_vec()
         );
     }
 
