@@ -6158,6 +6158,8 @@ mod tests {
             cast_path: None,
             raw_bytes: None,
             clean_bytes: None,
+            exit_code: None,
+            duration_ms: None,
         }];
         let bastion = connection(&state, "prod-bastion-1").clone();
         assert!(!state.locked);

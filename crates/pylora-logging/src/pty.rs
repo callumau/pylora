@@ -168,10 +168,17 @@ pub fn run_pty_recorded(
     #[cfg(unix)]
     drop(raw_guard);
 
-    let paths = writer.finish()?;
+    // Record the child's exit code in the session's `meta.json`; a code that
+    // does not fit `i32` stays unknown instead of being truncated.
+    let exit_code = i32::try_from(status.exit_code()).ok();
+    let summary = writer.finish_with_exit_code(exit_code)?;
     Ok(PtyRecordOutcome {
         exit_code: status.exit_code(),
-        paths,
+        paths: SessionLogPaths {
+            raw_path: summary.raw_path,
+            clean_path: summary.clean_path,
+            cast_path: summary.cast_path,
+        },
     })
 }
 
@@ -290,7 +297,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::SessionLogStore;
+    use crate::{SessionLogStore, SessionMetadata};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -516,6 +523,63 @@ mod tests {
             clean.lines().next().unwrap_or_default().trim(),
             "one-time-token"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_session_writes_exit_code_and_duration_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("meta");
+        let store = SessionLogStore::new(temp.path().join("logs"));
+        let writer = store
+            .create_session(
+                &temp.path().join("shared-vault"),
+                vault_id(),
+                "pty-meta",
+                false,
+                80,
+                24,
+            )
+            .expect("create session");
+
+        let outcome = run_pty_recorded(&sh("printf 'transcript line\\n'; exit 3"), writer, false)
+            .expect("record");
+        assert_eq!(outcome.exit_code, 3);
+
+        let meta_path = outcome
+            .paths
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension("meta.json");
+        let json = fs::read_to_string(&meta_path).expect("read metadata");
+        let metadata: SessionMetadata = serde_json::from_str(&json).expect("parse metadata");
+
+        assert_eq!(metadata.session_id, "pty-meta");
+        assert_eq!(metadata.exit_code, Some(3));
+        assert!(metadata.duration_ms < 60_000, "{}", metadata.duration_ms);
+        assert!(metadata.started_at_unix <= metadata.finished_at_unix);
+        assert!(metadata.raw_bytes > 0);
+        assert!(metadata.clean_log_bytes > 0);
+        assert_eq!(metadata.cast_bytes, 0);
+
+        // The metadata file carries no transcript contents.
+        assert!(!json.contains("transcript line"), "{json}");
+        assert_eq!(
+            fs::metadata(&meta_path)
+                .expect("metadata mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let listed = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, "pty-meta");
+        assert_eq!(listed[0].exit_code, Some(3));
+        assert_eq!(listed[0].duration_ms, Some(metadata.duration_ms));
     }
 
     #[cfg(unix)]

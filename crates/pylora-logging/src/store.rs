@@ -1,9 +1,12 @@
-//! On-disk session logs: verbatim `.raw` bytes, a clean VT100 `.log`, and an
-//! optional asciicast v2 `.cast`.
+//! On-disk session logs: verbatim `.raw` bytes, a clean VT100 `.log`, an optional
+//! asciicast v2 `.cast`, and per-session `meta.json` metadata.
 //!
 //! Logs are sensitive transcripts, so the store keeps them in owner-only
 //! (`0700` directory / `0600` file) locations under the platform state
 //! directory and refuses any location inside a Git vault working tree.
+//!
+//! `meta.json` holds non-secret session metadata only (id, timestamps, exit
+//! code, artifact sizes); it never contains transcript bytes or secrets.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
@@ -18,6 +21,8 @@ use crate::{LoggingError, SecretRedactor, VtCleaner};
 const RAW_EXTENSION: &str = "raw";
 const CLEAN_EXTENSION: &str = "log";
 const CAST_EXTENSION: &str = "cast";
+/// Companion metadata suffix: `<session-id>.meta.json`.
+const META_EXTENSION: &str = "meta.json";
 /// Per-sink write buffer size for the streaming session writer.
 const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
 /// Seconds in one UTC day, used by [`utc_datetime`].
@@ -235,6 +240,31 @@ pub struct SessionLogPaths {
     pub cast_path: Option<PathBuf>,
 }
 
+/// Non-secret metadata recorded next to a session's log artifacts.
+///
+/// Written to `<session-id>.meta.json` (`0600`) when a session finishes. It
+/// never carries transcript contents, argv, environment, or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadata {
+    /// Session identifier shared by the session's artifacts.
+    pub session_id: String,
+    /// Wall-clock start time in seconds since the Unix epoch.
+    pub started_at_unix: u64,
+    /// Wall-clock finish time in seconds since the Unix epoch.
+    pub finished_at_unix: u64,
+    /// Recorded session duration in milliseconds.
+    pub duration_ms: u64,
+    /// Exit code reported by the recorded child, absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Size of the `.log` artifact in bytes (`0` when not stored).
+    pub clean_log_bytes: u64,
+    /// Size of the `.raw` artifact in bytes (`0` when not stored).
+    pub raw_bytes: u64,
+    /// Size of the `.cast` artifact in bytes (`0` when not stored).
+    pub cast_bytes: u64,
+}
+
 /// Listed artifacts and sizes of a finished or in-progress session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLogSummary {
@@ -250,6 +280,11 @@ pub struct SessionLogSummary {
     pub raw_bytes: Option<u64>,
     /// Size of the `.log` file in bytes, when it exists.
     pub clean_bytes: Option<u64>,
+    /// Exit code from `meta.json`, absent for legacy sessions without it.
+    pub exit_code: Option<i32>,
+    /// Recorded duration in milliseconds from `meta.json`, absent for legacy
+    /// sessions without it.
+    pub duration_ms: Option<u64>,
 }
 
 /// Base directory layout for session logs (`<base>/<vault-id>/<session>`).
@@ -453,6 +488,8 @@ impl SessionLogStore {
         let raw_path = store_raw.then(|| session_dir.join(format!("{session_id}.{RAW_EXTENSION}")));
         let clean_path =
             store_clean.then(|| session_dir.join(format!("{session_id}.{CLEAN_EXTENSION}")));
+        let meta_path = session_dir.join(format!("{session_id}.{META_EXTENSION}"));
+        let started_at_unix = unix_now();
         let buffer = |file: File| BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, file);
         let raw = raw_path
             .as_ref()
@@ -472,7 +509,7 @@ impl SessionLogStore {
                 version: 2,
                 width: cols,
                 height: rows,
-                timestamp: unix_now(),
+                timestamp: started_at_unix,
             };
             writeln!(file, "{}", serde_json::to_string(&header)?)?;
             cast = Some(buffer(file));
@@ -480,15 +517,18 @@ impl SessionLogStore {
         }
 
         Ok(SessionLogWriter {
+            session_id: session_id.to_owned(),
             raw_path,
             clean_path,
             cast_path,
+            meta_path,
             raw,
             clean,
             cast,
             line_buf: Vec::new(),
             cleaner: VtCleaner::new(),
             redactor: Some(SecretRedactor::new()),
+            started_at_unix,
             started: Instant::now(),
         })
     }
@@ -507,12 +547,14 @@ impl SessionLogStore {
     }
 }
 
-/// Streaming writer for one session's raw, clean, and cast artifacts.
+/// Streaming writer for one session's raw, clean, cast, and metadata artifacts.
 #[derive(Debug)]
 pub struct SessionLogWriter {
+    session_id: String,
     raw_path: Option<PathBuf>,
     clean_path: Option<PathBuf>,
     cast_path: Option<PathBuf>,
+    meta_path: PathBuf,
     raw: Option<BufWriter<File>>,
     clean: Option<BufWriter<File>>,
     cast: Option<BufWriter<File>>,
@@ -521,6 +563,8 @@ pub struct SessionLogWriter {
     cleaner: VtCleaner,
     /// Scrubs secrets before any artifact sees the bytes.
     redactor: Option<SecretRedactor>,
+    /// Wall-clock start time, recorded in `meta.json`.
+    started_at_unix: u64,
     started: Instant,
 }
 
@@ -595,20 +639,73 @@ impl SessionLogWriter {
 
     /// Flush the pending partial line and every writer, returning the paths.
     ///
+    /// The companion `meta.json` is written without an exit code; use
+    /// [`Self::finish_with_exit_code`] to record one.
+    ///
     /// # Errors
     ///
-    /// Returns [`LoggingError::Io`] when a sink cannot be flushed.
-    pub fn finish(mut self) -> Result<SessionLogPaths, LoggingError> {
+    /// Returns [`LoggingError::Io`] or [`LoggingError::Serialize`] when a sink
+    /// or the metadata file cannot be written.
+    pub fn finish(self) -> Result<SessionLogPaths, LoggingError> {
+        let summary = self.finish_with_exit_code(None)?;
+        Ok(SessionLogPaths {
+            raw_path: summary.raw_path,
+            clean_path: summary.clean_path,
+            cast_path: summary.cast_path,
+        })
+    }
+
+    /// Flush every sink, write `meta.json`, and summarize the session.
+    ///
+    /// `meta.json` records the session id, wall-clock start and finish times,
+    /// duration, `exit_code` (when known), and the artifact byte sizes. It
+    /// never contains transcript bytes, argv, environment, or secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::Io`] or [`LoggingError::Serialize`] when a sink
+    /// or the metadata file cannot be written.
+    pub fn finish_with_exit_code(
+        mut self,
+        exit_code: Option<i32>,
+    ) -> Result<SessionLogSummary, LoggingError> {
         if self.clean.is_some() {
             self.cleaner.finish(&mut self.line_buf);
             self.write_clean_lines()?;
         }
         self.flush()?;
+        // Close every sink before measuring so all buffered bytes are on disk.
+        self.raw = None;
+        self.clean = None;
+        self.cast = None;
 
-        Ok(SessionLogPaths {
+        let raw_bytes = path_len(self.raw_path.as_deref())?;
+        let clean_bytes = path_len(self.clean_path.as_deref())?;
+        let cast_bytes = path_len(self.cast_path.as_deref())?;
+        let finished_at_unix = unix_now();
+        let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let metadata = SessionMetadata {
+            session_id: self.session_id,
+            started_at_unix: self.started_at_unix,
+            finished_at_unix,
+            duration_ms,
+            exit_code,
+            clean_log_bytes: clean_bytes.unwrap_or(0),
+            raw_bytes: raw_bytes.unwrap_or(0),
+            cast_bytes: cast_bytes.unwrap_or(0),
+        };
+        write_private(&self.meta_path, &serde_json::to_vec_pretty(&metadata)?)?;
+
+        Ok(SessionLogSummary {
+            session_id: metadata.session_id,
             raw_path: self.raw_path,
             clean_path: self.clean_path,
             cast_path: self.cast_path,
+            raw_bytes,
+            clean_bytes,
+            exit_code,
+            duration_ms: Some(duration_ms),
         })
     }
 
@@ -696,6 +793,9 @@ fn collect_sessions(
         let clean_path = path.with_extension(CLEAN_EXTENSION);
         let clean_bytes = file_len(&clean_path)?;
         let cast_path = path.with_extension(CAST_EXTENSION);
+        // Legacy sessions predate `meta.json`, so a missing or corrupt file
+        // only leaves the metadata-derived fields unknown.
+        let metadata = read_metadata(&path.with_extension(META_EXTENSION));
         sessions.push(SessionLogSummary {
             session_id: session_id.to_owned(),
             raw_path: raw_bytes.map(|_| raw_path),
@@ -703,9 +803,25 @@ fn collect_sessions(
             cast_path: file_len(&cast_path)?.map(|_| cast_path),
             raw_bytes,
             clean_bytes,
+            exit_code: metadata.as_ref().and_then(|metadata| metadata.exit_code),
+            duration_ms: metadata.as_ref().map(|metadata| metadata.duration_ms),
         });
     }
     Ok(())
+}
+
+/// Read a session's companion metadata, ignoring missing or corrupt files.
+fn read_metadata(path: &Path) -> Option<SessionMetadata> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Size of the artifact at `path`, or `None` when the sink is disabled.
+fn path_len(path: Option<&Path>) -> Result<Option<u64>, LoggingError> {
+    match path {
+        Some(path) => file_len(path),
+        None => Ok(None),
+    }
 }
 
 /// Size of `path` in bytes, or `None` when it does not exist.
@@ -787,6 +903,29 @@ fn open_private(path: &Path) -> Result<File, LoggingError> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// Create or replace `path` with `contents`, owner-only where the platform
+/// allows (used for the `meta.json` companion file).
+fn write_private(path: &Path, contents: &[u8]) -> Result<(), LoggingError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)?;
+    file.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1310,6 +1449,131 @@ mod tests {
         assert_eq!(mode_of(raw_path), 0o600);
         assert_eq!(mode_of(clean_path), 0o600);
         assert_eq!(mode_of(&paths.cast_path.expect("cast")), 0o600);
+        let meta_path = raw_path.with_extension(META_EXTENSION);
+        assert!(meta_path.is_file());
+        assert_eq!(mode_of(&meta_path), 0o600);
+    }
+
+    #[test]
+    fn finish_with_exit_code_writes_non_secret_session_metadata() {
+        let temp = TempDir::new("metadata");
+        let (store, vault_root) = store_and_vault(&temp);
+        let payload = b"\x1b[32mtop secret transcript\x1b[0m\n";
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "meta-session", true, 80, 24)
+            .expect("create session");
+        writer.write_chunk(payload).expect("write");
+        let summary = writer
+            .finish_with_exit_code(Some(42))
+            .expect("finish with exit code");
+
+        assert_eq!(summary.session_id, "meta-session");
+        assert_eq!(summary.exit_code, Some(42));
+        assert_eq!(summary.raw_bytes, Some(payload.len() as u64));
+        let clean_bytes = file_len(summary.clean_path.as_deref().expect("clean path"))
+            .expect("clean size")
+            .expect("clean exists");
+        assert_eq!(summary.clean_bytes, Some(clean_bytes));
+
+        let meta_path = summary
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension(META_EXTENSION);
+        let json = fs::read_to_string(&meta_path).expect("read metadata");
+        let metadata: SessionMetadata = serde_json::from_str(&json).expect("parse metadata");
+        assert_eq!(metadata.session_id, "meta-session");
+        assert_eq!(metadata.exit_code, Some(42));
+        assert!(metadata.started_at_unix <= metadata.finished_at_unix);
+        assert_eq!(metadata.duration_ms, summary.duration_ms.expect("duration"));
+        assert_eq!(metadata.raw_bytes, payload.len() as u64);
+        assert_eq!(metadata.clean_log_bytes, clean_bytes);
+        assert_eq!(
+            metadata.cast_bytes,
+            file_len(&summary.cast_path.expect("cast path"))
+                .expect("cast size")
+                .expect("cast exists")
+        );
+        // Metadata is non-secret: neither transcript contents nor escape codes.
+        assert!(!json.contains("secret transcript"), "{json}");
+        assert!(!json.contains('\u{1b}'), "{json}");
+
+        let listed = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, "meta-session");
+        assert_eq!(listed[0].exit_code, Some(42));
+        assert_eq!(listed[0].duration_ms, Some(metadata.duration_ms));
+    }
+
+    #[test]
+    fn finish_without_an_exit_code_omits_the_field_but_records_duration() {
+        let temp = TempDir::new("metadata-none");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "no-exit", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"plain\n").expect("write");
+        let paths = writer.finish().expect("finish");
+
+        let meta_path = paths
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension(META_EXTENSION);
+        let json = fs::read_to_string(&meta_path).expect("read metadata");
+        assert!(!json.contains("exit_code"), "{json}");
+        let metadata: SessionMetadata = serde_json::from_str(&json).expect("parse metadata");
+        assert_eq!(metadata.exit_code, None);
+
+        let listed = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].exit_code, None);
+        assert_eq!(listed[0].duration_ms, Some(metadata.duration_ms));
+    }
+
+    #[test]
+    fn legacy_sessions_without_metadata_list_with_unknown_exit_and_duration() {
+        let temp = TempDir::new("legacy");
+        let (store, _vault_root) = store_and_vault(&temp);
+        let vault_dir = store.base_dir().join(vault_id().to_string());
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::write(vault_dir.join("legacy.raw"), b"legacy\n").expect("write raw");
+        fs::write(vault_dir.join("legacy.log"), b"legacy\n").expect("write clean");
+
+        let listed = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, "legacy");
+        assert_eq!(listed[0].raw_bytes, Some(7));
+        assert_eq!(listed[0].exit_code, None);
+        assert_eq!(listed[0].duration_ms, None);
+    }
+
+    #[test]
+    fn corrupt_metadata_is_ignored_when_listing_sessions() {
+        let temp = TempDir::new("corrupt-meta");
+        let (store, vault_root) = store_and_vault(&temp);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "corrupt", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"corrupt\n").expect("write");
+        let summary = writer
+            .finish_with_exit_code(Some(1))
+            .expect("finish with exit code");
+        let meta_path = summary
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension(META_EXTENSION);
+        fs::write(&meta_path, b"{ not json").expect("corrupt metadata");
+
+        let listed = store.list_sessions(vault_id()).expect("list sessions");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].raw_bytes, Some(8));
+        assert_eq!(listed[0].exit_code, None);
+        assert_eq!(listed[0].duration_ms, None);
     }
 
     #[test]
