@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod overlay_store;
 pub mod personal_identities;
 pub mod repo;
+pub mod transfer;
 
 use std::path::PathBuf;
 
@@ -70,6 +71,8 @@ pub enum VaultError {
     PlaintextInEncryptedVault(String),
     #[error("vault entity validation failed: {0}")]
     Validation(#[from] pylora_core::ValidationError),
+    #[error("vault transfer failed: {0}")]
+    Transfer(String),
 }
 
 pub use aad::build_file_aad;
@@ -80,3 +83,7 @@ pub use overlay_store::{
 };
 pub use personal_identities::PersonalIdentityStore;
 pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};
+pub use transfer::{
+    ExportBundle, ExportConnection, ExportFolder, ImportReport, export_to_csv, export_to_json,
+    import_into_vault, parse_import_csv, parse_import_json,
+};
