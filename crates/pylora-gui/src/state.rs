@@ -327,6 +327,27 @@ impl InspectorTab {
     }
 }
 
+/// Which history the Git inspector is scoped to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitHistoryScope {
+    /// Commits that touched the selected connection's entity file.
+    #[default]
+    SelectedConnection,
+    /// Every commit in the vault repository.
+    EntireVault,
+}
+
+impl GitHistoryScope {
+    /// Scope label used by the inspector's toggle pills.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SelectedConnection => "Selected Connection",
+            Self::EntireVault => "Entire Vault",
+        }
+    }
+}
+
 /// Sections of the Settings popup, in left-rail order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
@@ -565,6 +586,10 @@ pub struct AppState {
     pub overlay_store: Option<OverlayStore>,
     /// Newest-first commits from the vault repository.
     pub git_history: Vec<CommitSummary>,
+    /// Which history the Git inspector lists.
+    pub git_scope: GitHistoryScope,
+    /// Newest-first commits that touched the selected connection's entity.
+    pub connection_git_history: Vec<CommitSummary>,
     /// Working-tree status records from the vault repository.
     pub git_status: Vec<StatusEntry>,
     /// Configured `origin` URL of the active vault, if any.
@@ -818,6 +843,8 @@ impl AppState {
             vault_root: vault_root.to_path_buf(),
             overlay_store: Some(overlay_store.clone()),
             git_history: git.log(20).unwrap_or_default(),
+            git_scope: GitHistoryScope::default(),
+            connection_git_history: Vec::new(),
             git_status: git.status().unwrap_or_default(),
             git_remote_url: git.remote_url(GIT_REMOTE).ok().flatten(),
             git_remote_input: None,
@@ -839,6 +866,7 @@ impl AppState {
             tour,
         };
         state.refresh_vaults();
+        state.refresh_selected_connection_git();
         Ok(state)
     }
 
@@ -931,6 +959,8 @@ impl AppState {
             vault_root: PathBuf::new(),
             overlay_store: None,
             git_history: Vec::new(),
+            git_scope: GitHistoryScope::default(),
+            connection_git_history: Vec::new(),
             git_status: Vec::new(),
             git_remote_url: None,
             git_remote_input: None,
@@ -1036,6 +1066,8 @@ impl AppState {
         self.sessions.clear();
         self.sessions_error = None;
         self.git_history.clear();
+        self.git_scope = GitHistoryScope::default();
+        self.connection_git_history.clear();
         self.git_status.clear();
         self.git_sync_message = None;
         self.git_remote_url = None;
@@ -1716,6 +1748,7 @@ impl AppState {
     /// Context menu: switch to the vault and show its whole Git history.
     pub fn open_vault_git_history(&mut self, root: PathBuf) {
         if self.activate_vault_for_action(root) {
+            self.set_git_scope(GitHistoryScope::EntireVault);
             self.git_refresh();
             self.set_inspector_tab(InspectorTab::Git);
         }
@@ -2210,11 +2243,15 @@ impl AppState {
             .selected
             .filter(|id| visible.iter().any(|conn| conn.id == *id))
             .or_else(|| visible.first().map(|conn| conn.id));
-        if self.selected != next {
+        let changed = self.selected != next;
+        if changed {
             self.pending_delete_id = None;
         }
         self.selected = next;
         self.selected_discovered = None;
+        if changed {
+            self.refresh_selected_connection_git();
+        }
     }
 
     fn selected_discovered_index(&self) -> Option<usize> {
@@ -2309,6 +2346,7 @@ impl AppState {
         self.selected = Some(id);
         self.selected_discovered = None;
         self.pending_delete_id = None;
+        self.refresh_selected_connection_git();
     }
 
     /// Preview a discovered device that is not in the vault yet.
@@ -2358,6 +2396,7 @@ impl AppState {
                 self.show_discovered_folder = false;
                 self.set_folder_filter(None);
                 self.inspector_tab = InspectorTab::Details;
+                self.refresh_selected_connection_git();
                 self.status = StatusMessage::success(format!(
                     "Imported '{}' into the vault and committed it to Git",
                     connection.name
@@ -2494,6 +2533,7 @@ impl AppState {
             Ok(()) => {
                 self.refresh_git();
                 self.selected = self.connections.first().map(|conn| conn.id);
+                self.refresh_selected_connection_git();
                 self.status = StatusMessage::success(format!(
                     "Removed '{}' from the vault and committed it to Git",
                     connection.name
@@ -3237,6 +3277,7 @@ impl AppState {
                 self.selected_discovered = None;
                 self.show_discovered_folder = false;
                 self.inspector_tab = InspectorTab::Details;
+                self.refresh_selected_connection_git();
                 self.status = StatusMessage::success(format!(
                     "Saved '{}' to the vault and committed it to Git",
                     connection.name
@@ -4724,6 +4765,8 @@ impl AppState {
         };
         self.sessions.clear();
         self.git_history.clear();
+        self.git_scope = GitHistoryScope::default();
+        self.connection_git_history.clear();
         self.git_status.clear();
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
@@ -5020,6 +5063,7 @@ impl AppState {
     fn refresh_git(&mut self) {
         let Ok(git) = self.git_repo() else {
             self.git_history.clear();
+            self.connection_git_history.clear();
             self.git_status.clear();
             self.git_remote_url = None;
             return;
@@ -5037,13 +5081,60 @@ impl AppState {
         self.git_history = git.log(20).unwrap_or_default();
         self.git_status = git.status().unwrap_or_default();
         self.git_remote_url = git.remote_url(GIT_REMOTE).ok().flatten();
+        self.refresh_selected_connection_git();
         // A dropped commit can no longer be inspected or reverted.
         if let Some(hash) = self.expanded_commit_hash.as_deref()
-            && !self.git_history.iter().any(|commit| commit.hash == hash)
+            && !self
+                .active_git_history()
+                .iter()
+                .any(|commit| commit.hash == hash)
         {
             self.expanded_commit_hash = None;
             self.expanded_commit_files.clear();
             self.pending_revert_hash = None;
+        }
+    }
+
+    /// Relative entity path of the selected connection, if one is selected.
+    fn selected_connection_rel_path(&self) -> Option<String> {
+        let id = self.selected?;
+        let extension = if self.vault_encrypted { "enc" } else { "json" };
+        Some(format!("connections/{id}.{extension}"))
+    }
+
+    /// Read the commits that touched the selected connection's entity file.
+    ///
+    /// Only the framework pathspec is handed to Git, so the history of one
+    /// connection never includes commits that touched another entity. A
+    /// missing selection clears the list instead of guessing a path.
+    pub fn refresh_selected_connection_git(&mut self) {
+        let Some(path) = self.selected_connection_rel_path() else {
+            self.connection_git_history.clear();
+            return;
+        };
+        self.connection_git_history = match self.git_repo() {
+            Ok(git) => git.log_for_path(&path, 30).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+    }
+
+    /// Commits the Git inspector lists for the current scope.
+    #[must_use]
+    pub fn active_git_history(&self) -> &[CommitSummary] {
+        match self.git_scope {
+            GitHistoryScope::SelectedConnection => &self.connection_git_history,
+            GitHistoryScope::EntireVault => &self.git_history,
+        }
+    }
+
+    /// Switch the Git inspector between per-connection and whole-vault history.
+    pub fn set_git_scope(&mut self, scope: GitHistoryScope) {
+        self.git_scope = scope;
+        self.expanded_commit_hash = None;
+        self.expanded_commit_files.clear();
+        self.pending_revert_hash = None;
+        if scope == GitHistoryScope::SelectedConnection {
+            self.refresh_selected_connection_git();
         }
     }
 
@@ -5166,10 +5257,13 @@ impl AppState {
         }
     }
 
-    /// Expand or collapse the changed-file list of `hash` in the Git inspector.
+    /// Expand or collapse the patch of `hash` in the Git inspector.
     ///
-    /// The summary comes from `git show --stat`, which emits only per-file
-    /// summary lines: no diff body, blob content or secret material is read.
+    /// `GitRepo::show_commit_diff` emits plain patch lines (no colour codes);
+    /// ciphertext hunks of encrypted entities are replaced by a placeholder, so
+    /// the inspector never renders base64 or binary noise. In
+    /// [`GitHistoryScope::SelectedConnection`] mode the diff is restricted to
+    /// the selected connection's entity file.
     pub fn toggle_inspect_commit(&mut self, hash: String) {
         if self.expanded_commit_hash.as_deref() == Some(hash.as_str()) {
             self.expanded_commit_hash = None;
@@ -5181,11 +5275,16 @@ impl AppState {
         self.pending_revert_hash = None;
         self.expanded_commit_files.clear();
         self.expanded_commit_hash = Some(hash.clone());
+        let scoped_path = if self.git_scope == GitHistoryScope::SelectedConnection {
+            self.selected_connection_rel_path()
+        } else {
+            None
+        };
         match self.git_repo().and_then(|git| {
-            git.show_commit_files(&hash)
+            git.show_commit_diff(&hash, scoped_path.as_deref())
                 .map_err(|error| format!("Cannot inspect commit: {error}"))
         }) {
-            Ok(files) => self.expanded_commit_files = files,
+            Ok(lines) => self.expanded_commit_files = lines,
             Err(message) => self.status = StatusMessage::error(message),
         }
     }
@@ -9257,6 +9356,10 @@ mod tests {
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert_eq!(state.connections.len(), 5);
 
+        // The removed connection is no longer selected, so its patch is only
+        // visible when the inspector is scoped to the whole vault.
+        state.set_git_scope(GitHistoryScope::EntireVault);
+
         let removal = state.git_history[0].hash.clone();
         assert_eq!(state.git_history[0].subject, "vault: remove staging-web");
 
@@ -9317,6 +9420,99 @@ mod tests {
         let reloaded = AppState::load_from_paths(vault_root, store);
         assert_eq!(reloaded.connections.len(), 6);
         assert!(reloaded.connections.iter().any(|conn| conn.id == target));
+    }
+
+    #[test]
+    fn git_inspector_scopes_history_and_diff_to_the_selected_connection() {
+        let temp = TempDir::new("git-inspector-scope");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+
+        // Two separate commits, each touching exactly one connection entity.
+        let mut first = connection(&state, "prod-bastion-1").clone();
+        let mut second = connection(&state, "staging-web").clone();
+        first.name = "prod-bastion-renamed".to_owned();
+        second.name = "staging-web-renamed".to_owned();
+        state
+            .persist_connection(&first, "vault: update prod-bastion-1")
+            .expect("commit first update");
+        state
+            .persist_connection(&second, "vault: update staging-web")
+            .expect("commit second update");
+
+        let first_commit = state
+            .git_history
+            .iter()
+            .find(|commit| commit.subject == "vault: update prod-bastion-1")
+            .expect("first update commit")
+            .hash
+            .clone();
+
+        // Per-connection scope lists only the commits that touched connection A.
+        state.set_git_scope(GitHistoryScope::SelectedConnection);
+        state.select_connection(first.id);
+        assert!(
+            state
+                .connection_git_history
+                .iter()
+                .any(|commit| commit.subject == "vault: update prod-bastion-1"),
+            "{:?}",
+            state.connection_git_history
+        );
+        assert!(
+            !state
+                .connection_git_history
+                .iter()
+                .any(|commit| commit.subject == "vault: update staging-web"),
+            "{:?}",
+            state.connection_git_history
+        );
+        assert_eq!(
+            state.active_git_history(),
+            state.connection_git_history.as_slice()
+        );
+
+        // Inspecting in this scope yields real patch lines for connection A.
+        state.toggle_inspect_commit(first_commit.clone());
+        assert_eq!(
+            state.expanded_commit_hash.as_deref(),
+            Some(first_commit.as_str())
+        );
+        assert!(
+            state.expanded_commit_files.iter().any(|line| {
+                line.starts_with('-') && !line.starts_with("---") && line.contains("prod-bastion-1")
+            }),
+            "{:?}",
+            state.expanded_commit_files
+        );
+        assert!(
+            state.expanded_commit_files.iter().any(|line| {
+                line.starts_with('+')
+                    && !line.starts_with("+++")
+                    && line.contains("prod-bastion-renamed")
+            }),
+            "{:?}",
+            state.expanded_commit_files
+        );
+
+        // The vault context menu action widens the scope to every commit.
+        state.open_vault_git_history(vault_root);
+        assert_eq!(state.git_scope, GitHistoryScope::EntireVault);
+        assert_eq!(state.inspector_tab, InspectorTab::Git);
+        let subjects: Vec<&str> = state
+            .active_git_history()
+            .iter()
+            .map(|commit| commit.subject.as_str())
+            .collect();
+        assert!(
+            subjects.contains(&"vault: update prod-bastion-1"),
+            "{subjects:?}"
+        );
+        assert!(
+            subjects.contains(&"vault: update staging-web"),
+            "{subjects:?}"
+        );
     }
 
     #[test]

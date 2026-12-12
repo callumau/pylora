@@ -23,13 +23,16 @@ use crate::dialogs::{
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
 use crate::state::{
-    AppState, IdentitiesTab, InspectorTab, OverlayBinding, ProtocolFilter, SettingsSection, Tone,
-    log_layout_label, probe_all_providers_blocking, protocol_label,
+    AppState, GitHistoryScope, IdentitiesTab, InspectorTab, OverlayBinding, ProtocolFilter,
+    SettingsSection, Tone, log_layout_label, probe_all_providers_blocking, protocol_label,
 };
 use crate::text_input::split_at_cursor;
 use crate::theme::{self, ThemePreset};
 use pylora_git::GitRepo;
-use pylora_logging::{DEFAULT_FILENAME_TEMPLATE, LogFolderLayout};
+use pylora_logging::{
+    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogSummary, TimeBucket,
+    classify_time_bucket, current_unix_secs, format_human_timestamp,
+};
 
 /// Which identity list an inline editor writes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4434,6 +4437,7 @@ impl PyloraApp {
             .flex_col()
             .gap_2()
             .text_xs()
+            .child(self.scope_pills(cx))
             .child(section_title("Vault repository"))
             .child(field_row("Root", root))
             .child(field_row("Branch", self.state.active_vault.branch.clone()))
@@ -4481,14 +4485,22 @@ impl PyloraApp {
 
         content = content.child(section_title_with_hint(
             "Recent commits",
-            "click a commit to inspect files · 2-click revert",
+            "click a commit to inspect its patch · 2-click revert",
         ));
-        if self.state.git_history.is_empty() {
-            return content.child(empty_state("No commits yet"));
+        let history = self.state.active_git_history();
+        if history.is_empty() {
+            let message = match self.state.git_scope {
+                GitHistoryScope::SelectedConnection if self.state.selected.is_none() => {
+                    "Select a connection to see its history"
+                }
+                GitHistoryScope::SelectedConnection => "No commits touch this connection yet",
+                GitHistoryScope::EntireVault => "No commits yet",
+            };
+            return content.child(empty_state(message));
         }
 
         let locked = self.state.locked;
-        for (index, commit) in self.state.git_history.iter().enumerate() {
+        for (index, commit) in history.iter().enumerate() {
             let short: String = commit.hash.chars().take(7).collect();
             let expanded = self.state.expanded_commit_hash.as_deref() == Some(commit.hash.as_str());
             let pending = self.state.pending_revert_hash.as_deref() == Some(commit.hash.as_str());
@@ -4566,6 +4578,7 @@ impl PyloraApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
+                            .text_color(rgb(diff_line_color(line)))
                             .child(line.clone()),
                     );
                 }
@@ -4618,6 +4631,29 @@ impl PyloraApp {
         }
 
         content
+    }
+
+    /// Two pills that switch the Git inspector between connection and vault scope.
+    fn scope_pills(&self, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex().flex_row().items_center().gap_2();
+        for (index, scope) in [
+            GitHistoryScope::SelectedConnection,
+            GitHistoryScope::EntireVault,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = self.state.git_scope == scope;
+            row = row.child(
+                settings_pill(("git-scope", index), scope.label(), active).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.state.set_git_scope(scope);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        row
     }
 
     fn logs_content(&self, cx: &mut Context<Self>) -> Div {
@@ -4679,79 +4715,124 @@ impl PyloraApp {
         }
 
         content = content.child(section_title("Recorded sessions"));
-        for (index, session) in self.state.sessions.iter().enumerate() {
-            let path = session
-                .clean_path
-                .as_ref()
-                .or(session.raw_path.as_ref())
-                .or(session.cast_path.as_ref())
-                .map_or_else(
-                    || session.session_id.clone(),
-                    |path| path.display().to_string(),
-                );
-            let bytes = session
-                .raw_bytes
-                .or(session.clean_bytes)
-                .unwrap_or_default();
-            let mut card = div()
-                .id(("session", index))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .bg(rgb(theme::surface()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(rgb(theme::text()))
-                        .child(session.session_id.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .when_some(session.exit_code, |this, code| {
-                                    let color = if code == 0 {
-                                        rgb(theme::green())
-                                    } else {
-                                        rgb(theme::red())
-                                    };
-                                    this.child(badge(
-                                        format!("exit {code}"),
-                                        color.into(),
-                                        rgb(theme::canvas()).into(),
-                                    ))
-                                })
-                                .when_some(session.duration_ms, |this, ms| {
-                                    this.child(badge(
-                                        format_duration(ms),
-                                        rgb(theme::muted()).into(),
-                                        rgb(theme::canvas()).into(),
-                                    ))
-                                })
-                                .child(format!("{bytes} B")),
-                        ),
-                )
-                .child(div().text_xs().text_color(rgb(theme::muted())).child(path));
-            if let Some(clean_path) = session.clean_path.clone() {
-                card = card.child(div().flex().flex_row().justify_end().pt_1().child(
-                    settings_pill(("open-session-log", index), "Open .log", false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.state.open_session_log(&clean_path);
-                            cx.notify();
-                        }),
-                    ),
-                ));
+        let now = current_unix_secs();
+        for bucket in TimeBucket::ALL {
+            let entries: Vec<(usize, &SessionLogSummary)> = self
+                .state
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, session)| {
+                    session
+                        .started_at_unix
+                        .map_or(TimeBucket::Older, |ts| classify_time_bucket(ts, now))
+                        == bucket
+                })
+                .collect();
+            if entries.is_empty() {
+                continue;
             }
-            content = content.child(card);
+            content = content.child(section_title(&format!(
+                "{} · {}",
+                bucket.label().to_uppercase(),
+                entries.len()
+            )));
+            for (index, session) in entries {
+                let path = session
+                    .clean_path
+                    .as_ref()
+                    .or(session.raw_path.as_ref())
+                    .or(session.cast_path.as_ref())
+                    .map_or_else(
+                        || session.session_id.clone(),
+                        |path| path.display().to_string(),
+                    );
+                let bytes = session
+                    .raw_bytes
+                    .or(session.clean_bytes)
+                    .unwrap_or_default();
+                let started = session.started_at_unix.map_or_else(
+                    || "Unknown time".to_owned(),
+                    |ts| format_human_timestamp(ts, now),
+                );
+                let mut card = div()
+                    .id(("session", index))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::surface()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(started),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(session.exit_code, |this, code| {
+                                        let color = if code == 0 {
+                                            rgb(theme::green())
+                                        } else {
+                                            rgb(theme::red())
+                                        };
+                                        this.child(badge(
+                                            format!("exit {code}"),
+                                            color.into(),
+                                            rgb(theme::canvas()).into(),
+                                        ))
+                                    })
+                                    .when_some(session.duration_ms, |this, ms| {
+                                        this.child(badge(
+                                            format_duration(ms),
+                                            rgb(theme::muted()).into(),
+                                            rgb(theme::canvas()).into(),
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(rgb(theme::muted()))
+                                            .child(format!("{bytes} B")),
+                                    ),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::muted())).child(path))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::muted()))
+                            .opacity(0.7)
+                            .child(session.session_id.clone()),
+                    );
+                let mut actions = div().flex().flex_row().justify_end().pt_1();
+                if let Some(clean_path) = session.clean_path.clone() {
+                    actions = actions.child(
+                        settings_pill(("open-session-log", index), "Open .log", false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.open_session_log(&clean_path);
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                card = card.child(actions);
+                content = content.child(card);
+            }
         }
         content
     }
@@ -6898,6 +6979,19 @@ fn badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
         .text_color(fg)
         .text_xs()
         .child(label.into())
+}
+
+/// Colour one patch line of the Git inspector diff view.
+fn diff_line_color(line: &str) -> u32 {
+    if line.starts_with("@@") || line.starts_with("[encrypted entity modified") {
+        theme::accent()
+    } else if line.starts_with('+') && !line.starts_with("+++") {
+        theme::green()
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        theme::red()
+    } else {
+        theme::muted()
+    }
 }
 
 /// Optional text fields render an `empty` badge when left blank.
