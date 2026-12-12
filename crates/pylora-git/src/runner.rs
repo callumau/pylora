@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{GitError, GitInvocation};
+use crate::{GitError, GitInvocation, validate_commit_sha};
 
 /// Defence-in-depth `.gitignore` entries for a vault working tree.
 ///
@@ -239,6 +239,56 @@ impl GitRepo {
             Err(error) => return Err(error),
         };
         parse_log(&output.stdout)
+    }
+
+    /// List the files changed by `sha` as trimmed `git show --stat` lines.
+    ///
+    /// Only the per-file summary (`path | 2 +-`, plus Git's own total line) is
+    /// returned; the commit body and any blob content never leave `git`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits and [`GitError::CommandFailed`] when `git show` fails.
+    pub fn show_commit_files(&self, sha: &str) -> Result<Vec<String>, GitError> {
+        let output = self.run(&GitInvocation::new().show_commit_files(sha)?)?;
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Revert `sha` as a new commit, aborting on any failure.
+    ///
+    /// `git revert` leaves `REVERT_HEAD` plus unmerged paths behind when it
+    /// conflicts, so a failed revert is always followed by a best-effort
+    /// `git revert --abort`: the working tree is never left half-reverted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits, and [`GitError::RevertFailed`] (carrying Git's own diagnostics)
+    /// after the revert was rolled back.
+    pub fn revert_commit(&self, sha: &str) -> Result<(), GitError> {
+        validate_commit_sha(sha)?;
+        match self.run(&GitInvocation::new().revert_commit(sha)?) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // Best effort: a no-op `--abort` fails harmlessly when no revert
+                // is in progress, so its result must not mask the real error.
+                let _ = self.run(&GitInvocation::new().revert_abort());
+                Err(match error {
+                    GitError::CommandFailed { stderr, .. } => GitError::RevertFailed {
+                        sha: sha.to_owned(),
+                        stderr: stderr.trim().to_owned(),
+                    },
+                    error => error,
+                })
+            }
+        }
     }
 
     /// Diff the working tree (or the index when `cached`).
@@ -699,6 +749,130 @@ mod tests {
                 "max_count must be at least 1".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn show_commit_files_lists_the_touched_paths() {
+        let temp = TempDir::new("show-files");
+        let repo = init_repo(&temp.path().join("vault"));
+        let file_a = repo.root().join("fileA");
+        let file_b = repo.root().join("fileB");
+        fs::write(&file_a, "one\n").expect("write");
+        fs::write(&file_b, "one\n").expect("write");
+        repo.add(&["fileA".to_owned(), "fileB".to_owned()])
+            .expect("add");
+        repo.commit("vault: add a and b").expect("commit");
+
+        fs::write(&file_a, "two\n").expect("write");
+        repo.add(&["fileA".to_owned()]).expect("add");
+        repo.commit("vault: change a").expect("commit");
+        let changed = repo.log(1).expect("log")[0].hash.clone();
+
+        let files = repo.show_commit_files(&changed).expect("show");
+        assert!(
+            files.iter().any(|line| line.starts_with("fileA |")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|line| line.starts_with("fileB |")),
+            "{files:?}"
+        );
+        // No diff body or encrypted blob content leaks into the summary.
+        assert!(!files.iter().any(|line| line.starts_with('+')), "{files:?}");
+        assert!(
+            files
+                .iter()
+                .all(|line| line == line.trim() && !line.is_empty()),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn show_and_revert_reject_option_shaped_commit_shas() {
+        let temp = TempDir::new("reject-shas");
+        let repo = init_repo(&temp.path().join("vault"));
+        for sha in ["-n", "HEAD~1", "abc", "zzzzzzz", "deadbeef;id"] {
+            assert_eq!(
+                repo.show_commit_files(sha),
+                Err(GitError::InvalidCommitSha(sha.to_owned())),
+                "sha {sha:?}"
+            );
+            assert_eq!(
+                repo.revert_commit(sha),
+                Err(GitError::InvalidCommitSha(sha.to_owned())),
+                "sha {sha:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn revert_commit_restores_the_content_and_records_a_revert_commit() {
+        let temp = TempDir::new("revert");
+        let repo = init_repo(&temp.path().join("vault"));
+        let connection = repo.root().join("connection.json");
+
+        fs::write(&connection, "{\"id\":1}\n").expect("write");
+        repo.add(&["connection.json".to_owned()]).expect("add");
+        repo.commit("vault: add connection").expect("commit");
+
+        fs::write(&connection, "{\"id\":2}\n").expect("write");
+        repo.add(&["connection.json".to_owned()]).expect("add");
+        repo.commit("vault: change connection").expect("commit");
+        let changed = repo.log(1).expect("log")[0].hash.clone();
+
+        repo.revert_commit(&changed).expect("revert");
+        assert_eq!(
+            fs::read_to_string(&connection).expect("read"),
+            "{\"id\":1}\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+
+        let history = repo.log(10).expect("log");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].subject, "Revert \"vault: change connection\"");
+        assert_eq!(history[0].author, "Pylora Test");
+        assert_eq!(history[1].hash, changed);
+        assert!(!repo.root().join(".git").join("REVERT_HEAD").exists());
+    }
+
+    #[test]
+    fn conflicted_revert_aborts_and_leaves_the_working_tree_clean() {
+        let temp = TempDir::new("revert-conflict");
+        let repo = init_repo(&temp.path().join("vault"));
+        let file = repo.root().join("fileA");
+
+        for content in ["one\n", "two\n", "three\n"] {
+            fs::write(&file, content).expect("write");
+            repo.add(&["fileA".to_owned()]).expect("add");
+            repo.commit(content.trim()).expect("commit");
+        }
+        let conflicted = repo.log(10).expect("log")[1].hash.clone();
+
+        let error = repo.revert_commit(&conflicted).expect_err("conflict");
+        assert!(
+            matches!(&error, GitError::RevertFailed { sha, stderr }
+                if sha == &conflicted && stderr.contains("could not revert")),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("the revert was aborted"),
+            "{error}"
+        );
+
+        // The conflict must be rolled back, not merely reported.
+        assert_eq!(fs::read_to_string(&file).expect("read"), "three\n");
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert!(
+            !repo.root().join(".git").join("REVERT_HEAD").exists(),
+            "REVERT_HEAD must be removed by `git revert --abort`"
+        );
+        assert_eq!(repo.log(10).expect("log").len(), 3);
+
+        // The repository stays usable: a clean revert still applies afterwards.
+        let newest = repo.log(1).expect("log")[0].hash.clone();
+        repo.revert_commit(&newest)
+            .expect("clean revert after abort");
+        assert_eq!(fs::read_to_string(&file).expect("read"), "two\n");
     }
 
     #[test]
