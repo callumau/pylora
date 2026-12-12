@@ -51,7 +51,7 @@ Reducing external dependencies is a first-class security goal:
 ## 4. Architecture & Workspace Layout
 
 ### Headless-First Rule
-All business logic MUST live in UI-agnostic Rust library crates. The GPUI desktop crate is a thin presentation layer. This guarantees cross-platform headless testability, a first-class CLI/helper binary, and clean UI decoupling.
+All business logic MUST live in UI-agnostic Rust library crates. The Tauri v2 + React/TypeScript desktop crate is a thin presentation layer. This guarantees cross-platform headless testability, a first-class CLI/helper binary, and clean UI decoupling.
 
 ### Planned Cargo Workspace Structure
 ```text
@@ -69,7 +69,7 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 │   ├── pylora-launcher/           # Modular ProtocolAdapter, DeviceDiscovery, TerminalAdapter (Ghostty), askpass
 │   ├── pylora-logging/            # PTY recording shim & VT100/ANSI state-machine clean log renderer
 │   ├── pylora-cli/                # Headless CLI, self-invoked SSH_ASKPASS helper, PTY logger shim
-│   └── pylora-gui/                # Decoupled Desktop GUI (GPUI + gpui-component)
+│   └── pylora-gui/                # Decoupled Desktop GUI (Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI)
 └── docs/
     └── architecture/          # ADRs (Architecture Decision Records) & specs
 ```
@@ -98,7 +98,7 @@ All business logic MUST live in UI-agnostic Rust library crates. The GPUI deskto
 | Layer | Choice | Notes |
 | :--- | :--- | :--- |
 | **Language** | Rust (Edition 2024) | Native speed, memory safety, `zeroize`, single-binary distribution |
-| **Desktop GUI** | GPUI + `gpui-component` | Strictly decoupled thin UI over headless core crates |
+| **Desktop GUI** | Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI | Strictly decoupled thin web UI over headless core crates; no business logic in the webview |
 | **Vault Format** | Canonical JSON (1 file/item) | Minimal deps (`serde_json`), clean diffs, schema-validatable |
 | **Vault Encryption** | Hybrid PQC (`ML-KEM-1024` + `X25519`, `XChaCha20-Poly1305`, `Argon2id`, `HKDF-SHA3-256`) | NIST Level-5 / CNSA 2.0 hybrid PQC; per-file AEAD with AAD; optional OS keychain key caching |
 | **Vault Signing** | Hybrid PQC (`ML-DSA-87` + `Ed25519`) | Dual signatures for vault manifests & trusted script/command verification |

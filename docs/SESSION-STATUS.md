@@ -13,7 +13,7 @@ created: 2026-12-06
 
 # Pylora — Session Handoff & Build Roadmap
 
-- **Last Updated:** 2026-12-07
+- **Last Updated:** 2026-12-12
 - **Visibility:** Private GitHub repo [`callumau/pylora`](https://github.com/callumau/pylora) (`main`) while preparing for the future GPLv3 open-source release.
 - **Map of Content:** [[docs/README|Docs Index]] · [AGENTS.md](../AGENTS.md)
 
@@ -30,7 +30,7 @@ created: 2026-12-06
   - [[0004-terminal-logging-and-vt100]]
   - [[ui-layout]] (includes embedded [pylora-ui-layout.png](./design/pylora-ui-layout.png))
 - **Headless-First Rust Workspace (`Cargo.toml` + `Cargo.lock`):**
-  - 8 crates: `pylora-core`, `pylora-vault`, `pylora-git`, `pylora-secrets`, `pylora-launcher`, `pylora-logging`, `pylora-cli` (binary `pylora`), `pylora-gui` (GPUI `0.2.2` presentation layer).
+  - 8 crates: `pylora-core`, `pylora-vault`, `pylora-git`, `pylora-secrets`, `pylora-launcher`, `pylora-logging`, `pylora-cli` (binary `pylora`), `pylora-gui` (**Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI** desktop GUI: Rust backend in `crates/pylora-gui`, frontend in `crates/pylora-gui/ui`).
   - Minimal dependency footprint: **6 direct external crates**, **21 unique external crates** in the resolved normal graph.
 - **Milestone 1 — Hybrid PQC Vault Engine (`pylora-vault`):**
   - Per-file `XChaCha20-Poly1305` AEAD with `HKDF-SHA3-256` per-file subkeys, 192-bit random nonces, and AAD binding vault ID + canonical path + schema version ([ADR-0002](./architecture/0002-pqc-vault-encryption.md)).
@@ -42,7 +42,7 @@ created: 2026-12-06
   - Windows-safe vault history: `GitRepo::init`/`open` pin **`core.autocrlf=false`** repository-locally, so canonical LF-only vault files survive checkout on Windows and never produce churn commits.
   - **Local `0600` overlay persistence:** `LocalOverlay` (vault/folder/tag vars + per-connection overrides) flattened into `pylora_core::VariableLayers`, persisted by `OverlayStore` under the platform config dir (`0700` dirs, `0600` canonical-JSON file, atomic rename) and rejected when it resolves inside the shared vault working tree ([ADR-0003](./architecture/0003-variable-overlay-and-team-sync.md)).
 - **Milestone 3 — Secrets, External Launchers & CLI (`pylora-secrets`, `pylora-launcher`, `pylora-cli`):**
-  - `OnePasswordProvider` (`op read`), `KeychainProvider` (OS-native CLI), `SshAgentProvider` (`ssh-add -L`), `ProviderStatus`, and `CompositeSecretProvider`.
+  - **11 secret providers** behind `CompositeSecretProvider` / `ProviderStatus`: 1Password (`op`), Bitwarden (`bw`), KeePassXC (`keepassxc-cli`), `pass`, Keeper (`keeper`), Proton Pass (`pass-cli`), Dashlane (`dcli`), Doppler (`doppler`), Infisical (`infisical`), OS Keychain (`keychain://`), and SSH Agent (`ssh-add`).
   - `RdpProtocolAdapter` (FreeRDP), `VncProtocolAdapter` (TigerVNC), `SshProtocolAdapter`, `SshConfigDiscovery` (`~/.ssh/config`), and `spawn_launch_spec`.
   - Unix one-shot **`AskpassServer`** behind `SSH_ASKPASS`, kept compact enough for `sun_path` so it survives the short macOS Unix-socket limit, with `fetch_askpass_secret` as the CLI helper side.
   - **SSH cipher auto-discovery probe:** `probe_ssh_algorithms` walks a tiered NIST/CNSA rung list, filters every candidate through local `ssh -Q` support, records the negotiated profile into connection `extra`, and never weakens host-key checking.
@@ -52,10 +52,11 @@ created: 2026-12-06
   - OSC sequence stripping in `VtCleaner`, `SessionLogStore` (`0700`/`0600` outside-vault enforcement), and `SessionLogWriter` streaming verbatim `.raw` + live VT100-cleaned `.log` + optional asciicast v2 `.cast` through per-sink `BufWriter`s.
   - **`LogSettings` + `YYYY/MM` folder layout** (`LogFolderLayout::YearMonth` default, `Flat` opt-in) with a 1M-line stress test guarding throughput and memory.
   - **Interactive `portable-pty` shim:** `pylora record` is a real PTY proxy, so TUIs, ncurses apps and interactive SSH keep full fidelity inside the external terminal.
-- **Milestone 5 — GPUI Desktop App (`pylora-gui`):**
-  - Launchable dark 3-pane **GPUI (`0.2.2`)** app (`cargo run -p pylora-gui`): top command bar with protocol filters, PQC lock/unlock pill, live 1Password & SSH Agent status pills; left navigator; center connection table; right tabbed inspector; bottom status bar.
+- **Milestone 5 — Tauri Desktop App (`pylora-gui` + `crates/pylora-gui/ui`):**
+  - Launchable dark 3-pane **Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI** app (`cargo run -p pylora-gui` / `crates/pylora-gui/ui` frontend): top command bar with protocol filters, PQC lock/unlock pill, live secret-provider & SSH Agent status pills; left navigator; center connection table; right tabbed inspector; bottom status bar. Headless Rust core stays UI-agnostic; the webview is a thin presentation layer over the full Tauri IPC boundary (`crates/pylora-gui/src/ipc.rs`), which never returns plaintext secrets in DTOs.
   - **Navigator:** vaults, nested (unfoldable) folder tree, virtual `Discovered (SSH)` folder, and foldable tag chips with **Ctrl/Cmd+click multi-select**.
   - **Keyboard navigation:** `j`/`k`/`Up`/`Down` move the highlighted row and `Enter` launches it, clamped at both ends.
+  - **Security model documented in [THREAT-MODEL.md](../THREAT-MODEL.md):** principals/assets/surfaces S1–S7, including shared-vault secret-host approval, local overrides (never pushed to shared Git vaults), vault keychain passphrase caching (opt-in OS keychain storage of the vault passphrase), and the Tauri IPC boundary. Shared-vault secrets are only resolved for a host the operator has locally approved (`approve_secret_for_host`); local per-connection/folder/tag/vault overrides resolve at launch time and stay outside the Git working tree.
 - **Milestone 6 — Live Git-Backed Vault, Settings & Logs UX (`pylora-gui`):**
   - **On-disk `VaultRepository`:** `AppState::load_default()` binds the shell to `$XDG_DATA_HOME/pylora/vaults/default` (`~/.local/share/...` fallback, `%LOCALAPPDATA%` on Windows), initialises `.git` (`ensure_vault_gitignore` + local `Pylora User` identity fallback), and seeds `Production`/`Staging`/`Lab` plus six starter connections as real committed files. Encrypted vaults degrade to `locked` with structure-only counts.
   - **Real vault actions:** one-click **Import to Vault** for discovered hosts, **Probe SSH Ciphers** (tier shown in Details), and **Delete**, each committed (`vault: import <name>`, `vault: probe ssh ciphers for <name>`, `vault: remove <name>`).
@@ -69,7 +70,8 @@ created: 2026-12-06
 - **Verified green:**
   - `cargo fmt --all -- --check` (pass)
   - `cargo clippy --workspace --all-targets -- -D warnings` (pass, 0 warnings)
-  - `cargo test --workspace -- --test-threads=1` (211 passed, 0 failed; the parallel run can flake on `pylora-secrets` mock-CLI exec with `ETXTBSY` — a test-harness race, not product code)
+  - `cargo test --workspace` (636+ workspace tests passed, 0 failed; the parallel run can flake on `pylora-secrets` mock-CLI exec with `ETXTBSY` — a test-harness race, not product code)
+  - Frontend (`crates/pylora-gui/ui`): `typecheck` (`tsc --noEmit`), IPC parity test, and `build` (`tsc --noEmit && vite build`) — all pass
   - `cargo build -p pylora-cli -p pylora-gui` (pass)
 
 ---
