@@ -18,7 +18,10 @@ use pylora_core::{
 };
 
 use crate::settings::PasswordManagerChoice;
-use crate::state::protocol_label;
+use crate::state::{folder_path, protocol_label};
+use crate::text_input::{
+    backspace_at, delete_at, delete_word_back, insert_str_at, move_home, move_left, move_right,
+};
 
 /// Focusable rows of the add/edit connection form, in `Tab` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +92,22 @@ impl FormField {
             .iter()
             .position(|field| *field == self)
             .unwrap_or_default()
+    }
+
+    /// True for rows edited as single-line text.
+    #[must_use]
+    pub fn is_text_field(self) -> bool {
+        matches!(
+            self,
+            Self::Name
+                | Self::Host
+                | Self::Port
+                | Self::Username
+                | Self::SecretRef
+                | Self::JumpHost
+                | Self::IdentityFile
+                | Self::Tags
+        )
     }
 }
 
@@ -307,6 +326,8 @@ pub struct SecretPickerState {
     pub attribute_kind: SecretAttributeKind,
     pub custom_attribute: String,
     pub active_input: SecretPickerInput,
+    /// Byte cursor inside the active picker input.
+    pub cursor: usize,
     pub items: Vec<SecretPickerItem>,
     /// Non-fatal explanation of an empty or incomplete item list, e.g. a
     /// locked or missing provider CLI. Manual entry always stays available.
@@ -335,6 +356,7 @@ impl SecretPickerState {
             attribute_kind: SecretAttributeKind::Password,
             custom_attribute: String::new(),
             active_input,
+            cursor: 0,
             items: Vec::new(),
             status_note: None,
             loading: false,
@@ -409,6 +431,7 @@ impl SecretPickerState {
             _ => self.item_name = path.to_owned(),
         }
         self.active_input = self.default_input();
+        self.cursor = self.active_len();
     }
 
     fn set_attribute(&mut self, attribute: &str) {
@@ -495,6 +518,7 @@ impl SecretPickerState {
             self.custom_attribute.clear();
         }
         self.active_input = self.default_input();
+        self.cursor = self.active_len();
     }
 
     /// Step focus through the visible picker inputs.
@@ -510,6 +534,7 @@ impl SecretPickerState {
             (current + inputs.len() - 1) % inputs.len()
         };
         self.active_input = inputs[next];
+        self.cursor = self.active_len();
     }
 
     fn visible_inputs(&self) -> Vec<SecretPickerInput> {
@@ -527,9 +552,15 @@ impl SecretPickerState {
     /// Focus one picker input (click or programmatic focus).
     pub fn focus_input(&mut self, input: SecretPickerInput) {
         self.active_input = input;
+        self.cursor = self.active_len();
     }
 
-    /// Append typed characters to the focused picker input.
+    /// Byte length of the focused picker input.
+    fn active_len(&self) -> usize {
+        self.buffer().len()
+    }
+
+    /// Insert typed characters into the focused picker input at the cursor.
     pub fn insert_str(&mut self, text: &str) {
         let text = text
             .chars()
@@ -538,17 +569,68 @@ impl SecretPickerState {
         if text.is_empty() {
             return;
         }
-        self.buffer_mut().push_str(&text);
+        let mut cursor = self.cursor;
+        insert_str_at(self.buffer_mut(), &mut cursor, &text);
+        self.cursor = cursor;
     }
 
-    /// Delete the last typed character of the focused picker input.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
-        self.buffer_mut().pop();
+        let mut cursor = self.cursor;
+        backspace_at(self.buffer_mut(), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Delete the character after the cursor.
+    pub fn delete(&mut self) {
+        let mut cursor = self.cursor;
+        delete_at(self.buffer_mut(), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let mut cursor = self.cursor;
+        delete_word_back(self.buffer_mut(), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character left inside the focused input.
+    pub fn move_cursor_left(&mut self) {
+        let mut cursor = self.cursor;
+        move_left(self.buffer(), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the focused input.
+    pub fn move_cursor_right(&mut self) {
+        let mut cursor = self.cursor;
+        move_right(self.buffer(), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the focused input.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the focused input.
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.active_len();
     }
 
     /// Clear the focused picker input.
     pub fn clear_active(&mut self) {
         self.buffer_mut().clear();
+        self.cursor = 0;
+    }
+
+    fn buffer(&self) -> &String {
+        match self.active_input {
+            SecretPickerInput::VaultOrGroup => &self.vault_or_group,
+            SecretPickerInput::ItemName => &self.item_name,
+            SecretPickerInput::CustomAttribute => &self.custom_attribute,
+        }
     }
 
     fn buffer_mut(&mut self) -> &mut String {
@@ -567,6 +649,7 @@ impl SecretPickerState {
         self.vault_or_group = item.vault.clone().unwrap_or_default();
         self.item_name = item.name.clone();
         self.active_input = SecretPickerInput::ItemName;
+        self.cursor = self.item_name.len();
     }
 
     /// Items of the active scheme matching the typed item name / filter.
@@ -677,6 +760,8 @@ pub struct ConnectionFormState {
     pub logging_enabled: bool,
     /// Row that receives typed characters.
     pub active_field: FormField,
+    /// Byte cursor inside the active text row (always on a char boundary).
+    pub cursor: usize,
     /// Inline secret-reference picker, closed by default.
     pub secret_picker: SecretPickerState,
     /// Validation or persistence failure shown inside the modal.
@@ -713,6 +798,7 @@ impl ConnectionFormState {
             tags: String::new(),
             logging_enabled: true,
             active_field: FormField::Name,
+            cursor: 0,
             secret_picker: SecretPickerState::new("op"),
             error: None,
         }
@@ -744,6 +830,7 @@ impl ConnectionFormState {
             tags: connection.tags.join(", "),
             logging_enabled: connection.logging_enabled,
             active_field: FormField::Name,
+            cursor: connection.name.len(),
             secret_picker: SecretPickerState::new("op"),
             error: None,
         }
@@ -806,6 +893,7 @@ impl ConnectionFormState {
     pub fn focus_next(&mut self) {
         let index = self.active_field.index();
         self.active_field = FormField::ALL[(index + 1) % FormField::ALL.len()];
+        self.cursor = self.active_field_len();
     }
 
     /// Move focus to the previous field, wrapping at the start.
@@ -813,6 +901,18 @@ impl ConnectionFormState {
         let index = self.active_field.index();
         self.active_field =
             FormField::ALL[(index + FormField::ALL.len() - 1) % FormField::ALL.len()];
+        self.cursor = self.active_field_len();
+    }
+
+    /// Focus one row and put the cursor at the end of its text.
+    pub fn focus_field(&mut self, field: FormField) {
+        self.active_field = field;
+        self.cursor = self.active_field_len();
+    }
+
+    /// Byte length of the active text row (`0` for pill and action rows).
+    fn active_field_len(&self) -> usize {
+        self.field_text(self.active_field).map_or(0, String::len)
     }
 
     /// Append typed characters to the focused text field.
@@ -825,9 +925,11 @@ impl ConnectionFormState {
             return;
         }
         let field = self.active_field;
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.push_str(&text);
+            insert_str_at(buffer, &mut cursor, &text);
         }
+        self.cursor = cursor;
         self.error = None;
     }
 
@@ -843,13 +945,67 @@ impl ConnectionFormState {
         self.insert_str(&cleaned);
     }
 
-    /// Delete the last typed character of the focused text field.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         let field = self.active_field;
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.pop();
+            backspace_at(buffer, &mut cursor);
         }
+        self.cursor = cursor;
         self.error = None;
+    }
+
+    /// Delete the character after the cursor (`Delete`).
+    pub fn delete(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text_mut(field) {
+            delete_at(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text_mut(field) {
+            delete_word_back(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Move the cursor one character left inside the active text row.
+    pub fn move_cursor_left(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text(field) {
+            move_left(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the active text row.
+    pub fn move_cursor_right(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text(field) {
+            move_right(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the active text row.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the active text row.
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.active_field_len();
     }
 
     /// Clear the focused text field.
@@ -858,6 +1014,7 @@ impl ConnectionFormState {
         if let Some(buffer) = self.field_text_mut(field) {
             buffer.clear();
         }
+        self.cursor = 0;
         self.error = None;
     }
 
@@ -1000,12 +1157,7 @@ impl ConnectionFormState {
             ),
             FormField::Folder => self.folder_id.map_or_else(
                 || "Root (no folder)".to_owned(),
-                |id| {
-                    folders
-                        .iter()
-                        .find(|folder| folder.id == id)
-                        .map_or_else(|| "missing folder".to_owned(), |folder| folder.name.clone())
-                },
+                |id| folder_path(folders, id),
             ),
             FormField::SecretRef => optional(&self.secret_ref),
             FormField::JumpHost => hint_or(&self.jump_host, "user@bastion:2222 (optional)"),
@@ -1232,6 +1384,15 @@ impl IdentityFormField {
             .unwrap_or_default()
     }
 
+    /// True for rows edited as single-line text.
+    #[must_use]
+    pub fn is_text_field(self) -> bool {
+        matches!(
+            self,
+            Self::Name | Self::Username | Self::SecretRef | Self::IdentityFile
+        )
+    }
+
     /// Placeholder shown while a text row is still empty.
     #[must_use]
     pub fn placeholder(self) -> &'static str {
@@ -1260,6 +1421,8 @@ pub struct IdentityFormState {
     /// Extra vault-managed fields carried over untouched by the editor.
     pub custom_fields: BTreeMap<String, FieldValue>,
     pub active_field: IdentityFormField,
+    /// Byte cursor inside the active text row.
+    pub cursor: usize,
     /// Validation or persistence failure shown inside the editor.
     pub error: Option<String>,
 }
@@ -1278,6 +1441,7 @@ impl IdentityFormState {
             identity_file: String::new(),
             custom_fields: BTreeMap::new(),
             active_field: IdentityFormField::Name,
+            cursor: 0,
             error: None,
         }
     }
@@ -1301,6 +1465,7 @@ impl IdentityFormState {
             identity_file: identity_file.map(field_value_text).unwrap_or_default(),
             custom_fields,
             active_field: IdentityFormField::Name,
+            cursor: identity.name.len(),
             error: None,
         }
     }
@@ -1336,6 +1501,7 @@ impl IdentityFormState {
             .position(|field| *field == self.active_field)
             .unwrap_or_default();
         self.active_field = rows[(index + 1) % rows.len()];
+        self.cursor = self.active_len();
     }
 
     /// Move focus to the previous row, wrapping at the start.
@@ -1353,9 +1519,21 @@ impl IdentityFormState {
             .position(|field| *field == self.active_field)
             .unwrap_or_default();
         self.active_field = rows[(index + rows.len() - 1) % rows.len()];
+        self.cursor = self.active_len();
     }
 
-    /// Append typed characters to the focused text row.
+    /// Focus one row and put the cursor at the end of its text.
+    pub fn focus_field(&mut self, field: IdentityFormField) {
+        self.active_field = field;
+        self.cursor = self.active_len();
+    }
+
+    /// Byte length of the active text row (`0` for pill and action rows).
+    fn active_len(&self) -> usize {
+        self.field_text(self.active_field).map_or(0, String::len)
+    }
+
+    /// Insert typed characters into the focused text row at the cursor.
     pub fn insert_str(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -1365,19 +1543,75 @@ impl IdentityFormState {
             return;
         }
         let field = self.active_field;
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.push_str(&cleaned);
+            insert_str_at(buffer, &mut cursor, &cleaned);
         }
+        self.cursor = cursor;
         self.error = None;
     }
 
-    /// Delete the last typed character of the focused text row.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         let field = self.active_field;
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.pop();
+            backspace_at(buffer, &mut cursor);
         }
+        self.cursor = cursor;
         self.error = None;
+    }
+
+    /// Delete the character after the cursor.
+    pub fn delete(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text_mut(field) {
+            delete_at(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text_mut(field) {
+            delete_word_back(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Move the cursor one character left inside the active text row.
+    pub fn move_cursor_left(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text(field) {
+            move_left(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the active text row.
+    pub fn move_cursor_right(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text(field) {
+            move_right(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the active text row.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the active text row.
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.active_len();
     }
 
     /// Clear the focused text row (`Ctrl+U`).
@@ -1386,6 +1620,7 @@ impl IdentityFormState {
         if let Some(buffer) = self.field_text_mut(field) {
             buffer.clear();
         }
+        self.cursor = 0;
         self.error = None;
     }
 
@@ -1495,6 +1730,8 @@ pub struct IdentityOverrideState {
     pub secret_ref: String,
     pub identity_file: String,
     pub active_field: IdentityFormField,
+    /// Byte cursor inside the active text row.
+    pub cursor: usize,
     /// Validation or persistence failure shown inside the editor.
     pub error: Option<String>,
 }
@@ -1516,6 +1753,7 @@ impl IdentityOverrideState {
             secret_ref: secret_ref.map(SecretRef::as_uri).unwrap_or_default(),
             identity_file: identity_file.map(field_value_text).unwrap_or_default(),
             active_field: IdentityFormField::Username,
+            cursor: username.map(field_value_text).unwrap_or_default().len(),
             error: None,
         }
     }
@@ -1528,6 +1766,7 @@ impl IdentityOverrideState {
             .position(|field| *field == self.active_field)
             .unwrap_or_default();
         self.active_field = rows[(index + 1) % rows.len()];
+        self.cursor = self.active_len();
     }
 
     /// Move focus to the previous override row, wrapping at the start.
@@ -1538,9 +1777,21 @@ impl IdentityOverrideState {
             .position(|field| *field == self.active_field)
             .unwrap_or_default();
         self.active_field = rows[(index + rows.len() - 1) % rows.len()];
+        self.cursor = self.active_len();
     }
 
-    /// Append typed characters to the focused row.
+    /// Focus one row and put the cursor at the end of its text.
+    pub fn focus_field(&mut self, field: IdentityFormField) {
+        self.active_field = field;
+        self.cursor = self.active_len();
+    }
+
+    /// Byte length of the active text row (`0` for the action rows).
+    fn active_len(&self) -> usize {
+        self.raw_text(self.active_field).map_or(0, str::len)
+    }
+
+    /// Insert typed characters into the focused row at the cursor.
     pub fn insert_str(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -1550,19 +1801,75 @@ impl IdentityOverrideState {
             return;
         }
         let field = self.active_field;
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.push_str(&cleaned);
+            insert_str_at(buffer, &mut cursor, &cleaned);
         }
+        self.cursor = cursor;
         self.error = None;
     }
 
-    /// Delete the last typed character of the focused row.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         let field = self.active_field;
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.field_text_mut(field) {
-            buffer.pop();
+            backspace_at(buffer, &mut cursor);
         }
+        self.cursor = cursor;
         self.error = None;
+    }
+
+    /// Delete the character after the cursor.
+    pub fn delete(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text_mut(field) {
+            delete_at(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.field_text_mut(field) {
+            delete_word_back(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Move the cursor one character left inside the active row.
+    pub fn move_cursor_left(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.raw_text(field) {
+            move_left(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the active row.
+    pub fn move_cursor_right(&mut self) {
+        let field = self.active_field;
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.raw_text(field) {
+            move_right(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the active row.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the active row.
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.active_len();
     }
 
     /// Clear the focused row (`Ctrl+U`).
@@ -1571,6 +1878,7 @@ impl IdentityOverrideState {
         if let Some(buffer) = self.field_text_mut(field) {
             buffer.clear();
         }
+        self.cursor = 0;
         self.error = None;
     }
 
@@ -1637,6 +1945,8 @@ pub enum EncryptionField {
 pub struct VaultEncryptionState {
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    /// Byte cursor inside the focused masked input.
+    cursor: usize,
     /// Input that currently owns typing, `None` when the card is idle.
     pub active: Option<EncryptionField>,
     /// Validation or persistence failure shown inside the card.
@@ -1656,6 +1966,7 @@ impl VaultEncryptionState {
     /// Focus one masked input.
     pub fn focus(&mut self, field: EncryptionField) {
         self.active = Some(field);
+        self.cursor = self.buffer(field).len();
         self.error = None;
     }
 
@@ -1687,7 +1998,7 @@ impl VaultEncryptionState {
         "•".repeat(buffer.chars().count())
     }
 
-    /// Append typed characters to the focused input.
+    /// Append typed characters to the focused input at the cursor.
     pub fn insert_str(&mut self, text: &str) {
         let Some(field) = self.active else {
             return;
@@ -1699,19 +2010,75 @@ impl VaultEncryptionState {
         if cleaned.is_empty() {
             return;
         }
-        let buffer = self.buffer_mut(field);
-        buffer.push_str(&cleaned);
+        let mut cursor = self.cursor;
+        insert_str_at(self.buffer_mut(field), &mut cursor, &cleaned);
+        self.cursor = cursor;
         self.error = None;
     }
 
-    /// Delete the last typed character of the focused input.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         let Some(field) = self.active else {
             return;
         };
-        let buffer = self.buffer_mut(field);
-        buffer.pop();
+        let mut cursor = self.cursor;
+        backspace_at(self.buffer_mut(field), &mut cursor);
+        self.cursor = cursor;
         self.error = None;
+    }
+
+    /// Delete the character after the cursor.
+    pub fn delete(&mut self) {
+        let Some(field) = self.active else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        delete_at(self.buffer_mut(field), &mut cursor);
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let Some(field) = self.active else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        delete_word_back(self.buffer_mut(field), &mut cursor);
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Move the cursor one character left inside the focused input.
+    pub fn move_cursor_left(&mut self) {
+        let Some(field) = self.active else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        move_left(self.buffer(field), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the focused input.
+    pub fn move_cursor_right(&mut self) {
+        let Some(field) = self.active else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        move_right(self.buffer(field), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the focused input.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the focused input.
+    pub fn move_cursor_end(&mut self) {
+        if let Some(field) = self.active {
+            self.cursor = self.buffer(field).len();
+        }
     }
 
     /// Clear both buffers and leave the card idle.
@@ -1721,6 +2088,7 @@ impl VaultEncryptionState {
     pub fn reset(&mut self) {
         Zeroize::zeroize(&mut *self.password);
         Zeroize::zeroize(&mut *self.confirm);
+        self.cursor = 0;
         self.active = None;
         self.error = None;
     }
@@ -1747,6 +2115,7 @@ impl VaultEncryptionState {
         }
         let password = std::mem::take(&mut *self.password);
         Zeroize::zeroize(&mut *self.confirm);
+        self.cursor = 0;
         self.active = None;
         self.error = None;
         Ok(SecretString::from(password))
@@ -1847,6 +2216,8 @@ pub struct VaultCreateState {
     /// Optional `origin` remote configured right after `git init`.
     pub remote_url: String,
     pub active_field: VaultCreateField,
+    /// Byte cursor inside the active text row.
+    pub cursor: usize,
     pub error: Option<String>,
 }
 
@@ -1864,6 +2235,7 @@ impl VaultCreateState {
             confirm: Zeroizing::new(String::new()),
             remote_url: String::new(),
             active_field: VaultCreateField::Name,
+            cursor: 0,
             error: None,
         }
     }
@@ -1871,6 +2243,7 @@ impl VaultCreateState {
     /// Focus one row.
     pub fn focus(&mut self, field: VaultCreateField) {
         self.active_field = field;
+        self.cursor = self.active_len();
         self.error = None;
     }
 
@@ -1881,7 +2254,13 @@ impl VaultCreateState {
             .index()
             .min(VaultCreateField::ALL.len() - 1);
         self.active_field = VaultCreateField::ALL[(index + 1) % VaultCreateField::ALL.len()];
+        self.cursor = self.active_len();
         self.error = None;
+    }
+
+    /// Byte length of the active text row (`0` while the switch is focused).
+    fn active_len(&self) -> usize {
+        self.buffer(self.active_field).map_or(0, String::len)
     }
 
     /// True while the row has no typed text (text rows only).
@@ -1900,7 +2279,7 @@ impl VaultCreateState {
         "•".repeat(buffer.chars().count())
     }
 
-    /// Append typed characters to the focused text row.
+    /// Insert typed characters into the focused text row at the cursor.
     pub fn insert_str(&mut self, text: &str) {
         let Some(field) = self.text_field() else {
             return;
@@ -1912,21 +2291,85 @@ impl VaultCreateState {
         if cleaned.is_empty() {
             return;
         }
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.buffer_mut(field) {
-            buffer.push_str(&cleaned);
+            insert_str_at(buffer, &mut cursor, &cleaned);
         }
+        self.cursor = cursor;
         self.error = None;
     }
 
-    /// Delete the last typed character of the focused text row.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         let Some(field) = self.text_field() else {
             return;
         };
+        let mut cursor = self.cursor;
         if let Some(buffer) = self.buffer_mut(field) {
-            buffer.pop();
+            backspace_at(buffer, &mut cursor);
         }
+        self.cursor = cursor;
         self.error = None;
+    }
+
+    /// Delete the character after the cursor.
+    pub fn delete(&mut self) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.buffer_mut(field) {
+            delete_at(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.buffer_mut(field) {
+            delete_word_back(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Move the cursor one character left inside the focused text row.
+    pub fn move_cursor_left(&mut self) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.buffer(field) {
+            move_left(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the focused text row.
+    pub fn move_cursor_right(&mut self) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        let mut cursor = self.cursor;
+        if let Some(buffer) = self.buffer(field) {
+            move_right(buffer, &mut cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the focused text row.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the focused text row.
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.active_len();
     }
 
     /// Clear the focused text row (`Ctrl+U`).
@@ -1941,6 +2384,7 @@ impl VaultCreateState {
             VaultCreateField::RemoteUrl => self.remote_url.clear(),
             VaultCreateField::Encrypt => {}
         }
+        self.cursor = 0;
         self.error = None;
     }
 
@@ -1975,6 +2419,7 @@ impl VaultCreateState {
         Zeroize::zeroize(&mut *self.password);
         Zeroize::zeroize(&mut *self.confirm);
         self.active_field = VaultCreateField::Name;
+        self.cursor = 0;
         self.error = None;
     }
 
@@ -2068,6 +2513,8 @@ pub struct VaultCloneState {
     pub cloning: bool,
     pub error: Option<String>,
     pub active_field: VaultCloneField,
+    /// Byte cursor inside the active text row.
+    pub cursor: usize,
 }
 
 impl std::fmt::Debug for VaultCloneState {
@@ -2087,6 +2534,7 @@ impl VaultCloneState {
     /// Focus one row.
     pub fn focus(&mut self, field: VaultCloneField) {
         self.active_field = field;
+        self.cursor = self.text(field).len();
         self.error = None;
     }
 
@@ -2096,10 +2544,11 @@ impl VaultCloneState {
             VaultCloneField::Url => VaultCloneField::Name,
             VaultCloneField::Name => VaultCloneField::Url,
         };
+        self.cursor = self.text(self.active_field).len();
         self.error = None;
     }
 
-    /// Append typed characters to the focused row.
+    /// Insert typed characters into the focused row at the cursor.
     pub fn insert_str(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -2108,27 +2557,80 @@ impl VaultCloneState {
         if cleaned.is_empty() || self.cloning {
             return;
         }
-        match self.active_field {
-            VaultCloneField::Url => self.url.push_str(&cleaned),
-            VaultCloneField::Name => self.name.push_str(&cleaned),
+        let mut cursor = self.cursor;
+        let field = self.active_field;
+        match field {
+            VaultCloneField::Url => insert_str_at(&mut self.url, &mut cursor, &cleaned),
+            VaultCloneField::Name => insert_str_at(&mut self.name, &mut cursor, &cleaned),
         }
+        self.cursor = cursor;
         self.error = None;
     }
 
-    /// Delete the last typed character of the focused row.
+    /// Delete the character before the cursor.
     pub fn backspace(&mut self) {
         if self.cloning {
             return;
         }
+        let mut cursor = self.cursor;
         match self.active_field {
-            VaultCloneField::Url => {
-                self.url.pop();
-            }
-            VaultCloneField::Name => {
-                self.name.pop();
-            }
+            VaultCloneField::Url => backspace_at(&mut self.url, &mut cursor),
+            VaultCloneField::Name => backspace_at(&mut self.name, &mut cursor),
         }
+        self.cursor = cursor;
         self.error = None;
+    }
+
+    /// Delete the character after the cursor.
+    pub fn delete(&mut self) {
+        if self.cloning {
+            return;
+        }
+        let mut cursor = self.cursor;
+        match self.active_field {
+            VaultCloneField::Url => delete_at(&mut self.url, &mut cursor),
+            VaultCloneField::Name => delete_at(&mut self.name, &mut cursor),
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Delete the word before the cursor (`Ctrl+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        if self.cloning {
+            return;
+        }
+        let mut cursor = self.cursor;
+        match self.active_field {
+            VaultCloneField::Url => delete_word_back(&mut self.url, &mut cursor),
+            VaultCloneField::Name => delete_word_back(&mut self.name, &mut cursor),
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    /// Move the cursor one character left inside the focused row.
+    pub fn move_cursor_left(&mut self) {
+        let mut cursor = self.cursor;
+        move_left(self.text(self.active_field), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor one character right inside the focused row.
+    pub fn move_cursor_right(&mut self) {
+        let mut cursor = self.cursor;
+        move_right(self.text(self.active_field), &mut cursor);
+        self.cursor = cursor;
+    }
+
+    /// Move the cursor to the start of the focused row.
+    pub fn move_cursor_home(&mut self) {
+        move_home(&mut self.cursor);
+    }
+
+    /// Move the cursor to the end of the focused row.
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.text(self.active_field).len();
     }
 
     /// Clear the focused row (`Ctrl+U`).
@@ -2140,6 +2642,7 @@ impl VaultCloneState {
             VaultCloneField::Url => self.url.clear(),
             VaultCloneField::Name => self.name.clear(),
         }
+        self.cursor = 0;
         self.error = None;
     }
 

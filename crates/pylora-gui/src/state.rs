@@ -47,6 +47,10 @@ use crate::dialogs::{
 };
 use crate::palette::PaletteAction;
 use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
+use crate::text_input::{
+    backspace_at, delete_at, delete_word_back, insert_str_at, move_end, move_home, move_left,
+    move_right,
+};
 use crate::theme::{ThemePalette, ThemePreset};
 use crate::tour::TourState;
 
@@ -435,6 +439,32 @@ pub fn protocol_label(protocol: &ProtocolKind) -> &str {
     }
 }
 
+/// Full `Parent / Child / Leaf` path of a folder, for pills and pickers.
+///
+/// Cycles and dangling parents stop the walk, so a hand-edited vault can never
+/// hang the navigator.
+#[must_use]
+pub fn folder_path(folders: &[FolderEntry], folder_id: Uuid) -> String {
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cursor = Some(folder_id);
+    while let Some(id) = cursor {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(folder) = folders.iter().find(|folder| folder.id == id) else {
+            break;
+        };
+        names.push(folder.name.as_str());
+        cursor = folder.parent_id;
+    }
+    if names.is_empty() {
+        return "missing folder".to_owned();
+    }
+    names.reverse();
+    names.join(" / ")
+}
+
 /// Everything the GPUI view needs, produced headlessly.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -456,14 +486,22 @@ pub struct AppState {
     pub tag_filters: BTreeSet<String>,
     /// Live text filter typed into the navigator search bar.
     pub search_query: String,
+    /// Byte cursor inside the navigator search bar.
+    pub search_cursor: usize,
     /// True while the navigator search bar owns typing.
     pub search_focused: bool,
-    /// Folder whose inline `+ Folder` editor is open, if any.
+    /// Name buffer of the inline folder editor, if it is open.
     pub new_folder_input: Option<String>,
+    /// Parent the inline folder editor creates under (`None` = top level).
+    pub new_folder_parent_id: Option<Uuid>,
     /// Folder whose inline `×` delete button awaits a second click.
     pub pending_delete_folder_id: Option<Uuid>,
     /// Folders whose subtrees are folded shut in the navigator.
     pub collapsed_folders: BTreeSet<Uuid>,
+    /// Vaults whose folder tree is folded shut in the navigator.
+    pub collapsed_vaults: BTreeSet<PathBuf>,
+    /// Vault whose right-click action menu is open under its navigator row.
+    pub vault_context_menu: Option<PathBuf>,
     /// True while the virtual `Discovered (SSH)` folder is selected.
     pub show_discovered_folder: bool,
     /// Whether the navigator's vaults section is unfolded.
@@ -730,10 +768,14 @@ impl AppState {
             folder_filter: None,
             tag_filters: BTreeSet::new(),
             search_query: String::new(),
+            search_cursor: 0,
             search_focused: false,
             new_folder_input: None,
+            new_folder_parent_id: None,
             pending_delete_folder_id: None,
             collapsed_folders: BTreeSet::new(),
+            collapsed_vaults: BTreeSet::new(),
+            vault_context_menu: None,
             show_discovered_folder: false,
             vaults_expanded: true,
             tags_expanded: false,
@@ -841,10 +883,14 @@ impl AppState {
             folder_filter: None,
             tag_filters: BTreeSet::new(),
             search_query: String::new(),
+            search_cursor: 0,
             search_focused: false,
             new_folder_input: None,
+            new_folder_parent_id: None,
             pending_delete_folder_id: None,
             collapsed_folders: BTreeSet::new(),
+            collapsed_vaults: BTreeSet::new(),
+            vault_context_menu: None,
             show_discovered_folder: false,
             vaults_expanded: true,
             tags_expanded: false,
@@ -1005,9 +1051,12 @@ impl AppState {
         self.folder_filter = None;
         self.tag_filters.clear();
         self.search_query.clear();
+        self.search_cursor = 0;
         self.search_focused = false;
         self.new_folder_input = None;
+        self.new_folder_parent_id = None;
         self.pending_delete_folder_id = None;
+        self.vault_context_menu = None;
         self.show_discovered_folder = false;
         self.connection_form = None;
         self.identity_form = None;
@@ -1038,6 +1087,10 @@ impl AppState {
                 next.discovered = std::mem::take(&mut self.discovered);
                 next.discovery_error = self.discovery_error.clone();
                 next.tour = self.tour.clone();
+                // The vault being switched to always opens expanded.
+                next.collapsed_vaults = std::mem::take(&mut self.collapsed_vaults);
+                next.collapsed_vaults.remove(&vault_root);
+                next.collapsed_folders = std::mem::take(&mut self.collapsed_folders);
                 *self = next;
 
                 let unlock_attempted = key.is_some();
@@ -1594,6 +1647,87 @@ impl AppState {
         }
     }
 
+    /// Fold or unfold one vault's folder tree in the navigator.
+    pub fn toggle_vault_expanded(&mut self, root: PathBuf) {
+        self.vault_context_menu = None;
+        if !self.collapsed_vaults.remove(&root) {
+            self.collapsed_vaults.insert(root);
+        }
+    }
+
+    /// True while `root`'s folder tree is unfolded in the navigator.
+    #[must_use]
+    pub fn vault_expanded(&self, root: &Path) -> bool {
+        !self.collapsed_vaults.contains(root)
+    }
+
+    /// Full `Parent / Child` label of one folder, for pills and menus.
+    #[must_use]
+    pub fn folder_path(&self, folder_id: Uuid) -> String {
+        folder_path(&self.folders, folder_id)
+    }
+
+    /// Open the floating action menu under one vault row.
+    pub fn open_vault_context_menu(&mut self, root: PathBuf) {
+        self.vault_context_menu = Some(root);
+    }
+
+    /// Close the floating vault action menu, if it is open.
+    pub fn close_vault_context_menu(&mut self) {
+        self.vault_context_menu = None;
+    }
+
+    /// Switch to the vault at `root` first, so every menu action targets it.
+    ///
+    /// Returns `true` when that vault is active afterwards.
+    fn activate_vault_for_action(&mut self, root: PathBuf) -> bool {
+        self.vault_context_menu = None;
+        if root != self.vault_root {
+            let target = root.clone();
+            self.switch_vault(root);
+            return self.vault_root == target;
+        }
+        true
+    }
+
+    /// `⚙` / context menu: switch to the vault and open Settings → Vault & Git.
+    pub fn open_vault_settings(&mut self, root: PathBuf) {
+        if self.activate_vault_for_action(root) {
+            self.open_settings_section(SettingsSection::GitVault);
+        }
+    }
+
+    /// Context menu: switch to the vault and open the Identities modal.
+    ///
+    /// The personal (default) vault opens on the Personal tab, every team
+    /// vault on the Vault tab; both tabs stay one click away.
+    pub fn open_vault_identities(&mut self, root: PathBuf) {
+        if self.activate_vault_for_action(root) {
+            self.open_identities_modal();
+            let personal = self.active_vault.name == "default";
+            self.set_identities_tab(if personal {
+                IdentitiesTab::Personal
+            } else {
+                IdentitiesTab::Vault
+            });
+        }
+    }
+
+    /// Context menu: switch to the vault and show its whole Git history.
+    pub fn open_vault_git_history(&mut self, root: PathBuf) {
+        if self.activate_vault_for_action(root) {
+            self.git_refresh();
+            self.set_inspector_tab(InspectorTab::Git);
+        }
+    }
+
+    /// Context menu: switch to the vault and start a top-level folder.
+    pub fn open_vault_new_folder(&mut self, root: PathBuf) {
+        if self.activate_vault_for_action(root) {
+            self.open_new_folder();
+        }
+    }
+
     /// Show every vault connection (leaving the discovered folder, if open).
     pub fn select_all_connections(&mut self) {
         self.set_folder_filter(None);
@@ -2111,6 +2245,7 @@ impl AppState {
     /// Focus the navigator search bar from a click or `Ctrl+F`.
     pub fn focus_search(&mut self) {
         self.search_focused = true;
+        self.search_cursor = self.search_query.len();
         self.status = StatusMessage::idle(
             "Search hosts, folders and #tags — Esc clears, Enter keeps the filter",
         );
@@ -2119,6 +2254,7 @@ impl AppState {
     /// Clear the live search query and restore the full visible catalog.
     pub fn clear_search(&mut self) {
         self.search_query.clear();
+        self.search_cursor = 0;
         self.sync_selection();
     }
 
@@ -2127,6 +2263,7 @@ impl AppState {
         match key {
             "escape" => {
                 self.search_query.clear();
+                self.search_cursor = 0;
                 self.search_focused = false;
                 self.status = StatusMessage::idle("Search cleared");
             }
@@ -2142,16 +2279,28 @@ impl AppState {
                     ))
                 };
             }
-            "backspace" => {
-                self.search_query.pop();
-            }
+            "left" => move_left(&self.search_query, &mut self.search_cursor),
+            "right" => move_right(&self.search_query, &mut self.search_cursor),
+            "home" => move_home(&mut self.search_cursor),
+            "end" => move_end(&self.search_query, &mut self.search_cursor),
+            "delete" => delete_at(&mut self.search_query, &mut self.search_cursor),
+            "backspace" => backspace_at(&mut self.search_query, &mut self.search_cursor),
             _ => {
                 if let Some(text) = typed {
-                    self.search_query
-                        .extend(text.chars().filter(|ch| !ch.is_control()));
+                    let text = text
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect::<String>();
+                    insert_str_at(&mut self.search_query, &mut self.search_cursor, &text);
                 }
             }
         }
+        self.sync_selection();
+    }
+
+    /// Delete the word before the search cursor (`Ctrl+Backspace`).
+    pub fn search_delete_word_back(&mut self) {
+        delete_word_back(&mut self.search_query, &mut self.search_cursor);
         self.sync_selection();
     }
 
@@ -2362,15 +2511,41 @@ impl AppState {
         self.status = StatusMessage::idle("Delete cancelled");
     }
 
-    /// Open the inline `+ Folder` editor below the navigator heading.
+    /// Open the inline `+ Folder` editor for a new top-level folder.
     pub fn open_new_folder(&mut self) {
+        self.open_folder_editor(None);
+    }
+
+    /// Open the inline `+` editor for a subfolder of `parent`.
+    pub fn open_new_subfolder(&mut self, parent: Uuid) {
+        self.open_folder_editor(Some(parent));
+    }
+
+    fn open_folder_editor(&mut self, parent_id: Option<Uuid>) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
             return;
         }
+        if let Some(parent) = parent_id
+            && !self.folders.iter().any(|folder| folder.id == parent)
+        {
+            self.status = StatusMessage::error("New folder failed: parent folder not found");
+            return;
+        }
+        // A fresh editor always opens the parent that owns it.
+        self.collapsed_folders.retain(|id| Some(*id) != parent_id);
         self.pending_delete_folder_id = None;
+        self.new_folder_parent_id = parent_id;
         self.new_folder_input = Some(String::new());
-        self.status = StatusMessage::idle("New folder — Enter saves, Esc cancels");
+        let parent_name = parent_id
+            .and_then(|id| self.folder_name(id))
+            .map(str::to_owned);
+        self.status = match parent_name {
+            Some(name) => StatusMessage::idle(format!(
+                "New subfolder in '{name}' — Enter saves, Esc cancels"
+            )),
+            None => StatusMessage::idle("New folder — Enter saves, Esc cancels"),
+        };
     }
 
     /// Apply one keystroke while the inline `+ Folder` editor is open.
@@ -2404,6 +2579,7 @@ impl AppState {
     /// Close the inline folder editor without writing anything.
     pub fn cancel_new_folder(&mut self) {
         self.new_folder_input = None;
+        self.new_folder_parent_id = None;
         self.status = StatusMessage::idle("Folder creation cancelled");
     }
 
@@ -2426,13 +2602,14 @@ impl AppState {
         let folder = FolderEntry {
             id: Uuid::new_v4(),
             name,
-            parent_id: None,
+            parent_id: self.new_folder_parent_id,
             defaults: BTreeMap::new(),
         };
         let message = format!("vault: add folder {}", folder.name);
         match self.persist_folder(&folder, &message) {
             Ok(_) => {
                 self.new_folder_input = None;
+                self.new_folder_parent_id = None;
                 self.status = StatusMessage::success(format!(
                     "Created folder '{}' and committed it to Git",
                     folder.name
@@ -2487,6 +2664,15 @@ impl AppState {
         }
         self.pending_delete_folder_id = None;
 
+        // Nothing may be orphaned: child subfolders and direct connections
+        // both move up to the deleted folder's parent (Root for a top level).
+        let destination = folder.parent_id;
+        let subfolders = self
+            .folders
+            .iter()
+            .filter(|candidate| candidate.parent_id == Some(id))
+            .cloned()
+            .collect::<Vec<_>>();
         let connections = self
             .connections
             .iter()
@@ -2494,15 +2680,23 @@ impl AppState {
             .cloned()
             .collect::<Vec<_>>();
         let moved = connections.len();
+        let moved_folders = subfolders.len();
         let deleted = (|| -> Result<(), String> {
             let repository = self.repository()?;
             let vmk = self.unlocked_key.as_ref().map(UnlockedKey::key);
-            let mut paths = Vec::with_capacity(connections.len() + 1);
+            let mut paths = Vec::with_capacity(connections.len() + subfolders.len() + 1);
+            for mut subfolder in subfolders {
+                subfolder.parent_id = destination;
+                let path = repository
+                    .save_folder(&subfolder, vmk)
+                    .map_err(|error| format!("cannot reparent subfolder: {error}"))?;
+                paths.push(path);
+            }
             for mut connection in connections {
-                connection.folder_id = None;
+                connection.folder_id = destination;
                 let path = repository
                     .save_connection(&connection, vmk)
-                    .map_err(|error| format!("cannot move connection to Root: {error}"))?;
+                    .map_err(|error| format!("cannot move connection up a level: {error}"))?;
                 paths.push(path);
             }
             if let Some(path) = repository
@@ -2529,10 +2723,21 @@ impl AppState {
                     self.folder_filter = None;
                 }
                 self.collapsed_folders.remove(&id);
+                if self.new_folder_parent_id == Some(id) {
+                    self.new_folder_parent_id = None;
+                    self.new_folder_input = None;
+                }
                 self.refresh_git();
                 self.sync_selection();
+                let destination_name = destination
+                    .and_then(|parent| self.folder_name(parent))
+                    .map(str::to_owned);
+                let destination = match destination_name {
+                    Some(name) => format!("'{name}'"),
+                    None => "Root".to_owned(),
+                };
                 self.status = StatusMessage::success(format!(
-                    "Removed folder '{}' and moved {moved} connection(s) to Root",
+                    "Removed folder '{}' — moved {moved} connection(s) and {moved_folders} subfolder(s) to {destination}",
                     folder.name
                 ));
             }
@@ -2561,6 +2766,19 @@ impl AppState {
             || self.vault_create.is_some()
             || self.vault_clone.is_some()
             || self.show_identities_modal
+    }
+
+    /// True while a text input owns the keyboard.
+    ///
+    /// The caret timer only blinks while this holds, so an idle workspace
+    /// costs no repaints.
+    #[must_use]
+    pub fn text_input_active(&self) -> bool {
+        self.dialog_open()
+            || self.search_focused
+            || self.new_folder_input.is_some()
+            || self.filename_template_editor.is_some()
+            || self.settings_editor_active()
     }
 
     /// Open the add-connection modal, pre-scoped to the selected folder.
@@ -2614,7 +2832,7 @@ impl AppState {
     /// Focus one form field (click or programmatic focus).
     pub fn focus_form_field(&mut self, field: FormField) {
         if let Some(form) = self.connection_form.as_mut() {
-            form.active_field = field;
+            form.focus_field(field);
         }
     }
 
@@ -2934,6 +3152,60 @@ impl AppState {
         }
     }
 
+    /// Delete the word before the cursor of the focused dialog input.
+    pub fn dialog_delete_word_back(&mut self) {
+        if self
+            .connection_form
+            .as_ref()
+            .is_some_and(|form| form.secret_picker.open)
+        {
+            if let Some(form) = self.connection_form.as_mut() {
+                form.secret_picker.delete_word_back();
+            }
+        } else if let Some(form) = self.connection_form.as_mut() {
+            form.delete_word_back();
+        } else if self.unlock_dialog.is_some() {
+            // The unlock prompt has no cursor: Ctrl+Backspace keeps its old
+            // whole-buffer behaviour.
+            self.dialog_clear_active_field();
+        } else if let Some(form) = self.vault_create.as_mut() {
+            form.delete_word_back();
+        } else if let Some(form) = self.vault_clone.as_mut() {
+            form.delete_word_back();
+        } else if let Some(form) = self.personal_identity_form.as_mut() {
+            form.delete_word_back();
+        } else if let Some(form) = self.identity_form.as_mut() {
+            form.delete_word_back();
+        } else if let Some(editor) = self.identity_override.as_mut() {
+            editor.delete_word_back();
+        }
+    }
+
+    /// Delete the word before the cursor of the focused Settings editor.
+    pub fn settings_editor_delete_word_back(&mut self) {
+        if let Some(form) = self.identity_form.as_mut() {
+            form.delete_word_back();
+        } else if let Some(editor) = self.identity_override.as_mut() {
+            editor.delete_word_back();
+        } else if let Some(input) = self.git_remote_input.as_mut() {
+            let mut cursor = input.len();
+            delete_word_back(input, &mut cursor);
+        } else if self.transfer_input_active {
+            let mut cursor = self.transfer_path_input.len();
+            delete_word_back(&mut self.transfer_path_input, &mut cursor);
+        } else {
+            self.encryption.delete_word_back();
+        }
+    }
+
+    /// Delete the word before the cursor of the filename-template input.
+    pub fn filename_template_delete_word_back(&mut self) {
+        if let Some(buffer) = self.filename_template_editor.as_mut() {
+            let mut cursor = buffer.len();
+            delete_word_back(buffer, &mut cursor);
+        }
+    }
+
     /// Validate the open form, write it through the vault repository, commit
     /// it to Git, then select the saved connection and close the modal.
     pub fn save_connection_form(&mut self) {
@@ -3141,7 +3413,7 @@ impl AppState {
     /// Focus one row of the personal-identity editor.
     pub fn focus_personal_identity_field(&mut self, field: IdentityFormField) {
         if let Some(form) = self.personal_identity_form.as_mut() {
-            form.active_field = field;
+            form.focus_field(field);
         }
     }
 
@@ -3387,7 +3659,14 @@ impl AppState {
     /// Focus one row of the identity editor.
     pub fn focus_identity_field(&mut self, field: IdentityFormField) {
         if let Some(form) = self.identity_form.as_mut() {
-            form.active_field = field;
+            form.focus_field(field);
+        }
+    }
+
+    /// Focus one row of the local-override editor.
+    pub fn focus_identity_override_field(&mut self, field: IdentityFormField) {
+        if let Some(editor) = self.identity_override.as_mut() {
+            editor.focus_field(field);
         }
     }
 
@@ -3836,6 +4115,11 @@ impl AppState {
                 }
             }
             "backspace" => form.backspace(),
+            "delete" => form.delete(),
+            "home" => form.move_cursor_home(),
+            "end" => form.move_cursor_end(),
+            "left" if form.active_field.is_text_field() => form.move_cursor_left(),
+            "right" if form.active_field.is_text_field() => form.move_cursor_right(),
             "left" => form.adjust(false),
             "right" => form.adjust(true),
             "space" => match form.active_field {
@@ -3879,6 +4163,11 @@ impl AppState {
                 }
             }
             "backspace" => editor.backspace(),
+            "delete" => editor.delete(),
+            "left" => editor.move_cursor_left(),
+            "right" => editor.move_cursor_right(),
+            "home" => editor.move_cursor_home(),
+            "end" => editor.move_cursor_end(),
             _ => {
                 if let Some(text) = typed {
                     editor.insert_str(text);
@@ -3976,6 +4265,11 @@ impl AppState {
                 self.encryption.focus(next);
             }
             "backspace" => self.encryption.backspace(),
+            "delete" => self.encryption.delete(),
+            "left" => self.encryption.move_cursor_left(),
+            "right" => self.encryption.move_cursor_right(),
+            "home" => self.encryption.move_cursor_home(),
+            "end" => self.encryption.move_cursor_end(),
             _ => {
                 if let Some(text) = typed {
                     self.encryption.insert_str(text);
@@ -4170,14 +4464,15 @@ impl AppState {
         match key {
             "tab" => form.focus_next(),
             "backspace" => form.backspace(),
-            "space" if form.active_field == VaultCreateField::Encrypt => {
+            "delete" => form.delete(),
+            "home" => form.move_cursor_home(),
+            "end" => form.move_cursor_end(),
+            "space" | "left" | "right" if form.active_field == VaultCreateField::Encrypt => {
                 form.encrypt = !form.encrypt;
                 form.error = None;
             }
-            "left" | "right" if form.active_field == VaultCreateField::Encrypt => {
-                form.encrypt = !form.encrypt;
-                form.error = None;
-            }
+            "left" => form.move_cursor_left(),
+            "right" => form.move_cursor_right(),
             _ => {
                 if let Some(text) = typed {
                     form.insert_str(text);
@@ -4205,6 +4500,11 @@ impl AppState {
         match key {
             "tab" => form.focus_next(),
             "backspace" => form.backspace(),
+            "delete" => form.delete(),
+            "left" => form.move_cursor_left(),
+            "right" => form.move_cursor_right(),
+            "home" => form.move_cursor_home(),
+            "end" => form.move_cursor_end(),
             _ => {
                 if let Some(text) = typed {
                     form.insert_str(text);
@@ -4255,6 +4555,11 @@ impl AppState {
                 }
             }
             "backspace" => form.backspace(),
+            "delete" => form.delete(),
+            "home" => form.move_cursor_home(),
+            "end" => form.move_cursor_end(),
+            "left" if form.active_field.is_text_field() => form.move_cursor_left(),
+            "right" if form.active_field.is_text_field() => form.move_cursor_right(),
             "left" => form.adjust(false),
             "right" => form.adjust(true),
             _ => {
@@ -4311,6 +4616,11 @@ impl AppState {
                 }
             }
             "backspace" => form.backspace(),
+            "delete" => form.delete(),
+            "home" => form.move_cursor_home(),
+            "end" => form.move_cursor_end(),
+            "left" if form.active_field.is_text_field() => form.move_cursor_left(),
+            "right" if form.active_field.is_text_field() => form.move_cursor_right(),
             "left" => form.adjust(false, &folders),
             "right" => form.adjust(true, &folders),
             "space" if form.active_field == FormField::Logging => {
@@ -4344,6 +4654,11 @@ impl AppState {
         match key {
             "tab" => form.secret_picker.cycle_input(!shift),
             "backspace" => form.secret_picker.backspace(),
+            "delete" => form.secret_picker.delete(),
+            "left" => form.secret_picker.move_cursor_left(),
+            "right" => form.secret_picker.move_cursor_right(),
+            "home" => form.secret_picker.move_cursor_home(),
+            "end" => form.secret_picker.move_cursor_end(),
             _ => {
                 if let Some(text) = typed {
                     form.secret_picker.insert_str(text);
@@ -10198,5 +10513,253 @@ mod tests {
             effective.identity_file.as_deref(),
             Some("~/.ssh/id_enterprise")
         );
+    }
+
+    #[test]
+    fn creating_a_nested_subfolder_persists_its_parent_and_commits_it() {
+        let temp = TempDir::new("subfolder-create");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let history_before = state.git_history.len();
+        let staging = folder_id(&state, "Staging");
+
+        state.open_new_subfolder(staging);
+        assert_eq!(state.new_folder_parent_id, Some(staging));
+        assert!(state.new_folder_input.is_some());
+        for character in "Staging Edge".chars() {
+            let typed = character.to_string();
+            state.new_folder_key("", Some(&typed));
+        }
+        state.new_folder_key("enter", None);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.new_folder_input.is_none());
+        assert_eq!(state.new_folder_parent_id, None);
+        let subfolder = state
+            .folders
+            .iter()
+            .find(|folder| folder.name == "Staging Edge")
+            .expect("subfolder");
+        assert_eq!(subfolder.parent_id, Some(staging));
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: add folder Staging Edge"
+        );
+        assert!(
+            vault_root
+                .join("folders")
+                .join(format!("{}.json", subfolder.id))
+                .is_file()
+        );
+
+        // The nested node is rendered one level below its parent.
+        let tree = state.folder_tree();
+        let staging_node = tree
+            .iter()
+            .find(|node| node.folder.id == staging)
+            .expect("staging node");
+        assert!(staging_node.has_children);
+        assert_eq!(staging_node.count, 2, "Staging plus its (empty) subfolder");
+        assert!(
+            tree.iter()
+                .any(|node| node.folder.name == "Staging Edge"
+                    && node.depth == staging_node.depth + 1)
+        );
+        assert_eq!(
+            state.folder_path(subfolder.id),
+            "Staging / Staging Edge",
+            "pills show the full folder path"
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        let nested = reloaded
+            .folders
+            .iter()
+            .find(|folder| folder.name == "Staging Edge")
+            .expect("reloaded subfolder");
+        assert_eq!(nested.parent_id, Some(staging));
+    }
+
+    #[test]
+    fn filtering_a_parent_folder_includes_its_child_subfolder_connections() {
+        let temp = TempDir::new("subfolder-filter");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let staging = folder_id(&state, "Staging");
+
+        state.open_new_subfolder(staging);
+        state.new_folder_input = Some("Staging Edge".to_owned());
+        state.save_new_folder();
+        let subfolder = state
+            .folders
+            .iter()
+            .find(|folder| folder.name == "Staging Edge")
+            .expect("subfolder")
+            .id;
+
+        // Move one seeded connection down into the new subfolder.
+        let mut moved = connection(&state, "staging-web").clone();
+        moved.folder_id = Some(subfolder);
+        state
+            .persist_connection(&moved, "vault: move staging-web")
+            .expect("move staging-web");
+
+        // The subfolder shows its own connection, the parent shows both.
+        state.select_folder(subfolder);
+        assert_eq!(names(&state), ["staging-web"]);
+        state.select_folder(staging);
+        assert_eq!(names(&state), ["staging-grafana", "staging-web"]);
+        state.select_all_connections();
+        assert_eq!(state.visible_connections().len(), state.connections.len());
+    }
+
+    #[test]
+    fn deleting_a_parent_folder_reparents_its_subfolders_without_orphans() {
+        let temp = TempDir::new("subfolder-delete");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let staging = folder_id(&state, "Staging");
+
+        state.open_new_subfolder(staging);
+        state.new_folder_input = Some("Staging Edge".to_owned());
+        state.save_new_folder();
+        let subfolder = state
+            .folders
+            .iter()
+            .find(|folder| folder.name == "Staging Edge")
+            .expect("subfolder")
+            .id;
+        assert_eq!(
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.id == subfolder)
+                .and_then(|folder| folder.parent_id),
+            Some(staging)
+        );
+
+        state.request_delete_folder(staging);
+        state.request_delete_folder(staging);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.folders.iter().any(|folder| folder.id == staging));
+        // Staging was top level, so both the subfolder and the two
+        // connections move back up to Root instead of being orphaned.
+        let reparented = state
+            .folders
+            .iter()
+            .find(|folder| folder.id == subfolder)
+            .expect("subfolder survived");
+        assert_eq!(reparented.parent_id, None);
+        for name in ["staging-web", "staging-grafana"] {
+            assert_eq!(connection(&state, name).folder_id, None);
+        }
+        let promoted = state
+            .folder_tree()
+            .into_iter()
+            .find(|node| node.folder.id == subfolder)
+            .expect("the subfolder stays reachable");
+        assert_eq!(promoted.depth, 0, "promoted to a top-level node");
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        let nested = reloaded
+            .folders
+            .iter()
+            .find(|folder| folder.name == "Staging Edge")
+            .expect("reloaded subfolder");
+        assert_eq!(nested.parent_id, None);
+    }
+
+    #[test]
+    fn vault_context_menu_opens_and_runs_every_action_on_the_active_vault() {
+        let temp = TempDir::new("vault-context-menu");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        // Keep tests hermetic: never write the developer's real settings.json.
+        state.settings_path = None;
+
+        state.open_vault_context_menu(vault_root.clone());
+        assert_eq!(
+            state.vault_context_menu.as_deref(),
+            Some(vault_root.as_path())
+        );
+        state.close_vault_context_menu();
+        assert_eq!(state.vault_context_menu, None);
+
+        // `Vault Settings` opens Settings → Vault & Git and closes the menu.
+        state.open_vault_context_menu(vault_root.clone());
+        state.open_vault_settings(vault_root.clone());
+        assert!(state.show_settings);
+        assert_eq!(state.settings_section, SettingsSection::GitVault);
+        assert_eq!(state.vault_context_menu, None);
+        state.close_settings();
+
+        // `Vault Identities` opens the modal on the default vault's Personal tab.
+        state.open_vault_context_menu(vault_root.clone());
+        state.open_vault_identities(vault_root.clone());
+        assert!(state.show_identities_modal);
+        assert_eq!(state.identities_tab, IdentitiesTab::Personal);
+        state.close_identities_modal();
+
+        // `Git History` lands on the inspector's Git tab.
+        state.set_inspector_tab(InspectorTab::Details);
+        state.open_vault_context_menu(vault_root.clone());
+        state.open_vault_git_history(vault_root.clone());
+        assert_eq!(state.inspector_tab, InspectorTab::Git);
+        assert_eq!(state.vault_context_menu, None);
+
+        // `+ New Folder` starts a top-level inline folder editor.
+        state.open_vault_context_menu(vault_root.clone());
+        state.open_vault_new_folder(vault_root.clone());
+        assert!(state.new_folder_input.is_some());
+        assert_eq!(state.new_folder_parent_id, None);
+        assert_eq!(state.vault_context_menu, None);
+        state.cancel_new_folder();
+
+        // The chevron state is per vault and the active one starts expanded.
+        assert!(state.vault_expanded(&vault_root));
+        state.toggle_vault_expanded(vault_root.clone());
+        assert!(!state.vault_expanded(&vault_root));
+        assert_eq!(state.vault_context_menu, None, "toggling closes the menu");
+        state.toggle_vault_expanded(vault_root.clone());
+        assert!(state.vault_expanded(&vault_root));
+
+        // A menu action on another vault switches to it before acting.
+        state.open_vault_create();
+        {
+            let form = state.vault_create.as_mut().expect("new vault form");
+            form.name = "Team Infra".to_owned();
+            form.encrypt = false;
+        }
+        state.create_vault();
+        let team_root = state.vault_root.clone();
+        assert_ne!(team_root, vault_root);
+        assert_eq!(state.active_vault.name, "Team Infra");
+        state.switch_vault(vault_root.clone());
+        assert_eq!(state.vault_root, vault_root);
+
+        state.open_vault_context_menu(team_root.clone());
+        state.open_vault_settings(team_root.clone());
+        assert_eq!(state.vault_root, team_root, "the action switched vaults");
+        assert_eq!(state.active_vault.name, "Team Infra");
+        assert!(state.show_settings);
+        assert_eq!(state.settings_section, SettingsSection::GitVault);
+        state.close_settings();
+
+        state.open_vault_context_menu(team_root.clone());
+        state.open_vault_identities(team_root.clone());
+        assert_eq!(state.vault_root, team_root);
+        assert!(state.show_identities_modal);
+        assert_eq!(
+            state.identities_tab,
+            IdentitiesTab::Vault,
+            "team vaults open on the Vault tab"
+        );
+        state.close_identities_modal();
     }
 }

@@ -11,6 +11,7 @@ mod dialogs;
 mod palette;
 mod settings;
 mod state;
+mod text_input;
 mod theme;
 mod tour;
 mod view;
