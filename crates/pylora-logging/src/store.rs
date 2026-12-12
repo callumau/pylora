@@ -285,6 +285,11 @@ pub struct SessionLogSummary {
     /// Recorded duration in milliseconds from `meta.json`, absent for legacy
     /// sessions without it.
     pub duration_ms: Option<u64>,
+    /// Wall-clock start time in seconds since the Unix epoch.
+    ///
+    /// Taken from `meta.json`, or from the session artifact's modification time
+    /// for legacy sessions that predate it; `None` when neither is readable.
+    pub started_at_unix: Option<u64>,
 }
 
 /// Base directory layout for session logs (`<base>/<vault-id>/<session>`).
@@ -706,6 +711,7 @@ impl SessionLogWriter {
             clean_bytes,
             exit_code,
             duration_ms: Some(duration_ms),
+            started_at_unix: Some(metadata.started_at_unix),
         })
     }
 
@@ -793,9 +799,14 @@ fn collect_sessions(
         let clean_path = path.with_extension(CLEAN_EXTENSION);
         let clean_bytes = file_len(&clean_path)?;
         let cast_path = path.with_extension(CAST_EXTENSION);
-        // Legacy sessions predate `meta.json`, so a missing or corrupt file
-        // only leaves the metadata-derived fields unknown.
+        // A missing or corrupt `meta.json` (legacy sessions) only leaves the
+        // metadata-derived fields unknown.
         let metadata = read_metadata(&path.with_extension(META_EXTENSION));
+        // Legacy sessions fall back to the artifact's modification time.
+        let started_at_unix = metadata
+            .as_ref()
+            .map(|metadata| metadata.started_at_unix)
+            .or_else(|| modified_unix(&path));
         sessions.push(SessionLogSummary {
             session_id: session_id.to_owned(),
             raw_path: raw_bytes.map(|_| raw_path),
@@ -805,9 +816,20 @@ fn collect_sessions(
             clean_bytes,
             exit_code: metadata.as_ref().and_then(|metadata| metadata.exit_code),
             duration_ms: metadata.as_ref().map(|metadata| metadata.duration_ms),
+            started_at_unix,
         });
     }
     Ok(())
+}
+
+/// Modification time of `path` as a Unix timestamp, for legacy sessions that
+/// predate `meta.json`; `None` when it cannot be read.
+fn modified_unix(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs())
 }
 
 /// Read a session's companion metadata, ignoring missing or corrupt files.
@@ -1504,6 +1526,7 @@ mod tests {
         assert_eq!(listed[0].session_id, "meta-session");
         assert_eq!(listed[0].exit_code, Some(42));
         assert_eq!(listed[0].duration_ms, Some(metadata.duration_ms));
+        assert_eq!(listed[0].started_at_unix, Some(metadata.started_at_unix));
     }
 
     #[test]
@@ -1548,6 +1571,8 @@ mod tests {
         assert_eq!(listed[0].raw_bytes, Some(7));
         assert_eq!(listed[0].exit_code, None);
         assert_eq!(listed[0].duration_ms, None);
+        // Without `meta.json` the artifact's modification time is used instead.
+        assert!(listed[0].started_at_unix.is_some());
     }
 
     #[test]

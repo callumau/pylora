@@ -11,6 +11,7 @@
 pub mod pty;
 pub mod redact;
 pub mod store;
+pub mod time_buckets;
 pub mod vt;
 
 use std::path::PathBuf;
@@ -38,5 +39,8 @@ pub use store::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore,
     SessionLogSummary, SessionLogWriter, SessionMetadata, format_session_id, format_session_id_now,
     utc_datetime,
+};
+pub use time_buckets::{
+    TimeBucket, classify_time_bucket, current_unix_secs, format_human_timestamp,
 };
 pub use vt::{SessionLogBuffers, VtCleaner};
