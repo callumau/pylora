@@ -30,6 +30,21 @@ const MISSING_REMOTE_MARKER: &str = "No such remote";
 /// Field separator emitted by `git log --format` (`%x1f`).
 const LOG_FIELD_SEPARATOR: char = '\u{1f}';
 
+/// Maximum number of lines [`GitRepo::show_commit_diff`] returns.
+const MAX_DIFF_LINES: usize = 200;
+
+/// Trailer appended when a diff exceeds [`MAX_DIFF_LINES`].
+const TRUNCATED_DIFF_MARKER: &str = "... (diff truncated)";
+
+/// Stand-in for ciphertext hunks of an encrypted vault entity.
+const ENCRYPTED_DIFF_PLACEHOLDER: &str = "[encrypted entity modified — AEAD ciphertext]";
+
+/// Suffix of a per-file-encrypted vault entity.
+const ENCRYPTED_ENTITY_SUFFIX: &str = ".enc";
+
+/// First line of one file section in `git show -p` output.
+const DIFF_FILE_HEADER: &str = "diff --git ";
+
 /// Captured output of one successful `git` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitOutput {
@@ -239,6 +254,44 @@ impl GitRepo {
             Err(error) => return Err(error),
         };
         parse_log(&output.stdout)
+    }
+
+    /// Read up to `limit` commits that touched `path`, newest first.
+    ///
+    /// `git log --follow` tracks the file across renames. An unborn branch (no
+    /// commits yet) yields an empty history rather than an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::EmptyPath`] for an empty path,
+    /// [`GitError::InvalidArgument`] for an option-shaped, control-bearing or
+    /// `..`-traversing path, [`GitError::CommandFailed`] for real failures, and
+    /// [`GitError::ParseError`] for a malformed log record.
+    pub fn log_for_path(&self, path: &str, limit: usize) -> Result<Vec<CommitSummary>, GitError> {
+        let invocation = GitInvocation::new().log_for_path(path, limit)?;
+        let output = match self.run(&invocation) {
+            Ok(output) => output,
+            Err(error) if is_unborn_branch(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        parse_log(&output.stdout)
+    }
+
+    /// Read the `sha` patch as display lines, optionally restricted to `path`.
+    ///
+    /// Ciphertext hunks of a `*.enc` entity are replaced with a single
+    /// [`ENCRYPTED_DIFF_PLACEHOLDER`] line so the UI never renders base64 or
+    /// binary noise, while plaintext `.json` hunks stay fully readable. Output
+    /// is capped at [`MAX_DIFF_LINES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits, [`GitError::EmptyPath`] / [`GitError::InvalidArgument`] for an
+    /// unsafe path, and [`GitError::CommandFailed`] when `git show` fails.
+    pub fn show_commit_diff(&self, sha: &str, path: Option<&str>) -> Result<Vec<String>, GitError> {
+        let output = self.run(&GitInvocation::new().show_commit_diff(sha, path)?)?;
+        Ok(cap_diff_lines(sanitize_encrypted_hunks(&output.stdout)))
     }
 
     /// List the files changed by `sha` as trimmed `git show --stat` lines.
@@ -466,6 +519,53 @@ fn parse_commit(line: &str) -> Result<CommitSummary, GitError> {
         timestamp: (*timestamp).to_owned(),
         subject: (*subject).to_owned(),
     })
+}
+
+/// Replace the ciphertext hunks of every `*.enc` file section with one
+/// readable placeholder line.
+///
+/// Section headers (`diff --git`, plus the `--stat` summary that precedes them)
+/// are kept so the UI still names the encrypted entity; everything else in that
+/// section is dropped.
+fn sanitize_encrypted_hunks(stdout: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut encrypted_section = false;
+    let mut placeholder_written = false;
+
+    for line in stdout.lines() {
+        if let Some(header) = line.strip_prefix(DIFF_FILE_HEADER) {
+            encrypted_section = is_encrypted_diff_header(header);
+            placeholder_written = false;
+            lines.push(line.to_owned());
+            continue;
+        }
+        if encrypted_section {
+            if !placeholder_written {
+                lines.push(ENCRYPTED_DIFF_PLACEHOLDER.to_owned());
+                placeholder_written = true;
+            }
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    lines
+}
+
+/// Whether a `diff --git` header names a `*.enc` entity (either side).
+fn is_encrypted_diff_header(header: &str) -> bool {
+    header
+        .split_whitespace()
+        .map(|token| token.trim_matches('"'))
+        .any(|token| token.ends_with(ENCRYPTED_ENTITY_SUFFIX))
+}
+
+/// Cap a rendered diff at [`MAX_DIFF_LINES`], marking the cut.
+fn cap_diff_lines(mut lines: Vec<String>) -> Vec<String> {
+    if lines.len() > MAX_DIFF_LINES {
+        lines.truncate(MAX_DIFF_LINES);
+        lines.push(TRUNCATED_DIFF_MARKER.to_owned());
+    }
+    lines
 }
 
 /// `git log` on a repository without any commit yet.
@@ -880,6 +980,215 @@ mod tests {
         let temp = TempDir::new("unborn");
         let repo = GitRepo::init(temp.path().join("vault"), Some("main")).expect("init");
         assert_eq!(repo.log(5).expect("log"), Vec::new());
+        assert_eq!(
+            repo.log_for_path("connections/a.json", 5)
+                .expect("log_for_path"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn log_for_path_lists_only_commits_touching_the_path() {
+        let temp = TempDir::new("log-path");
+        let repo = init_repo(&temp.path().join("vault"));
+        fs::create_dir_all(repo.root().join("connections")).expect("connections dir");
+
+        for (path, content, subject) in [
+            ("connections/a.json", "{\"host\":\"a\"}\n", "vault: add a"),
+            ("connections/b.json", "{\"host\":\"b\"}\n", "vault: add b"),
+        ] {
+            fs::write(repo.root().join(path), content).expect("write");
+            repo.add(&[path.to_owned()]).expect("add");
+            repo.commit(subject).expect("commit");
+        }
+
+        let history = repo
+            .log_for_path("connections/a.json", 10)
+            .expect("log_for_path");
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert_eq!(history[0].subject, "vault: add a");
+        assert_eq!(history[0].author, "Pylora Test");
+        assert!(
+            history[0].timestamp.contains('T'),
+            "timestamp {:?}",
+            history[0].timestamp
+        );
+
+        // The whole-repository history still sees both commits.
+        assert_eq!(repo.log(10).expect("log").len(), 2);
+
+        // The limit is honoured per path.
+        assert_eq!(
+            repo.log_for_path("connections/a.json", 0)
+                .expect("zero limit")
+                .len(),
+            0
+        );
+        assert_eq!(
+            repo.log_for_path("connections/missing.json", 10)
+                .expect("absent path"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn show_commit_diff_keeps_json_hunks_readable_and_hides_ciphertext() {
+        let temp = TempDir::new("show-diff");
+        let repo = init_repo(&temp.path().join("vault"));
+        let plain = repo.root().join("connections").join("a.json");
+        let encrypted = repo.root().join("connections").join("a.json.enc");
+        fs::create_dir_all(repo.root().join("connections")).expect("connections dir");
+
+        fs::write(
+            &plain,
+            "{\n  \"auth\": \"key\",\n  \"host\": \"10.0.0.4\"\n}\n",
+        )
+        .expect("write plain");
+        fs::write(&encrypted, "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\n")
+            .expect("write ciphertext");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/a.json.enc".to_owned(),
+        ])
+        .expect("add");
+        repo.commit("vault: add a").expect("commit");
+
+        fs::write(
+            &plain,
+            "{\n  \"auth\": \"key\",\n  \"host\": \"10.0.0.5\"\n}\n",
+        )
+        .expect("rewrite plain");
+        fs::write(&encrypted, "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI\n")
+            .expect("rewrite ciphertext");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/a.json.enc".to_owned(),
+        ])
+        .expect("add");
+        repo.commit("vault: change a").expect("commit");
+        let changed = repo.log(1).expect("log")[0].hash.clone();
+
+        let diff = repo.show_commit_diff(&changed, None).expect("diff");
+        assert!(
+            diff.iter().any(|line| line == "-  \"host\": \"10.0.0.4\""),
+            "{diff:?}"
+        );
+        assert!(
+            diff.iter().any(|line| line == "+  \"host\": \"10.0.0.5\""),
+            "{diff:?}"
+        );
+        assert!(
+            diff.iter().any(|line| line == ENCRYPTED_DIFF_PLACEHOLDER),
+            "{diff:?}"
+        );
+        assert!(
+            diff.iter()
+                .any(|line| line == "diff --git a/connections/a.json.enc b/connections/a.json.enc"),
+            "{diff:?}"
+        );
+        for line in &diff {
+            assert!(!line.contains("QUFB"), "ciphertext leaked: {line:?}");
+            assert!(!line.contains("QkJC"), "ciphertext leaked: {line:?}");
+        }
+        assert!(
+            !diff.iter().any(|line| line.contains('\u{1b}')),
+            "colour codes leaked: {diff:?}"
+        );
+
+        // Restricting to the plaintext entity leaves the encrypted one out.
+        let plain_only = repo
+            .show_commit_diff(&changed, Some("connections/a.json"))
+            .expect("diff for path");
+        assert!(
+            plain_only
+                .iter()
+                .any(|line| line == "+  \"host\": \"10.0.0.5\""),
+            "{plain_only:?}"
+        );
+        assert!(
+            !plain_only
+                .iter()
+                .any(|line| line.contains("a.json.enc") || line == ENCRYPTED_DIFF_PLACEHOLDER),
+            "{plain_only:?}"
+        );
+    }
+
+    #[test]
+    fn diff_sanitizer_hides_encrypted_sections_and_caps_the_output() {
+        let patch = [
+            " connections/a.json.enc | 2 +-",
+            "",
+            "diff --git a/connections/a.json.enc b/connections/a.json.enc",
+            "index 1111111..2222222 100644",
+            "--- a/connections/a.json.enc",
+            "+++ b/connections/a.json.enc",
+            "@@ -1 +1 @@",
+            "-QUFBQUFB",
+            "+QkJCQkJC",
+            "diff --git a/connections/b.json b/connections/b.json",
+            "index 3333333..4444444 100644",
+            "--- a/connections/b.json",
+            "+++ b/connections/b.json",
+            "@@ -1 +1 @@",
+            "-  \"port\": 22",
+            "+  \"port\": 2222",
+        ]
+        .join("\n");
+        assert_eq!(
+            sanitize_encrypted_hunks(&patch),
+            [
+                " connections/a.json.enc | 2 +-",
+                "",
+                "diff --git a/connections/a.json.enc b/connections/a.json.enc",
+                ENCRYPTED_DIFF_PLACEHOLDER,
+                "diff --git a/connections/b.json b/connections/b.json",
+                "index 3333333..4444444 100644",
+                "--- a/connections/b.json",
+                "+++ b/connections/b.json",
+                "@@ -1 +1 @@",
+                "-  \"port\": 22",
+                "+  \"port\": 2222",
+            ]
+            .map(str::to_owned)
+        );
+
+        let long = (0..=MAX_DIFF_LINES)
+            .map(|index| format!("line {index}"))
+            .collect();
+        let capped = cap_diff_lines(long);
+        assert_eq!(capped.len(), MAX_DIFF_LINES + 1);
+        assert_eq!(capped[MAX_DIFF_LINES], TRUNCATED_DIFF_MARKER);
+        assert_eq!(capped[0], "line 0");
+
+        let short = vec!["line".to_owned()];
+        assert_eq!(cap_diff_lines(short.clone()), short);
+    }
+
+    #[test]
+    fn log_for_path_and_show_commit_diff_reject_unsafe_arguments() {
+        let temp = TempDir::new("reject-pathspecs");
+        let repo = init_repo(&temp.path().join("vault"));
+
+        assert_eq!(repo.log_for_path("", 5), Err(GitError::EmptyPath));
+        for path in ["-n", "--follow", "../secret", "connections/../../secret"] {
+            assert_eq!(
+                repo.log_for_path(path, 5),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+            assert_eq!(
+                repo.show_commit_diff("deadbeef", Some(path)),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+        }
+        for sha in ["", "-n", "HEAD~1", "abc", "deadbeef;id"] {
+            assert_eq!(
+                repo.show_commit_diff(sha, None),
+                Err(GitError::InvalidCommitSha(sha.to_owned())),
+                "sha {sha:?}"
+            );
+        }
     }
 
     #[test]

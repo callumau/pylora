@@ -134,7 +134,8 @@ impl GitInvocation {
     ///
     /// Returns [`GitError::NoPaths`] for an empty list,
     /// [`GitError::EmptyPath`] for an empty path entry, and
-    /// [`GitError::InvalidArgument`] for a path containing NUL.
+    /// [`GitError::InvalidArgument`] for an option-shaped, control-bearing or
+    /// `..`-traversing path.
     pub fn add_paths(&self, paths: &[String]) -> Result<Self, GitError> {
         if paths.is_empty() {
             return Err(GitError::NoPaths);
@@ -187,7 +188,8 @@ impl GitInvocation {
     /// # Errors
     ///
     /// Returns [`GitError::EmptyPath`] for an empty path entry and
-    /// [`GitError::InvalidArgument`] for a path containing NUL.
+    /// [`GitError::InvalidArgument`] for an option-shaped, control-bearing or
+    /// `..`-traversing path.
     pub fn diff(&self, cached: bool, paths: &[String]) -> Result<Self, GitError> {
         for path in paths {
             validate_path(path)?;
@@ -225,6 +227,30 @@ impl GitInvocation {
         ]))
     }
 
+    /// `git log -n <limit> --follow --format=<fields> -- <path>`
+    ///
+    /// Emits the same `%x1f`-delimited record as [`Self::log`] so one parser
+    /// handles both histories. `--follow` keeps the history of a renamed file
+    /// attached to it instead of stopping at the rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::EmptyPath`] for an empty path and
+    /// [`GitError::InvalidArgument`] for a path that is option-shaped, carries
+    /// control characters, or traverses out of the repository with `..`.
+    pub fn log_for_path(&self, path: &str, limit: usize) -> Result<Self, GitError> {
+        validate_path(path)?;
+        Ok(self.clone().with_args([
+            "log".to_owned(),
+            "-n".to_owned(),
+            limit.to_string(),
+            "--follow".to_owned(),
+            LOG_FORMAT.to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            path.to_owned(),
+        ]))
+    }
+
     /// `git show --stat --format= <sha> --`
     ///
     /// Emits only the per-file summary of `sha`, so a commit with an encrypted
@@ -243,6 +269,39 @@ impl GitInvocation {
             sha.to_owned(),
             PATHSPEC_SEPARATOR.to_owned(),
         ]))
+    }
+
+    /// `git show --no-color --stat -p --format= <sha> -- [<path>]`
+    ///
+    /// Emits the per-file summary plus a plain-text patch (no ANSI colour
+    /// codes), optionally restricted to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits, [`GitError::EmptyPath`] for an empty path and
+    /// [`GitError::InvalidArgument`] for an unsafe path.
+    pub fn show_commit_diff(&self, sha: &str, path: Option<&str>) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        if let Some(path) = path {
+            validate_path(path)?;
+        }
+
+        let mut args = [
+            "show",
+            "--no-color",
+            "--stat",
+            "-p",
+            "--format=",
+            sha,
+            PATHSPEC_SEPARATOR,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if let Some(path) = path {
+            args.push(path.to_owned());
+        }
+        Ok(self.clone().with_args(args))
     }
 
     /// `git revert --no-edit <sha>`
@@ -483,12 +542,15 @@ fn validate_commit_sha(sha: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-/// Reject an unusable pathspec entry.
+/// Reject an unusable pathspec entry: blank, option-shaped, control-bearing or
+/// traversing out of the repository.
 fn validate_path(path: &str) -> Result<(), GitError> {
     if path.is_empty() {
         return Err(GitError::EmptyPath);
     }
-    if path.contains('\0') {
+    let unsafe_path =
+        path.starts_with('-') || path.contains("..") || path.chars().any(char::is_control);
+    if unsafe_path {
         return Err(GitError::InvalidArgument(path.to_owned()));
     }
     Ok(())
@@ -671,6 +733,125 @@ mod tests {
             ["show", "--stat", "--format=", "deadbeef", "--"]
         );
         assert_eq!(invocation.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
+    }
+
+    #[test]
+    fn log_for_path_reuses_the_log_format_and_follows_one_path() {
+        let invocation = GitInvocation::new()
+            .log_for_path("connections/a.json", 5)
+            .expect("log_for_path");
+        assert_eq!(
+            args(&invocation),
+            [
+                "log",
+                "-n",
+                "5",
+                "--follow",
+                "--format=%H%x1f%an%x1f%aI%x1f%s",
+                "--",
+                "connections/a.json",
+            ]
+        );
+        assert_eq!(invocation.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
+    }
+
+    #[test]
+    fn log_for_path_rejects_unsafe_pathspecs() {
+        assert_eq!(
+            GitInvocation::new().log_for_path("", 5),
+            Err(GitError::EmptyPath)
+        );
+        for path in [
+            "-n",
+            "--follow",
+            "../secret",
+            "connections/../../secret",
+            "connections/a\nb.json",
+            "connections/a\tb.json",
+            "connections/a\0b.json",
+        ] {
+            assert_eq!(
+                GitInvocation::new().log_for_path(path, 5),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn show_commit_diff_is_plain_and_optionally_restricted_to_a_path() {
+        let invocation = GitInvocation::new()
+            .show_commit_diff("deadbeef", None)
+            .expect("show diff");
+        assert_eq!(
+            args(&invocation),
+            [
+                "show",
+                "--no-color",
+                "--stat",
+                "-p",
+                "--format=",
+                "deadbeef",
+                "--"
+            ]
+        );
+        assert_eq!(invocation.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
+
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .show_commit_diff("deadbeef", Some("connections/a.json"))
+                    .expect("show diff for path")
+            ),
+            [
+                "show",
+                "--no-color",
+                "--stat",
+                "-p",
+                "--format=",
+                "deadbeef",
+                "--",
+                "connections/a.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn show_commit_diff_rejects_unsafe_shas_and_pathspecs() {
+        for sha in ["-n", "HEAD~1", "abc", "deadbeef;id", "dead..beef"] {
+            assert_eq!(
+                GitInvocation::new().show_commit_diff(sha, None),
+                Err(GitError::InvalidCommitSha(sha.to_owned())),
+                "sha {sha:?}"
+            );
+        }
+        assert_eq!(
+            GitInvocation::new().show_commit_diff("deadbeef", Some("")),
+            Err(GitError::EmptyPath)
+        );
+        for path in ["-n", "../secret"] {
+            assert_eq!(
+                GitInvocation::new().show_commit_diff("deadbeef", Some(path)),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_and_add_paths_reject_traversing_and_option_shaped_paths() {
+        for path in ["-n", "../secret", "a/../../b", "a\nb"] {
+            assert_eq!(
+                GitInvocation::new().diff(false, &[path.to_owned()]),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+            assert_eq!(
+                GitInvocation::new().add_paths(&[path.to_owned()]),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+        }
     }
 
     #[test]
