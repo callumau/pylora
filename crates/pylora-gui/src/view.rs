@@ -4,19 +4,21 @@
 //! launch-spec building and lock semantics live in `state`.
 
 use std::cell::OnceCell;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, div,
-    px, rgb, rgba,
+    px, rgb, rgba, transparent_black,
 };
 
 use crate::dialogs::{
     ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
     IdentityOverrideState, SECRET_SCHEMES, SecretAttributeKind, SecretPickerInput,
     SecretPickerState, UnlockDialogState, VaultCloneField, VaultCloneState, VaultCreateField,
-    VaultCreateState, auth_method_label, identity_auth_label, secret_scheme_label,
+    VaultCreateState, VaultEncryptionState, auth_method_label, identity_auth_label,
+    secret_scheme_label,
 };
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
@@ -24,9 +26,10 @@ use crate::state::{
     AppState, IdentitiesTab, InspectorTab, OverlayBinding, ProtocolFilter, SettingsSection, Tone,
     log_layout_label, probe_all_providers_blocking, protocol_label,
 };
+use crate::text_input::split_at_cursor;
 use crate::theme::{self, ThemePreset};
 use pylora_git::GitRepo;
-use pylora_logging::LogFolderLayout;
+use pylora_logging::{DEFAULT_FILENAME_TEMPLATE, LogFolderLayout};
 
 /// Which identity list an inline editor writes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,10 @@ pub struct PyloraApp {
     pane_drag: Option<PaneDrag>,
     /// Whether the startup provider probe has been dispatched.
     providers_probed: bool,
+    /// True while the text caret is in its visible blink phase.
+    cursor_visible: bool,
+    /// Whether the single 530 ms caret timer has been started.
+    blink_started: bool,
     /// Keyboard focus target for the window root.
     ///
     /// `PyloraApp::new()` has no `Context`, so the handle is created on the
@@ -85,8 +92,42 @@ impl PyloraApp {
             palette: CommandPaletteState::new(),
             pane_drag: None,
             providers_probed: false,
+            cursor_visible: true,
+            blink_started: false,
             focus_handle: OnceCell::new(),
         }
+    }
+
+    /// Start the single 530 ms caret blink timer once per app instance.
+    ///
+    /// The timer only flips the caret while a text input owns the keyboard, so
+    /// an idle workspace never repaints (and costs no measurable CPU).
+    fn start_caret_blink(&mut self, cx: &mut Context<Self>) {
+        if self.blink_started {
+            return;
+        }
+        self.blink_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let updated = this.update(cx, |view, cx| {
+                    if view.state.text_input_active() || view.palette.open {
+                        view.cursor_visible = !view.cursor_visible;
+                        cx.notify();
+                    } else if !view.cursor_visible {
+                        // Leave the caret solid for the next focused input.
+                        view.cursor_visible = true;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Dispatch the startup provider probe once, off the UI thread.
@@ -293,21 +334,43 @@ impl PyloraApp {
     }
 
     fn navigator(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Top: live search over hosts, folders and tags.
+        div()
+            .w(px(self.state.panes.sidebar_width))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::panel()))
+            .border_r_1()
+            .border_color(rgb(theme::border()))
+            .child(self.navigator_search(cx))
+            .child(
+                div()
+                    .id("navigator-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.navigator_vaults(cx)),
+            )
+            .child(self.navigator_tags(cx))
+    }
+
+    /// Live search over hosts, folders and tags, with a real blinking caret.
+    fn navigator_search(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let query = self.state.search_query.clone();
         let focused = self.state.search_focused;
         let empty = query.trim().is_empty();
         let placeholder = "Search hosts, folders, #tags… (Ctrl+F)";
-        let label = if empty {
-            if focused {
-                format!("▌ {placeholder}")
-            } else {
-                placeholder.to_owned()
-            }
-        } else if focused {
-            format!("{query}▌")
+        let (before, after) = if focused {
+            split_at_cursor(&query, self.state.search_cursor)
         } else {
-            query.clone()
+            (query.as_str(), "")
         };
         let mut search = div()
             .id("search-bar")
@@ -317,41 +380,24 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(rgb(theme::surface()))
-            .border_1()
-            .border_color(if focused {
-                rgb(theme::accent())
-            } else {
-                rgb(theme::border())
-            })
             .text_xs()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.focus_search();
                 cx.notify();
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(if empty {
-                        rgb(theme::muted())
-                    } else {
-                        rgb(theme::text())
-                    })
-                    .child(label),
-            );
+            .child(render_text_input_box(
+                before,
+                after,
+                placeholder,
+                focused,
+                self.cursor_visible,
+            ));
         if !empty {
             search = search.child(
                 div()
                     .id("search-clear")
                     .flex_none()
+                    .px_1()
                     .cursor_pointer()
                     .text_color(rgb(theme::muted()))
                     .hover(|style| style.text_color(rgb(theme::red())))
@@ -363,111 +409,56 @@ impl PyloraApp {
                     .child("×"),
             );
         }
+        search
+    }
 
-        // Top: Vaults — foldable so the folder tree can dominate the sidebar.
-        let mut vaults = div()
-            .flex_none()
-            .px_3()
-            .pt_3()
-            .pb_1()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .id("vaults-header")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(theme::text())))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.toggle_vaults_section();
-                        cx.notify();
-                    }))
-                    .child(chevron(self.state.vaults_expanded))
-                    .child(section_title(&format!(
-                        "VAULTS ({})",
-                        self.state.vaults.len()
-                    ))),
-            );
+    /// Collapsible `Vault → nested folders` tree with per-vault actions.
+    fn navigator_vaults(&self, cx: &mut Context<Self>) -> Div {
+        let mut section = div().flex_none().flex().flex_col().gap_1().child(
+            div()
+                .id("vaults-header")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(theme::text())))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.toggle_vaults_section();
+                    cx.notify();
+                }))
+                .child(chevron(self.state.vaults_expanded))
+                .child(section_title(&format!(
+                    "VAULTS ({})",
+                    self.state.vaults.len()
+                ))),
+        );
+
         if self.state.vaults_expanded {
             for (index, vault) in self.state.vaults.iter().enumerate() {
                 let active = vault.active;
-                let color = if active {
-                    rgb(theme::green())
-                } else {
-                    rgb(theme::muted())
-                };
                 let root = vault.root.clone();
-                let icon = if vault.encrypted { "🔒" } else { "🔓" };
-                vaults = vaults.child(
-                    div()
-                        .id(("vault", index))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(if active {
-                            rgb(theme::surface())
-                        } else {
-                            rgb(theme::panel())
-                        })
-                        .text_xs()
-                        .text_color(if active {
-                            rgb(theme::text())
-                        } else {
-                            rgb(theme::muted())
-                        })
-                        .hover(|style| style.bg(rgb(theme::surface())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.switch_vault(root.clone());
-                            cx.notify();
-                        }))
-                        .child(div().flex_none().text_color(color).child(icon))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(vault.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(if vault.encrypted {
-                                    rgb(theme::green())
-                                } else {
-                                    rgb(theme::muted())
-                                })
-                                .child(if vault.encrypted {
-                                    "Encrypted"
-                                } else {
-                                    "Plaintext"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(theme::muted()))
-                                .child(vault.branch.clone()),
-                        ),
-                );
+                let menu_open = self
+                    .state
+                    .vault_context_menu
+                    .as_ref()
+                    .is_some_and(|open| open == &vault.root);
+                section = section.child(self.vault_row(vault, index, cx));
+                if menu_open {
+                    section = section.child(self.vault_context_panel(&root, index, cx));
+                }
+                if active && self.state.vault_expanded(&root) {
+                    section = section.child(self.vault_tree(cx));
+                }
             }
-            vaults = vaults.child(
+
+            section = section.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .pt_1()
+                    .pt_2()
                     .child(
                         settings_pill(("vault-new", 0), "+ New Vault", false).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -485,123 +476,261 @@ impl PyloraApp {
                         ),
                     ),
             );
+
+            // Workspace identities live right below the vault tree rather than
+            // in global Settings: personal identities span every vault.
+            section = section.child(
+                div()
+                    .id("identities-button")
+                    .mt_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .hover(|style| style.border_color(rgb(theme::accent())))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.open_identities_modal();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(self.state.identities_summary()),
+                    ),
+            );
         }
 
-        // Workspace identities live right below the vault list rather than in
-        // global Settings: personal identities span every vault.
-        vaults = vaults.child(
-            div()
-                .id("identities-button")
-                .mt_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(theme::surface()))
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .hover(|style| style.border_color(rgb(theme::accent())))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.open_identities_modal();
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::text()))
-                        .child(self.state.identities_summary()),
-                ),
-        );
+        section
+    }
 
-        // Middle: the hierarchical folder tree, plus the virtual discovered folder.
-        let mut folder_header = div()
+    /// One vault row: chevron, lock badge, name, branch and the `⚙` action.
+    fn vault_row(
+        &self,
+        vault: &crate::state::VaultSummary,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = vault.active;
+        let encrypted = vault.encrypted;
+        let root = vault.root.clone();
+        let expanded = self.state.vault_expanded(&root);
+        let switch_root = root.clone();
+        let menu_root = root.clone();
+        let settings_root = root.clone();
+
+        let mut row = div()
+            .id(("vault", index))
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap_2()
-            .child(section_title("FOLDERS"));
-        let mut add_folder = settings_pill(("folder-new", 0), "+ Folder", false);
-        add_folder = if self.state.locked {
-            add_folder.opacity(0.4)
-        } else {
-            add_folder.on_click(cx.listener(|this, _, _, cx| {
-                this.state.open_new_folder();
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .bg(if active {
+                rgb(theme::surface())
+            } else {
+                rgb(theme::panel())
+            })
+            .text_color(if active {
+                rgb(theme::text())
+            } else {
+                rgb(theme::muted())
+            })
+            .border_1()
+            .border_color(if active {
+                rgb(theme::accent())
+            } else {
+                rgb(theme::border())
+            })
+            .hover(|style| style.bg(rgb(theme::surface())))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.switch_vault(switch_root.clone());
                 cx.notify();
             }))
-        };
-        folder_header = folder_header.child(add_folder);
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.state.open_vault_context_menu(menu_root.clone());
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id(("vault-chevron", index))
+                    .w(px(12.))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(theme::accent())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.toggle_vault_expanded(root.clone());
+                        cx.notify();
+                    }))
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(if encrypted {
+                        rgb(theme::green())
+                    } else {
+                        rgb(theme::muted())
+                    })
+                    .child(if encrypted { "🔒" } else { "🔓" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(vault.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme::muted()))
+                    .opacity(0.8)
+                    .child(vault.branch.clone()),
+            );
 
-        let mut folders = div()
-            .id("navigator-scroll")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .px_3()
-            .py_2()
+        row = row.child(
+            div()
+                .id(("vault-settings-btn", index))
+                .flex_none()
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(rgb(theme::muted()))
+                .hover(|style| {
+                    style
+                        .text_color(rgb(theme::accent()))
+                        .bg(rgb(theme::panel()))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.state.open_vault_settings(settings_root.clone());
+                    cx.notify();
+                }))
+                .child("⚙"),
+        );
+        row
+    }
+
+    /// Floating action menu opened by right-clicking a vault row.
+    fn vault_context_panel(
+        &self,
+        root: &std::path::Path,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let settings_root = root.to_path_buf();
+        let identities_root = root.to_path_buf();
+        let history_root = root.to_path_buf();
+        let folder_root = root.to_path_buf();
+
+        div()
+            .id(("vault-menu", index))
+            .mb_1()
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .rounded_md()
+            .bg(rgb(theme::surface()))
+            .border_1()
+            .border_color(rgb(theme::accent()))
+            .shadow_md()
+            .child(self.vault_menu_item(
+                ("vault-menu-settings", index),
+                "Vault Settings",
+                move |state| state.open_vault_settings(settings_root.clone()),
+                cx,
+            ))
+            .child(self.vault_menu_item(
+                ("vault-menu-identities", index),
+                "Vault Identities",
+                move |state| state.open_vault_identities(identities_root.clone()),
+                cx,
+            ))
+            .child(self.vault_menu_item(
+                ("vault-menu-history", index),
+                "Git History (All Vault Changes)",
+                move |state| state.open_vault_git_history(history_root.clone()),
+                cx,
+            ))
+            .child(self.vault_menu_item(
+                ("vault-menu-new-folder", index),
+                "+ New Folder",
+                move |state| state.open_vault_new_folder(folder_root.clone()),
+                cx,
+            ))
+    }
+
+    /// One clickable entry of the vault action menu.
+    fn vault_menu_item(
+        &self,
+        id: (&'static str, usize),
+        label: &str,
+        action: impl Fn(&mut AppState) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(theme::text()))
+            .hover(|style| style.bg(rgb(theme::panel())))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    action(&mut this.state);
+                    cx.notify();
+                }),
+            )
+            .child(label.to_owned())
+    }
+
+    /// Unified tree inside the expanded active vault: connections, folders and
+    /// the discovered SSH config folder, then per-vault actions.
+    fn vault_tree(&self, cx: &mut Context<Self>) -> Div {
+        let mut tree = div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(folder_header);
-
-        if let Some(buffer) = self.state.new_folder_input.clone() {
-            folders =
-                folders.child(
-                    div()
-                        .id("new-folder-row")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(theme::surface()))
-                        .border_1()
-                        .border_color(rgb(theme::accent()))
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_color(rgb(theme::text()))
-                                .child(format!("{buffer}▌")),
-                        )
-                        .child(settings_pill(("folder-save", 0), "Save", true).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.save_new_folder();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            settings_pill(("folder-cancel", 0), "Cancel", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.cancel_new_folder();
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                );
-        }
+            .pl(px(10.))
+            .pb_1()
+            .border_l_1()
+            .border_color(rgb(theme::border()));
 
         let all_active = self.state.folder_filter.is_none() && !self.state.show_discovered_folder;
-        folders = folders.child(
+        tree = tree.child(
             div()
                 .id("folder-all")
                 .flex()
@@ -641,10 +770,15 @@ impl PyloraApp {
                 .child(count_badge(self.state.connections.len())),
         );
 
+        if self.state.new_folder_input.is_some() && self.state.new_folder_parent_id.is_none() {
+            tree = tree.child(self.folder_editor_row(0, cx));
+        }
+
         for (index, node) in self.state.folder_tree().into_iter().enumerate() {
             let folder_id = node.folder.id;
             let active =
                 self.state.folder_filter == Some(folder_id) && !self.state.show_discovered_folder;
+            let depth = node.depth;
             let mut chevron_cell = div()
                 .id(("folder-chevron", index))
                 .w(px(10.))
@@ -668,9 +802,9 @@ impl PyloraApp {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .pl(px(8.0 + node.depth as f32 * 14.0))
-                .pr_2()
+                .gap_1()
+                .pl(px(depth as f32 * 14.0))
+                .pr_1()
                 .py_1()
                 .rounded_sm()
                 .cursor_pointer()
@@ -722,29 +856,88 @@ impl PyloraApp {
                                 })),
                         );
                 } else {
-                    row = row.child(
-                        div()
-                            .id(("folder-delete", index))
-                            .flex_none()
-                            .px_1()
-                            .cursor_pointer()
-                            .text_color(rgb(theme::muted()))
-                            .hover(|style| style.text_color(rgb(theme::red())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.request_delete_folder(folder_id);
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    );
+                    row = row
+                        .child(
+                            div()
+                                .id(("folder-add-child", index))
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(rgb(theme::muted()))
+                                .hover(|style| style.text_color(rgb(theme::accent())))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.open_new_subfolder(folder_id);
+                                    cx.notify();
+                                }))
+                                .child("+"),
+                        )
+                        .child(
+                            div()
+                                .id(("folder-delete", index))
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(rgb(theme::muted()))
+                                .hover(|style| style.text_color(rgb(theme::red())))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.request_delete_folder(folder_id);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        );
                 }
             }
 
-            folders = folders.child(row);
+            tree = tree.child(row);
+            if self.state.new_folder_input.is_some()
+                && self.state.new_folder_parent_id == Some(folder_id)
+            {
+                tree = tree.child(self.folder_editor_row(depth + 1, cx));
+            }
+        }
+
+        if !self.state.locked {
+            tree = tree.child(
+                div()
+                    .id("folder-new")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme::surface()))
+                            .text_color(rgb(theme::accent()))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.open_new_folder();
+                        cx.notify();
+                    }))
+                    .child(div().w(px(10.)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child("+ New Folder"),
+                    ),
+            );
         }
 
         let discovered_active = self.state.show_discovered_folder;
-        folders = folders.child(
+        tree = tree.child(
             div()
                 .id("folder-discovered")
                 .flex()
@@ -785,12 +978,12 @@ impl PyloraApp {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child("Discovered (SSH)"),
+                        .child("Discovered (SSH Config)"),
                 )
                 .child(count_badge(self.state.discovered.len())),
         );
         if let Some(error) = &self.state.discovery_error {
-            folders = folders.child(
+            tree = tree.child(
                 div()
                     .px_2()
                     .text_xs()
@@ -798,8 +991,48 @@ impl PyloraApp {
                     .child(format!("Discovery failed: {error}")),
             );
         }
+        tree
+    }
 
-        // Bottom: Tags — collapsed by default so folders dominate the sidebar.
+    /// Inline folder-name editor, indented under the parent it creates in.
+    fn folder_editor_row(&self, depth: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let buffer = self.state.new_folder_input.clone().unwrap_or_default();
+        div()
+            .id("new-folder-row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .pl(px(depth as f32 * 14.0))
+            .child(render_text_input_box(
+                &buffer,
+                "",
+                "Folder name",
+                true,
+                self.cursor_visible,
+            ))
+            .child(
+                settings_pill(("folder-save", 0), "Save", true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.save_new_folder();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                settings_pill(("folder-cancel", 0), "Cancel", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.cancel_new_folder();
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    /// Tag chips, folded shut by default so the vault tree dominates.
+    fn navigator_tags(&self, cx: &mut Context<Self>) -> Div {
         let tag_counts = self.state.tag_counts();
         let mut tags_header = div()
             .id("tags-header")
@@ -866,20 +1099,7 @@ impl PyloraApp {
                 );
             }
         }
-
-        div()
-            .w(px(self.state.panes.sidebar_width))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::panel()))
-            .border_r_1()
-            .border_color(rgb(theme::border()))
-            .child(search)
-            .child(vaults)
-            .child(folders)
-            .child(tags)
+        tags
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Div {
@@ -1550,12 +1770,7 @@ impl PyloraApp {
             );
         }
 
-        let empty_query = self.palette.query.is_empty();
-        let query_display = if empty_query {
-            "Type a connection or command…▍".to_owned()
-        } else {
-            format!("{}▍", self.palette.query)
-        };
+        let query = self.palette.query.clone();
 
         div()
             .absolute()
@@ -1603,19 +1818,14 @@ impl PyloraApp {
                                     .child("⌘"),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_family("monospace")
-                                    .text_color(if empty_query {
-                                        rgb(theme::muted())
-                                    } else {
-                                        rgb(theme::text())
-                                    })
-                                    .child(query_display),
+                                render_text_input_box(
+                                    &query,
+                                    "",
+                                    "Type a connection or command…",
+                                    true,
+                                    self.cursor_visible,
+                                )
+                                .font_family("monospace"),
                             )
                             .child(count_badge(results.len())),
                     )
@@ -2493,9 +2703,7 @@ impl PyloraApp {
         // identity editor's field enum.
         let row = row
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(editor) = this.state.identity_override.as_mut() {
-                    editor.active_field = field;
-                }
+                this.state.focus_identity_override_field(field);
                 cx.notify();
             }))
             .child(
@@ -2512,6 +2720,7 @@ impl PyloraApp {
             );
         row.child(self.identity_text_value(
             editor.raw_text(field).unwrap_or_default(),
+            editor.cursor,
             field.placeholder(),
             active,
         ))
@@ -2736,49 +2945,27 @@ impl PyloraApp {
             }
             _ => row.child(self.identity_text_value(
                 form.raw_text(field).unwrap_or_default(),
+                form.cursor,
                 field.placeholder(),
                 active,
             )),
         }
     }
 
-    /// One inline-editor text value with a caret, or its dim placeholder.
-    fn identity_text_value(&self, text: &str, placeholder: &str, active: bool) -> Div {
-        let dim: Hsla = rgb(theme::muted()).into();
-        let dim = dim.alpha(0.45);
-        let mut value = div()
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .text_xs();
-        if text.is_empty() {
-            if active {
-                value = value.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(theme::accent()))
-                        .child("▌"),
-                );
-            }
-            value = value.child(div().italic().text_color(dim).child(placeholder.to_owned()));
+    /// One inline-editor text row as a recessed input box with a real caret.
+    fn identity_text_value(
+        &self,
+        text: &str,
+        cursor: usize,
+        placeholder: &str,
+        active: bool,
+    ) -> Div {
+        let (before, after) = if active {
+            split_at_cursor(text, cursor)
         } else {
-            value = value.child(div().text_color(rgb(theme::text())).child(text.to_owned()));
-            if active {
-                value = value.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(theme::accent()))
-                        .child("▌"),
-                );
-            }
-        }
-        value
+            (text, "")
+        };
+        render_text_input_box(before, after, placeholder, active, self.cursor_visible)
     }
 
     /// Vault & Git: repository facts, encryption at rest, and sync actions.
@@ -2848,42 +3035,19 @@ impl PyloraApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(rgb(theme::surface()))
-                                .border_1()
-                                .border_color(rgb(theme::accent()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.focus_git_remote();
                                     cx.notify();
                                 }))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .font_family("monospace")
-                                        .text_xs()
-                                        .text_color(if remote_input.is_empty() {
-                                            rgb(theme::muted())
-                                        } else {
-                                            rgb(theme::text())
-                                        })
-                                        .child(if remote_input.is_empty() {
-                                            "git@github.com:org/vault.git".to_owned()
-                                        } else {
-                                            remote_input.clone()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(rgb(theme::accent()))
-                                        .child("▌"),
+                                    render_text_input_box(
+                                        &remote_input,
+                                        "",
+                                        "git@github.com:org/vault.git",
+                                        remote_active,
+                                        self.cursor_visible,
+                                    )
+                                    .font_family("monospace"),
                                 ),
                         )
                     })
@@ -2952,50 +3116,14 @@ impl PyloraApp {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(theme::surface()))
-                .border_1()
-                .border_color(if active {
-                    rgb(theme::accent())
-                } else {
-                    rgb(theme::border())
-                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.focus_transfer_input();
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .font_family("monospace")
-                        .text_xs()
-                        .text_color(if path.is_empty() {
-                            rgb(theme::muted())
-                        } else {
-                            rgb(theme::text())
-                        })
-                        .child(if path.is_empty() {
-                            placeholder.to_owned()
-                        } else {
-                            path.clone()
-                        }),
-                )
-                .when(active, |this| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(theme::accent()))
-                            .child("▌"),
-                    )
-                }),
+                    render_text_input_box(&path, "", placeholder, active, self.cursor_visible)
+                        .font_family("monospace"),
+                ),
         );
 
         if locked {
@@ -3076,7 +3204,18 @@ impl PyloraApp {
         {
             let active = encryption.active == Some(field);
             let empty = encryption.is_empty(field);
-            let shown = encryption.masked(field);
+            let shown = if empty {
+                String::new()
+            } else {
+                encryption.masked(field)
+            };
+            let placeholder = match field {
+                EncryptionField::Password => format!(
+                    "New vault password (min {} characters)",
+                    VaultEncryptionState::MIN_PASSWORD_LEN
+                ),
+                EncryptionField::Confirm => "Confirm password".to_owned(),
+            };
             card = card.child(
                 div()
                     .id(("vault-encryption-field", index))
@@ -3084,49 +3223,16 @@ impl PyloraApp {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(if active {
-                        rgb(theme::surface())
-                    } else {
-                        rgb(theme::canvas())
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        rgb(theme::accent())
-                    } else {
-                        rgb(theme::border())
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.focus_encryption_field(field);
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_family("monospace")
-                            .text_color(if empty {
-                                rgb(theme::muted())
-                            } else {
-                                rgb(theme::text())
-                            })
-                            .child(shown),
-                    )
-                    .when(active, |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(rgb(theme::accent()))
-                                .child("▌"),
-                        )
-                    }),
+                    .child(render_masked_input_box(
+                        &shown,
+                        &placeholder,
+                        active,
+                        self.cursor_visible,
+                    )),
             );
         }
 
@@ -3843,11 +3949,12 @@ impl PyloraApp {
 
     /// Click-to-edit filename template with a `Reset` restore button.
     fn filename_template_input(&self, cx: &mut Context<Self>) -> Div {
-        let editing = self.state.filename_template_editor.as_deref();
-        let value = match editing {
-            Some(buffer) => format!("{buffer}▌"),
-            None => self.state.settings.logging.filename_template.clone(),
-        };
+        let editing = self.state.filename_template_editor.is_some();
+        let value = self
+            .state
+            .filename_template_editor
+            .clone()
+            .unwrap_or_else(|| self.state.settings.logging.filename_template.clone());
 
         div()
             .flex()
@@ -3859,32 +3966,21 @@ impl PyloraApp {
                     .id("filename-template")
                     .flex_1()
                     .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
                     .cursor_pointer()
-                    .font_family("monospace")
-                    .text_xs()
-                    .bg(rgb(theme::CANVAS))
-                    .border_1()
-                    .border_color(if editing.is_some() {
-                        rgb(theme::ACCENT)
-                    } else {
-                        rgb(theme::BORDER)
-                    })
-                    .text_color(if editing.is_some() {
-                        rgb(theme::TEXT)
-                    } else {
-                        rgb(theme::MUTED)
-                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.start_editing_filename_template();
                         cx.notify();
                     }))
-                    .child(value),
+                    .child(
+                        render_text_input_box(
+                            &value,
+                            "",
+                            DEFAULT_FILENAME_TEMPLATE,
+                            editing,
+                            self.cursor_visible,
+                        )
+                        .font_family("monospace"),
+                    ),
             )
             .child(
                 settings_pill(("log-template-reset", 0), "Reset", false).on_click(cx.listener(
@@ -4722,15 +4818,7 @@ impl PyloraApp {
                 .gap_2()
                 .px_2()
                 .py_1()
-                .rounded_sm()
                 .cursor_pointer()
-                .bg(rgb(theme::canvas()))
-                .border_1()
-                .border_color(if active {
-                    rgb(theme::accent())
-                } else {
-                    rgb(theme::border())
-                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.focus_vault_create_field(field);
                     cx.notify();
@@ -4747,18 +4835,6 @@ impl PyloraApp {
                         })
                         .child(field.label()),
                 );
-            let value = match field {
-                VaultCreateField::Encrypt => String::new(),
-                VaultCreateField::Name => form.name.clone(),
-                VaultCreateField::Password | VaultCreateField::Confirm => {
-                    if form.is_empty(field) {
-                        String::new()
-                    } else {
-                        form.masked(field)
-                    }
-                }
-                VaultCreateField::RemoteUrl => form.remote_url.clone(),
-            };
             row = match field {
                 VaultCreateField::Encrypt => row.child(
                     settings_pill(
@@ -4776,7 +4852,32 @@ impl PyloraApp {
                         cx.notify();
                     })),
                 ),
-                _ => row.child(self.identity_text_value(&value, field.placeholder(), active)),
+                VaultCreateField::Password | VaultCreateField::Confirm => {
+                    let masked = if form.is_empty(field) {
+                        String::new()
+                    } else {
+                        form.masked(field)
+                    };
+                    row.child(render_masked_input_box(
+                        &masked,
+                        field.placeholder(),
+                        active,
+                        self.cursor_visible,
+                    ))
+                }
+                VaultCreateField::Name | VaultCreateField::RemoteUrl => {
+                    let value = if field == VaultCreateField::Name {
+                        form.name.clone()
+                    } else {
+                        form.remote_url.clone()
+                    };
+                    row.child(self.identity_text_value(
+                        &value,
+                        form.cursor,
+                        field.placeholder(),
+                        active,
+                    ))
+                }
             };
             rows = rows.child(row);
         }
@@ -4841,15 +4942,7 @@ impl PyloraApp {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::canvas()))
-                    .border_1()
-                    .border_color(if active {
-                        rgb(theme::accent())
-                    } else {
-                        rgb(theme::border())
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.focus_vault_clone_field(field);
                         cx.notify();
@@ -4866,7 +4959,12 @@ impl PyloraApp {
                             })
                             .child(field.label()),
                     )
-                    .child(self.identity_text_value(text, field.placeholder(), active)),
+                    .child(self.identity_text_value(
+                        text,
+                        form.cursor,
+                        field.placeholder(),
+                        active,
+                    )),
             );
         }
 
@@ -5359,6 +5457,7 @@ impl PyloraApp {
                 for (index, folder) in self.state.folders.iter().enumerate() {
                     let folder_id = folder.id;
                     let selected = form.folder_id == Some(folder_id);
+                    let label = self.state.folder_path(folder_id);
                     pills = pills.child(
                         div()
                             .id(("form-folder", index))
@@ -5389,7 +5488,7 @@ impl PyloraApp {
                                 this.state.set_form_folder(Some(folder_id));
                                 cx.notify();
                             }))
-                            .child(folder.name.clone()),
+                            .child(label),
                     );
                 }
                 row = row.child(pills);
@@ -5537,63 +5636,44 @@ impl PyloraApp {
         row
     }
 
-    /// Typed text of a form row with an inline caret, or its dim placeholder.
+    /// One connection-form text row as a recessed input box with a real caret.
     fn form_text_value(&self, form: &ConnectionFormState, field: FormField) -> Div {
         let active = form.active_field == field;
         let text = form.raw_text(field).unwrap_or_default();
-        // Empty rows use a much dimmer, italic hint so a placeholder can never
-        // be mistaken for a typed-in value.
-        let dim: Hsla = rgb(theme::muted()).into();
-        let dim = dim.alpha(0.45);
+        let (before, after) = if active {
+            split_at_cursor(text, form.cursor)
+        } else {
+            (text, "")
+        };
+        let input = render_text_input_box(
+            before,
+            after,
+            ConnectionFormState::placeholder(field),
+            active,
+            self.cursor_visible,
+        );
         let mut value = div()
             .flex_1()
             .min_w(px(0.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
             .flex()
             .flex_row()
             .items_center()
-            .gap_0p5()
-            .text_xs();
-        if text.is_empty() {
-            if active {
-                value = value.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(theme::accent()))
-                        .child("▌"),
-                );
-            }
+            .gap_2()
+            .child(input);
+        if text.is_empty() && !active && optional_form_field(field) {
+            let dim: Hsla = rgb(theme::muted()).into();
             value = value.child(
                 div()
-                    .italic()
-                    .text_color(dim)
-                    .child(ConnectionFormState::placeholder(field)),
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(dim.alpha(0.45))
+                    .text_xs()
+                    .text_color(dim.alpha(0.45))
+                    .child("empty"),
             );
-            if !active && optional_form_field(field) {
-                value = value.child(
-                    div()
-                        .flex_none()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(dim)
-                        .text_color(dim)
-                        .child("empty"),
-                );
-            }
-        } else {
-            value = value.child(div().text_color(rgb(theme::text())).child(text.to_owned()));
-            if active {
-                value = value.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(theme::accent()))
-                        .child("▌"),
-                );
-            }
         }
         value
     }
@@ -6047,7 +6127,7 @@ impl PyloraApp {
         )
     }
 
-    /// One clickable input row of the secret picker, with inline caret.
+    /// One picker input as a recessed box with a real caret.
     fn secret_picker_input(
         &self,
         picker: &SecretPickerState,
@@ -6058,7 +6138,12 @@ impl PyloraApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let active = picker.active_input == input;
-        let mut field = div()
+        let (before, after) = if active {
+            split_at_cursor(value, picker.cursor)
+        } else {
+            (value, "")
+        };
+        div()
             .id(("secret-input", input.index()))
             .flex_1()
             .min_w(px(0.))
@@ -6066,21 +6151,6 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(if active {
-                rgb(theme::surface())
-            } else {
-                rgb(theme::panel())
-            })
-            .border_1()
-            .border_color(if active {
-                rgb(theme::accent())
-            } else {
-                rgb(theme::border())
-            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.state.focus_secret_picker_input(input);
@@ -6096,55 +6166,14 @@ impl PyloraApp {
                         rgb(theme::muted())
                     })
                     .child(label.to_owned()),
-            );
-        if value.is_empty() {
-            // A dim, italic hint can never be mistaken for a filled-in value.
-            let dim: Hsla = rgb(theme::muted()).into();
-            let dim = dim.alpha(0.45);
-            if active {
-                field = field.child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(rgb(theme::accent()))
-                        .child("▌"),
-                );
-            }
-            field = field.child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .italic()
-                    .text_color(dim)
-                    .child(placeholder.to_owned()),
-            );
-        } else {
-            field = field.child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .text_color(rgb(theme::text()))
-                    .child(value.to_owned()),
-            );
-            if active {
-                field = field.child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(rgb(theme::accent()))
-                        .child("▌"),
-                );
-            }
-        }
-        field
+            )
+            .child(render_text_input_box(
+                before,
+                after,
+                placeholder,
+                active,
+                self.cursor_visible,
+            ))
     }
 
     fn form_button(
@@ -6190,7 +6219,7 @@ impl PyloraApp {
 
     fn unlock_modal(&self, dialog: &UnlockDialogState, cx: &mut Context<Self>) -> Div {
         let masked = if dialog.is_empty() {
-            "type the vault password".to_owned()
+            String::new()
         } else {
             dialog.masked()
         };
@@ -6199,35 +6228,12 @@ impl PyloraApp {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::canvas()))
-                    .border_1()
-                    .border_color(rgb(theme::accent()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(if dialog.is_empty() {
-                                rgb(theme::muted())
-                            } else {
-                                rgb(theme::text())
-                            })
-                            .child(masked),
-                    )
-                    .child(div().flex_none().text_xs().text_color(rgb(theme::accent())).child("▌")),
-            )
+            .child(render_masked_input_box(
+                &masked,
+                "type the vault password",
+                true,
+                self.cursor_visible,
+            ))
             .child(div().text_xs().text_color(rgb(theme::muted())).child(
                 "Argon2id unwraps the 256-bit VMK on this device; the password is zeroized right after use and never logged.",
             ));
@@ -6351,6 +6357,7 @@ impl Render for PyloraApp {
         // First paint is also where the secret providers start probing: the
         // window is already laid out, so six provider CLIs never delay it.
         self.probe_providers(cx);
+        self.start_caret_blink(cx);
         let focus_handle = self.focus_handle.get_or_init(|| cx.focus_handle()).clone();
         if !focus_handle.is_focused(window) {
             focus_handle.focus(window);
@@ -6373,8 +6380,27 @@ impl Render for PyloraApp {
                 this.font_family(family)
             })
             .track_focus(&focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.state.vault_context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
+                // Typing keeps the caret solid instead of mid-blink.
+                if !this.cursor_visible {
+                    this.cursor_visible = true;
+                    cx.notify();
+                }
+                // Esc closes the floating vault action menu from anywhere.
+                if this.state.vault_context_menu.is_some() && keystroke.key.as_str() == "escape" {
+                    this.state.close_vault_context_menu();
+                    cx.notify();
+                    return;
+                }
                 // An open dialog modal owns every keystroke.
                 if this.state.dialog_open() {
                     let command = keystroke.modifiers.control || keystroke.modifiers.platform;
@@ -6391,10 +6417,10 @@ impl Render for PyloraApp {
                                     this.state.dialog_paste(&cleaned);
                                 }
                             }
-                        } else if keystroke.key.eq_ignore_ascii_case("u")
-                            || keystroke.key == "backspace"
-                        {
+                        } else if keystroke.key.eq_ignore_ascii_case("u") {
                             this.state.dialog_clear_active_field();
+                        } else if keystroke.key == "backspace" {
+                            this.state.dialog_delete_word_back();
                         } else {
                             // Other chords stay inert: never type a literal letter
                             // while Ctrl or Cmd is held.
@@ -6418,6 +6444,13 @@ impl Render for PyloraApp {
                 }
                 // The Settings filename-template input owns typing while open.
                 if this.state.filename_template_editor.is_some() {
+                    if keystroke.modifiers.control || keystroke.modifiers.platform {
+                        if keystroke.key == "backspace" {
+                            this.state.filename_template_delete_word_back();
+                            cx.notify();
+                        }
+                        return;
+                    }
                     this.state.filename_template_key(
                         keystroke.key.as_str(),
                         keystroke.key_char.as_deref(),
@@ -6436,10 +6469,10 @@ impl Render for PyloraApp {
                             {
                                 this.state.settings_editor_paste(&text);
                             }
-                        } else if keystroke.key.eq_ignore_ascii_case("u")
-                            || keystroke.key == "backspace"
-                        {
+                        } else if keystroke.key.eq_ignore_ascii_case("u") {
                             this.state.settings_editor_clear();
+                        } else if keystroke.key == "backspace" {
+                            this.state.settings_editor_delete_word_back();
                         } else {
                             return;
                         }
@@ -6497,6 +6530,10 @@ impl Render for PyloraApp {
                 // The navigator search bar owns plain typing while focused.
                 if this.state.search_focused {
                     if command {
+                        if keystroke.key == "backspace" {
+                            this.state.search_delete_word_back();
+                            cx.notify();
+                        }
                         return;
                     }
                     this.state
@@ -6639,6 +6676,120 @@ fn modal_shell(title: &str, subtitle: &str, width: Pixels, content: Div) -> Div 
                 )
                 .child(content),
         )
+}
+
+/// Recessed single-line text box with a real, blinking cursor bar.
+///
+/// `before` is the text left of the cursor and `after` the text right of it, so
+/// the caret can sit at its true editing position. The caret keeps its exact
+/// width while blinked off (`transparent`), so the text never shifts.
+fn render_text_input_box(
+    before: &str,
+    after: &str,
+    placeholder: &str,
+    active: bool,
+    cursor_visible: bool,
+) -> Div {
+    let dim: Hsla = rgb(theme::muted()).into();
+    let dim = dim.alpha(0.45);
+    let empty = before.is_empty() && after.is_empty();
+    let caret_color: Hsla = if active && cursor_visible {
+        rgb(theme::accent()).into()
+    } else {
+        transparent_black()
+    };
+    let caret = div()
+        .flex_none()
+        .w(px(1.5))
+        .h(px(15.))
+        .rounded_xs()
+        .bg(caret_color);
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_xs();
+
+    if empty {
+        if active {
+            row = row.child(caret);
+        }
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .italic()
+                .text_color(dim)
+                .child(placeholder.to_owned()),
+        );
+    } else {
+        if !before.is_empty() {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(theme::text()))
+                    .child(before.to_owned()),
+            );
+        }
+        if active {
+            row = row.child(caret);
+        }
+        if !after.is_empty() {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme::text()))
+                    .child(after.to_owned()),
+            );
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .px_2p5()
+        .py_1p5()
+        .min_h(px(30.))
+        .rounded_md()
+        .cursor_text()
+        .bg(if active {
+            rgb(theme::surface())
+        } else {
+            rgb(theme::canvas())
+        })
+        .border_1()
+        .border_color(if active {
+            rgb(theme::accent())
+        } else {
+            rgb(theme::border())
+        })
+        .hover(|style| style.border_color(rgb(theme::muted())))
+        .child(row)
+}
+
+/// Masked (`••••`) variant of [`render_text_input_box`] for password inputs.
+fn render_masked_input_box(
+    masked: &str,
+    placeholder: &str,
+    active: bool,
+    cursor_visible: bool,
+) -> Div {
+    render_text_input_box(masked, "", placeholder, active, cursor_visible).font_family("monospace")
 }
 
 /// Compact human duration for a session badge (`450ms`, `12s`, `3m 14s`).
