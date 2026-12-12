@@ -36,6 +36,7 @@ pub use pty::{PtyRecordConfig, PtyRecordOutcome, run_pty_recorded};
 pub use redact::{REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor};
 pub use store::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, LogSettings, SessionLogPaths, SessionLogStore,
-    SessionLogSummary, SessionLogWriter, format_session_id, format_session_id_now, utc_datetime,
+    SessionLogSummary, SessionLogWriter, SessionMetadata, format_session_id, format_session_id_now,
+    utc_datetime,
 };
 pub use vt::{SessionLogBuffers, VtCleaner};
