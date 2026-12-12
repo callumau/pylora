@@ -2927,7 +2927,137 @@ impl PyloraApp {
                          fast-forward-only pulls.",
                     )),
             )
+            .child(self.vault_transfer_card(cx))
             .child(encryption)
+    }
+
+    /// Zero-secret import/export of folders and connections (JSON or CSV).
+    fn vault_transfer_card(&self, cx: &mut Context<Self>) -> Div {
+        let active = self.state.transfer_input_active;
+        let path = self.state.transfer_path_input.clone();
+        let locked = self.state.locked;
+        let placeholder = "e.g. /path/to/connections.json or .csv";
+
+        let mut card = settings_card("Import / Export (No Secrets)").child(
+            div().text_xs().text_color(rgb(theme::muted())).child(
+                "Exports and imports folders & connections only — secrets, passwords, and \
+                 secret references are excluded by design.",
+            ),
+        );
+
+        card = card.child(
+            div()
+                .id("vault-transfer-input")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(theme::surface()))
+                .border_1()
+                .border_color(if active {
+                    rgb(theme::accent())
+                } else {
+                    rgb(theme::border())
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.focus_transfer_input();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(if path.is_empty() {
+                            rgb(theme::muted())
+                        } else {
+                            rgb(theme::text())
+                        })
+                        .child(if path.is_empty() {
+                            placeholder.to_owned()
+                        } else {
+                            path.clone()
+                        }),
+                )
+                .when(active, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme::accent()))
+                            .child("▌"),
+                    )
+                }),
+        );
+
+        if locked {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::amber()))
+                    .child("Unlock the vault to import or export connections."),
+            );
+        } else {
+            card =
+                card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            settings_pill(("transfer-export-json", 0), "Export JSON", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.export_vault(false);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            settings_pill(("transfer-export-csv", 0), "Export CSV", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.export_vault(true);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            settings_pill(("transfer-import-json", 0), "Import JSON", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.import_vault(false);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            settings_pill(("transfer-import-csv", 0), "Import CSV", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.import_vault(true);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+        }
+
+        if let Some(feedback) = self.state.transfer_feedback.as_ref() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(tone_color(feedback.tone))
+                    .child(feedback.text.clone()),
+            );
+        }
+
+        card.child(div().text_xs().text_color(rgb(theme::muted())).child(
+            "A typed path is used verbatim; leave it empty for the owner-only default export \
+             folder. Exported files are owner-only (0600) and imports are committed to Git.",
+        ))
     }
 
     /// "Enable Password Encryption" card for a still-plaintext vault.
@@ -4253,52 +4383,142 @@ impl PyloraApp {
             );
         }
 
-        content = content.child(section_title("Recent commits"));
+        content = content.child(section_title_with_hint(
+            "Recent commits",
+            "click a commit to inspect files · 2-click revert",
+        ));
         if self.state.git_history.is_empty() {
             return content.child(empty_state("No commits yet"));
         }
 
+        let locked = self.state.locked;
         for (index, commit) in self.state.git_history.iter().enumerate() {
             let short: String = commit.hash.chars().take(7).collect();
-            content = content.child(
-                div()
-                    .id(("commit", index))
+            let expanded = self.state.expanded_commit_hash.as_deref() == Some(commit.hash.as_str());
+            let pending = self.state.pending_revert_hash.as_deref() == Some(commit.hash.as_str());
+            let inspect_hash = commit.hash.clone();
+            let request_hash = commit.hash.clone();
+            let confirm_hash = commit.hash.clone();
+
+            let mut card = div()
+                .id(("commit", index))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme::surface()))
+                .child(
+                    div()
+                        .id(("commit-row", index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.toggle_inspect_commit(inspect_hash.clone());
+                            cx.notify();
+                        }))
+                        .child(chevron(expanded))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family("monospace")
+                                .text_color(rgb(theme::accent()))
+                                .child(short),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(rgb(theme::text()))
+                                .child(commit.subject.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .text_color(rgb(theme::muted()))
+                        .child(commit.author.clone())
+                        .child("·")
+                        .child(commit.timestamp.clone()),
+                );
+
+            if expanded {
+                let mut files = div()
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::surface()))
-                    .child(
+                    .pt_1()
+                    .font_family("monospace")
+                    .text_color(rgb(theme::muted()));
+                if self.state.expanded_commit_files.is_empty() {
+                    files = files.child("No changed files reported");
+                }
+                for line in &self.state.expanded_commit_files {
+                    files = files.child(
+                        div()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(line.clone()),
+                    );
+                }
+                card = card.child(files);
+                if !locked {
+                    card = card.child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family("monospace")
-                                    .text_color(rgb(theme::accent()))
-                                    .child(short),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_color(rgb(theme::text()))
-                                    .child(commit.subject.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(theme::muted()))
-                            .child(format!("{} · {}", commit.author, commit.timestamp)),
-                    ),
-            );
+                            .pt_1()
+                            .when(pending, |this| {
+                                this.child(
+                                    settings_pill(
+                                        ("revert-confirm", index),
+                                        "Confirm Revert",
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.state.confirm_revert_commit(&confirm_hash);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    settings_pill(("revert-cancel", index), "Cancel", false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.cancel_revert_commit();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(!pending, |this| {
+                                this.child(
+                                    settings_pill(("revert-commit", index), "Revert Commit", false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.request_revert_commit(request_hash.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            content = content.child(card);
         }
 
         content
@@ -4390,11 +4610,39 @@ impl PyloraApp {
                     div()
                         .flex()
                         .flex_row()
+                        .items_center()
                         .justify_between()
+                        .gap_2()
                         .text_xs()
                         .text_color(rgb(theme::text()))
                         .child(session.session_id.clone())
-                        .child(format!("{bytes} B")),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .when_some(session.exit_code, |this, code| {
+                                    let color = if code == 0 {
+                                        rgb(theme::green())
+                                    } else {
+                                        rgb(theme::red())
+                                    };
+                                    this.child(badge(
+                                        format!("exit {code}"),
+                                        color.into(),
+                                        rgb(theme::canvas()).into(),
+                                    ))
+                                })
+                                .when_some(session.duration_ms, |this, ms| {
+                                    this.child(badge(
+                                        format_duration(ms),
+                                        rgb(theme::muted()).into(),
+                                        rgb(theme::canvas()).into(),
+                                    ))
+                                })
+                                .child(format!("{bytes} B")),
+                        ),
                 )
                 .child(div().text_xs().text_color(rgb(theme::muted())).child(path));
             if let Some(clean_path) = session.clean_path.clone() {
@@ -6391,6 +6639,19 @@ fn modal_shell(title: &str, subtitle: &str, width: Pixels, content: Div) -> Div 
                 )
                 .child(content),
         )
+}
+
+/// Compact human duration for a session badge (`450ms`, `12s`, `3m 14s`).
+fn format_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{}s", ms / 1_000)
+    } else if ms < 3_600_000 {
+        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1_000)
+    } else {
+        format!("{}h {}m", ms / 3_600_000, (ms % 3_600_000) / 60_000)
+    }
 }
 
 fn tone_color(tone: Tone) -> Hsla {

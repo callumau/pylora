@@ -31,8 +31,10 @@ use pylora_secrets::{
 };
 use pylora_vault::crypto::{Argon2Params, VaultMasterKey};
 use pylora_vault::{
-    IdentityLocalOverride, LocalOverlay, OverlayStore, PersonalIdentityStore, ResolvedIdentity,
-    VaultError, VaultRepository, resolve_identity, resolve_identity_with_personal,
+    IdentityLocalOverride, ImportReport, LocalOverlay, OverlayStore, PersonalIdentityStore,
+    ResolvedIdentity, VaultError, VaultRepository, export_to_csv, export_to_json,
+    import_into_vault, parse_import_csv, parse_import_json, resolve_identity,
+    resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -531,6 +533,18 @@ pub struct AppState {
     pub git_remote_url: Option<String>,
     /// `origin` URL buffer, `Some` while the Settings input is focused.
     pub git_remote_input: Option<String>,
+    /// Commit whose changed-file list is expanded in the Git inspector.
+    pub expanded_commit_hash: Option<String>,
+    /// `git show --stat` summary lines of [`Self::expanded_commit_hash`].
+    pub expanded_commit_files: Vec<String>,
+    /// Commit whose `Revert Commit` button awaits a second click.
+    pub pending_revert_hash: Option<String>,
+    /// Destination/source path typed into the Settings import/export card.
+    pub transfer_path_input: String,
+    /// True while the import/export path input owns typing.
+    pub transfer_input_active: bool,
+    /// Colour-coded feedback from the last zero-secret export or import.
+    pub transfer_feedback: Option<StatusMessage>,
     /// Colour-coded feedback from the last Git sync action.
     pub git_sync_message: Option<StatusMessage>,
     /// Persisted desktop preferences (terminal choice, log layout).
@@ -765,6 +779,12 @@ impl AppState {
             git_status: git.status().unwrap_or_default(),
             git_remote_url: git.remote_url(GIT_REMOTE).ok().flatten(),
             git_remote_input: None,
+            expanded_commit_hash: None,
+            expanded_commit_files: Vec::new(),
+            pending_revert_hash: None,
+            transfer_path_input: String::new(),
+            transfer_input_active: false,
+            transfer_feedback: None,
             git_sync_message: None,
             settings,
             settings_path,
@@ -868,6 +888,12 @@ impl AppState {
             git_status: Vec::new(),
             git_remote_url: None,
             git_remote_input: None,
+            expanded_commit_hash: None,
+            expanded_commit_files: Vec::new(),
+            pending_revert_hash: None,
+            transfer_path_input: String::new(),
+            transfer_input_active: false,
+            transfer_feedback: None,
             git_sync_message: None,
             settings,
             settings_path,
@@ -968,6 +994,12 @@ impl AppState {
         self.git_sync_message = None;
         self.git_remote_url = None;
         self.git_remote_input = None;
+        self.expanded_commit_hash = None;
+        self.expanded_commit_files.clear();
+        self.pending_revert_hash = None;
+        self.transfer_path_input.clear();
+        self.transfer_input_active = false;
+        self.transfer_feedback = None;
         self.selected = None;
         self.selected_discovered = None;
         self.folder_filter = None;
@@ -1628,12 +1660,14 @@ impl AppState {
         self.show_settings = true;
         self.settings_section = section;
         self.git_remote_input = None;
+        self.transfer_input_active = false;
     }
 
     /// Switch the visible Settings section without closing the popup.
     pub fn set_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
         self.git_remote_input = None;
+        self.transfer_input_active = false;
     }
 
     /// Close the Settings popup (Escape, backdrop click or Close button).
@@ -1645,6 +1679,12 @@ impl AppState {
         self.show_settings = false;
         self.filename_template_editor = None;
         self.git_remote_input = None;
+        self.expanded_commit_hash = None;
+        self.expanded_commit_files.clear();
+        self.pending_revert_hash = None;
+        self.transfer_path_input.clear();
+        self.transfer_input_active = false;
+        self.transfer_feedback = None;
         self.identity_form = None;
         self.identity_override = None;
         self.encryption.reset();
@@ -3600,6 +3640,8 @@ impl AppState {
             editor.insert_str(&cleaned);
         } else if let Some(input) = self.git_remote_input.as_mut() {
             input.push_str(&cleaned);
+        } else if self.transfer_input_active {
+            self.transfer_path_input.push_str(&cleaned);
         } else {
             self.encryption.insert_str(&cleaned);
         }
@@ -3613,6 +3655,8 @@ impl AppState {
             editor.clear_active_field();
         } else if let Some(input) = self.git_remote_input.as_mut() {
             input.clear();
+        } else if self.transfer_input_active {
+            self.transfer_path_input.clear();
         } else {
             self.encryption.reset();
         }
@@ -3626,6 +3670,8 @@ impl AppState {
             self.identity_override_key(key, typed, shift);
         } else if self.git_remote_input.is_some() {
             self.git_remote_key(key, typed);
+        } else if self.transfer_input_active {
+            self.transfer_input_key(key, typed);
         } else if self.encryption.is_active() {
             self.encryption_key(key, typed);
         }
@@ -3637,7 +3683,16 @@ impl AppState {
         self.identity_form.is_some()
             || self.identity_override.is_some()
             || self.git_remote_input.is_some()
+            || self.transfer_input_active
             || self.encryption.is_active()
+    }
+
+    /// Start typing a source/destination path for the Import/Export card.
+    pub fn focus_transfer_input(&mut self) {
+        self.transfer_input_active = true;
+        self.status = StatusMessage::idle(
+            "Import/Export path — Enter keeps it, Esc leaves the input, Ctrl+U clears it",
+        );
     }
 
     /// Start editing the active vault's `origin` URL.
@@ -3659,6 +3714,28 @@ impl AppState {
     pub fn focus_git_remote(&mut self) {
         if self.git_remote_input.is_none() {
             self.start_editing_git_remote();
+        }
+    }
+
+    fn transfer_input_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "escape" => {
+                self.transfer_input_active = false;
+                self.status = StatusMessage::idle("Import/Export path edit cancelled");
+                return;
+            }
+            "enter" => return, // Four explicit buttons, so Enter never acts here.
+            _ => {}
+        }
+        match key {
+            "backspace" => {
+                self.transfer_path_input.pop();
+            }
+            _ => {
+                if let Some(text) = typed {
+                    self.transfer_path_input.push_str(text);
+                }
+            }
         }
     }
 
@@ -4333,6 +4410,12 @@ impl AppState {
         self.sessions.clear();
         self.git_history.clear();
         self.git_status.clear();
+        self.expanded_commit_hash = None;
+        self.expanded_commit_files.clear();
+        self.pending_revert_hash = None;
+        self.transfer_path_input.clear();
+        self.transfer_input_active = false;
+        self.transfer_feedback = None;
         self.selected = None;
         self.selected_discovered = None;
         self.pending_delete_id = None;
@@ -4639,6 +4722,14 @@ impl AppState {
         self.git_history = git.log(20).unwrap_or_default();
         self.git_status = git.status().unwrap_or_default();
         self.git_remote_url = git.remote_url(GIT_REMOTE).ok().flatten();
+        // A dropped commit can no longer be inspected or reverted.
+        if let Some(hash) = self.expanded_commit_hash.as_deref()
+            && !self.git_history.iter().any(|commit| commit.hash == hash)
+        {
+            self.expanded_commit_hash = None;
+            self.expanded_commit_files.clear();
+            self.pending_revert_hash = None;
+        }
     }
 
     /// Record the outcome of a Git sync action in its own status line.
@@ -4758,6 +4849,255 @@ impl AppState {
                 self.report_git_sync(StatusMessage::error(message));
             }
         }
+    }
+
+    /// Expand or collapse the changed-file list of `hash` in the Git inspector.
+    ///
+    /// The summary comes from `git show --stat`, which emits only per-file
+    /// summary lines: no diff body, blob content or secret material is read.
+    pub fn toggle_inspect_commit(&mut self, hash: String) {
+        if self.expanded_commit_hash.as_deref() == Some(hash.as_str()) {
+            self.expanded_commit_hash = None;
+            self.expanded_commit_files.clear();
+            self.pending_revert_hash = None;
+            return;
+        }
+        // Inspecting another commit disarms a revert armed on a different row.
+        self.pending_revert_hash = None;
+        self.expanded_commit_files.clear();
+        self.expanded_commit_hash = Some(hash.clone());
+        match self.git_repo().and_then(|git| {
+            git.show_commit_files(&hash)
+                .map_err(|error| format!("Cannot inspect commit: {error}"))
+        }) {
+            Ok(files) => self.expanded_commit_files = files,
+            Err(message) => self.status = StatusMessage::error(message),
+        }
+    }
+
+    /// First click of the Git inspector's 2-click revert.
+    pub fn request_revert_commit(&mut self, hash: String) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Vault is locked — unlock it before reverting a commit");
+            return;
+        }
+        let short = short_commit(&hash);
+        self.pending_revert_hash = Some(hash);
+        self.status = StatusMessage::warning(format!(
+            "Confirm revert of {short} — this restores the vault as a new commit"
+        ));
+    }
+
+    /// Disarm a pending revert without touching Git.
+    pub fn cancel_revert_commit(&mut self) {
+        self.pending_revert_hash = None;
+        self.status = StatusMessage::idle("Revert cancelled — no commit was created");
+    }
+
+    /// Second click of the 2-click revert: revert `hash` as a new commit.
+    ///
+    /// `GitRepo::revert_commit` always follows a failed revert with
+    /// `git revert --abort`, so a conflict leaves the working tree usable and
+    /// is reported instead of half-applying the reverse patch.
+    pub fn confirm_revert_commit(&mut self, hash: &str) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Vault is locked — unlock it before reverting a commit");
+            return;
+        }
+        let short = short_commit(hash);
+        let result = self.git_repo().and_then(|git| {
+            git.revert_commit(hash).map_err(|error| match error {
+                GitError::RevertFailed { stderr, .. } => format!(
+                    "Cannot revert {short}: the revert conflicted and was aborted — {}",
+                    redact_url_credentials(stderr.trim())
+                ),
+                error => format!(
+                    "Cannot revert {short}: {}",
+                    redact_url_credentials(&error.to_string())
+                ),
+            })
+        });
+        self.pending_revert_hash = None;
+        match result {
+            Ok(()) => {
+                self.expanded_commit_hash = None;
+                self.expanded_commit_files.clear();
+                self.refresh_git();
+                let message = match self.reload_catalog() {
+                    Ok(()) => StatusMessage::success(format!(
+                        "Reverted {short} — vault restored and committed ({} connection(s))",
+                        self.connections.len()
+                    )),
+                    Err(error) => StatusMessage::warning(format!(
+                        "Reverted {short} — unlock the vault to reload it: {error}"
+                    )),
+                };
+                self.report_git_sync(message);
+            }
+            Err(message) => {
+                self.refresh_git();
+                self.report_git_sync(StatusMessage::error(message));
+            }
+        }
+    }
+
+    /// Default owner-only destination for a zero-secret export.
+    fn default_export_path(&self, csv: bool) -> PathBuf {
+        let extension = if csv { "csv" } else { "json" };
+        let name = format!(
+            "pylora-{}.{extension}",
+            export_file_stem(&self.active_vault.name)
+        );
+        let data_dir = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        data_dir.join("pylora").join("exports").join(name)
+    }
+
+    /// Record the outcome of an import/export in its card and the status bar.
+    fn report_transfer(&mut self, message: StatusMessage) {
+        self.transfer_feedback = Some(message.clone());
+        self.status = message;
+    }
+
+    /// Export the unlocked catalog as a zero-secret JSON or CSV bundle.
+    ///
+    /// The destination file is written owner-only (`0600`) inside an
+    /// owner-only directory (`0700`). `export_to_json`/`export_to_csv`
+    /// deliberately never serialize secrets or secret references, and Pylora
+    /// only ever stages its own tracked vault paths, so an export can never be
+    /// committed.
+    pub fn export_vault(&mut self, csv: bool) {
+        if self.locked {
+            self.report_transfer(StatusMessage::error(
+                "Vault is locked — unlock it before exporting connections",
+            ));
+            return;
+        }
+        let requested = self.transfer_path_input.trim().to_owned();
+        let path = if requested.is_empty() {
+            self.default_export_path(csv)
+        } else {
+            PathBuf::from(requested)
+        };
+        let result = (|| -> Result<String, String> {
+            let contents = if csv {
+                export_to_csv(&self.folders, &self.connections)
+            } else {
+                export_to_json(&self.folders, &self.connections)
+                    .map_err(|error| format!("Cannot serialize export: {error}"))?
+            };
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                create_private_dir(parent)
+                    .map_err(|error| format!("{}: {error}", parent.display()))?;
+            }
+            write_private_file(&path, &contents)?;
+            Ok(path.display().to_string())
+        })();
+        let message = match result {
+            Ok(saved) => StatusMessage::success(format!(
+                "Exported {} connection(s) and {} folder(s) to {saved} (no secrets)",
+                self.connections.len(),
+                self.folders.len()
+            )),
+            Err(error) => StatusMessage::error(format!("Export failed: {error}")),
+        };
+        self.report_transfer(message);
+    }
+
+    /// Import a zero-secret JSON or CSV bundle into the unlocked vault.
+    ///
+    /// The file is untrusted input: `parse_import_json`/`parse_import_csv`
+    /// validate every row with the same injection guards used before launch,
+    /// and `import_into_vault` validates the whole bundle before writing, so a
+    /// rejected row never leaves a partial import behind.
+    pub fn import_vault(&mut self, csv: bool) {
+        if self.locked {
+            self.report_transfer(StatusMessage::error(
+                "Vault is locked — unlock it before importing connections",
+            ));
+            return;
+        }
+        let requested = self.transfer_path_input.trim().to_owned();
+        if requested.is_empty() {
+            self.report_transfer(StatusMessage::error(
+                "Enter the path of a .json or .csv bundle to import",
+            ));
+            return;
+        }
+        let path = PathBuf::from(&requested);
+        let result = (|| -> Result<ImportReport, String> {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+            let bundle = if csv {
+                parse_import_csv(&raw)
+            } else {
+                parse_import_json(&raw)
+            }
+            .map_err(|error| format!("Cannot parse {}: {error}", path.display()))?;
+            let repository = self.repository()?;
+            let key = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let report = import_into_vault(&repository, key, &bundle)
+                .map_err(|error| format!("Cannot import into vault: {error}"))?;
+            self.commit_vault_changes(&format!(
+                "vault: import {} connection(s) and {} folder(s)",
+                report.connections_imported, report.folders_created
+            ))?;
+            Ok(report)
+        })();
+        match result {
+            Ok(report) => {
+                self.refresh_git();
+                let reload = self.reload_catalog();
+                let text = format!(
+                    "Imported {} connections, created {} folders, skipped {} duplicates",
+                    report.connections_imported, report.folders_created, report.connections_skipped
+                );
+                let message = match reload {
+                    Ok(()) => StatusMessage::success(text),
+                    Err(error) => {
+                        StatusMessage::warning(format!("{text} — reload failed: {error}"))
+                    }
+                };
+                self.report_transfer(message);
+            }
+            Err(error) => {
+                self.refresh_git();
+                self.report_transfer(StatusMessage::error(error));
+            }
+        }
+    }
+
+    /// Stage and commit every tracked vault path that changed.
+    ///
+    /// Returns `true` when a commit was created. Only [`VAULT_TRACKED_PATHS`]
+    /// are ever staged, so stray files can never reach a vault commit.
+    fn commit_vault_changes(&mut self, message: &str) -> Result<bool, String> {
+        let git = self.git_repo()?;
+        let status = git
+            .status()
+            .map_err(|error| format!("Cannot read Git status: {error}"))?;
+        let candidates = vault_status_paths(&status);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let paths = self.stageable_vault_paths(&candidates, &status);
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let refs = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        commit_vault(&git, &refs, message)?;
+        Ok(true)
     }
 
     /// Save one connection, commit it, and reload catalog plus Git state.
@@ -5706,6 +6046,64 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
+}
+
+/// Write `contents` to `path` owner-only (`0600` on Unix).
+///
+/// The explicit permission change also tightens a file that already existed
+/// with a looser mode, which `OpenOptions::mode` alone would not do.
+fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// First seven characters of a commit hash, for compact UI labels.
+fn short_commit(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+/// Vault name reduced to a safe file stem for default export paths.
+fn export_file_stem(name: &str) -> String {
+    let stem = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let stem = stem.trim_matches('-');
+    if stem.is_empty() {
+        "vault".to_owned()
+    } else {
+        stem.to_owned()
+    }
 }
 
 /// Split a discovered `[user@]host[:port]` endpoint.
@@ -8522,6 +8920,253 @@ mod tests {
             "{:?}",
             state.git_status
         );
+    }
+
+    #[test]
+    fn inspecting_a_commit_and_two_click_revert_restores_the_vault() {
+        let temp = TempDir::new("commit-inspect");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+
+        let target = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "staging-web")
+            .expect("staging-web")
+            .id;
+        state.select_connection(target);
+        state.delete_selected_connection();
+        state.delete_selected_connection();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(state.connections.len(), 5);
+
+        let removal = state.git_history[0].hash.clone();
+        assert_eq!(state.git_history[0].subject, "vault: remove staging-web");
+
+        // The first click expands the commit and lists the files it touched.
+        state.toggle_inspect_commit(removal.clone());
+        assert_eq!(
+            state.expanded_commit_hash.as_deref(),
+            Some(removal.as_str())
+        );
+        assert!(
+            state
+                .expanded_commit_files
+                .iter()
+                .any(|line| line.contains(&format!("{target}.json"))),
+            "{:?}",
+            state.expanded_commit_files
+        );
+        assert!(state.pending_revert_hash.is_none());
+
+        // The second click collapses it again.
+        state.toggle_inspect_commit(removal.clone());
+        assert!(state.expanded_commit_hash.is_none());
+        assert!(state.expanded_commit_files.is_empty());
+
+        // 2-click revert: the first click only arms the confirmation.
+        state.toggle_inspect_commit(removal.clone());
+        let history_before = state.git_history.len();
+        state.request_revert_commit(removal.clone());
+        assert_eq!(state.pending_revert_hash.as_deref(), Some(removal.as_str()));
+        assert_eq!(state.status.tone, Tone::Warning);
+        assert_eq!(state.connections.len(), 5);
+        assert_eq!(state.git_history.len(), history_before);
+
+        state.cancel_revert_commit();
+        assert!(state.pending_revert_hash.is_none());
+        assert_eq!(state.connections.len(), 5);
+
+        state.request_revert_commit(removal.clone());
+        state.confirm_revert_commit(&removal);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.git_sync_message.is_some());
+        assert!(state.pending_revert_hash.is_none());
+        assert!(state.expanded_commit_hash.is_none());
+        assert_eq!(state.connections.len(), 6);
+        assert!(state.connections.iter().any(|conn| conn.id == target));
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "Revert \"vault: remove staging-web\""
+        );
+        assert!(
+            state.git_status.is_empty(),
+            "revert commit should leave a clean tree: {:?}",
+            state.git_status
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.connections.len(), 6);
+        assert!(reloaded.connections.iter().any(|conn| conn.id == target));
+    }
+
+    #[test]
+    fn export_writes_owner_only_zero_secret_files_and_import_round_trips() {
+        let temp = TempDir::new("transfer");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+
+        let json_path = temp.join("bundle/connections.json");
+        let csv_path = temp.join("bundle/connections.csv");
+
+        // Export JSON: owner-only file inside an owner-only directory.
+        state.transfer_path_input = json_path.display().to_string();
+        state.export_vault(false);
+        assert_eq!(
+            state.transfer_feedback.as_ref().map(|message| message.tone),
+            Some(Tone::Success),
+            "{:?}",
+            state.transfer_feedback
+        );
+        let json = std::fs::read_to_string(&json_path).expect("json export");
+        assert!(json.contains("prod-bastion-1"), "{json}");
+        assert!(!json.contains("secret_ref"), "{json}");
+        assert!(!json.contains("acme-infra/prod-bastion/ssh"), "{json}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&json_path)
+                .expect("json metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(temp.join("bundle"))
+                .expect("bundle metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // Export CSV: same owner-only guarantee, no secret column.
+        state.transfer_path_input = csv_path.display().to_string();
+        state.export_vault(true);
+        assert_eq!(
+            state.transfer_feedback.as_ref().map(|message| message.tone),
+            Some(Tone::Success),
+            "{:?}",
+            state.transfer_feedback
+        );
+        let csv = std::fs::read_to_string(&csv_path).expect("csv export");
+        assert!(
+            csv.starts_with(
+                "name,protocol,host,port,username,folder,tags,jump_host,identity_file,logging_enabled"
+            ),
+            "{csv}"
+        );
+        assert!(csv.contains("prod-bastion-1"), "{csv}");
+        assert!(!csv.contains("secret_ref"), "{csv}");
+        assert!(!csv.contains("acme-infra/prod-bastion/ssh"), "{csv}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&csv_path)
+                .expect("csv metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Remove two connections, then import the exported bundle back.
+        for name in ["staging-web", "prod-db-primary"] {
+            let id = state
+                .connections
+                .iter()
+                .find(|conn| conn.name == name)
+                .expect("connection to remove")
+                .id;
+            state.select_connection(id);
+            state.delete_selected_connection();
+            state.delete_selected_connection();
+            assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        }
+        assert_eq!(state.connections.len(), 4);
+        let history_before = state.git_history.len();
+
+        state.transfer_path_input = json_path.display().to_string();
+        state.import_vault(false);
+        let feedback = state.transfer_feedback.clone().expect("import feedback");
+        assert_eq!(feedback.tone, Tone::Success, "{}", feedback.text);
+        assert_eq!(
+            feedback.text,
+            "Imported 2 connections, created 0 folders, skipped 4 duplicates"
+        );
+        assert_eq!(state.connections.len(), 6);
+        assert!(
+            state
+                .connections
+                .iter()
+                .any(|conn| conn.name == "staging-web")
+        );
+        assert!(
+            state
+                .connections
+                .iter()
+                .any(|conn| conn.name == "prod-db-primary")
+        );
+        assert!(
+            state.git_history.len() > history_before,
+            "import must commit the vault"
+        );
+        assert!(
+            state.git_status.is_empty(),
+            "import commit should leave a clean tree: {:?}",
+            state.git_status
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.connections.len(), 6);
+    }
+
+    #[test]
+    fn locked_vault_blocks_revert_export_and_import() {
+        let temp = TempDir::new("locked-transfer");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+
+        let export_path = temp.join("locked/connections.json");
+        let bundle = export_to_json(&state.folders, &state.connections).expect("bundle");
+        let bundle_path = temp.join("locked-bundle.json");
+        std::fs::write(&bundle_path, bundle).expect("write bundle");
+
+        let hash = state.git_history[0].hash.clone();
+        let history_before = state.git_history.len();
+        let connections_before = state.connections.len();
+        state.locked = true;
+
+        // Revert is blocked before Git is ever invoked.
+        state.request_revert_commit(hash.clone());
+        assert!(state.pending_revert_hash.is_none());
+        assert_eq!(state.status.tone, Tone::Error);
+        state.confirm_revert_commit(&hash);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(state.git_history.len(), history_before);
+
+        // Export is blocked and writes nothing.
+        state.transfer_path_input = export_path.display().to_string();
+        state.export_vault(false);
+        assert_eq!(
+            state.transfer_feedback.as_ref().map(|message| message.tone),
+            Some(Tone::Error)
+        );
+        assert!(!export_path.exists());
+
+        // Import is blocked and leaves the catalog untouched.
+        state.transfer_path_input = bundle_path.display().to_string();
+        state.import_vault(false);
+        assert_eq!(
+            state.transfer_feedback.as_ref().map(|message| message.tone),
+            Some(Tone::Error)
+        );
+        assert_eq!(state.connections.len(), connections_before);
+        assert_eq!(state.git_history.len(), history_before);
     }
 
     #[test]
