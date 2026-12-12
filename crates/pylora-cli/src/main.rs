@@ -27,7 +27,10 @@ use pylora_secrets::{
     BitwardenProvider, KeePassXcProvider, KeychainProvider, OnePasswordProvider, PassProvider,
     ProviderStatus, SshAgentProvider,
 };
-use pylora_vault::{OverlayStore, VaultCatalog, VaultRepository};
+use pylora_vault::{
+    ImportReport, OverlayStore, VaultCatalog, VaultRepository, export_to_csv, export_to_json,
+    import_into_vault, parse_import_csv, parse_import_json,
+};
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -37,7 +40,7 @@ use secrecy::ExposeSecret;
 ///
 /// Anything else as the first argument is OpenSSH's password prompt when the
 /// askpass environment points at this binary (see [`is_askpass_prompt_invocation`]).
-const KNOWN_SUBCOMMANDS: [&str; 11] = [
+const KNOWN_SUBCOMMANDS: [&str; 13] = [
     "-V",
     "--version",
     "info",
@@ -47,6 +50,8 @@ const KNOWN_SUBCOMMANDS: [&str; 11] = [
     "exec",
     "connect",
     "launch",
+    "export",
+    "import",
     "-h",
     "--help",
 ];
@@ -75,6 +80,12 @@ Usage:
                                     Launch the vault connection matching <query> (a
                                     UUID, an exact name, or a unique host), or
                                     print its argv with --dry-run
+  pylora export --format <json|csv> [--vault <path>] [--output <file>]
+                                    Export folders and connections without any
+                                    secrets or secret references (stdout by
+                                    default, otherwise an owner-only file)
+  pylora import --format <json|csv> [--vault <path>] <file>
+                                    Import folders and connections into a vault
   pylora --help                     Show this help";
 
 const ASKPASS_SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
@@ -106,6 +117,8 @@ fn main() -> ExitCode {
         Some("record") => run_record(args),
         Some("exec") => run_exec(args),
         Some("connect" | "launch") => run_connect(args),
+        Some("export") => run_export(args),
+        Some("import") => run_import(args),
         Some("-h" | "--help") | None => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -540,6 +553,242 @@ fn connect(args: &ConnectArgs) -> Result<ExitCode, String> {
         .wait()
         .map_err(|error| format!("failed to wait for '{}': {error}", spec.program))?;
     Ok(exit_code(status))
+}
+
+/// Export/import format selected with `--format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferFormat {
+    Json,
+    Csv,
+}
+
+impl TransferFormat {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "json" => Ok(Self::Json),
+            "csv" => Ok(Self::Csv),
+            other => Err(format!(
+                "invalid --format '{other}' (expected 'json' or 'csv')"
+            )),
+        }
+    }
+}
+
+/// Parsed `pylora export` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportArgs {
+    format: TransferFormat,
+    vault: Option<PathBuf>,
+    output: Option<PathBuf>,
+}
+
+/// Parsed `pylora import` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportArgs {
+    format: TransferFormat,
+    vault: Option<PathBuf>,
+    file: PathBuf,
+}
+
+/// `pylora export`: write a zero-secret JSON or CSV bundle to stdout or a file.
+fn run_export(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_export_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("pylora export: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match export_vault(&parsed) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("pylora export: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `pylora import`: read a bundle and add its folders and connections.
+fn run_import(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_import_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("pylora import: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match import_vault(&parsed) {
+        Ok(report) => {
+            print_import_report(&report);
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("pylora import: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parse `export` flags; every argument must be an option with a value.
+///
+/// # Errors
+///
+/// Returns a short message for an unknown option, a dangling flag, or a
+/// missing/invalid `--format`.
+fn parse_export_args(mut args: impl Iterator<Item = String>) -> Result<ExportArgs, String> {
+    let mut format = None;
+    let mut vault = None;
+    let mut output = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--format" => {
+                format = Some(TransferFormat::parse(&take_value(&mut args, "--format")?)?)
+            }
+            "--vault" => vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
+            "--output" => output = Some(PathBuf::from(take_value(&mut args, "--output")?)),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+
+    Ok(ExportArgs {
+        format: format.ok_or_else(|| "missing --format <json|csv>".to_owned())?,
+        vault,
+        output,
+    })
+}
+
+/// Parse `import` flags and its single `<file>` argument.
+///
+/// # Errors
+///
+/// Returns a short message for an unknown option, a dangling flag, a
+/// missing/invalid `--format`, a missing `<file>`, or more than one positional
+/// argument.
+fn parse_import_args(mut args: impl Iterator<Item = String>) -> Result<ImportArgs, String> {
+    let mut format = None;
+    let mut vault = None;
+    let mut file = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--format" => {
+                format = Some(TransferFormat::parse(&take_value(&mut args, "--format")?)?)
+            }
+            "--vault" => vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => {
+                if file.is_some() {
+                    return Err(format!("unexpected argument '{other}' (one file only)"));
+                }
+                file = Some(PathBuf::from(other));
+            }
+        }
+    }
+
+    Ok(ImportArgs {
+        format: format.ok_or_else(|| "missing --format <json|csv>".to_owned())?,
+        vault,
+        file: file.ok_or_else(|| "missing <file>".to_owned())?,
+    })
+}
+
+/// Open the plaintext vault selected by `--vault`, or the default one.
+fn open_transfer_vault(vault: Option<&Path>) -> Result<VaultRepository, String> {
+    let root = vault.map_or_else(default_vault_root, Path::to_path_buf);
+    if !root.join("vault.json").is_file() {
+        return Err(format!(
+            "no vault at '{}' — create one in the Pylora app, or pass --vault <path>",
+            root.display()
+        ));
+    }
+
+    let repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    if repository.manifest().encrypted {
+        return Err(format!(
+            "vault '{}' at '{}' is encrypted and locked — unlock it in the app, or pass an unencrypted vault with --vault <path>",
+            repository.manifest().name,
+            root.display()
+        ));
+    }
+    Ok(repository)
+}
+
+/// Export the selected vault as JSON or CSV, never including secrets.
+fn export_vault(args: &ExportArgs) -> Result<(), String> {
+    let repository = open_transfer_vault(args.vault.as_deref())?;
+    let catalog = repository
+        .load_all(None)
+        .map_err(|error| error.to_string())?;
+    let contents = match args.format {
+        TransferFormat::Json => export_to_json(&catalog.folders, &catalog.connections)
+            .map_err(|error| error.to_string())?,
+        TransferFormat::Csv => export_to_csv(&catalog.folders, &catalog.connections),
+    };
+
+    match &args.output {
+        Some(path) => write_private_output(path, contents.as_bytes())
+            .map_err(|error| format!("failed to write '{}': {error}", path.display())),
+        None => {
+            print!("{contents}");
+            std::io::stdout()
+                .flush()
+                .map_err(|error| format!("failed to write to stdout: {error}"))
+        }
+    }
+}
+
+/// Import a JSON or CSV bundle into the selected vault.
+fn import_vault(args: &ImportArgs) -> Result<ImportReport, String> {
+    let repository = open_transfer_vault(args.vault.as_deref())?;
+    let raw = std::fs::read_to_string(&args.file)
+        .map_err(|error| format!("failed to read '{}': {error}", args.file.display()))?;
+    let bundle = match args.format {
+        TransferFormat::Json => parse_import_json(&raw),
+        TransferFormat::Csv => parse_import_csv(&raw),
+    }
+    .map_err(|error| error.to_string())?;
+
+    import_into_vault(&repository, None, &bundle).map_err(|error| error.to_string())
+}
+
+/// Print the secret-free one-line import summary.
+fn print_import_report(report: &ImportReport) {
+    println!(
+        "Imported {} connections, created {} folders, skipped {} duplicates",
+        report.connections_imported, report.folders_created, report.connections_skipped
+    );
+}
+
+/// Write `contents` to `path` with owner-only permissions on Unix.
+fn write_private_output(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    drop(file);
+    // `OpenOptions::mode` only applies on creation; fix up files that already
+    // existed with looser permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// Resolve `<query>` in the selected vault into a validated client argv.
@@ -1488,5 +1737,194 @@ mod tests {
 
         let status = Command::new("false").status().expect("false");
         assert_eq!(exit_code(status), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn parses_export_flags() {
+        let parsed = parse_export_args(args(&[
+            "--format",
+            "csv",
+            "--vault",
+            "/tmp/vault",
+            "--output",
+            "/tmp/out.csv",
+        ]))
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            ExportArgs {
+                format: TransferFormat::Csv,
+                vault: Some(PathBuf::from("/tmp/vault")),
+                output: Some(PathBuf::from("/tmp/out.csv")),
+            }
+        );
+
+        let parsed = parse_export_args(args(&["--format", "json"])).expect("parse");
+        assert_eq!(parsed.format, TransferFormat::Json);
+        assert!(parsed.vault.is_none());
+        assert!(parsed.output.is_none());
+    }
+
+    #[test]
+    fn parses_import_flags() {
+        let parsed = parse_import_args(args(&[
+            "--format",
+            "json",
+            "/tmp/bundle.json",
+            "--vault",
+            "/tmp/vault",
+        ]))
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            ImportArgs {
+                format: TransferFormat::Json,
+                vault: Some(PathBuf::from("/tmp/vault")),
+                file: PathBuf::from("/tmp/bundle.json"),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_export_and_import_invocations() {
+        assert_eq!(
+            parse_export_args(args(&[])).expect_err("missing format"),
+            "missing --format <json|csv>"
+        );
+        assert_eq!(
+            parse_export_args(args(&["--format", "xml"])).expect_err("bad format"),
+            "invalid --format 'xml' (expected 'json' or 'csv')"
+        );
+        assert_eq!(
+            parse_export_args(args(&["--format"])).expect_err("dangling"),
+            "missing value for --format"
+        );
+        assert_eq!(
+            parse_export_args(args(&["--turbo"])).expect_err("unknown"),
+            "unknown option '--turbo'"
+        );
+        assert_eq!(
+            parse_export_args(args(&["extra"])).expect_err("positional"),
+            "unexpected argument 'extra'"
+        );
+
+        assert_eq!(
+            parse_import_args(args(&["--format", "csv"])).expect_err("missing file"),
+            "missing <file>"
+        );
+        assert_eq!(
+            parse_import_args(args(&["a.csv", "b.csv", "--format", "csv"])).expect_err("two files"),
+            "unexpected argument 'b.csv' (one file only)"
+        );
+        assert_eq!(
+            parse_import_args(args(&["bundle.csv"])).expect_err("missing format"),
+            "missing --format <json|csv>"
+        );
+        assert_eq!(
+            parse_import_args(args(&["--vault"])).expect_err("dangling"),
+            "missing value for --vault"
+        );
+    }
+
+    #[test]
+    fn export_and_import_round_trip_between_vaults() {
+        let source_root = temp_vault("transfer-source");
+        let source = VaultRepository::init_plaintext(&source_root, "source").expect("init source");
+        let folder = FolderEntry {
+            id: Uuid::new_v4(),
+            name: "prod".to_owned(),
+            parent_id: None,
+            defaults: BTreeMap::new(),
+        };
+        source.save_folder(&folder, None).expect("save folder");
+        let mut connection = vault_connection("prod-web", "web.example.com");
+        connection.folder_id = Some(folder.id);
+        connection.secret_ref = Some(pylora_core::SecretRef::OnePassword(
+            "Team/Prod/password".to_owned(),
+        ));
+        connection.tags = vec!["prod".to_owned()];
+        source
+            .save_connection(&connection, None)
+            .expect("save connection");
+
+        for format in [TransferFormat::Json, TransferFormat::Csv] {
+            let extension = match format {
+                TransferFormat::Json => "json",
+                TransferFormat::Csv => "csv",
+            };
+            let export_path = source_root.join(format!("bundle.{extension}"));
+            export_vault(&ExportArgs {
+                format,
+                vault: Some(source_root.clone()),
+                output: Some(export_path.clone()),
+            })
+            .expect("export vault");
+
+            let raw = std::fs::read_to_string(&export_path).expect("read export");
+            assert!(raw.contains("prod-web"), "{raw}");
+            assert!(!raw.contains("op://"), "{raw}");
+            assert!(!raw.contains("secret_ref"), "{raw}");
+
+            let target_root = temp_vault("transfer-target");
+            let target =
+                VaultRepository::init_plaintext(&target_root, "target").expect("init target");
+            let report = import_vault(&ImportArgs {
+                format,
+                vault: Some(target_root.clone()),
+                file: export_path,
+            })
+            .expect("import vault");
+            assert_eq!(
+                report,
+                ImportReport {
+                    folders_created: 1,
+                    connections_imported: 1,
+                    connections_skipped: 0,
+                }
+            );
+
+            let catalog = target.load_all(None).expect("load target");
+            assert_eq!(catalog.folders.len(), 1);
+            assert_eq!(catalog.connections.len(), 1);
+            assert_eq!(catalog.connections[0].host, "web.example.com");
+            assert_eq!(
+                catalog.connections[0].folder_id,
+                Some(catalog.folders[0].id)
+            );
+            assert_eq!(catalog.connections[0].secret_ref, None);
+
+            std::fs::remove_dir_all(&target_root).expect("cleanup target");
+        }
+
+        std::fs::remove_dir_all(&source_root).expect("cleanup source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_output_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_vault("transfer-permissions");
+        VaultRepository::init_plaintext(&root, "perms").expect("init vault");
+        let output = root.join("bundle.json");
+        std::fs::write(&output, "{}").expect("pre-create file");
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen permissions");
+
+        export_vault(&ExportArgs {
+            format: TransferFormat::Json,
+            vault: Some(root.clone()),
+            output: Some(output.clone()),
+        })
+        .expect("export vault");
+
+        let mode = std::fs::metadata(&output)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }
