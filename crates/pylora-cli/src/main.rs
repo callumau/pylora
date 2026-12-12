@@ -27,37 +27,18 @@ use pylora_logging::{
     run_pty_recorded,
 };
 use pylora_secrets::{
-    BitwardenProvider, KeePassXcProvider, KeychainProvider, OnePasswordProvider, PassProvider,
+    BitwardenProvider, DashlaneProvider, DopplerProvider, InfisicalProvider, KeePassXcProvider,
+    KeeperProvider, KeychainProvider, OnePasswordProvider, PassProvider, ProtonPassProvider,
     ProviderStatus, SshAgentProvider,
 };
 use pylora_vault::{
-    ImportReport, OverlayStore, VaultCatalog, VaultRepository, export_to_csv, export_to_json,
-    import_into_vault, parse_import_csv, parse_import_json,
+    ImportReport, OverlayStore, VaultCatalog, VaultRegistry, VaultRepository, export_to_csv,
+    export_to_json, import_into_vault, parse_import_csv, parse_import_json,
 };
 use uuid::Uuid;
 
 #[cfg(unix)]
 use secrecy::ExposeSecret;
-
-/// Subcommands the CLI itself owns.
-///
-/// Anything else as the first argument is OpenSSH's password prompt when the
-/// askpass environment points at this binary (see [`is_askpass_prompt_invocation`]).
-const KNOWN_SUBCOMMANDS: [&str; 13] = [
-    "-V",
-    "--version",
-    "info",
-    "discover",
-    "status",
-    "record",
-    "exec",
-    "connect",
-    "launch",
-    "export",
-    "import",
-    "-h",
-    "--help",
-];
 
 const USAGE: &str = "\
 Pylora — Git-driven remote connection manager (headless CLI)
@@ -94,15 +75,27 @@ Usage:
 
 const ASKPASS_SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
 const ASKPASS_TOKEN_ENV: &str = "PYLORA_ASKPASS_TOKEN";
+const ASKPASS_HELPER_ENV: &str = "PYLORA_ASKPASS_HELPER";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let first = args.next();
 
-    // OpenSSH invokes `$SSH_ASKPASS "<prompt>"` — never `pylora askpass` — so a
-    // prompt-shaped first argument under our askpass environment is the helper.
-    if is_askpass_prompt_invocation(first.as_deref(), askpass_env_present()) {
-        return run_askpass();
+    // Only an explicit `pylora askpass`, or the askpass helper environment
+    // (`PYLORA_ASKPASS_HELPER=1`, alongside the socket/token variables that
+    // `run_askpass` validates), may dispatch helper mode. When the helper
+    // flag is set it always wins — before any subcommand matching — so even
+    // `argv[1] = "discover"` (a prompt that happens to look like a
+    // subcommand) runs askpass and never the CLI subcommand.
+    if is_askpass_dispatch(first.as_deref(), askpass_helper_requested()) {
+        // Explicit `pylora askpass [prompt]` takes the prompt from the next
+        // argument; the helper-environment form takes it from `argv[1]`.
+        let prompt = if first.as_deref() == Some("askpass") {
+            args.next()
+        } else {
+            first.clone()
+        };
+        return run_askpass(prompt.as_deref());
     }
 
     match first.as_deref() {
@@ -134,31 +127,23 @@ fn main() -> ExitCode {
     }
 }
 
-/// Whether this process was started as the self-invoked `SSH_ASKPASS` helper.
-///
-/// OpenSSH runs `$SSH_ASKPASS "alice@prod's password: "`, so the prompt is the
-/// first and only argument. `pylora askpass` is still accepted, while every real
-/// subcommand keeps working even when it inherits our askpass environment (for
-/// example `pylora record` wrapping the `ssh` process it was configured for).
-fn is_askpass_prompt_invocation(first_arg: Option<&str>, has_askpass_env: bool) -> bool {
-    let Some(first_arg) = first_arg else {
-        return false;
-    };
-    if first_arg == "askpass" {
-        return true;
-    }
-    has_askpass_env && !KNOWN_SUBCOMMANDS.contains(&first_arg)
+/// Whether this invocation must run askpass helper mode rather than a CLI
+/// subcommand: an explicit `askpass` subcommand, or `PYLORA_ASKPASS_HELPER=1`
+/// in the environment (the socket/token variables are validated by
+/// [`run_askpass`]). There is deliberately no prompt-shape guessing.
+fn is_askpass_dispatch(first_arg: Option<&str>, helper_requested: bool) -> bool {
+    first_arg == Some("askpass") || helper_requested
 }
 
-/// Whether our askpass handoff environment is present in this process.
-fn askpass_env_present() -> bool {
-    std::env::var_os(ASKPASS_SOCKET_ENV).is_some() || std::env::var_os(ASKPASS_TOKEN_ENV).is_some()
+/// Whether `PYLORA_ASKPASS_HELPER=1` is set in this process.
+fn askpass_helper_requested() -> bool {
+    std::env::var(ASKPASS_HELPER_ENV).as_deref() == Ok("1")
 }
 
 /// `pylora askpass`: fetch the secret from the parent's local socket and write
 /// it to stdout for SSH. Nothing is ever written to stderr on success.
 #[cfg(unix)]
-fn run_askpass() -> ExitCode {
+fn run_askpass(prompt: Option<&str>) -> ExitCode {
     let Some(socket) = std::env::var_os(ASKPASS_SOCKET_ENV) else {
         eprintln!("pylora askpass: {ASKPASS_SOCKET_ENV} is not set");
         return ExitCode::FAILURE;
@@ -169,7 +154,7 @@ fn run_askpass() -> ExitCode {
     };
 
     let mut stdout = std::io::stdout();
-    match write_askpass_secret(Path::new(&socket), &token, &mut stdout) {
+    match write_askpass_secret(Path::new(&socket), &token, prompt, &mut stdout) {
         Ok(()) => ExitCode::SUCCESS,
         // The message never carries the token or the secret.
         Err(message) => {
@@ -181,15 +166,20 @@ fn run_askpass() -> ExitCode {
 
 /// `pylora askpass` on platforms without the Unix-socket handoff.
 #[cfg(not(unix))]
-fn run_askpass() -> ExitCode {
+fn run_askpass(_prompt: Option<&str>) -> ExitCode {
     eprintln!("pylora askpass: SSH_ASKPASS helper mode is only supported on Unix platforms");
     ExitCode::FAILURE
 }
 
 /// Fetch one secret and write it, newline-terminated, to `out`.
 #[cfg(unix)]
-fn write_askpass_secret(socket: &Path, token: &str, out: &mut impl Write) -> Result<(), String> {
-    let secret = pylora_launcher::fetch_askpass_secret(socket, token)
+fn write_askpass_secret(
+    socket: &Path,
+    token: &str,
+    prompt: Option<&str>,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let secret = pylora_launcher::fetch_askpass_secret_for_prompt(socket, token, prompt)
         .map_err(|error| format!("secret handoff failed: {error}"))?;
     writeln!(out, "{}", secret.expose_secret())
         .and_then(|()| out.flush())
@@ -242,6 +232,17 @@ fn run_status() -> ExitCode {
             KeePassXcProvider::default().status(),
         ),
         ("pass", PassProvider::default().status()),
+        ("Keeper (keeper)", KeeperProvider::default().status()),
+        (
+            "Proton Pass (pass-cli)",
+            ProtonPassProvider::default().status(),
+        ),
+        ("Dashlane (dcli)", DashlaneProvider::default().status()),
+        ("Doppler (doppler)", DopplerProvider::default().status()),
+        (
+            "Infisical (infisical)",
+            InfisicalProvider::default().status(),
+        ),
         ("SSH agent", SshAgentProvider::default().status()),
     ] {
         println!("{name}: {}", status_text(&status));
@@ -792,7 +793,10 @@ fn parse_import_args(mut args: impl Iterator<Item = String>) -> Result<ImportArg
 
 /// Open the plaintext vault selected by `--vault`, or the default one.
 fn open_transfer_vault(vault: Option<&Path>) -> Result<VaultRepository, String> {
-    let root = vault.map_or_else(default_vault_root, Path::to_path_buf);
+    let root = match vault {
+        Some(path) => path.to_path_buf(),
+        None => default_vault_root()?,
+    };
     if !root.join("vault.json").is_file() {
         return Err(format!(
             "no vault at '{}' — create one in the Pylora app, or pass --vault <path>",
@@ -858,9 +862,51 @@ fn print_import_report(report: &ImportReport) {
 }
 
 /// Write `contents` to `path` with owner-only permissions on Unix.
+///
+/// Symlinked targets are refused (via `symlink_metadata`), the payload goes
+/// to a fresh `create_new(true)` `0600` temp sibling in the same directory,
+/// the target is re-checked for symlinks after the flush, and the temp file
+/// is atomically renamed over the target.
 fn write_private_output(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    reject_symlink(path)?;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("output");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+
+    let result = write_private_temp(&temp_path, contents);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // Re-check the target right before the rename: a symlink swapped in
+    // while writing must never be followed or replaced through its target.
+    if let Err(error) = reject_symlink(path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Write `contents` to a fresh owner-only temp `path` and flush it to disk.
+fn write_private_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -869,21 +915,32 @@ fn write_private_output(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     }
     let mut file = options.open(path)?;
     file.write_all(contents)?;
-    drop(file);
-    // `OpenOptions::mode` only applies on creation; fix up files that already
-    // existed with looser permissions.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    file.flush()?;
+    file.sync_all()
+}
 
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+/// Reject `path` when it exists as a symlink.
+fn reject_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to follow symlinked output path '{}'",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 /// Resolve `<query>` in the selected vault into a validated client argv.
 fn load_launch_spec(args: &ConnectArgs) -> Result<LaunchSpec, String> {
-    let root = args.vault.clone().unwrap_or_else(default_vault_root);
+    let root = match &args.vault {
+        Some(path) => path.clone(),
+        None => default_vault_root()?,
+    };
     if !root.join("vault.json").is_file() {
         return Err(format!(
             "no vault at '{}' — create one in the Pylora app, or pass --vault <path>",
@@ -904,7 +961,7 @@ fn load_launch_spec(args: &ConnectArgs) -> Result<LaunchSpec, String> {
         .load_all(None)
         .map_err(|error| error.to_string())?;
     let connection = select_connection(&catalog.connections, &args.query)?;
-    let layers = variable_layers(&catalog, connection);
+    let layers = variable_layers(&root, &catalog, connection)?;
     build_launch_spec(connection, &layers).map_err(|error| error.to_string())
 }
 
@@ -965,8 +1022,99 @@ fn build_launch_spec(
     }
 }
 
+/// Verify `vault_root`/`vault_id` against the per-user vault registry.
+///
+/// When the registry is available (`VaultRegistry::default_xdg`), the root
+/// is verified (and pinned on first sight) via
+/// [`VaultRegistry::verify_or_register`]: a root pinned to a different
+/// `vault_id`, a different root claiming this `vault_id`, or an
+/// encrypted-to-plaintext downgrade is an error. When no registry is
+/// available the check is skipped, but a registry file that exists on disk
+/// and fails to load is a hard error (fail closed): a corrupt or symlinked
+/// registry must never silently disable pin verification.
+///
+/// # Errors
+///
+/// Returns a message on a registry conflict, downgrade, persist failure, or
+/// an existing registry file that cannot be loaded.
+fn verify_vault_registry(vault_root: &Path, catalog: &VaultCatalog) -> Result<(), String> {
+    verify_vault_registry_at(
+        vault_root,
+        catalog,
+        default_vault_registry_path().as_deref(),
+    )
+}
+
+/// [`verify_vault_registry`] against an explicit registry path.
+///
+/// `None` (no config directory could be resolved) skips the check, as does
+/// a load failure for a registry file that does not exist. An existing file
+/// that fails to load is an error.
+fn verify_vault_registry_at(
+    vault_root: &Path,
+    catalog: &VaultCatalog,
+    registry_path: Option<&Path>,
+) -> Result<(), String> {
+    let Some(registry_path) = registry_path else {
+        return Ok(());
+    };
+    let mut registry = match VaultRegistry::load(registry_path) {
+        Ok(registry) => registry,
+        Err(error) if registry_path.symlink_metadata().is_ok() => {
+            return Err(format!(
+                "cannot load vault registry '{}' for '{}': {error}",
+                registry_path.display(),
+                vault_root.display()
+            ));
+        }
+        Err(_) => return Ok(()),
+    };
+    registry
+        .verify_or_register(
+            vault_root,
+            catalog.manifest.vault_id,
+            catalog.manifest.encrypted,
+        )
+        .map_err(|error| {
+            format!(
+                "vault registry verification failed for '{}': {error}",
+                vault_root.display()
+            )
+        })
+}
+
+/// Platform default location of `vault-registry.json`, mirroring
+/// `VaultRegistry::default_xdg`'s resolution.
+fn default_vault_registry_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        Some(config_dir.join("pylora").join("vault-registry.json"))
+    }
+    #[cfg(windows)]
+    {
+        let app_data = std::env::var_os("APPDATA")?;
+        Some(
+            PathBuf::from(app_data)
+                .join("pylora")
+                .join("vault-registry.json"),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 /// Four-layer variable resolution: folder defaults plus this user's local overlay.
-fn variable_layers(catalog: &VaultCatalog, connection: &ConnectionEntry) -> VariableLayers {
+fn variable_layers(
+    vault_root: &Path,
+    catalog: &VaultCatalog,
+    connection: &ConnectionEntry,
+) -> Result<VariableLayers, String> {
     let mut folder_chain = Vec::new();
     let mut cursor = connection.folder_id;
     while let Some(folder_id) = cursor {
@@ -992,21 +1140,34 @@ fn variable_layers(catalog: &VaultCatalog, connection: &ConnectionEntry) -> Vari
         }
     }
 
+    // Verify the root/vault_id against the local registry before the
+    // per-vault overlay is loaded by vault_id.
+    verify_vault_registry(vault_root, catalog)?;
+
     let overlay = OverlayStore::default_xdg()
         .ok()
         .and_then(|store| store.load(catalog.manifest.vault_id).ok().flatten())
         .unwrap_or_default();
-    overlay.to_variable_layers(
+    Ok(overlay.to_variable_layers(
         shared_defaults,
         &folder_chain,
         &connection.tags,
         connection.id,
         BTreeMap::new(),
-    )
+    ))
 }
 
 /// Default vault root shared with the desktop app.
-fn default_vault_root() -> PathBuf {
+///
+/// Fails closed when no data directory can be resolved: there is deliberately
+/// no `std::env::temp_dir()` fallback, which could silently point at a
+/// world-accessible shared temp vault.
+///
+/// # Errors
+///
+/// Returns a message when `XDG_DATA_HOME`, `HOME`, and `LOCALAPPDATA` are all
+/// unset (or `XDG_DATA_HOME` is not absolute).
+fn default_vault_root() -> Result<PathBuf, String> {
     let data_dir = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -1014,8 +1175,11 @@ fn default_vault_root() -> PathBuf {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
         })
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir);
-    data_dir.join("pylora").join("vaults").join("default")
+        .ok_or_else(|| {
+            "cannot resolve the default vault location: XDG_DATA_HOME, HOME, and LOCALAPPDATA are unset"
+                .to_owned()
+        })?;
+    Ok(data_dir.join("pylora").join("vaults").join("default"))
 }
 
 /// Render an argv array for `--dry-run`, quoting only what needs it.
@@ -1048,6 +1212,22 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 
 /// Run the recorded command inside a PTY, echoing its output while capturing it.
 fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
+    // When the vault root holds a manifest, the `--vault-id` the caller
+    // claims for this session must match the vault actually on disk;
+    // otherwise logs could be filed under another vault's identity.
+    if args.vault_root.join("vault.json").is_file() {
+        let repository =
+            VaultRepository::open(&args.vault_root).map_err(|error| error.to_string())?;
+        if repository.manifest().vault_id != args.vault_id {
+            return Err(format!(
+                "--vault-id {} does not match the vault at '{}' (vault_id {})",
+                args.vault_id,
+                args.vault_root.display(),
+                repository.manifest().vault_id
+            ));
+        }
+    }
+
     // Consume the one-shot handoff first: it is wiped and unlinked, and only the
     // recorded child ever sees the askpass variables.
     let extra_env = askpass_handoff_env(args.askpass_handoff.as_deref())?;
@@ -1740,6 +1920,30 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_vault_registry_fails_closed() {
+        let root = temp_vault("registry");
+        let repository = VaultRepository::init_plaintext(&root, "team").expect("init vault");
+        let catalog = repository.load_all(None).expect("catalog");
+
+        // A missing registry is fine: the vault is pinned on first sight.
+        let registry_path = root.join("vault-registry.json");
+        verify_vault_registry_at(&root, &catalog, Some(&registry_path))
+            .expect("first-sight registration");
+        assert!(registry_path.is_file(), "pin must be persisted");
+
+        // A corrupt existing registry must fail closed, not be ignored.
+        std::fs::write(&registry_path, "{ not json").expect("corrupt registry");
+        let error = verify_vault_registry_at(&root, &catalog, Some(&registry_path))
+            .expect_err("corrupt registry must be rejected");
+        assert!(error.contains("cannot load vault registry"), "{error}");
+
+        // No resolvable registry location skips the check entirely.
+        verify_vault_registry_at(&root, &catalog, None).expect("no registry path");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn selects_connection_by_id_name_or_unique_host() {
         let bastion = vault_connection("prod-bastion-1", "bastion.example.com");
         let shared = vault_connection("shared-a", "shared.example.com");
@@ -1824,35 +2028,27 @@ mod tests {
     }
 
     #[test]
-    fn openssh_prompt_arguments_dispatch_to_the_askpass_helper() {
-        // OpenSSH runs `$SSH_ASKPASS "alice@prod's password: "`.
-        assert!(is_askpass_prompt_invocation(
-            Some("alice@prod's password: "),
-            true
-        ));
-        assert!(is_askpass_prompt_invocation(Some("askpass"), false));
-        assert!(is_askpass_prompt_invocation(Some("askpass"), true));
+    fn askpass_dispatch_requires_the_helper_flag_or_explicit_subcommand() {
+        // Explicit `pylora askpass` always dispatches.
+        assert!(is_askpass_dispatch(Some("askpass"), false));
+        assert!(is_askpass_dispatch(Some("askpass"), true));
 
-        // A prompt is only a prompt while our askpass environment is present.
-        assert!(!is_askpass_prompt_invocation(
-            Some("alice@prod's password: "),
-            false
-        ));
-        assert!(!is_askpass_prompt_invocation(None, true));
-    }
-
-    #[test]
-    fn real_subcommands_win_over_an_inherited_askpass_environment() {
-        for subcommand in KNOWN_SUBCOMMANDS {
+        // With PYLORA_ASKPASS_HELPER=1 every first argument is a prompt,
+        // including ones that look exactly like subcommands.
+        for first in ["discover", "status", "record", "exec", "--version"] {
             assert!(
-                !is_askpass_prompt_invocation(Some(subcommand), true),
-                "'{subcommand}' must stay a subcommand"
+                is_askpass_dispatch(Some(first), true),
+                "'{first}' with the helper flag must run askpass, never the subcommand"
             );
         }
-        // In particular, wrapping ssh in the logger must keep working while
-        // the askpass variables are exported.
-        assert!(!is_askpass_prompt_invocation(Some("record"), true));
-        assert!(!is_askpass_prompt_invocation(Some("exec"), true));
+        assert!(is_askpass_dispatch(Some("alice@prod's password: "), true));
+        assert!(is_askpass_dispatch(None, true));
+
+        // Without the helper flag there is no prompt guessing at all:
+        // prompts and subcommands alike fall through to normal dispatch.
+        assert!(!is_askpass_dispatch(Some("alice@prod's password: "), false));
+        assert!(!is_askpass_dispatch(Some("discover"), false));
+        assert!(!is_askpass_dispatch(None, false));
     }
 
     #[cfg(unix)]
@@ -1866,7 +2062,8 @@ mod tests {
 
         let handle = std::thread::spawn(move || server.serve_once());
         let mut out = Vec::new();
-        write_askpass_secret(&socket, &token, &mut out).expect("handoff");
+        write_askpass_secret(&socket, &token, Some("alice@prod's password: "), &mut out)
+            .expect("handoff");
         handle.join().expect("join server thread").expect("serve");
 
         assert_eq!(out, b"hunter2\n");
@@ -1877,7 +2074,7 @@ mod tests {
     fn askpass_failure_is_redacted() {
         let socket = std::env::temp_dir().join("pylora-cli-askpass-does-not-exist.sock");
         let mut out = Vec::new();
-        let error = write_askpass_secret(&socket, "super-secret-token", &mut out)
+        let error = write_askpass_secret(&socket, "super-secret-token", None, &mut out)
             .expect_err("missing socket");
 
         assert!(!error.contains("super-secret-token"), "{error}");

@@ -11,27 +11,41 @@
 
 mod bitwarden;
 mod composite;
+mod dashlane;
+mod doppler;
+mod infisical;
 mod keepassxc;
+mod keeper;
 mod keychain;
 mod onepassword;
 mod pass;
+mod protonpass;
 mod ssh_agent;
 #[cfg(all(test, unix))]
 mod test_support;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{self, Read};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use pylora_core::{CoreError, SecretProvider, SecretRef};
+use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
 pub use bitwarden::BitwardenProvider;
 pub use composite::CompositeSecretProvider;
+pub use dashlane::DashlaneProvider;
+pub use doppler::DopplerProvider;
+pub use infisical::InfisicalProvider;
 pub use keepassxc::KeePassXcProvider;
+pub use keeper::KeeperProvider;
 pub use keychain::KeychainProvider;
 pub use onepassword::OnePasswordProvider;
 pub use pass::PassProvider;
+pub use protonpass::ProtonPassProvider;
 pub use ssh_agent::SshAgentProvider;
 
 /// Non-secret metadata for one item discoverable in a password manager.
@@ -114,6 +128,92 @@ impl SecretProvider for MemoryMockProvider {
     }
 }
 
+/// Per-stream cap on captured CLI output (16 MiB).
+const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Run `cmd` with detached stdin and piped stdout/stderr, bounded by `timeout`.
+///
+/// Stdout and stderr are drained on two short-lived reader threads (each
+/// capped at [`MAX_OUTPUT_BYTES`]) so a CLI emitting more than a pipe buffer
+/// can never deadlock against a parent that is only polling `try_wait`. On
+/// timeout the child is killed and reaped and a [`io::ErrorKind::TimedOut`]
+/// error with a secret-free message is returned without joining the reader
+/// threads (a grandchild may still hold a pipe open): provider CLIs that
+/// block on an interactive sign-in prompt are reported rather than hanging
+/// the launch (or the GUI provider probe) forever.
+pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, io::Error> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take().expect("stdout was piped");
+    let stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let stdout_thread = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stdout_pipe
+            .take(MAX_OUTPUT_BYTES)
+            .read_to_end(&mut buffer)
+            .map(|_| buffer)
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stderr_pipe
+            .take(MAX_OUTPUT_BYTES)
+            .read_to_end(&mut buffer)
+            .map(|_| buffer)
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Do not join the reader threads: a grandchild still holding the
+            // pipe open would block `join()` forever. Dropping the handles
+            // detaches the threads; return the timeout immediately.
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "secret provider CLI timed out (check if it is waiting for sign-in)",
+            ));
+        }
+        let remaining = timeout - elapsed;
+        thread::sleep(remaining.min(Duration::from_millis(15)));
+    };
+
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| io::Error::other("secret provider stdout reader failed"))??;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| io::Error::other("secret provider stderr reader failed"))??;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Split a provider path into `/`-separated segments, rejecting the shapes a
+/// CLI could misread as an option: an empty path, an empty segment, a segment
+/// starting with `-`, or any control character. The check runs again at the
+/// provider boundary even though [`SecretRef::parse`] already rejects control
+/// characters, because the enum variants are constructible directly in Rust.
+pub(crate) fn split_validated_path(path: &str) -> Result<Vec<&str>, CoreError> {
+    if path.is_empty()
+        || path.chars().any(|ch| ch.is_control())
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment.starts_with('-'))
+    {
+        return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
+    }
+    Ok(path.split('/').collect())
+}
+
 /// Wrap CLI stdout in a [`SecretString`], stripping the trailing line break.
 ///
 /// The intermediate buffer is zeroized on drop, invalid UTF-8 is reported
@@ -173,6 +273,11 @@ mod tests {
         assert_eq!(BitwardenProvider::default().scheme(), "bw");
         assert_eq!(KeePassXcProvider::default().scheme(), "keepassxc");
         assert_eq!(PassProvider::default().scheme(), "pass");
+        assert_eq!(KeeperProvider::default().scheme(), "keeper");
+        assert_eq!(ProtonPassProvider::default().scheme(), "protonpass");
+        assert_eq!(DashlaneProvider::default().scheme(), "dashlane");
+        assert_eq!(DopplerProvider::default().scheme(), "doppler");
+        assert_eq!(InfisicalProvider::default().scheme(), "infisical");
         assert_eq!(CompositeSecretProvider::new().scheme(), "composite");
         assert_eq!(MemoryMockProvider::new().scheme(), "memory");
     }
@@ -182,6 +287,38 @@ mod tests {
         let resolved = secret_from_stdout(b"hunter2\n".to_vec()).expect("secret");
         assert_eq!(resolved.expose_secret(), "hunter2");
         assert!(!format!("{resolved:?}").contains("hunter2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_kills_a_hanging_command() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = Instant::now();
+        let error =
+            run_with_timeout(&mut cmd, Duration::from_millis(120)).expect_err("must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_drains_large_output_without_deadlock() {
+        // ~400 KiB across both pipes exceeds any pipe buffer: a parent that
+        // only polls `try_wait` would deadlock once the child blocks on write.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "head -c 200000 /dev/zero | tr '\\0' 'a'; head -c 200000 /dev/zero | tr '\\0' 'b' >&2",
+        ]);
+        let output = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("run");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 200_000);
+        assert_eq!(output.stderr.len(), 200_000);
     }
 
     #[test]

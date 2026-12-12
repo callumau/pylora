@@ -58,6 +58,8 @@ pub enum ValidationError {
     InvalidSecretRef,
     #[error("unsupported secret reference scheme '{0}'")]
     UnsupportedSecretScheme(String),
+    #[error("keychain service prefix '{prefix}' is reserved for internal vault key caching")]
+    ReservedKeychainService { prefix: &'static str },
     #[error("identity field '{name}' looks secret; store a secret reference, not plaintext text")]
     PlaintextSecret { name: String },
 }
@@ -104,13 +106,20 @@ pub fn validate_jump_host(raw: &str) -> Result<(), ValidationError> {
 
 /// Validate an SSH identity file path passed via `-i`.
 ///
-/// A path is handed to `ssh` as a single argv element, so spaces are harmless;
-/// only empty values, a leading `-` (option injection), and control characters
-/// (including NUL) are rejected.
+/// A path is handed to `ssh` as a single argv element, so spaces and `/` are
+/// harmless and stay allowed. Empty values, a leading `-` (option injection),
+/// control characters (including NUL), and shell metacharacters are rejected
+/// so a shared vault can never smuggle shell syntax (`$(...)`, backticks,
+/// `;`, `|`, quotes, ...) through a key path. Backslash is a shell
+/// metacharacter too, except on Windows where it is a path separator in
+/// legitimate paths such as `C:\keys\id_ed25519` and no existing test
+/// requires rejecting it there.
 ///
 /// # Errors
 ///
-/// Rejects empty values, a leading `-`, and control characters.
+/// Rejects empty values, a leading `-`, control characters, and shell
+/// metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `<`, `>`, `'`, `"`,
+/// and `\` off Windows).
 pub fn validate_identity_file(path: &str) -> Result<(), ValidationError> {
     let field = "identity_file";
     if path.is_empty() {
@@ -119,8 +128,13 @@ pub fn validate_identity_file(path: &str) -> Result<(), ValidationError> {
     if path.starts_with('-') {
         return Err(ValidationError::LeadingDash { field });
     }
-    if path.chars().any(char::is_control) {
-        return Err(ValidationError::ControlCharacter { field });
+    for character in path.chars() {
+        if character.is_control() {
+            return Err(ValidationError::ControlCharacter { field });
+        }
+        if SHELL_METACHARACTERS.contains(&character) && !(cfg!(windows) && character == '\\') {
+            return Err(ValidationError::ShellMetacharacter { field, character });
+        }
     }
     Ok(())
 }
@@ -414,6 +428,46 @@ mod tests {
                 field: "identity_file"
             })
         );
+    }
+
+    #[test]
+    fn rejects_shell_metacharacters_in_identity_files() {
+        for path in [
+            "$(id)",
+            "keys/$(cat /etc/passwd)",
+            "`id`",
+            "keys/`whoami`.pem",
+            "key;rm -rf /",
+            "key|cat",
+            "key&whoami",
+            "key$(id).pem",
+            "key<x>",
+            "key>x",
+            "key(x)",
+            "key'x'",
+            "key\"x\"",
+            "it's-a-key.pem",
+            "\"quoted.pem\"",
+        ] {
+            assert!(
+                matches!(
+                    validate_identity_file(path),
+                    Err(ValidationError::ShellMetacharacter { .. })
+                ),
+                "path {path:?} should be rejected, got {:?}",
+                validate_identity_file(path)
+            );
+        }
+        // Backslash is a metacharacter off Windows, a separator on it.
+        #[cfg(not(windows))]
+        assert!(matches!(
+            validate_identity_file(r"keys\id_ed25519"),
+            Err(ValidationError::ShellMetacharacter { .. })
+        ));
+        #[cfg(windows)]
+        assert_eq!(validate_identity_file(r"C:\keys\id_ed25519"), Ok(()));
+        // Spaces and '/' stay allowed alongside the metacharacter rejection.
+        assert_eq!(validate_identity_file("keys/with space.pem"), Ok(()));
     }
 
     #[test]

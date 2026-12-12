@@ -26,6 +26,9 @@ const UNSUPPORTED_PLATFORM: &str = "OS keychain CLI unsupported on this platform
 #[cfg(target_os = "linux")]
 const PROBE_SERVICE: &str = "__pylora_probe__";
 
+/// Service prefix the app reserves for its own cache of the vault master key.
+const RESERVED_SERVICE_PREFIX: &str = "pylora-";
+
 /// OS keychain secret provider.
 #[derive(Debug, Clone)]
 pub struct KeychainProvider {
@@ -210,6 +213,18 @@ fn keychain_parts(secret_ref: &SecretRef) -> Result<(&str, &str), CoreError> {
     {
         return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
     }
+    // The app files its own vault-key cache under `pylora-*`; a vault-authored
+    // reference must never be able to read or shadow those items.
+    if service
+        .get(..RESERVED_SERVICE_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(RESERVED_SERVICE_PREFIX))
+    {
+        return Err(CoreError::Validation(
+            ValidationError::ReservedKeychainService {
+                prefix: RESERVED_SERVICE_PREFIX,
+            },
+        ));
+    }
     Ok((service, account))
 }
 
@@ -271,6 +286,29 @@ mod tests {
                     Err(CoreError::Validation(ValidationError::InvalidSecretRef))
                 ),
                 "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_internal_keychain_namespace() {
+        for raw in [
+            "keychain://pylora-vault/0dd00000-0000-0000-0000-000000000000",
+            "keychain://pylora-anything/x",
+            "keychain://PYLORA-Vault/x",
+        ] {
+            let reference = SecretRef::parse(raw).expect("parse ref");
+            let error = KeychainProvider::default()
+                .resolve(&reference)
+                .expect_err("reserved service");
+            assert!(
+                matches!(
+                    &error,
+                    CoreError::Validation(ValidationError::ReservedKeychainService {
+                        prefix: "pylora-"
+                    })
+                ),
+                "{raw}: {error}"
             );
         }
     }

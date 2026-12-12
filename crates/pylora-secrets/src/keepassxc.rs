@@ -124,6 +124,27 @@ fn keepassxc_parts(secret_ref: &SecretRef) -> Result<(&str, &str), CoreError> {
     {
         return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
     }
+    // A UNC/network database path would make keepassxc-cli read the
+    // database from an attacker-controlled network location. Reject when
+    // the first two bytes are both path separators in any combination
+    // (`\\\\`, `\/`, `/\\`, `//`) so mixed-separator Windows UNC paths
+    // cannot slip through, and reject `..` segments that would escape the
+    // directory the vault entry intends.
+    let database_bytes = database.as_bytes();
+    if database_bytes.len() >= 2
+        && matches!(database_bytes[0], b'/' | b'\\')
+        && matches!(database_bytes[1], b'/' | b'\\')
+    {
+        return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
+    }
+    if database.chars().any(|ch| ch.is_ascii_control())
+        || entry.chars().any(|ch| ch.is_ascii_control())
+    {
+        return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
+    }
+    if database.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(CoreError::Validation(ValidationError::InvalidSecretRef));
+    }
     Ok((database, entry))
 }
 
@@ -174,6 +195,28 @@ mod tests {
             "keepassxc:///vaults/team.kdbx#",
             "keepassxc://-db#prod-db",
             "keepassxc:///vaults/team.kdbx#-entry",
+        ] {
+            let reference = SecretRef::parse(raw).expect("parse ref");
+            assert!(
+                matches!(
+                    KeePassXcProvider::default().resolve(&reference),
+                    Err(CoreError::Validation(ValidationError::InvalidSecretRef))
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unc_and_parent_traversal_database_paths() {
+        for raw in [
+            r"keepassxc://\\attacker.example\share\vault.kdbx#entry",
+            r"keepassxc://\/attacker\share\db.kdbx#entry",
+            r"keepassxc:///\attacker/share/db.kdbx#entry",
+            "keepassxc:////attacker.example/share/vault.kdbx#entry",
+            "keepassxc://../vault.kdbx#entry",
+            "keepassxc:///vaults/../vault.kdbx#entry",
+            r"keepassxc://vaults\..\vault.kdbx#entry",
         ] {
             let reference = SecretRef::parse(raw).expect("parse ref");
             assert!(

@@ -33,6 +33,11 @@ pub enum SecretRef {
     Bitwarden(String),
     KeePassXc(String),
     Pass(String),
+    Keeper(String),
+    ProtonPass(String),
+    Dashlane(String),
+    Doppler(String),
+    Infisical(String),
     Variable(String),
 }
 
@@ -45,7 +50,8 @@ impl SecretRef {
     /// with leading/trailing whitespace, or a path containing control
     /// characters or non-space whitespace (`\t`, `\r`, `\n`, ...), and
     /// [`ValidationError::UnsupportedSecretScheme`] for any scheme other than
-    /// `op`, `keychain`, `ssh-agent`, `bw`, `keepassxc`, `pass`, or `var`.
+    /// `op`, `keychain`, `ssh-agent`, `bw`, `keepassxc`, `pass`, `keeper`,
+    /// `protonpass`, `dashlane`, `doppler`, `infisical`, or `var`.
     ///
     /// Internal ASCII spaces are allowed because real password-manager item
     /// names contain them (`op://Team Infra/Prod Server/password`).
@@ -69,13 +75,19 @@ impl SecretRef {
             "bw" => Ok(Self::Bitwarden(path.to_owned())),
             "keepassxc" => Ok(Self::KeePassXc(path.to_owned())),
             "pass" => Ok(Self::Pass(path.to_owned())),
+            "keeper" => Ok(Self::Keeper(path.to_owned())),
+            "protonpass" => Ok(Self::ProtonPass(path.to_owned())),
+            "dashlane" => Ok(Self::Dashlane(path.to_owned())),
+            "doppler" => Ok(Self::Doppler(path.to_owned())),
+            "infisical" => Ok(Self::Infisical(path.to_owned())),
             "var" => Ok(Self::Variable(path.to_owned())),
             other => Err(ValidationError::UnsupportedSecretScheme(other.to_owned())),
         }
     }
 
     /// Provider scheme (`op`, `keychain`, `ssh-agent`, `bw`, `keepassxc`,
-    /// `pass`, `var`).
+    /// `pass`, `keeper`, `protonpass`, `dashlane`, `doppler`, `infisical`,
+    /// `var`).
     #[must_use]
     pub fn scheme(&self) -> &'static str {
         match self {
@@ -85,6 +97,11 @@ impl SecretRef {
             Self::Bitwarden(_) => "bw",
             Self::KeePassXc(_) => "keepassxc",
             Self::Pass(_) => "pass",
+            Self::Keeper(_) => "keeper",
+            Self::ProtonPass(_) => "protonpass",
+            Self::Dashlane(_) => "dashlane",
+            Self::Doppler(_) => "doppler",
+            Self::Infisical(_) => "infisical",
             Self::Variable(_) => "var",
         }
     }
@@ -99,6 +116,11 @@ impl SecretRef {
             | Self::Bitwarden(path)
             | Self::KeePassXc(path)
             | Self::Pass(path)
+            | Self::Keeper(path)
+            | Self::ProtonPass(path)
+            | Self::Dashlane(path)
+            | Self::Doppler(path)
+            | Self::Infisical(path)
             | Self::Variable(path) => path,
         }
     }
@@ -300,6 +322,30 @@ mod tests {
             Ok(SecretRef::Pass("infra/prod-db".to_owned()))
         );
         assert_eq!(
+            SecretRef::parse("keeper://record-uid/password"),
+            Ok(SecretRef::Keeper("record-uid/password".to_owned()))
+        );
+        assert_eq!(
+            SecretRef::parse("protonpass://Private/prod-db/password"),
+            Ok(SecretRef::ProtonPass("Private/prod-db/password".to_owned()))
+        );
+        assert_eq!(
+            SecretRef::parse("dashlane://prod-db/password"),
+            Ok(SecretRef::Dashlane("prod-db/password".to_owned()))
+        );
+        assert_eq!(
+            SecretRef::parse("doppler://acme-infra/prod/DATABASE_URL"),
+            Ok(SecretRef::Doppler(
+                "acme-infra/prod/DATABASE_URL".to_owned()
+            ))
+        );
+        assert_eq!(
+            SecretRef::parse("infisical://proj-1/prod/db/DATABASE_URL"),
+            Ok(SecretRef::Infisical(
+                "proj-1/prod/db/DATABASE_URL".to_owned()
+            ))
+        );
+        assert_eq!(
             SecretRef::parse("var://user.prod_ssh_user"),
             Ok(SecretRef::Variable("user.prod_ssh_user".to_owned()))
         );
@@ -335,6 +381,19 @@ mod tests {
             SecretRef::parse("pass://"),
             Err(ValidationError::InvalidSecretRef)
         );
+        for raw in [
+            "keeper://",
+            "protonpass://",
+            "dashlane://",
+            "doppler://",
+            "infisical://",
+        ] {
+            assert_eq!(
+                SecretRef::parse(raw),
+                Err(ValidationError::InvalidSecretRef),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
@@ -395,6 +454,29 @@ mod tests {
                 "/vaults/team.kdbx#prod-db",
             ),
             ("pass://infra/prod-db", "pass", "infra/prod-db"),
+            ("keeper://record-uid", "keeper", "record-uid"),
+            (
+                "keeper://record-uid/username",
+                "keeper",
+                "record-uid/username",
+            ),
+            (
+                "protonpass://Private/prod-db/password",
+                "protonpass",
+                "Private/prod-db/password",
+            ),
+            ("dashlane://prod-db", "dashlane", "prod-db"),
+            ("dashlane://prod-db/notes", "dashlane", "prod-db/notes"),
+            (
+                "doppler://acme-infra/prod/API_KEY",
+                "doppler",
+                "acme-infra/prod/API_KEY",
+            ),
+            (
+                "infisical://proj-1/prod/API_KEY",
+                "infisical",
+                "proj-1/prod/API_KEY",
+            ),
         ] {
             let reference = SecretRef::parse(raw).expect("parse ref");
             assert_eq!(reference.scheme(), scheme, "{raw}");

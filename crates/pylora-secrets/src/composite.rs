@@ -13,7 +13,8 @@ use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 
 use crate::{
-    BitwardenProvider, KeePassXcProvider, KeychainProvider, OnePasswordProvider, PassProvider,
+    BitwardenProvider, DashlaneProvider, DopplerProvider, InfisicalProvider, KeePassXcProvider,
+    KeeperProvider, KeychainProvider, OnePasswordProvider, PassProvider, ProtonPassProvider,
     SshAgentProvider,
 };
 
@@ -31,7 +32,8 @@ impl CompositeSecretProvider {
     }
 
     /// Dispatcher over every built-in backend: 1Password, Bitwarden,
-    /// KeePassXC, `pass`, the OS keychain, and the SSH agent.
+    /// KeePassXC, `pass`, Keeper, Proton Pass, Dashlane, Doppler, Infisical,
+    /// the OS keychain, and the SSH agent.
     #[must_use]
     pub fn with_standard_providers() -> Self {
         Self::new()
@@ -39,6 +41,11 @@ impl CompositeSecretProvider {
             .with(Box::new(BitwardenProvider::default()))
             .with(Box::new(KeePassXcProvider::default()))
             .with(Box::new(PassProvider::default()))
+            .with(Box::new(KeeperProvider::default()))
+            .with(Box::new(ProtonPassProvider::default()))
+            .with(Box::new(DashlaneProvider::default()))
+            .with(Box::new(DopplerProvider::default()))
+            .with(Box::new(InfisicalProvider::default()))
             .with(Box::new(KeychainProvider::default()))
             .with(Box::new(SshAgentProvider::default()))
     }
@@ -128,7 +135,19 @@ mod tests {
         let composite = CompositeSecretProvider::with_standard_providers();
         assert_eq!(
             composite.schemes(),
-            ["bw", "keepassxc", "keychain", "op", "pass", "ssh-agent"]
+            [
+                "bw",
+                "dashlane",
+                "doppler",
+                "infisical",
+                "keepassxc",
+                "keeper",
+                "keychain",
+                "op",
+                "pass",
+                "protonpass",
+                "ssh-agent",
+            ]
         );
         assert!(!format!("{composite:?}").contains("password"));
     }
