@@ -1199,6 +1199,15 @@ impl IdentityFormField {
         Self::Cancel,
     ];
 
+    /// Editor rows for a personal identity (no Git-share switch).
+    pub const PERSONAL: [Self; 5] = [
+        Self::Name,
+        Self::AuthMethod,
+        Self::Username,
+        Self::SecretRef,
+        Self::IdentityFile,
+    ];
+
     /// Row label shown in the editor.
     #[must_use]
     pub fn label(self) -> &'static str {
@@ -1314,15 +1323,36 @@ impl IdentityFormState {
 
     /// Move focus to the next row, wrapping at the end.
     pub fn focus_next(&mut self) {
-        let index = self.active_field.index();
-        self.active_field = IdentityFormField::ALL[(index + 1) % IdentityFormField::ALL.len()];
+        self.focus_next_in(&IdentityFormField::ALL);
+    }
+
+    /// Move focus to the next row in `rows`, wrapping at the end.
+    pub fn focus_next_in(&mut self, rows: &[IdentityFormField]) {
+        if rows.is_empty() {
+            return;
+        }
+        let index = rows
+            .iter()
+            .position(|field| *field == self.active_field)
+            .unwrap_or_default();
+        self.active_field = rows[(index + 1) % rows.len()];
     }
 
     /// Move focus to the previous row, wrapping at the start.
     pub fn focus_prev(&mut self) {
-        let index = self.active_field.index();
-        self.active_field = IdentityFormField::ALL
-            [(index + IdentityFormField::ALL.len() - 1) % IdentityFormField::ALL.len()];
+        self.focus_prev_in(&IdentityFormField::ALL);
+    }
+
+    /// Move focus to the previous row in `rows`, wrapping at the start.
+    pub fn focus_prev_in(&mut self, rows: &[IdentityFormField]) {
+        if rows.is_empty() {
+            return;
+        }
+        let index = rows
+            .iter()
+            .position(|field| *field == self.active_field)
+            .unwrap_or_default();
+        self.active_field = rows[(index + rows.len() - 1) % rows.len()];
     }
 
     /// Append typed characters to the focused text row.
@@ -1746,6 +1776,380 @@ impl std::fmt::Debug for VaultEncryptionState {
             .field("active", &self.active)
             .field("error", &self.error)
             .finish()
+    }
+}
+
+/// Focusable rows of the `+ New Vault` modal, in `Tab` order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultCreateField {
+    Name,
+    Encrypt,
+    Password,
+    Confirm,
+    RemoteUrl,
+}
+
+impl VaultCreateField {
+    /// Every field, in `Tab` order.
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::Encrypt,
+        Self::Password,
+        Self::Confirm,
+        Self::RemoteUrl,
+    ];
+
+    /// Row label shown in the modal.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Encrypt => "Encryption",
+            Self::Password => "Password",
+            Self::Confirm => "Confirm",
+            Self::RemoteUrl => "Git remote",
+        }
+    }
+
+    /// Stable index used for GPUI element ids.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or_default()
+    }
+
+    /// Placeholder shown while a text row is still empty.
+    #[must_use]
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::Name => "e.g. Team Infra",
+            Self::Password => "Vault password (min 10 characters)",
+            Self::Confirm => "Repeat the vault password",
+            Self::RemoteUrl => "optional: git@github.com:org/vault.git",
+            Self::Encrypt => "",
+        }
+    }
+}
+
+/// Zeroizing buffers of the `+ New Vault` modal.
+///
+/// Encryption is on by default: every new vault is sealed unless the user
+/// explicitly turns it off. `Debug` prints only lengths, never the password.
+#[derive(Clone)]
+pub struct VaultCreateState {
+    pub name: String,
+    /// Whether the vault is sealed with a password (default `true`).
+    pub encrypt: bool,
+    pub password: Zeroizing<String>,
+    pub confirm: Zeroizing<String>,
+    /// Optional `origin` remote configured right after `git init`.
+    pub remote_url: String,
+    pub active_field: VaultCreateField,
+    pub error: Option<String>,
+}
+
+impl VaultCreateState {
+    /// Shortest vault password the modal accepts.
+    pub const MIN_PASSWORD_LEN: usize = 10;
+
+    /// Empty modal with encryption switched on.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            name: String::new(),
+            encrypt: true,
+            password: Zeroizing::new(String::new()),
+            confirm: Zeroizing::new(String::new()),
+            remote_url: String::new(),
+            active_field: VaultCreateField::Name,
+            error: None,
+        }
+    }
+
+    /// Focus one row.
+    pub fn focus(&mut self, field: VaultCreateField) {
+        self.active_field = field;
+        self.error = None;
+    }
+
+    /// Move focus to the next row, wrapping at the end.
+    pub fn focus_next(&mut self) {
+        let index = self
+            .active_field
+            .index()
+            .min(VaultCreateField::ALL.len() - 1);
+        self.active_field = VaultCreateField::ALL[(index + 1) % VaultCreateField::ALL.len()];
+        self.error = None;
+    }
+
+    /// True while the row has no typed text (text rows only).
+    #[must_use]
+    pub fn is_empty(&self, field: VaultCreateField) -> bool {
+        self.buffer(field).is_none_or(String::is_empty)
+    }
+
+    /// Masked rendering of one password input, or its hint while empty.
+    #[must_use]
+    pub fn masked(&self, field: VaultCreateField) -> String {
+        let buffer = self.buffer(field).map(String::as_str).unwrap_or_default();
+        if buffer.is_empty() {
+            return field.placeholder().to_owned();
+        }
+        "•".repeat(buffer.chars().count())
+    }
+
+    /// Append typed characters to the focused text row.
+    pub fn insert_str(&mut self, text: &str) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        let cleaned = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Some(buffer) = self.buffer_mut(field) {
+            buffer.push_str(&cleaned);
+        }
+        self.error = None;
+    }
+
+    /// Delete the last typed character of the focused text row.
+    pub fn backspace(&mut self) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        if let Some(buffer) = self.buffer_mut(field) {
+            buffer.pop();
+        }
+        self.error = None;
+    }
+
+    /// Clear the focused text row (`Ctrl+U`).
+    pub fn clear_active_field(&mut self) {
+        let Some(field) = self.text_field() else {
+            return;
+        };
+        match field {
+            VaultCreateField::Password => Zeroize::zeroize(&mut *self.password),
+            VaultCreateField::Confirm => Zeroize::zeroize(&mut *self.confirm),
+            VaultCreateField::Name => self.name.clear(),
+            VaultCreateField::RemoteUrl => self.remote_url.clear(),
+            VaultCreateField::Encrypt => {}
+        }
+        self.error = None;
+    }
+
+    /// Validate and hand the password over, wiping every buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the password is too short or the
+    /// confirmation does not match.
+    pub fn take_password(&mut self) -> Result<SecretString, String> {
+        if self.password.chars().count() < Self::MIN_PASSWORD_LEN {
+            let message = format!(
+                "Vault password must be at least {} characters",
+                Self::MIN_PASSWORD_LEN
+            );
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        if *self.password != *self.confirm {
+            let message = "Passwords do not match".to_owned();
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        let password = std::mem::take(&mut *self.password);
+        Zeroize::zeroize(&mut *self.confirm);
+        self.error = None;
+        Ok(SecretString::from(password))
+    }
+
+    /// Zeroize the password buffers and leave the modal idle.
+    pub fn reset(&mut self) {
+        Zeroize::zeroize(&mut *self.password);
+        Zeroize::zeroize(&mut *self.confirm);
+        self.active_field = VaultCreateField::Name;
+        self.error = None;
+    }
+
+    fn text_field(&self) -> Option<VaultCreateField> {
+        match self.active_field {
+            VaultCreateField::Encrypt => None,
+            field => Some(field),
+        }
+    }
+
+    fn buffer(&self, field: VaultCreateField) -> Option<&String> {
+        match field {
+            VaultCreateField::Name => Some(&self.name),
+            VaultCreateField::Password => Some(&*self.password),
+            VaultCreateField::Confirm => Some(&*self.confirm),
+            VaultCreateField::RemoteUrl => Some(&self.remote_url),
+            VaultCreateField::Encrypt => None,
+        }
+    }
+
+    fn buffer_mut(&mut self, field: VaultCreateField) -> Option<&mut String> {
+        match field {
+            VaultCreateField::Name => Some(&mut self.name),
+            VaultCreateField::Password => Some(&mut *self.password),
+            VaultCreateField::Confirm => Some(&mut *self.confirm),
+            VaultCreateField::RemoteUrl => Some(&mut self.remote_url),
+            VaultCreateField::Encrypt => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for VaultCreateState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VaultCreateState")
+            .field("name", &self.name)
+            .field("encrypt", &self.encrypt)
+            .field("password", &"[REDACTED]")
+            .field("confirm", &"[REDACTED]")
+            .field("remote_url", &"[REDACTED]")
+            .field("active_field", &self.active_field)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl Default for VaultCreateState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Focusable rows of the `+ Clone Git Vault` modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VaultCloneField {
+    #[default]
+    Url,
+    Name,
+}
+
+impl VaultCloneField {
+    /// Every field, in `Tab` order.
+    pub const ALL: [Self; 2] = [Self::Url, Self::Name];
+
+    /// Row label shown in the modal.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Url => "Repository URL",
+            Self::Name => "Vault name",
+        }
+    }
+
+    /// Placeholder shown while the row is empty.
+    #[must_use]
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::Url => "e.g. git@github.com:org/team-vault.git",
+            Self::Name => "derived from the repository name",
+        }
+    }
+}
+
+/// Typed state of the `+ Clone Git Vault` modal.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct VaultCloneState {
+    pub url: String,
+    /// Directory name; blank derives it from the URL's repository basename.
+    pub name: String,
+    /// True while `git clone` runs on the background executor.
+    pub cloning: bool,
+    pub error: Option<String>,
+    pub active_field: VaultCloneField,
+}
+
+impl std::fmt::Debug for VaultCloneState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VaultCloneState")
+            .field("url", &"[REDACTED]")
+            .field("name", &self.name)
+            .field("cloning", &self.cloning)
+            .field("error", &self.error)
+            .field("active_field", &self.active_field)
+            .finish()
+    }
+}
+
+impl VaultCloneState {
+    /// Focus one row.
+    pub fn focus(&mut self, field: VaultCloneField) {
+        self.active_field = field;
+        self.error = None;
+    }
+
+    /// Move focus to the next row, wrapping at the end.
+    pub fn focus_next(&mut self) {
+        self.active_field = match self.active_field {
+            VaultCloneField::Url => VaultCloneField::Name,
+            VaultCloneField::Name => VaultCloneField::Url,
+        };
+        self.error = None;
+    }
+
+    /// Append typed characters to the focused row.
+    pub fn insert_str(&mut self, text: &str) {
+        let cleaned = text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if cleaned.is_empty() || self.cloning {
+            return;
+        }
+        match self.active_field {
+            VaultCloneField::Url => self.url.push_str(&cleaned),
+            VaultCloneField::Name => self.name.push_str(&cleaned),
+        }
+        self.error = None;
+    }
+
+    /// Delete the last typed character of the focused row.
+    pub fn backspace(&mut self) {
+        if self.cloning {
+            return;
+        }
+        match self.active_field {
+            VaultCloneField::Url => {
+                self.url.pop();
+            }
+            VaultCloneField::Name => {
+                self.name.pop();
+            }
+        }
+        self.error = None;
+    }
+
+    /// Clear the focused row (`Ctrl+U`).
+    pub fn clear_active_field(&mut self) {
+        if self.cloning {
+            return;
+        }
+        match self.active_field {
+            VaultCloneField::Url => self.url.clear(),
+            VaultCloneField::Name => self.name.clear(),
+        }
+        self.error = None;
+    }
+
+    /// Raw text of one row.
+    #[must_use]
+    pub fn text(&self, field: VaultCloneField) -> &str {
+        match field {
+            VaultCloneField::Url => &self.url,
+            VaultCloneField::Name => &self.name,
+        }
     }
 }
 

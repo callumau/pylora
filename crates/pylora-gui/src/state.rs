@@ -29,10 +29,10 @@ use pylora_secrets::{
     BitwardenProvider, CompositeSecretProvider, KeePassXcProvider, KeychainProvider,
     OnePasswordProvider, PassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
-use pylora_vault::crypto::VaultMasterKey;
+use pylora_vault::crypto::{Argon2Params, VaultMasterKey};
 use pylora_vault::{
-    IdentityLocalOverride, LocalOverlay, OverlayStore, VaultError, VaultRepository,
-    resolve_identity,
+    IdentityLocalOverride, LocalOverlay, OverlayStore, PersonalIdentityStore, ResolvedIdentity,
+    VaultError, VaultRepository, resolve_identity, resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -40,7 +40,8 @@ use uuid::Uuid;
 use crate::dialogs::{
     ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
     IdentityOverrideState, SecretAttributeKind, SecretPickerInput, SecretPickerItem,
-    SecretPickerState, UnlockDialogState, VaultEncryptionState,
+    SecretPickerState, UnlockDialogState, VaultCloneField, VaultCloneState, VaultCreateField,
+    VaultCreateState, VaultEncryptionState,
 };
 use crate::palette::PaletteAction;
 use crate::settings::{AppSettings, AppearanceSettings, PasswordManagerChoice};
@@ -156,6 +157,10 @@ pub struct VaultSummary {
     pub name: String,
     pub branch: String,
     pub active: bool,
+    /// Working-tree root of the vault on disk.
+    pub root: PathBuf,
+    /// Whether the vault is encrypted at rest.
+    pub encrypted: bool,
 }
 
 /// Unwrapped vault master key held while an encrypted vault stays open.
@@ -324,8 +329,6 @@ pub enum SettingsSection {
     Terminal,
     /// Vendor-agnostic password-manager backend.
     PasswordManager,
-    /// Shared identities with local-only personal bindings.
-    Identities,
     /// PTY session logging.
     Logging,
     /// Vault Git repository and sync actions.
@@ -338,10 +341,9 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, top to bottom in the rail.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Terminal,
         Self::PasswordManager,
-        Self::Identities,
         Self::Logging,
         Self::GitVault,
         Self::Appearance,
@@ -354,9 +356,8 @@ impl SettingsSection {
         match self {
             Self::Terminal => "Terminal & Launch",
             Self::PasswordManager => "Password Manager",
-            Self::Identities => "Shared Identities",
             Self::Logging => "Session Logging",
-            Self::GitVault => "Git & Vault",
+            Self::GitVault => "Vault & Git",
             Self::Appearance => "Appearance",
             Self::About => "About & Tour",
         }
@@ -368,11 +369,34 @@ impl SettingsSection {
         match self {
             Self::Terminal => "Where SSH sessions open",
             Self::PasswordManager => "Secret references resolved at launch",
-            Self::Identities => "Shared logins with personal bindings",
             Self::Logging => "Lossless session transcripts",
             Self::GitVault => "Pull, commit, push and encrypt the vault",
             Self::Appearance => "Themes, fonts and colours",
             Self::About => "Version, licence and the welcome tour",
+        }
+    }
+}
+
+/// Tabs of the workspace Identities modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdentitiesTab {
+    /// This user's reusable identities, shared across every vault.
+    #[default]
+    Personal,
+    /// Identities scoped to the active vault.
+    Vault,
+}
+
+impl IdentitiesTab {
+    /// Every tab, left to right.
+    pub const ALL: [Self; 2] = [Self::Personal, Self::Vault];
+
+    /// Tab label, naming the active vault on the vault tab.
+    #[must_use]
+    pub fn label(self, vault_name: &str) -> String {
+        match self {
+            Self::Personal => "Personal Identities (All Vaults)".to_owned(),
+            Self::Vault => format!("Vault Identities ({vault_name})"),
         }
     }
 }
@@ -418,6 +442,10 @@ pub struct AppState {
     pub connections: Vec<ConnectionEntry>,
     /// Shared identities written to `identities/*.json` (or `.enc`).
     pub identities: Vec<IdentityEntry>,
+    /// This user's reusable identities, stored outside every Git vault.
+    pub personal_identities: Vec<IdentityEntry>,
+    /// Owner-only personal identity store (never inside a vault working tree).
+    pub personal_identity_store: Option<PersonalIdentityStore>,
     pub overlay: LocalOverlay,
     pub discovered: Vec<DiscoveredDevice>,
     pub discovery_error: Option<String>,
@@ -444,10 +472,22 @@ pub struct AppState {
     pub pending_delete_id: Option<Uuid>,
     /// Identity whose inline `Delete` button awaits a second click.
     pub pending_delete_identity_id: Option<Uuid>,
-    /// Inline shared-identity editor (Settings → Identities), if open.
+    /// Personal identity whose inline `Delete` button awaits a second click.
+    pub pending_delete_personal_identity_id: Option<Uuid>,
+    /// Inline shared-identity editor inside the Identities modal, if open.
     pub identity_form: Option<IdentityFormState>,
+    /// Inline personal-identity editor inside the Identities modal, if open.
+    pub personal_identity_form: Option<IdentityFormState>,
     /// Inline local-override editor for one identity, if open.
     pub identity_override: Option<IdentityOverrideState>,
+    /// Whether the workspace Identities modal is open.
+    pub show_identities_modal: bool,
+    /// Tab highlighted in the Identities modal.
+    pub identities_tab: IdentitiesTab,
+    /// Open `+ New Vault` modal, if any.
+    pub vault_create: Option<VaultCreateState>,
+    /// Open `+ Clone Git Vault` modal, if any.
+    pub vault_clone: Option<VaultCloneState>,
     /// Zeroizing buffers of the "Enable Password Encryption" card.
     pub encryption: VaultEncryptionState,
     /// Open add/edit connection modal, if any.
@@ -479,6 +519,10 @@ pub struct AppState {
     pub git_history: Vec<CommitSummary>,
     /// Working-tree status records from the vault repository.
     pub git_status: Vec<StatusEntry>,
+    /// Configured `origin` URL of the active vault, if any.
+    pub git_remote_url: Option<String>,
+    /// `origin` URL buffer, `Some` while the Settings input is focused.
+    pub git_remote_input: Option<String>,
     /// Colour-coded feedback from the last Git sync action.
     pub git_sync_message: Option<StatusMessage>,
     /// Persisted desktop preferences (terminal choice, log layout).
@@ -525,6 +569,13 @@ impl AppState {
                 let mut state = Self::build(Vec::new(), None);
                 state.vault_root = vault_root;
                 state.overlay_store = Some(overlay_store);
+                state.personal_identity_store =
+                    PersonalIdentityStore::default_path().map(PersonalIdentityStore::new);
+                state.personal_identities = state
+                    .personal_identity_store
+                    .as_ref()
+                    .and_then(|store| store.load().ok())
+                    .unwrap_or_default();
                 state.status = StatusMessage::error(error);
                 state
             }
@@ -627,19 +678,29 @@ impl AppState {
                 .current_branch()
                 .unwrap_or_else(|_| "detached".to_owned()),
             active: true,
+            root: vault_root.to_path_buf(),
+            encrypted: repository.manifest().encrypted,
         };
         let vault_encrypted = repository.manifest().encrypted;
         let (settings, settings_path) = load_settings();
         let tour = TourState::new(!settings.welcome_tour_completed);
         let log_dir_display =
             log_dir_display(settings.logging.custom_dir.as_deref(), active_vault.id);
+        let personal_identity_store =
+            PersonalIdentityStore::default_path().map(PersonalIdentityStore::new);
+        let personal_identities = personal_identity_store
+            .as_ref()
+            .and_then(|store| store.load().ok())
+            .unwrap_or_default();
 
-        Ok(Self {
-            vaults: vec![active_vault.clone()],
+        let mut state = Self {
+            vaults: Vec::new(),
             active_vault,
             folders,
             connections,
             identities,
+            personal_identities,
+            personal_identity_store,
             overlay,
             discovered: Vec::new(),
             discovery_error: None,
@@ -658,8 +719,14 @@ impl AppState {
             vault_encrypted,
             pending_delete_id: None,
             pending_delete_identity_id: None,
+            pending_delete_personal_identity_id: None,
             identity_form: None,
+            personal_identity_form: None,
             identity_override: None,
+            show_identities_modal: false,
+            identities_tab: IdentitiesTab::default(),
+            vault_create: None,
+            vault_clone: None,
             encryption: VaultEncryptionState::new(),
             connection_form: None,
             key_picker_open: false,
@@ -684,6 +751,8 @@ impl AppState {
             overlay_store: Some(overlay_store.clone()),
             git_history: git.log(20).unwrap_or_default(),
             git_status: git.status().unwrap_or_default(),
+            git_remote_url: git.remote_url(GIT_REMOTE).ok().flatten(),
+            git_remote_input: None,
             git_sync_message: None,
             settings,
             settings_path,
@@ -694,7 +763,9 @@ impl AppState {
             log_dir_display,
             pylora_bin: sibling_pylora_binary(),
             tour,
-        })
+        };
+        state.refresh_vaults();
+        Ok(state)
     }
 
     /// Seed the demo catalog with an explicit discovery result.
@@ -705,6 +776,8 @@ impl AppState {
             name: "acme-infra".to_owned(),
             branch: "main".to_owned(),
             active: true,
+            root: PathBuf::new(),
+            encrypted: false,
         };
         let selected = connections.first().map(|connection| connection.id);
         let (settings, settings_path) = load_settings();
@@ -719,12 +792,16 @@ impl AppState {
                     name: "personal".to_owned(),
                     branch: "main".to_owned(),
                     active: false,
+                    root: PathBuf::new(),
+                    encrypted: false,
                 },
             ],
             active_vault,
             folders,
             connections,
             identities: Vec::new(),
+            personal_identities: Vec::new(),
+            personal_identity_store: None,
             overlay,
             discovered,
             discovery_error,
@@ -743,8 +820,14 @@ impl AppState {
             vault_encrypted: false,
             pending_delete_id: None,
             pending_delete_identity_id: None,
+            pending_delete_personal_identity_id: None,
             identity_form: None,
+            personal_identity_form: None,
             identity_override: None,
+            show_identities_modal: false,
+            identities_tab: IdentitiesTab::default(),
+            vault_create: None,
+            vault_clone: None,
             encryption: VaultEncryptionState::new(),
             connection_form: None,
             key_picker_open: false,
@@ -767,6 +850,8 @@ impl AppState {
             overlay_store: None,
             git_history: Vec::new(),
             git_status: Vec::new(),
+            git_remote_url: None,
+            git_remote_input: None,
             git_sync_message: None,
             settings,
             settings_path,
@@ -788,6 +873,421 @@ impl AppState {
         self.keepassxc_status = probes.keepassxc;
         self.pass_status = probes.pass;
         self.ssh_agent = probes.ssh_agent;
+    }
+
+    /// Directory that holds every vault (`vaults_root` of the active vault).
+    #[must_use]
+    pub fn vaults_root(&self) -> PathBuf {
+        self.vault_root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| self.vault_root.clone(), Path::to_path_buf)
+    }
+
+    /// Rescan `vaults_root` and rebuild the navigator's vault list.
+    fn refresh_vaults(&mut self) {
+        if self.vault_root.as_os_str().is_empty() {
+            return;
+        }
+        let mut vaults = discover_vaults(&self.vaults_root(), &self.vault_root);
+        if !vaults.iter().any(|vault| vault.root == self.vault_root) {
+            let mut active = self.active_vault.clone();
+            active.active = true;
+            active.root = self.vault_root.clone();
+            active.encrypted = self.vault_encrypted;
+            vaults.insert(0, active);
+        }
+        self.vaults = vaults;
+    }
+
+    /// Open another vault from the navigator.
+    ///
+    /// Every in-memory trace of the previous vault is dropped first — the
+    /// unwrapped VMK, catalog, overlay, sessions, Git state and open forms — so
+    /// no entity can leak across a vault boundary.
+    pub fn switch_vault(&mut self, vault_root: PathBuf) {
+        if vault_root == self.vault_root {
+            self.status = StatusMessage::idle(format!(
+                "Vault '{}' is already active",
+                self.active_vault.name
+            ));
+            return;
+        }
+        let _ = self.activate_vault(vault_root, None);
+    }
+
+    /// Replace the active vault, optionally unlocking it with a fresh VMK.
+    ///
+    /// Returns `true` only when the target vault actually became active.
+    fn activate_vault(&mut self, vault_root: PathBuf, key: Option<VaultMasterKey>) -> bool {
+        if vault_root.as_os_str().is_empty() {
+            self.status = StatusMessage::error("Cannot switch vault: its root is unknown");
+            return false;
+        }
+        if !vault_root.join("vault.json").is_file() {
+            self.status = StatusMessage::error(format!(
+                "Cannot switch vault: {} has no vault.json manifest",
+                vault_root.display()
+            ));
+            self.refresh_vaults();
+            return false;
+        }
+        let Some(store) = self.overlay_store.clone() else {
+            self.status =
+                StatusMessage::error("Cannot switch vault: no local overlay store is configured");
+            return false;
+        };
+
+        // Drop the key first: the old VMK must never outlive the switch.
+        self.unlocked_key = None;
+        self.locked = false;
+        self.folders.clear();
+        self.connections.clear();
+        self.identities.clear();
+        self.overlay = LocalOverlay::default();
+        self.sessions.clear();
+        self.sessions_error = None;
+        self.git_history.clear();
+        self.git_status.clear();
+        self.git_sync_message = None;
+        self.git_remote_url = None;
+        self.git_remote_input = None;
+        self.selected = None;
+        self.selected_discovered = None;
+        self.folder_filter = None;
+        self.tag_filters.clear();
+        self.show_discovered_folder = false;
+        self.connection_form = None;
+        self.identity_form = None;
+        self.personal_identity_form = None;
+        self.identity_override = None;
+        self.show_identities_modal = false;
+        self.vault_create = None;
+        self.vault_clone = None;
+        self.unlock_dialog = None;
+        self.key_picker_open = false;
+        self.encryption.reset();
+        self.pending_delete_id = None;
+        self.pending_delete_identity_id = None;
+        self.pending_delete_personal_identity_id = None;
+        self.probing_connection_id = None;
+        self.local_ssh_keys.clear();
+        self.filename_template_editor = None;
+        self.vault_root = vault_root.clone();
+
+        match Self::open_or_initialize(&vault_root, &store) {
+            Ok(mut next) => {
+                // Personal identities and discovery results are global, not
+                // vault-scoped, so they survive the switch untouched.
+                if self.personal_identity_store.is_some() {
+                    next.personal_identities = std::mem::take(&mut self.personal_identities);
+                    next.personal_identity_store = self.personal_identity_store.clone();
+                }
+                next.discovered = std::mem::take(&mut self.discovered);
+                next.discovery_error = self.discovery_error.clone();
+                next.tour = self.tour.clone();
+                *self = next;
+
+                let unlock_attempted = key.is_some();
+                if let Some(key) = key {
+                    self.unlocked_key = Some(UnlockedKey::new(key));
+                    self.locked = false;
+                    if let Err(error) = self.reload_catalog().and_then(|()| self.reload_overlay()) {
+                        self.unlocked_key = None;
+                        self.locked = true;
+                        self.status =
+                            StatusMessage::error(format!("Cannot read the new vault: {error}"));
+                        return false;
+                    }
+                }
+                self.refresh_vaults();
+                self.load_sessions();
+                if unlock_attempted {
+                    self.status = StatusMessage::success(format!(
+                        "Switched to vault '{}' — unlocked",
+                        self.active_vault.name
+                    ));
+                }
+                true
+            }
+            Err(error) => {
+                self.refresh_vaults();
+                self.status = StatusMessage::error(format!("Cannot switch vault: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Open the `+ New Vault` modal (encrypted by default).
+    pub fn open_vault_create(&mut self) {
+        self.show_settings = false;
+        self.show_identities_modal = false;
+        self.filename_template_editor = None;
+        self.git_remote_input = None;
+        self.encryption.reset();
+        self.connection_form = None;
+        self.vault_clone = None;
+        self.vault_create = Some(VaultCreateState::new());
+        self.status = StatusMessage::idle(
+            "New vault — encrypted by default; Enter creates, Esc cancels, Tab moves focus",
+        );
+    }
+
+    /// Close the `+ New Vault` modal and zeroize its password buffers.
+    pub fn cancel_vault_create(&mut self) {
+        if let Some(mut form) = self.vault_create.take() {
+            form.reset();
+        }
+        self.status = StatusMessage::idle("New vault cancelled");
+    }
+
+    /// Focus one row of the `+ New Vault` modal.
+    pub fn focus_vault_create_field(&mut self, field: VaultCreateField) {
+        if let Some(form) = self.vault_create.as_mut() {
+            form.focus(field);
+        }
+    }
+
+    /// Flip the `Encrypt at rest` switch (on by default).
+    pub fn toggle_vault_create_encryption(&mut self) {
+        if let Some(form) = self.vault_create.as_mut() {
+            form.active_field = VaultCreateField::Encrypt;
+            form.encrypt = !form.encrypt;
+            form.error = None;
+        }
+    }
+
+    /// Validate the new-vault form, create it, commit it, and switch to it.
+    pub fn create_vault(&mut self) {
+        let Some(mut form) = self.vault_create.take() else {
+            return;
+        };
+        let outcome = self.create_vault_inner(&mut form);
+        form.reset();
+        match outcome {
+            Ok((root, key)) => {
+                self.refresh_vaults();
+                let _ = self.activate_vault(root, key);
+            }
+            Err(error) => {
+                form.error = Some(error.clone());
+                self.vault_create = Some(form);
+                self.status = StatusMessage::error(format!("Cannot create vault: {error}"));
+            }
+        }
+    }
+
+    fn create_vault_inner(
+        &self,
+        form: &mut VaultCreateState,
+    ) -> Result<(PathBuf, Option<VaultMasterKey>), String> {
+        let name = form.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("Vault name must not be empty".to_owned());
+        }
+        let slug = vault_slug(&name)
+            .ok_or_else(|| "Vault name must contain ASCII letters or digits".to_owned())?;
+        if self
+            .vaults
+            .iter()
+            .any(|vault| vault.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!("a vault named '{name}' already exists"));
+        }
+        let root = self.vaults_root().join(&slug);
+        if root.exists() {
+            return Err(format!(
+                "a vault directory already exists at {}",
+                root.display()
+            ));
+        }
+
+        // Validate and move the password before touching the filesystem, so a
+        // too-short or mismatched password never leaves a half-created vault.
+        let password = if form.encrypt {
+            Some(form.take_password()?)
+        } else {
+            None
+        };
+
+        let outcome = (|| -> Result<Option<VaultMasterKey>, String> {
+            let git = GitRepo::init(&root, Some("main"))
+                .map_err(|error| format!("cannot initialise Git repository: {error}"))?;
+            git.ensure_vault_gitignore()
+                .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
+
+            let key = match password {
+                Some(password) => {
+                    let (_, key) = VaultRepository::init_encrypted_password(
+                        &root,
+                        &name,
+                        &password,
+                        Argon2Params::default(),
+                    )
+                    .map_err(|error| format!("cannot create encrypted vault: {error}"))?;
+                    commit_vault(
+                        &git,
+                        &["vault.json", "vault.key.json", ".gitignore"],
+                        "vault: initialize encrypted vault",
+                    )?;
+                    Some(key)
+                }
+                None => {
+                    VaultRepository::init_plaintext(&root, &name)
+                        .map_err(|error| format!("cannot create vault: {error}"))?;
+                    commit_vault(&git, &INITIAL_VAULT_PATHS, "vault: initialize vault")?;
+                    None
+                }
+            };
+
+            let remote = form.remote_url.trim();
+            if !remote.is_empty() {
+                git.set_remote(GIT_REMOTE, remote).map_err(|error| {
+                    format!(
+                        "cannot configure Git remote: {}",
+                        redact_url_credentials(&error.to_string())
+                    )
+                })?;
+            }
+            Ok(key)
+        })();
+
+        match outcome {
+            Ok(key) => Ok((root, key)),
+            Err(error) => {
+                // The directory did not exist before this call, so a failed
+                // creation must not leave a half-initialised vault behind.
+                let _ = std::fs::remove_dir_all(&root);
+                Err(error)
+            }
+        }
+    }
+
+    /// Open the `+ Clone Git Vault` modal.
+    pub fn open_vault_clone(&mut self) {
+        self.show_settings = false;
+        self.show_identities_modal = false;
+        self.filename_template_editor = None;
+        self.git_remote_input = None;
+        self.encryption.reset();
+        self.connection_form = None;
+        self.vault_create = None;
+        self.vault_clone = Some(VaultCloneState::default());
+        self.status =
+            StatusMessage::idle("Clone a Git vault — Enter clones, Esc cancels, Tab moves focus");
+    }
+
+    /// Close the clone modal without touching the filesystem.
+    pub fn cancel_vault_clone(&mut self) {
+        if self.vault_clone.as_ref().is_some_and(|form| form.cloning) {
+            self.status = StatusMessage::warning("The clone is still running");
+            return;
+        }
+        self.vault_clone = None;
+        self.status = StatusMessage::idle("Clone cancelled");
+    }
+
+    /// Focus one row of the `+ Clone Git Vault` modal.
+    pub fn focus_vault_clone_field(&mut self, field: VaultCloneField) {
+        if let Some(form) = self.vault_clone.as_mut() {
+            form.focus(field);
+        }
+    }
+
+    /// Validate the clone form and return the URL and destination to clone.
+    ///
+    /// The returned values are handed to a background executor by the view;
+    /// [`Self::finish_clone_vault`] applies the result back on the UI thread.
+    pub fn begin_clone_vault(&mut self) -> Option<(String, PathBuf)> {
+        let form = self.vault_clone.as_ref()?;
+        if form.cloning {
+            return None;
+        }
+        let url = form.url.trim().to_owned();
+        if url.is_empty() {
+            if let Some(form) = self.vault_clone.as_mut() {
+                form.error = Some("Repository URL must not be empty".to_owned());
+            }
+            return None;
+        }
+        let name = if form.name.trim().is_empty() {
+            clone_repo_name(&url)
+        } else {
+            form.name.trim().to_owned()
+        };
+        let Some(slug) = vault_slug(&name) else {
+            if let Some(form) = self.vault_clone.as_mut() {
+                form.error = Some("Vault name must contain ASCII letters or digits".to_owned());
+            }
+            return None;
+        };
+        if self
+            .vaults
+            .iter()
+            .any(|vault| vault.name.eq_ignore_ascii_case(&name))
+        {
+            if let Some(form) = self.vault_clone.as_mut() {
+                form.error = Some(format!("a vault named '{name}' already exists"));
+            }
+            return None;
+        }
+        let dest = self.vaults_root().join(&slug);
+        if dest.exists() {
+            if let Some(form) = self.vault_clone.as_mut() {
+                form.error = Some(format!(
+                    "a vault directory already exists at {}",
+                    dest.display()
+                ));
+            }
+            return None;
+        }
+
+        if let Some(form) = self.vault_clone.as_mut() {
+            form.name = name;
+            form.cloning = true;
+            form.error = None;
+        }
+        Some((url, dest))
+    }
+
+    /// Apply a completed background `git clone` and switch to the new vault.
+    pub fn finish_clone_vault(&mut self, dest: PathBuf, result: Result<(), GitError>) {
+        match result {
+            Ok(()) => {
+                if !dest.join("vault.json").is_file() {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    let message =
+                        "the cloned repository is not a Pylora vault (no vault.json)".to_owned();
+                    if let Some(form) = self.vault_clone.as_mut() {
+                        form.cloning = false;
+                        form.error = Some(message.clone());
+                    }
+                    self.status = StatusMessage::error(format!("Clone failed: {message}"));
+                    return;
+                }
+                self.vault_clone = None;
+                let activated = self.activate_vault(dest, None);
+                if activated && !self.locked {
+                    self.status = StatusMessage::success(format!(
+                        "Cloned Git vault into {}",
+                        self.vault_root.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                let message = redact_url_credentials(&error.to_string());
+                // `git clone` can leave a partial working tree behind; remove
+                // it so the same name can be retried.
+                if dest.exists() {
+                    let _ = std::fs::remove_dir_all(&dest);
+                }
+                if let Some(form) = self.vault_clone.as_mut() {
+                    form.cloning = false;
+                    form.error = Some(message.clone());
+                }
+                self.status = StatusMessage::error(format!("Clone failed: {message}"));
+            }
+        }
     }
 
     /// Load this vault's recorded sessions from the local log store.
@@ -1060,19 +1560,31 @@ impl AppState {
         if self.show_settings {
             self.close_settings();
         } else {
+            self.show_identities_modal = false;
+            self.personal_identity_form = None;
+            self.identity_form = None;
+            self.identity_override = None;
             self.show_settings = true;
         }
     }
 
     /// Open the Settings popup on one section.
     pub fn open_settings_section(&mut self, section: SettingsSection) {
+        self.show_identities_modal = false;
+        self.personal_identity_form = None;
+        self.identity_form = None;
+        self.identity_override = None;
+        self.pending_delete_identity_id = None;
+        self.pending_delete_personal_identity_id = None;
         self.show_settings = true;
         self.settings_section = section;
+        self.git_remote_input = None;
     }
 
     /// Switch the visible Settings section without closing the popup.
     pub fn set_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
+        self.git_remote_input = None;
     }
 
     /// Close the Settings popup (Escape, backdrop click or Close button).
@@ -1083,6 +1595,7 @@ impl AppState {
     pub fn close_settings(&mut self) {
         self.show_settings = false;
         self.filename_template_editor = None;
+        self.git_remote_input = None;
         self.identity_form = None;
         self.identity_override = None;
         self.encryption.reset();
@@ -1691,7 +2204,11 @@ impl AppState {
     /// True while a modal dialog owns the keyboard.
     #[must_use]
     pub fn dialog_open(&self) -> bool {
-        self.connection_form.is_some() || self.unlock_dialog.is_some()
+        self.connection_form.is_some()
+            || self.unlock_dialog.is_some()
+            || self.vault_create.is_some()
+            || self.vault_clone.is_some()
+            || self.show_identities_modal
     }
 
     /// Open the add-connection modal, pre-scoped to the selected folder.
@@ -2029,6 +2546,16 @@ impl AppState {
             }
         } else if let Some(dialog) = self.unlock_dialog.as_mut() {
             dialog.push_str(&cleaned);
+        } else if let Some(form) = self.vault_create.as_mut() {
+            form.insert_str(&cleaned);
+        } else if let Some(form) = self.vault_clone.as_mut() {
+            form.insert_str(&cleaned);
+        } else if let Some(form) = self.personal_identity_form.as_mut() {
+            form.insert_str(&cleaned);
+        } else if let Some(form) = self.identity_form.as_mut() {
+            form.insert_str(&cleaned);
+        } else if let Some(editor) = self.identity_override.as_mut() {
+            editor.insert_str(&cleaned);
         }
     }
 
@@ -2042,6 +2569,16 @@ impl AppState {
             }
         } else if let Some(dialog) = self.unlock_dialog.as_mut() {
             dialog.clear();
+        } else if let Some(form) = self.vault_create.as_mut() {
+            form.clear_active_field();
+        } else if let Some(form) = self.vault_clone.as_mut() {
+            form.clear_active_field();
+        } else if let Some(form) = self.personal_identity_form.as_mut() {
+            form.clear_active_field();
+        } else if let Some(form) = self.identity_form.as_mut() {
+            form.clear_active_field();
+        } else if let Some(editor) = self.identity_override.as_mut() {
+            editor.clear_active_field();
         }
     }
 
@@ -2115,6 +2652,7 @@ impl AppState {
         let identity_ids = self
             .identities
             .iter()
+            .chain(self.personal_identities.iter())
             .map(|identity| identity.id)
             .collect::<Vec<_>>();
         let folders = self
@@ -2149,11 +2687,283 @@ impl AppState {
         self.overlay.identity_overrides.contains_key(&id)
     }
 
-    /// Open Settings → Identities (the connection modal's "Manage" button).
-    pub fn open_identities_settings(&mut self) {
+    /// Open the workspace Identities modal (sidebar and connection modal).
+    pub fn open_identities_modal(&mut self) {
         self.connection_form = None;
         self.key_picker_open = false;
-        self.open_settings_section(SettingsSection::Identities);
+        self.show_settings = false;
+        self.filename_template_editor = None;
+        self.git_remote_input = None;
+        self.encryption.reset();
+        self.vault_create = None;
+        self.vault_clone = None;
+        self.show_identities_modal = true;
+        self.status =
+            StatusMessage::idle("Identities — Esc closes; personal identities never enter Git");
+    }
+
+    /// Close the Identities modal and clear every open inline editor.
+    pub fn close_identities_modal(&mut self) {
+        self.show_identities_modal = false;
+        self.identity_form = None;
+        self.personal_identity_form = None;
+        self.identity_override = None;
+        self.pending_delete_identity_id = None;
+        self.pending_delete_personal_identity_id = None;
+        self.status = StatusMessage::idle("Identities closed");
+    }
+
+    /// Switch the Identities modal tab, dismissing any open editor.
+    pub fn set_identities_tab(&mut self, tab: IdentitiesTab) {
+        self.identities_tab = tab;
+        self.identity_form = None;
+        self.personal_identity_form = None;
+        self.identity_override = None;
+        self.pending_delete_identity_id = None;
+        self.pending_delete_personal_identity_id = None;
+        self.status = StatusMessage::idle(tab.label(&self.active_vault.name));
+    }
+
+    /// Sidebar label with both personal and active-vault identity counts.
+    #[must_use]
+    pub fn identities_summary(&self) -> String {
+        format!(
+            "Identities · {} personal · {} vault",
+            self.personal_identities.len(),
+            self.identities.len()
+        )
+    }
+
+    /// This user's reusable identity with `id`, if any.
+    #[must_use]
+    pub fn personal_identity(&self, id: Uuid) -> Option<&IdentityEntry> {
+        self.personal_identities
+            .iter()
+            .find(|identity| identity.id == id)
+    }
+
+    /// Resolve one active-vault identity with this user's overlay and personal
+    /// links applied, for the Identities modal's status badges.
+    #[must_use]
+    pub fn resolved_identity(&self, id: Uuid) -> Option<ResolvedIdentity> {
+        self.identity(id).map(|identity| {
+            resolve_identity_with_personal(identity, &self.overlay, &self.personal_identities)
+        })
+    }
+
+    /// Open the inline editor for a new personal identity.
+    pub fn open_personal_identity_form_add(&mut self) {
+        self.identity_form = None;
+        self.personal_identity_form = Some(IdentityFormState::new_add());
+        self.status = StatusMessage::idle(
+            "New personal identity — stored locally (0600), never pushed to Git",
+        );
+    }
+
+    /// Open the inline editor for an existing personal identity.
+    pub fn open_personal_identity_form_edit(&mut self, id: Uuid) {
+        let Some(identity) = self.personal_identity(id).cloned() else {
+            self.status = StatusMessage::error("Edit failed: personal identity not found");
+            return;
+        };
+        self.identity_form = None;
+        self.personal_identity_form = Some(IdentityFormState::new_edit(
+            &identity,
+            identity.username.as_ref(),
+            identity.secret_ref.as_ref(),
+            identity.identity_file.as_ref(),
+            identity.custom_fields.clone(),
+        ));
+        self.status = StatusMessage::idle(format!(
+            "Editing personal identity '{}' — Enter saves, Esc cancels",
+            identity.name
+        ));
+    }
+
+    /// Close the personal-identity editor without writing anything.
+    pub fn cancel_personal_identity_form(&mut self) {
+        self.personal_identity_form = None;
+        self.status = StatusMessage::idle("Personal identity edit cancelled");
+    }
+
+    /// Focus one row of the personal-identity editor.
+    pub fn focus_personal_identity_field(&mut self, field: IdentityFormField) {
+        if let Some(form) = self.personal_identity_form.as_mut() {
+            form.active_field = field;
+        }
+    }
+
+    /// Choose a personal-identity editor auth-method pill.
+    pub fn set_personal_identity_form_auth_method(
+        &mut self,
+        method: pylora_core::IdentityAuthMethod,
+    ) {
+        if let Some(form) = self.personal_identity_form.as_mut() {
+            form.active_field = IdentityFormField::AuthMethod;
+            form.auth_method = method;
+            form.error = None;
+        }
+    }
+
+    /// Validate the personal-identity editor and write it to the 0600 store.
+    pub fn save_personal_identity_form(&mut self) {
+        let Some(form) = self.personal_identity_form.clone() else {
+            return;
+        };
+        let existing = form
+            .editing_id
+            .and_then(|id| self.personal_identity(id))
+            .cloned();
+        let identity = match form.to_identity(existing.as_ref()) {
+            Ok(identity) => identity,
+            Err(error) => {
+                if let Some(form) = self.personal_identity_form.as_mut() {
+                    form.error = Some(error.clone());
+                }
+                self.status = StatusMessage::error(format!("Save failed: {error}"));
+                return;
+            }
+        };
+        let Some(store) = self.personal_identity_store.clone() else {
+            self.status =
+                StatusMessage::error("Cannot save: no personal identity store is configured");
+            return;
+        };
+        match store.upsert(identity.clone()) {
+            Ok(identities) => {
+                self.personal_identities = identities;
+                self.personal_identity_form = None;
+                self.status = StatusMessage::success(format!(
+                    "Saved personal identity '{}' — local 0600 file, never in Git",
+                    identity.name
+                ));
+            }
+            Err(error) => {
+                if let Some(form) = self.personal_identity_form.as_mut() {
+                    form.error = Some(error.to_string());
+                }
+                self.status = StatusMessage::error(format!("Save failed: {error}"));
+            }
+        }
+    }
+
+    /// Arm the two-click delete for one personal identity.
+    pub fn request_delete_personal_identity(&mut self, id: Uuid) {
+        let Some(name) = self
+            .personal_identity(id)
+            .map(|identity| identity.name.clone())
+        else {
+            self.status = StatusMessage::error("Delete failed: personal identity not found");
+            return;
+        };
+        self.pending_delete_personal_identity_id = Some(id);
+        self.status = StatusMessage::warning(format!(
+            "Confirm delete of '{name}' — this only touches your local identity file, never Git"
+        ));
+    }
+
+    /// Disarm a pending personal-identity delete.
+    pub fn cancel_delete_personal_identity(&mut self) {
+        self.pending_delete_personal_identity_id = None;
+        self.status = StatusMessage::idle("Delete cancelled");
+    }
+
+    /// Delete one personal identity from its 0600 store (never from Git).
+    pub fn delete_personal_identity(&mut self, id: Uuid) {
+        let Some(name) = self
+            .personal_identity(id)
+            .map(|identity| identity.name.clone())
+        else {
+            self.status = StatusMessage::error("Delete failed: personal identity not found");
+            return;
+        };
+        let Some(store) = self.personal_identity_store.clone() else {
+            self.status =
+                StatusMessage::error("Delete failed: no personal identity store is configured");
+            return;
+        };
+        self.pending_delete_personal_identity_id = None;
+        match store.delete(id) {
+            Ok(identities) => {
+                self.personal_identities = identities;
+                if self
+                    .personal_identity_form
+                    .as_ref()
+                    .is_some_and(|form| form.editing_id == Some(id))
+                {
+                    self.personal_identity_form = None;
+                }
+                self.status = StatusMessage::success(format!(
+                    "Removed personal identity '{name}' from your local file — Git untouched"
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Delete failed: {error}"));
+            }
+        }
+    }
+
+    /// Link (or unlink) a vault identity to one of this user's personal ones.
+    ///
+    /// Only [`LocalOverlay`] is written: the vault file, Git index and shared
+    /// repository never see the personal identity id or its bindings.
+    pub fn link_vault_identity_to_personal(&mut self, vault_id: Uuid, personal_id: Option<Uuid>) {
+        let Some(identity) = self.identity(vault_id).cloned() else {
+            self.status = StatusMessage::error("Link failed: vault identity not found");
+            return;
+        };
+        if let Some(personal_id) = personal_id
+            && self.personal_identity(personal_id).is_none()
+        {
+            self.status = StatusMessage::error("Link failed: personal identity not found");
+            return;
+        }
+        let personal_name = personal_id
+            .and_then(|id| self.personal_identity(id))
+            .map(|identity| identity.name.clone());
+
+        let existing = self
+            .overlay
+            .identity_overrides
+            .get(&vault_id)
+            .cloned()
+            .unwrap_or_default();
+        let override_entry = IdentityLocalOverride {
+            linked_personal_identity_id: personal_id,
+            username: existing.username,
+            secret_ref: existing.secret_ref,
+            identity_file: existing.identity_file,
+            custom_fields: existing.custom_fields,
+        };
+        let empty = override_entry.username.is_none()
+            && override_entry.secret_ref.is_none()
+            && override_entry.identity_file.is_none()
+            && override_entry.custom_fields.is_empty();
+        if personal_id.is_none() && empty {
+            self.overlay.identity_overrides.remove(&vault_id);
+        } else {
+            self.overlay
+                .identity_overrides
+                .insert(vault_id, override_entry);
+        }
+
+        match self.persist_overlay() {
+            Ok(()) => {
+                self.status = StatusMessage::success(match personal_name {
+                    Some(name) => format!(
+                        "Linked '{}' → '{name}' in your local overlay only (never in Git)",
+                        identity.name
+                    ),
+                    None => format!(
+                        "Cleared the personal link for '{}' — nothing was written to Git",
+                        identity.name
+                    ),
+                });
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Link failed: {error}"));
+            }
+        }
     }
 
     /// Open the inline editor for a new shared identity.
@@ -2163,6 +2973,7 @@ impl AppState {
             return;
         }
         self.identity_override = None;
+        self.personal_identity_form = None;
         self.identity_form = Some(IdentityFormState::new_add());
         self.status =
             StatusMessage::idle("New identity — Enter saves, Esc cancels, Tab moves focus");
@@ -2178,28 +2989,18 @@ impl AppState {
             self.status = StatusMessage::error("Edit failed: identity not found");
             return;
         };
-        // A shared identity is edited strictly from its Git-tracked fields.
-        // Merging this user's overlay here would write Bob's personal secret
-        // manager reference into the team-visible vault file.
-        let form = if identity.share_bindings {
-            IdentityFormState::new_edit(
-                &identity,
-                identity.username.as_ref(),
-                identity.secret_ref.as_ref(),
-                identity.identity_file.as_ref(),
-                identity.custom_fields.clone(),
-            )
-        } else {
-            let resolved = resolve_identity(&identity, &self.overlay);
-            IdentityFormState::new_edit(
-                &identity,
-                resolved.username.as_ref(),
-                resolved.secret_ref.as_ref(),
-                resolved.identity_file.as_ref(),
-                resolved.custom_fields.clone(),
-            )
-        };
+        // Editing a vault identity only ever touches the Git-tracked fields.
+        // Merging this user's overlay or linked personal identity here would
+        // write Bob's private bindings into the team-visible vault file.
+        let form = IdentityFormState::new_edit(
+            &identity,
+            identity.username.as_ref(),
+            identity.secret_ref.as_ref(),
+            identity.identity_file.as_ref(),
+            identity.custom_fields.clone(),
+        );
         self.identity_override = None;
+        self.personal_identity_form = None;
         self.identity_form = Some(form);
         self.status = StatusMessage::idle(format!(
             "Editing identity '{}' — Enter saves, Esc cancels",
@@ -2261,7 +3062,7 @@ impl AppState {
             format!("vault: add identity {}", identity.name)
         };
 
-        match self.persist_identity(&identity, &message) {
+        match self.persist_identity(&identity, &message, form.is_edit()) {
             Ok(()) => {
                 self.identity_form = None;
                 self.status = StatusMessage::success(format!(
@@ -2485,6 +3286,8 @@ impl AppState {
             form.insert_str(&cleaned);
         } else if let Some(editor) = self.identity_override.as_mut() {
             editor.insert_str(&cleaned);
+        } else if let Some(input) = self.git_remote_input.as_mut() {
+            input.push_str(&cleaned);
         } else {
             self.encryption.insert_str(&cleaned);
         }
@@ -2496,6 +3299,8 @@ impl AppState {
             form.clear_active_field();
         } else if let Some(editor) = self.identity_override.as_mut() {
             editor.clear_active_field();
+        } else if let Some(input) = self.git_remote_input.as_mut() {
+            input.clear();
         } else {
             self.encryption.reset();
         }
@@ -2507,6 +3312,8 @@ impl AppState {
             self.identity_form_key(key, typed, shift);
         } else if self.identity_override.is_some() {
             self.identity_override_key(key, typed, shift);
+        } else if self.git_remote_input.is_some() {
+            self.git_remote_key(key, typed);
         } else if self.encryption.is_active() {
             self.encryption_key(key, typed);
         }
@@ -2517,7 +3324,103 @@ impl AppState {
     pub fn settings_editor_active(&self) -> bool {
         self.identity_form.is_some()
             || self.identity_override.is_some()
+            || self.git_remote_input.is_some()
             || self.encryption.is_active()
+    }
+
+    /// Start editing the active vault's `origin` URL.
+    pub fn start_editing_git_remote(&mut self) {
+        let current = self.git_remote_url.clone().unwrap_or_default();
+        // Never put credentials from the current URL back into an editable
+        // buffer: the display row only ever shows the redacted form.
+        self.git_remote_input = Some(if redact_url_credentials(&current) == current {
+            current
+        } else {
+            String::new()
+        });
+        self.status = StatusMessage::idle(
+            "Git remote — Enter saves `origin`, Esc cancels, Ctrl+U clears the input",
+        );
+    }
+
+    /// Keep the remote input focused when its row is clicked.
+    pub fn focus_git_remote(&mut self) {
+        if self.git_remote_input.is_none() {
+            self.start_editing_git_remote();
+        }
+    }
+
+    fn git_remote_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "enter" => {
+                self.save_git_remote();
+                return;
+            }
+            "escape" => {
+                self.cancel_git_remote();
+                return;
+            }
+            _ => {}
+        }
+        let Some(input) = self.git_remote_input.as_mut() else {
+            return;
+        };
+        match key {
+            "backspace" => {
+                input.pop();
+            }
+            _ => {
+                if let Some(text) = typed {
+                    input.push_str(text);
+                }
+            }
+        }
+    }
+
+    /// Point `origin` at the typed URL (never echoed with credentials).
+    pub fn save_git_remote(&mut self) {
+        let Some(input) = self.git_remote_input.clone() else {
+            return;
+        };
+        let url = input.trim().to_owned();
+        if url.is_empty() {
+            self.status = StatusMessage::error("Git remote URL must not be empty");
+            return;
+        }
+        let result = self.git_repo().and_then(|git| {
+            git.set_remote(GIT_REMOTE, &url)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(()) => {
+                self.git_remote_url = Some(url.clone());
+                self.git_remote_input = None;
+                self.status = StatusMessage::success(format!(
+                    "Git remote origin set to {}",
+                    redact_url_credentials(&url)
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!(
+                    "Cannot save Git remote: {}",
+                    redact_url_credentials(&error)
+                ));
+            }
+        }
+    }
+
+    /// Close the Git remote editor without writing anything.
+    pub fn cancel_git_remote(&mut self) {
+        self.git_remote_input = None;
+        self.status = StatusMessage::idle("Git remote edit cancelled");
+    }
+
+    /// `origin` URL for display, with any embedded credentials redacted.
+    #[must_use]
+    pub fn git_remote_display(&self) -> String {
+        self.git_remote_url
+            .as_deref()
+            .map_or_else(|| "No remote configured".to_owned(), redact_url_credentials)
     }
 
     fn identity_form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
@@ -2596,12 +3499,17 @@ impl AppState {
     }
 
     /// Save one identity, commit it to Git, and store personal bindings locally.
-    fn persist_identity(&mut self, identity: &IdentityEntry, message: &str) -> Result<(), String> {
+    fn persist_identity(
+        &mut self,
+        identity: &IdentityEntry,
+        message: &str,
+        editing: bool,
+    ) -> Result<(), String> {
         let repository = self.repository()?;
         let path = repository
             .save_identity(identity, self.unlocked_key.as_ref().map(UnlockedKey::key))
             .map_err(|error| format!("cannot write identity: {error}"))?;
-        self.persist_identity_bindings(identity)?;
+        self.persist_identity_bindings(identity, editing)?;
         let git = self.git_repo()?;
         commit_vault(&git, &[path.as_str()], message)?;
         self.reload_catalog()?;
@@ -2610,8 +3518,19 @@ impl AppState {
     }
 
     /// Keep personal identity bindings out of Git: only the overlay may hold them.
-    fn persist_identity_bindings(&mut self, identity: &IdentityEntry) -> Result<(), String> {
+    fn persist_identity_bindings(
+        &mut self,
+        identity: &IdentityEntry,
+        editing: bool,
+    ) -> Result<(), String> {
         if identity.share_bindings {
+            return Ok(());
+        }
+        // Editing an existing vault identity only touches its Git fields. When
+        // this user already holds private bindings, leave them alone: the form
+        // deliberately starts from the stripped vault copy, and copying those
+        // empty fields over the overlay would destroy personal credentials.
+        if editing && self.overlay.identity_overrides.contains_key(&identity.id) {
             return Ok(());
         }
         self.overlay.identity_overrides.insert(
@@ -2835,6 +3754,125 @@ impl AppState {
             self.form_key(key, typed, shift);
         } else if self.unlock_dialog.is_some() {
             self.unlock_key(key, typed);
+        } else if self.vault_create.is_some() {
+            self.vault_create_key(key, typed);
+        } else if self.vault_clone.is_some() {
+            self.vault_clone_key(key, typed);
+        } else if self.show_identities_modal {
+            self.identities_key(key, typed, shift);
+        }
+    }
+
+    fn vault_create_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "escape" => {
+                self.cancel_vault_create();
+                return;
+            }
+            "enter" => {
+                self.create_vault();
+                return;
+            }
+            _ => {}
+        }
+        let Some(form) = self.vault_create.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => form.focus_next(),
+            "backspace" => form.backspace(),
+            "space" if form.active_field == VaultCreateField::Encrypt => {
+                form.encrypt = !form.encrypt;
+                form.error = None;
+            }
+            "left" | "right" if form.active_field == VaultCreateField::Encrypt => {
+                form.encrypt = !form.encrypt;
+                form.error = None;
+            }
+            _ => {
+                if let Some(text) = typed {
+                    form.insert_str(text);
+                }
+            }
+        }
+    }
+
+    fn vault_clone_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "escape" => {
+                self.cancel_vault_clone();
+                return;
+            }
+            "enter" => {
+                // The view owns the background executor and starts the clone;
+                // never flip `cloning` here without a task to finish it.
+                return;
+            }
+            _ => {}
+        }
+        let Some(form) = self.vault_clone.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => form.focus_next(),
+            "backspace" => form.backspace(),
+            _ => {
+                if let Some(text) = typed {
+                    form.insert_str(text);
+                }
+            }
+        }
+    }
+
+    fn identities_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        if key == "escape"
+            && self.personal_identity_form.is_none()
+            && self.identity_form.is_none()
+            && self.identity_override.is_none()
+        {
+            self.close_identities_modal();
+            return;
+        }
+        if self.personal_identity_form.is_some() {
+            self.personal_identity_form_key(key, typed, shift);
+        } else if self.identity_form.is_some() {
+            self.identity_form_key(key, typed, shift);
+        } else if self.identity_override.is_some() {
+            self.identity_override_key(key, typed, shift);
+        }
+    }
+
+    fn personal_identity_form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
+        match key {
+            "escape" => {
+                self.cancel_personal_identity_form();
+                return;
+            }
+            "enter" => {
+                self.save_personal_identity_form();
+                return;
+            }
+            _ => {}
+        }
+        let Some(form) = self.personal_identity_form.as_mut() else {
+            return;
+        };
+        match key {
+            "tab" => {
+                if shift {
+                    form.focus_prev_in(&IdentityFormField::PERSONAL);
+                } else {
+                    form.focus_next_in(&IdentityFormField::PERSONAL);
+                }
+            }
+            "backspace" => form.backspace(),
+            "left" => form.adjust(false),
+            "right" => form.adjust(true),
+            _ => {
+                if let Some(text) = typed {
+                    form.insert_str(text);
+                }
+            }
         }
     }
 
@@ -2959,7 +3997,7 @@ impl AppState {
         if !self.vault_encrypted {
             self.open_settings_section(SettingsSection::GitVault);
             self.status = StatusMessage::warning(
-                "Enable password encryption in Settings → Git & Vault before locking",
+                "Enable password encryption in Settings → Vault & Git before locking",
             );
             return;
         }
@@ -3269,13 +4307,22 @@ impl AppState {
         let Ok(git) = self.git_repo() else {
             self.git_history.clear();
             self.git_status.clear();
+            self.git_remote_url = None;
             return;
         };
         self.active_vault.branch = git
             .current_branch()
             .unwrap_or_else(|_| "detached".to_owned());
+        if let Some(summary) = self
+            .vaults
+            .iter_mut()
+            .find(|vault| vault.root == self.vault_root)
+        {
+            summary.branch = self.active_vault.branch.clone();
+        }
         self.git_history = git.log(20).unwrap_or_default();
         self.git_status = git.status().unwrap_or_default();
+        self.git_remote_url = git.remote_url(GIT_REMOTE).ok().flatten();
     }
 
     /// Record the outcome of a Git sync action in its own status line.
@@ -3675,15 +4722,31 @@ impl AppState {
                     .to_owned(),
             );
         };
-        let Some(identity) = self.identity(identity_id) else {
-            return Err(format!(
-                "the shared identity {identity_id} is no longer in the vault"
-            ));
+
+        // A connection can borrow a vault identity (team-safe) or point at one
+        // of this user's personal identities directly (Personal Vaults).
+        let (username, identity_file, resolved_secret_ref) = if let Some(identity) =
+            self.identity(identity_id)
+        {
+            let resolved =
+                resolve_identity_with_personal(identity, &self.overlay, &self.personal_identities);
+            (
+                resolved.username,
+                resolved.identity_file,
+                resolved.secret_ref,
+            )
+        } else if let Some(personal) = self.personal_identity(identity_id) {
+            (
+                personal.username.clone(),
+                personal.identity_file.clone(),
+                personal.secret_ref.clone(),
+            )
+        } else {
+            return Err("Identity not found".to_owned());
         };
-        let resolved = resolve_identity(identity, &self.overlay);
         let provider = secret_provider();
 
-        if let Some(username) = resolved.username {
+        if let Some(username) = username {
             effective.username = Some(match username {
                 FieldValue::Text(text) => text,
                 FieldValue::SecretRef(reference) => provider
@@ -3698,7 +4761,7 @@ impl AppState {
             });
         }
 
-        if let Some(identity_file) = resolved.identity_file {
+        if let Some(identity_file) = identity_file {
             effective.identity_file = Some(match identity_file {
                 FieldValue::Text(text) => text,
                 FieldValue::SecretRef(reference) => provider
@@ -3713,8 +4776,8 @@ impl AppState {
             });
         }
 
-        if effective.secret_ref.is_none() && resolved.secret_ref.is_some() {
-            effective.secret_ref = resolved.secret_ref;
+        if effective.secret_ref.is_none() && resolved_secret_ref.is_some() {
+            effective.secret_ref = resolved_secret_ref;
         }
 
         Ok(effective)
@@ -4397,6 +5460,84 @@ fn missing_git_identity(error: &GitError) -> bool {
         || stderr.contains("empty ident name"))
 }
 
+/// Scan `vaults_root` for subdirectories that hold a `vault.json` manifest.
+///
+/// Discovery only reads manifest and branch metadata, so encrypted vaults are
+/// listed without unlocking them. The result is sorted by display name.
+fn discover_vaults(vaults_root: &Path, active_root: &Path) -> Vec<VaultSummary> {
+    let Ok(entries) = std::fs::read_dir(vaults_root) else {
+        return Vec::new();
+    };
+    let mut vaults = Vec::new();
+    for entry in entries.flatten() {
+        let root = entry.path();
+        if !root.is_dir() || !root.join("vault.json").is_file() {
+            continue;
+        }
+        let Ok(repository) = VaultRepository::open(&root) else {
+            continue;
+        };
+        let branch = GitRepo::open(&root)
+            .ok()
+            .and_then(|git| git.current_branch().ok())
+            .unwrap_or_else(|| "detached".to_owned());
+        let manifest = repository.manifest();
+        vaults.push(VaultSummary {
+            id: manifest.vault_id,
+            name: manifest.name.clone(),
+            branch,
+            active: root == active_root,
+            root,
+            encrypted: manifest.encrypted,
+        });
+    }
+    vaults.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.root.cmp(&right.root))
+    });
+    vaults
+}
+
+/// Filesystem-safe directory name for a vault display name.
+///
+/// Only ASCII alphanumerics, `-` and `_` survive; every other separator folds
+/// into a single `-`, so the generated path can never traverse outside
+/// `vaults_root`.
+fn vault_slug(name: &str) -> Option<String> {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for character in name.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            last_dash = false;
+        } else if character == '_' {
+            slug.push('_');
+            last_dash = false;
+        } else if (character == '-' || character.is_whitespace()) && !slug.is_empty() && !last_dash
+        {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// Repository basename of a clone URL (`infra.git` → `infra`).
+fn clone_repo_name(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let last = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_owned();
+    last.strip_suffix(".git").unwrap_or(&last).to_owned()
+}
+
 #[cfg(unix)]
 fn default_vault_root() -> PathBuf {
     let data_dir = std::env::var_os("XDG_DATA_HOME")
@@ -5000,7 +6141,7 @@ mod tests {
             state
                 .status
                 .text
-                .contains("Enable password encryption in Settings → Git & Vault"),
+                .contains("Enable password encryption in Settings → Vault & Git"),
             "{}",
             state.status.text
         );
@@ -6700,16 +7841,15 @@ mod tests {
             [
                 "Terminal & Launch",
                 "Password Manager",
-                "Shared Identities",
                 "Session Logging",
-                "Git & Vault",
+                "Vault & Git",
                 "Appearance",
                 "About & Tour",
             ]
         );
         assert_eq!(SettingsSection::default(), SettingsSection::Terminal);
-        assert_eq!(SettingsSection::ALL[2], SettingsSection::Identities);
-        assert_eq!(SettingsSection::ALL[5], SettingsSection::Appearance);
+        assert_eq!(SettingsSection::ALL[2], SettingsSection::Logging);
+        assert_eq!(SettingsSection::ALL[4], SettingsSection::Appearance);
         assert_eq!(
             SettingsSection::About,
             *SettingsSection::ALL.last().expect("last section")
@@ -7037,6 +8177,39 @@ mod tests {
             .id
     }
 
+    /// Save a Team Slot (`share_bindings: false`) with no local bindings yet.
+    fn add_team_slot(state: &mut AppState, name: &str) -> Uuid {
+        state.open_identity_form_add();
+        {
+            let form = state.identity_form.as_mut().expect("identity form");
+            form.name = name.to_owned();
+            form.auth_method = pylora_core::IdentityAuthMethod::Password;
+            form.share_bindings = false;
+        }
+        state.save_identity_form();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        state
+            .identities
+            .iter()
+            .find(|identity| identity.name == name)
+            .expect("saved team slot")
+            .id
+    }
+
+    /// One personal identity with a username, secret reference and key path.
+    fn personal_identity(name: &str, username: &str, secret: &str) -> IdentityEntry {
+        IdentityEntry {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text(username.to_owned())),
+            secret_ref: Some(SecretRef::parse(secret).expect("personal secret ref")),
+            identity_file: Some(FieldValue::Text("~/.ssh/id_enterprise".to_owned())),
+            custom_fields: BTreeMap::new(),
+        }
+    }
+
     #[test]
     fn enabling_vault_encryption_seals_every_entity_and_commits_it() {
         let temp = TempDir::new("encrypt");
@@ -7226,15 +8399,32 @@ mod tests {
             state.git_status
         );
 
-        // Editing re-reads the personal bindings from the overlay.
+        // Editing a non-shared identity only exposes its stripped Git copy;
+        // local bindings are edited through the "Override Locally" editor.
         state.open_identity_form_edit(personal_id);
         {
             let form = state.identity_form.as_ref().expect("edit form");
-            assert_eq!(form.username, "bob");
-            assert_eq!(form.secret_ref, "keepassxc://~/vaults/infra.kdbx#bob");
+            assert_eq!(form.username, "");
+            assert_eq!(form.secret_ref, "");
             assert!(!form.share_bindings);
         }
-        state.cancel_identity_form();
+        state.save_identity_form();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+
+        // Saving that stripped copy must never clobber the private bindings.
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        let local = overlay
+            .identity_overrides
+            .get(&personal_id)
+            .expect("local identity bindings");
+        assert_eq!(local.username, Some(FieldValue::Text("bob".to_owned())));
+        assert_eq!(
+            local.secret_ref.as_ref().map(SecretRef::as_uri).as_deref(),
+            Some("keepassxc://~/vaults/infra.kdbx#bob")
+        );
 
         // Deleting drops the file, the commit, and the local bindings.
         let delete_before = state.git_history.len();
@@ -7419,7 +8609,7 @@ mod tests {
     #[test]
     fn closing_settings_dismisses_every_inline_editor() {
         let mut state = state();
-        state.open_settings_section(SettingsSection::Identities);
+        state.open_settings_section(SettingsSection::Logging);
         state.start_editing_filename_template();
         state.identity_form = Some(IdentityFormState::new_add());
         state.identity_override = Some(IdentityOverrideState::new(
@@ -7509,7 +8699,7 @@ mod tests {
             state
                 .effective_connection(&conn)
                 .expect_err("missing identity")
-                .contains("no longer in the vault")
+                .contains("Identity not found")
         );
         conn.identity_id = None;
         assert!(
@@ -7618,5 +8808,273 @@ mod tests {
         assert_eq!(state.status.tone, Tone::Error);
         assert_eq!(state.status.text, "Unlock the vault first");
         assert_eq!(state.pending_delete_id, None);
+    }
+
+    #[test]
+    fn switching_vaults_drops_the_previous_vmk_and_every_in_memory_trace() {
+        let temp = TempDir::new("switch-vault");
+        let (encrypted_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(encrypted_root.clone(), store.clone());
+        state.personal_identity_store =
+            Some(PersonalIdentityStore::new(temp.join("identities.json")));
+        state.personal_identities.clear();
+
+        state.open_unlock_dialog();
+        type_text(&mut state, password.expose_secret());
+        state.dialog_key("enter", None, false);
+        assert!(!state.locked, "{}", state.status.text);
+        assert!(state.unlocked_key.is_some());
+        assert_eq!(state.connections.len(), 1);
+
+        // Open forms must not survive the switch either.
+        state.connection_form = Some(ConnectionFormState::new_add(None));
+        state.identity_form = Some(IdentityFormState::new_add());
+
+        let other_root = temp.join("other");
+        let other = AppState::load_from_paths(other_root.clone(), store.clone());
+        let other_id = other.active_vault.id;
+
+        state.switch_vault(other_root.clone());
+
+        assert_eq!(state.vault_root, other_root);
+        assert!(state.unlocked_key.is_none(), "the old VMK must be dropped");
+        assert!(!state.locked);
+        assert!(!state.vault_encrypted);
+        assert!(state.connection_form.is_none());
+        assert!(state.identity_form.is_none());
+        assert!(state.identities.is_empty());
+        assert_eq!(state.connections.len(), 6);
+        assert_eq!(state.folders.len(), 6);
+        assert_eq!(state.overlay.vault_id, other_id);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: initialize default vault"
+        );
+        assert_eq!(state.vaults.len(), 2);
+        assert!(
+            state
+                .vaults
+                .iter()
+                .any(|vault| vault.root == encrypted_root && vault.encrypted)
+        );
+
+        // Switching back enters the locked state without a key or catalog.
+        state.switch_vault(encrypted_root);
+        assert!(state.locked);
+        assert!(state.vault_encrypted);
+        assert!(state.unlocked_key.is_none());
+        assert!(state.connections.is_empty());
+        assert!(state.folders.is_empty());
+        assert!(state.identities.is_empty());
+    }
+
+    #[test]
+    fn creating_a_new_encrypted_vault_initialises_commits_and_switches_to_it() {
+        let temp = TempDir::new("create-vault");
+        let vaults_root = temp.join("vaults");
+        let default_root = vaults_root.join("default");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(default_root, store);
+        state.personal_identity_store =
+            Some(PersonalIdentityStore::new(temp.join("identities.json")));
+        state.personal_identities.clear();
+        let password = "correct horse battery";
+
+        state.open_vault_create();
+        {
+            let form = state.vault_create.as_mut().expect("new vault form");
+            assert!(form.encrypt, "new vaults are encrypted by default");
+            form.name = "Team Infra".to_owned();
+            form.focus(VaultCreateField::Password);
+            form.insert_str(password);
+            form.focus(VaultCreateField::Confirm);
+            form.insert_str(password);
+        }
+        state.create_vault();
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        let root = vaults_root.join("team-infra");
+        assert_eq!(state.vault_root, root);
+        assert_eq!(state.active_vault.name, "Team Infra");
+        assert!(state.vault_encrypted);
+        assert!(!state.locked);
+        assert!(state.unlocked_key.is_some());
+        assert!(root.join("vault.json").is_file());
+        assert!(root.join("vault.key.json").is_file());
+        assert!(root.join(".git").is_dir());
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: initialize encrypted vault"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        assert!(state.vault_create.is_none());
+        assert!(
+            state
+                .vaults
+                .iter()
+                .any(|vault| vault.root == root && vault.active && vault.encrypted)
+        );
+        assert!(
+            state
+                .vaults
+                .iter()
+                .any(|vault| vault.name == "default" && !vault.encrypted)
+        );
+
+        // Duplicate names are rejected and leave no second directory behind.
+        state.open_vault_create();
+        {
+            let form = state.vault_create.as_mut().expect("new vault form");
+            form.name = "team infra".to_owned();
+            form.encrypt = false;
+        }
+        state.create_vault();
+        assert_eq!(state.status.tone, Tone::Error);
+        let form = state.vault_create.as_ref().expect("form stays open");
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("already exists")),
+            "{:?}",
+            form.error
+        );
+    }
+
+    #[test]
+    fn linking_a_team_slot_resolves_personal_bindings_without_touching_git() {
+        let temp = TempDir::new("team-slot-link");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        state.personal_identity_store =
+            Some(PersonalIdentityStore::new(temp.join("identities.json")));
+        state.personal_identities.clear();
+
+        let slot_id = add_team_slot(&mut state, "Corp LDAP");
+
+        state.open_identities_modal();
+        state.set_identities_tab(IdentitiesTab::Personal);
+        state.open_personal_identity_form_add();
+        {
+            let form = state
+                .personal_identity_form
+                .as_mut()
+                .expect("personal form");
+            form.name = "My Enterprise LDAP".to_owned();
+            form.auth_method = pylora_core::IdentityAuthMethod::Password;
+            form.username = "mleadm".to_owned();
+            form.secret_ref = "op://Personal/Corp LDAP/password".to_owned();
+            form.identity_file = "~/.ssh/id_enterprise".to_owned();
+        }
+        state.save_personal_identity_form();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        let personal_id = state.personal_identities[0].id;
+        assert_eq!(state.personal_identities[0].name, "My Enterprise LDAP");
+
+        state.link_vault_identity_to_personal(slot_id, Some(personal_id));
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            state.git_status.is_empty(),
+            "linking must not dirty Git: {:?}",
+            state.git_status
+        );
+
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        let local = overlay
+            .identity_overrides
+            .get(&slot_id)
+            .expect("linked override");
+        assert_eq!(local.linked_personal_identity_id, Some(personal_id));
+        assert!(local.username.is_none(), "only the link id is written");
+        assert!(local.secret_ref.is_none());
+
+        // The vault file and its whole Git history stay free of personal data.
+        let raw = std::fs::read_to_string(
+            vault_root
+                .join("identities")
+                .join(format!("{slot_id}.json")),
+        )
+        .expect("team slot file");
+        assert!(!raw.contains("mleadm"), "{raw}");
+        assert!(!raw.contains("My Enterprise LDAP"), "{raw}");
+        assert!(!raw.contains("Personal/Corp LDAP"), "{raw}");
+        assert!(!raw.contains("linked_personal_identity_id"), "{raw}");
+        let history = git_cli(&vault_root, &["log", "-p", "--all"]);
+        assert!(!history.contains("mleadm"), "{history}");
+        assert!(!history.contains("My Enterprise LDAP"), "{history}");
+        assert!(!history.contains("Personal/Corp LDAP"), "{history}");
+
+        // Launch resolution applies the linked personal identity.
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.auth_method = Some(AuthMethod::SharedIdentity);
+        conn.identity_id = Some(slot_id);
+        conn.username = None;
+        conn.secret_ref = None;
+        conn.identity_file = None;
+        let effective = state
+            .effective_connection(&conn)
+            .expect("linked personal identity resolves");
+        assert_eq!(effective.username.as_deref(), Some("mleadm"));
+        assert_eq!(
+            effective
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("op://Personal/Corp LDAP/password")
+        );
+        assert_eq!(
+            effective.identity_file.as_deref(),
+            Some("~/.ssh/id_enterprise")
+        );
+
+        // One click clears the link again, still without touching Git.
+        state.link_vault_identity_to_personal(slot_id, None);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        let overlay = store
+            .load(state.active_vault.id)
+            .expect("overlay")
+            .expect("overlay file");
+        assert!(!overlay.identity_overrides.contains_key(&slot_id));
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+    }
+
+    #[test]
+    fn a_personal_vault_connection_can_reference_a_personal_identity_directly() {
+        let mut state = state();
+        let personal = personal_identity(
+            "My Enterprise LDAP",
+            "mleadm",
+            "op://Personal/Corp LDAP/password",
+        );
+        let personal_id = personal.id;
+        state.personal_identities = vec![personal];
+
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.auth_method = Some(AuthMethod::SharedIdentity);
+        conn.identity_id = Some(personal_id);
+        conn.username = None;
+        conn.secret_ref = None;
+        conn.identity_file = None;
+
+        let effective = state
+            .effective_connection(&conn)
+            .expect("personal identity resolves directly");
+        assert_eq!(effective.username.as_deref(), Some("mleadm"));
+        assert_eq!(
+            effective
+                .secret_ref
+                .as_ref()
+                .map(SecretRef::as_uri)
+                .as_deref(),
+            Some("op://Personal/Corp LDAP/password")
+        );
+        assert_eq!(
+            effective.identity_file.as_deref(),
+            Some("~/.ssh/id_enterprise")
+        );
     }
 }

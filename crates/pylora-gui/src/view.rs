@@ -15,17 +15,27 @@ use gpui::{
 use crate::dialogs::{
     ConnectionFormState, EncryptionField, FormField, IdentityFormField, IdentityFormState,
     IdentityOverrideState, SECRET_SCHEMES, SecretAttributeKind, SecretPickerInput,
-    SecretPickerState, UnlockDialogState, auth_method_label, identity_auth_label,
-    secret_scheme_label,
+    SecretPickerState, UnlockDialogState, VaultCloneField, VaultCloneState, VaultCreateField,
+    VaultCreateState, auth_method_label, identity_auth_label, secret_scheme_label,
 };
 use crate::palette::{CommandPaletteState, PaletteItem};
 use crate::settings::{FONT_FAMILIES, PasswordManagerChoice};
 use crate::state::{
-    AppState, InspectorTab, OverlayBinding, ProtocolFilter, SettingsSection, Tone,
+    AppState, IdentitiesTab, InspectorTab, OverlayBinding, ProtocolFilter, SettingsSection, Tone,
     log_layout_label, probe_all_providers_blocking, protocol_label,
 };
 use crate::theme::{self, ThemePreset};
+use pylora_git::GitRepo;
 use pylora_logging::LogFolderLayout;
+
+/// Which identity list an inline editor writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityFormScope {
+    /// Git-tracked identities of the active vault.
+    Vault,
+    /// This user's local personal identities.
+    Personal,
+}
 
 /// Which splitter handle is being dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +329,8 @@ impl PyloraApp {
                 } else {
                     rgb(theme::muted())
                 };
+                let root = vault.root.clone();
+                let icon = if vault.encrypted { "🔒" } else { "🔓" };
                 vaults = vaults.child(
                     div()
                         .id(("vault", index))
@@ -329,6 +341,7 @@ impl PyloraApp {
                         .px_2()
                         .py_1()
                         .rounded_sm()
+                        .cursor_pointer()
                         .bg(if active {
                             rgb(theme::surface())
                         } else {
@@ -340,20 +353,105 @@ impl PyloraApp {
                         } else {
                             rgb(theme::muted())
                         })
+                        .hover(|style| style.bg(rgb(theme::surface())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.switch_vault(root.clone());
+                            cx.notify();
+                        }))
+                        .child(div().flex_none().text_color(color).child(icon))
                         .child(
                             div()
-                                .text_color(color)
-                                .child(if active { "●" } else { "○" }),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(vault.name.clone()),
                         )
-                        .child(div().flex_1().child(vault.name.clone()))
                         .child(
                             div()
+                                .flex_none()
+                                .text_color(if vault.encrypted {
+                                    rgb(theme::green())
+                                } else {
+                                    rgb(theme::muted())
+                                })
+                                .child(if vault.encrypted {
+                                    "Encrypted"
+                                } else {
+                                    "Plaintext"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
                                 .text_color(rgb(theme::muted()))
                                 .child(vault.branch.clone()),
                         ),
                 );
             }
+            vaults = vaults.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pt_1()
+                    .child(
+                        settings_pill(("vault-new", 0), "+ New Vault", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.open_vault_create();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        settings_pill(("vault-clone", 0), "+ Clone Git", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.state.open_vault_clone();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
         }
+
+        // Workspace identities live right below the vault list rather than in
+        // global Settings: personal identities span every vault.
+        vaults = vaults.child(
+            div()
+                .id("identities-button")
+                .mt_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(theme::surface()))
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .hover(|style| style.border_color(rgb(theme::accent())))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.open_identities_modal();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(self.state.identities_summary()),
+                ),
+        );
 
         // Middle: the hierarchical folder tree, plus the virtual discovered folder.
         let mut folders = div()
@@ -1503,7 +1601,6 @@ impl PyloraApp {
         let content = match section {
             SettingsSection::Terminal => self.terminal_settings_card(cx),
             SettingsSection::PasswordManager => self.password_manager_settings_card(cx),
-            SettingsSection::Identities => self.identities_settings_card(cx),
             SettingsSection::Logging => self.logging_settings_card(cx),
             SettingsSection::GitVault => self.git_settings_card(cx),
             SettingsSection::Appearance => self.appearance_settings_card(cx),
@@ -1657,43 +1754,293 @@ impl PyloraApp {
             )
     }
 
-    /// Shared Identities: XPipe-style list with local-only personal bindings.
-    fn identities_settings_card(&self, cx: &mut Context<Self>) -> Div {
-        let mut card = settings_card("Shared Identities")
+    /// Workspace Identities modal: personal identities plus active-vault ones.
+    fn identities_modal(&self, cx: &mut Context<Self>) -> Div {
+        let mut tabs = div().flex().flex_row().items_center().gap_2().flex_wrap();
+        for (index, tab) in IdentitiesTab::ALL.into_iter().enumerate() {
+            let active = self.state.identities_tab == tab;
+            tabs = tabs.child(
+                settings_pill(
+                    ("identities-tab", index),
+                    &tab.label(&self.state.active_vault.name),
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.set_identities_tab(tab);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let content = match self.state.identities_tab {
+            IdentitiesTab::Personal => self.identities_personal_tab(cx),
+            IdentitiesTab::Vault => self.identities_vault_tab(cx),
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(gpui::black().opacity(0.72))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_identities_modal();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("identities-modal")
+                    .w_full()
+                    .h_full()
+                    .max_w(px(1080.))
+                    .max_h(px(780.))
+                    .min_w(px(620.))
+                    .min_h(px(420.))
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(theme::panel()))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .px_5()
+                            .py_4()
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(rgb(theme::border()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::text()))
+                                            .child("Identities"),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                                        "Personal identities stay local; vault identities \
+                                                 stay in Git.",
+                                    )),
+                            )
+                            .child(
+                                settings_pill(("close-identities", 0), "Close (Esc)", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.close_identities_modal();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().px_5().py_3().flex_none().child(tabs))
+                    .child(
+                        div()
+                            .id("identities-content")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .px_5()
+                            .pb_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(content),
+                    ),
+            )
+    }
+
+    /// Personal identities: reusable across every vault, never in Git.
+    fn identities_personal_tab(&self, cx: &mut Context<Self>) -> Div {
+        let mut tab = div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(div().text_xs().text_color(rgb(theme::muted())).child(
-                "An identity holds one username, secret reference and key path. Shared ones \
-                 are committed to Git; personal bindings stay in your local overlay.",
+                "Stored locally (~/.config/pylora/identities.json, 0600) — never pushed to \
+                 Git. Reusable across your Personal Vault and every Shared Team Vault.",
             ))
             .child(
-                settings_pill(("identity-new", 0), "+ New Identity", false).on_click(cx.listener(
-                    |this, _, _, cx| {
+                settings_pill(
+                    ("personal-identity-new", 0),
+                    "+ New Personal Identity",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.open_personal_identity_form_add();
+                    cx.notify();
+                })),
+            );
+
+        if self.state.personal_identities.is_empty() {
+            tab = tab.child(empty_state(
+                "No personal identities yet — create one to reuse across every vault.",
+            ));
+        }
+
+        for (index, identity) in self.state.personal_identities.iter().enumerate() {
+            tab = tab.child(self.personal_identity_row(index, identity, cx));
+        }
+        if let Some(form) = self.state.personal_identity_form.as_ref() {
+            tab = tab.child(self.identity_form_panel(form, IdentityFormScope::Personal, cx));
+        }
+        tab
+    }
+
+    /// Vault identities: one-click personal linking, Git-safe editing.
+    fn identities_vault_tab(&self, cx: &mut Context<Self>) -> Div {
+        let mut tab = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "Scoped to this vault. Link any Team Slot to one of your Personal Identities \
+                 in 1 click — zero personal data enters Git.",
+            ))
+            .child(
+                settings_pill(("identity-new", 0), "+ New Vault Identity", false).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.state.open_identity_form_add();
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             );
 
         if self.state.identities.is_empty() {
-            card = card.child(empty_state(
-                "No identities yet — create one to share a login across connections.",
+            tab = tab.child(empty_state(
+                "No identities in this vault yet — create one to share a login across connections.",
             ));
         }
 
         for (index, identity) in self.state.identities.iter().enumerate() {
-            card = card.child(self.identity_row(index, identity, cx));
+            tab = tab.child(self.vault_identity_row(index, identity, cx));
         }
-
         if self.state.identity_override.is_some() {
-            card = card.child(self.identity_override_panel(cx));
+            tab = tab.child(self.identity_override_panel(cx));
         }
-        if self.state.identity_form.is_some() {
-            card = card.child(self.identity_form_panel(cx));
+        if let Some(form) = self.state.identity_form.as_ref() {
+            tab = tab.child(self.identity_form_panel(form, IdentityFormScope::Vault, cx));
         }
-        card
+        tab
     }
 
-    /// One identity row: name, auth/share/override badges, and its actions.
-    fn identity_row(
+    /// One personal identity row: local badge, Edit and two-click Delete.
+    fn personal_identity_row(
+        &self,
+        index: usize,
+        identity: &pylora_core::IdentityEntry,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = identity.id;
+        let confirming = self.state.pending_delete_personal_identity_id == Some(id);
+        let surface: Hsla = rgb(theme::surface()).into();
+        let badges = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(badge(
+                identity_auth_label(identity.auth_method),
+                rgb(theme::accent()).into(),
+                surface,
+            ))
+            .child(badge(
+                "Personal · all vaults",
+                rgb(theme::green()).into(),
+                surface,
+            ));
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_none()
+            .child(
+                settings_pill(("personal-identity-edit", index), "Edit", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.open_personal_identity_form_edit(id);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                settings_pill(
+                    ("personal-identity-delete", index),
+                    if confirming {
+                        "Confirm Delete"
+                    } else {
+                        "Delete"
+                    },
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.state.pending_delete_personal_identity_id == Some(id) {
+                        this.state.delete_personal_identity(id);
+                    } else {
+                        this.state.request_delete_personal_identity(id);
+                    }
+                    cx.notify();
+                })),
+            );
+        if confirming {
+            actions = actions.child(
+                settings_pill(("personal-identity-delete-cancel", index), "Cancel", false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.cancel_delete_personal_identity();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .id(("personal-identity", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme::canvas()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(identity.name.clone()),
+                    )
+                    .child(badges),
+            )
+            .child(actions)
+    }
+
+    /// One vault identity row: Git/share badges, resolved badge, link pills.
+    fn vault_identity_row(
         &self,
         index: usize,
         identity: &pylora_core::IdentityEntry,
@@ -1702,6 +2049,7 @@ impl PyloraApp {
         let id = identity.id;
         let overridden = self.state.has_identity_override(id);
         let confirming = self.state.pending_delete_identity_id == Some(id);
+        let resolved = self.state.resolved_identity(id);
         let surface: Hsla = rgb(theme::surface()).into();
 
         let mut badges = div().flex().flex_row().items_center().gap_1().child(badge(
@@ -1713,13 +2061,75 @@ impl PyloraApp {
             badges.child(badge("Shared in Git", rgb(theme::green()).into(), surface))
         } else {
             badges.child(badge(
-                "Personal Overlay",
+                "Team Slot (Local)",
                 rgb(theme::amber()).into(),
                 surface,
             ))
         };
-        if overridden {
+        if let Some(name) = resolved
+            .as_ref()
+            .and_then(|resolved| resolved.linked_personal_identity_name.clone())
+        {
+            badges = badges.child(badge(
+                format!("Linked → {name}"),
+                rgb(theme::green()).into(),
+                surface,
+            ));
+        } else if resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.has_local_override)
+        {
             badges = badges.child(badge("Local Override", rgb(theme::green()).into(), surface));
+        } else {
+            badges = badges.child(badge("Shared", rgb(theme::muted()).into(), surface));
+        }
+
+        let linked = self
+            .state
+            .overlay
+            .identity_overrides
+            .get(&id)
+            .and_then(|local| local.linked_personal_identity_id);
+        let mut link_pills = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::muted()))
+                    .child("Link Personal:"),
+            )
+            .child(
+                settings_pill(
+                    ("identity-link-none", index * 1000 + 999),
+                    "None",
+                    linked.is_none(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.link_vault_identity_to_personal(id, None);
+                    cx.notify();
+                })),
+            );
+        for (personal_index, personal) in self.state.personal_identities.iter().enumerate() {
+            let personal_id = personal.id;
+            let selected = linked == Some(personal_id);
+            let label = personal.name.clone();
+            link_pills = link_pills.child(
+                settings_pill(
+                    ("identity-link", index * 1000 + personal_index),
+                    &label,
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .link_vault_identity_to_personal(id, Some(personal_id));
+                    cx.notify();
+                })),
+            );
         }
 
         let mut actions = div()
@@ -1786,12 +2196,10 @@ impl PyloraApp {
         div()
             .id(("identity", index))
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap_2()
             .px_2()
-            .py_1()
+            .py_1p5()
             .rounded_sm()
             .bg(rgb(theme::canvas()))
             .border_1()
@@ -1799,19 +2207,28 @@ impl PyloraApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::text()))
-                            .child(identity.name.clone()),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(identity.name.clone()),
+                            )
+                            .child(badges),
                     )
-                    .child(badges),
+                    .child(actions),
             )
-            .child(actions)
+            .child(link_pills)
     }
 
     /// Inline local-override editor: personal bindings, never committed to Git.
@@ -1928,18 +2345,38 @@ impl PyloraApp {
     }
 
     /// Inline new/edit identity editor (shared in Git or personal overlay).
-    fn identity_form_panel(&self, cx: &mut Context<Self>) -> Div {
-        let Some(form) = self.state.identity_form.as_ref() else {
-            return div();
+    fn identity_form_panel(
+        &self,
+        form: &IdentityFormState,
+        scope: IdentityFormScope,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let fields: &[IdentityFormField] = match scope {
+            IdentityFormScope::Vault => &IdentityFormField::ALL,
+            IdentityFormScope::Personal => &IdentityFormField::PERSONAL,
         };
         let mut rows = div().flex().flex_col().gap_2();
-        for field in IdentityFormField::ALL {
+        for field in fields.iter().copied() {
             if matches!(field, IdentityFormField::Save | IdentityFormField::Cancel) {
                 continue;
             }
-            rows = rows.child(self.identity_form_row(form, field, cx));
+            rows = rows.child(self.identity_form_row(form, field, scope, cx));
         }
 
+        let (save_id, cancel_id, title) = match scope {
+            IdentityFormScope::Vault => {
+                ("identity-form-save", "identity-form-cancel", form.title())
+            }
+            IdentityFormScope::Personal => (
+                "personal-identity-form-save",
+                "personal-identity-form-cancel",
+                if form.is_edit() {
+                    "Edit Personal Identity"
+                } else {
+                    "New Personal Identity"
+                },
+            ),
+        };
         let mut panel = div()
             .flex()
             .flex_col()
@@ -1954,7 +2391,7 @@ impl PyloraApp {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::accent()))
-                    .child(form.title()),
+                    .child(title),
             )
             .child(rows);
         if let Some(error) = form.error.as_deref() {
@@ -1967,20 +2404,30 @@ impl PyloraApp {
                 .items_center()
                 .gap_2()
                 .child(
-                    settings_pill(("identity-form-save", 0), "Save Identity", true).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.state.save_identity_form();
+                    settings_pill((save_id, 0), "Save Identity", true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            match scope {
+                                IdentityFormScope::Vault => this.state.save_identity_form(),
+                                IdentityFormScope::Personal => {
+                                    this.state.save_personal_identity_form()
+                                }
+                            }
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .child(
-                    settings_pill(("identity-form-cancel", 0), "Cancel", false).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.state.cancel_identity_form();
+                    settings_pill((cancel_id, 0), "Cancel", false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            match scope {
+                                IdentityFormScope::Vault => this.state.cancel_identity_form(),
+                                IdentityFormScope::Personal => {
+                                    this.state.cancel_personal_identity_form()
+                                }
+                            }
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .child(
                     div()
@@ -1995,6 +2442,7 @@ impl PyloraApp {
         &self,
         form: &IdentityFormState,
         field: IdentityFormField,
+        scope: IdentityFormScope,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let active = form.active_field == field;
@@ -2016,7 +2464,10 @@ impl PyloraApp {
                 rgb(theme::border())
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.focus_identity_field(field);
+                match scope {
+                    IdentityFormScope::Vault => this.state.focus_identity_field(field),
+                    IdentityFormScope::Personal => this.state.focus_personal_identity_field(field),
+                }
                 cx.notify();
             }))
             .child(
@@ -2052,7 +2503,14 @@ impl PyloraApp {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.state.set_identity_form_auth_method(method);
+                            match scope {
+                                IdentityFormScope::Vault => {
+                                    this.state.set_identity_form_auth_method(method)
+                                }
+                                IdentityFormScope::Personal => {
+                                    this.state.set_personal_identity_form_auth_method(method)
+                                }
+                            }
                             cx.notify();
                         })),
                     );
@@ -2078,11 +2536,18 @@ impl PyloraApp {
                                 },
                                 shared,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.toggle_identity_form_share();
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    match scope {
+                                        IdentityFormScope::Vault => {
+                                            this.state.toggle_identity_form_share()
+                                        }
+                                        IdentityFormScope::Personal => {}
+                                    }
+                                    cx.notify();
+                                },
+                            )),
                         )
                         .child(
                             div()
@@ -2143,9 +2608,11 @@ impl PyloraApp {
         value
     }
 
-    /// Git & Vault: repository facts, encryption at rest, and sync actions.
+    /// Vault & Git: repository facts, encryption at rest, and sync actions.
     fn git_settings_card(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.state.git_status.len();
+        let remote_active = self.state.git_remote_input.is_some();
+        let remote_input = self.state.git_remote_input.clone().unwrap_or_default();
         let encryption = if self.state.vault_encrypted {
             settings_card("Encryption at rest")
                 .child(field_row(
@@ -2185,12 +2652,13 @@ impl PyloraApp {
             .flex_col()
             .gap_3()
             .child(
-                settings_card("Git & Vault")
+                settings_card("Vault & Git")
                     .child(field_row(
                         "Vault path",
                         self.state.vault_root.display().to_string(),
                     ))
                     .child(field_row("Branch", self.state.active_vault.branch.clone()))
+                    .child(field_row("origin", self.state.git_remote_display()))
                     .child(field_row(
                         "Working tree",
                         if changes == 0 {
@@ -2199,6 +2667,86 @@ impl PyloraApp {
                             format!("{changes} changed file(s)")
                         },
                     ))
+                    .when(remote_active, |this| {
+                        this.child(
+                            div()
+                                .id("git-remote-input")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(theme::surface()))
+                                .border_1()
+                                .border_color(rgb(theme::accent()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.focus_git_remote();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_family("monospace")
+                                        .text_xs()
+                                        .text_color(if remote_input.is_empty() {
+                                            rgb(theme::muted())
+                                        } else {
+                                            rgb(theme::text())
+                                        })
+                                        .child(if remote_input.is_empty() {
+                                            "git@github.com:org/vault.git".to_owned()
+                                        } else {
+                                            remote_input.clone()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(theme::accent()))
+                                        .child("▌"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when(remote_active, |this| {
+                                this.child(
+                                    settings_pill(("git-remote-save", 0), "Save Remote", true)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.save_git_remote();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    settings_pill(("git-remote-cancel", 0), "Cancel", false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.cancel_git_remote();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(!remote_active, |this| {
+                                this.child(
+                                    settings_pill(("git-remote-edit", 0), "Edit Remote URL", false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.start_editing_git_remote();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
                     .child(self.git_action_buttons("settings-git-action", cx))
                     .child(self.git_status_line())
                     .child(div().text_xs().text_color(rgb(theme::muted())).child(
@@ -3690,9 +4238,272 @@ impl PyloraApp {
         if let Some(dialog) = self.state.unlock_dialog.as_ref() {
             return Some(self.unlock_modal(dialog, cx).into_any_element());
         }
+        if let Some(form) = self.state.vault_create.as_ref() {
+            return Some(self.vault_create_modal(form, cx).into_any_element());
+        }
+        if let Some(form) = self.state.vault_clone.as_ref() {
+            return Some(self.vault_clone_modal(form, cx).into_any_element());
+        }
+        if self.state.show_identities_modal {
+            return Some(self.identities_modal(cx).into_any_element());
+        }
         self.state
             .show_settings
             .then(|| self.settings_modal(cx).into_any_element())
+    }
+
+    /// Start a background clone for the open `+ Clone Git Vault` modal.
+    fn start_clone_vault(&mut self, cx: &mut Context<Self>) {
+        let Some((url, dest)) = self.state.begin_clone_vault() else {
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let clone_dest = dest.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { GitRepo::clone_repo(&url, &clone_dest).map(|_repo| ()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.finish_clone_vault(dest, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `+ New Vault`: name, encryption (on by default), password, remote.
+    fn vault_create_modal(&self, form: &VaultCreateState, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap_2();
+        for field in VaultCreateField::ALL {
+            if matches!(
+                field,
+                VaultCreateField::Password | VaultCreateField::Confirm
+            ) && !form.encrypt
+            {
+                continue;
+            }
+            let active = form.active_field == field;
+            let mut row = div()
+                .id(("vault-create-field", field.index()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(theme::canvas()))
+                .border_1()
+                .border_color(if active {
+                    rgb(theme::accent())
+                } else {
+                    rgb(theme::border())
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.focus_vault_create_field(field);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(if active {
+                            rgb(theme::accent())
+                        } else {
+                            rgb(theme::muted())
+                        })
+                        .child(field.label()),
+                );
+            let value = match field {
+                VaultCreateField::Encrypt => String::new(),
+                VaultCreateField::Name => form.name.clone(),
+                VaultCreateField::Password | VaultCreateField::Confirm => {
+                    if form.is_empty(field) {
+                        String::new()
+                    } else {
+                        form.masked(field)
+                    }
+                }
+                VaultCreateField::RemoteUrl => form.remote_url.clone(),
+            };
+            row = match field {
+                VaultCreateField::Encrypt => row.child(
+                    settings_pill(
+                        ("vault-create-encrypt", 0),
+                        if form.encrypt {
+                            "Encrypt at rest · ON"
+                        } else {
+                            "Encrypt at rest · OFF"
+                        },
+                        form.encrypt,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.toggle_vault_create_encryption();
+                        cx.notify();
+                    })),
+                ),
+                _ => row.child(self.identity_text_value(&value, field.placeholder(), active)),
+            };
+            rows = rows.child(row);
+        }
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "Encrypted by default: every entity is sealed with XChaCha20-Poly1305 \
+                 (Argon2id-wrapped VMK) before the first commit.",
+            ))
+            .child(rows);
+        if let Some(error) = form.error.as_deref() {
+            content = content.child(banner(error, rgb(theme::red()).into()));
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    settings_pill(("vault-create-cancel", 0), "Cancel", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.cancel_vault_create();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    settings_pill(("vault-create-submit", 0), "Create Vault", true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.create_vault();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+
+        modal_shell(
+            "New Vault",
+            "A Git repository under the Pylora vaults folder",
+            px(560.),
+            content,
+        )
+    }
+
+    /// `+ Clone Git Vault`: URL, optional name, background `git clone`.
+    fn vault_clone_modal(&self, form: &VaultCloneState, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap_2();
+        for field in VaultCloneField::ALL {
+            let active = form.active_field == field;
+            let text = form.text(field);
+            rows = rows.child(
+                div()
+                    .id(("vault-clone-field", field as usize))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::canvas()))
+                    .border_1()
+                    .border_color(if active {
+                        rgb(theme::accent())
+                    } else {
+                        rgb(theme::border())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.focus_vault_clone_field(field);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(if active {
+                                rgb(theme::accent())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .child(field.label()),
+                    )
+                    .child(self.identity_text_value(text, field.placeholder(), active)),
+            );
+        }
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().text_color(rgb(theme::muted())).child(
+                "The clone lands in its own 0700 working tree and opens with its branch, \
+                 overlay and Git status loaded.",
+            ))
+            .child(rows);
+        if form.cloning {
+            content = content.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::accent()))
+                    .text_xs()
+                    .text_color(rgb(theme::accent()))
+                    .child("Cloning repository…"),
+            );
+        }
+        if let Some(error) = form.error.as_deref() {
+            content = content.child(banner(error, rgb(theme::red()).into()));
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    settings_pill(("vault-clone-cancel", 0), "Cancel", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.cancel_vault_clone();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    settings_pill(
+                        ("vault-clone-submit", 0),
+                        if form.cloning {
+                            "Cloning…"
+                        } else {
+                            "Clone Git Vault"
+                        },
+                        !form.cloning,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_clone_vault(cx);
+                        cx.notify();
+                    })),
+                ),
+        );
+
+        modal_shell(
+            "Clone Git Vault",
+            "Clone a shared team vault from GitHub, GitLab or Gitea",
+            px(620.),
+            content,
+        )
     }
 
     fn connection_form_modal(&self, form: &ConnectionFormState, cx: &mut Context<Self>) -> Div {
@@ -3963,7 +4774,43 @@ impl PyloraApp {
                             .child(identity.name.clone()),
                     );
                 }
-                if self.state.identities.is_empty() {
+                for (index, identity) in self.state.personal_identities.iter().enumerate() {
+                    let identity_id = identity.id;
+                    let selected = shared && form.identity_id == Some(identity_id);
+                    pills = pills.child(
+                        div()
+                            .id(("form-personal-identity", index))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected {
+                                rgb(theme::panel())
+                            } else {
+                                rgb(theme::canvas())
+                            })
+                            .text_color(if selected {
+                                rgb(theme::green())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgb(theme::green())
+                            } else {
+                                rgb(theme::border())
+                            })
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.set_form_identity(identity_id);
+                                cx.notify();
+                            }))
+                            .child(format!("{} · Personal", identity.name)),
+                    );
+                }
+                if self.state.identities.is_empty() && self.state.personal_identities.is_empty() {
                     pills = pills.child(
                         div()
                             .text_xs()
@@ -3988,7 +4835,7 @@ impl PyloraApp {
                         .hover(|style| style.bg(rgb(theme::surface())))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.state.open_identities_settings();
+                            this.state.open_identities_modal();
                             cx.notify();
                         }))
                         .child("Manage Identities…"),
@@ -5123,6 +5970,11 @@ impl Render for PyloraApp {
                             // while Ctrl or Cmd is held.
                             return;
                         }
+                        cx.notify();
+                        return;
+                    }
+                    if this.state.vault_clone.is_some() && keystroke.key.as_str() == "enter" {
+                        this.start_clone_vault(cx);
                         cx.notify();
                         return;
                     }
