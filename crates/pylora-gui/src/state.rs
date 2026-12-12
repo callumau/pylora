@@ -267,12 +267,12 @@ impl Default for PaneLayout {
 }
 
 impl PaneLayout {
-    /// Default navigator width (`240px`).
-    pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+    /// Default navigator width (`268px`).
+    pub const DEFAULT_SIDEBAR_WIDTH: f32 = 268.0;
     /// Default inspector width (`340px`).
     pub const DEFAULT_INSPECTOR_WIDTH: f32 = 340.0;
     /// Narrowest navigator width that keeps the folder tree readable.
-    pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+    pub const MIN_SIDEBAR_WIDTH: f32 = 220.0;
     /// Widest navigator width that keeps the center table usable.
     pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
     /// Narrowest inspector width that keeps `field_row` labels readable.
@@ -2871,6 +2871,110 @@ impl AppState {
             }
             Err(error) => {
                 self.status = StatusMessage::error(format!("Move failed: {error}"));
+            }
+        }
+    }
+
+    /// Drop `dragged_id` onto `target_id`'s sibling slot (drag and drop).
+    ///
+    /// Only folders sharing the same `parent_id` reorder: the dragged folder
+    /// lands directly before the drop target. `sort_order` is normalized to
+    /// `0, 1, 2, …`, every folder whose order changed is saved, and all of them
+    /// land in one commit before the catalog is reloaded.
+    pub fn reorder_folder_before(&mut self, dragged_id: Uuid, target_id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(dragged) = self
+            .folders
+            .iter()
+            .find(|folder| folder.id == dragged_id)
+            .cloned()
+        else {
+            self.status = StatusMessage::error("Reorder failed: folder not found");
+            return;
+        };
+        let Some(target) = self
+            .folders
+            .iter()
+            .find(|folder| folder.id == target_id)
+            .cloned()
+        else {
+            self.status = StatusMessage::error("Reorder failed: folder not found");
+            return;
+        };
+        if dragged.parent_id != target.parent_id {
+            self.status = StatusMessage::error("Reorder failed: folders must share a parent");
+            return;
+        }
+
+        let mut siblings = self
+            .folders
+            .iter()
+            .filter(|folder| folder.parent_id == dragged.parent_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        sort_sibling_folders(&mut siblings);
+        let Some(from) = siblings.iter().position(|folder| folder.id == dragged_id) else {
+            self.status = StatusMessage::error("Reorder failed: folder not found");
+            return;
+        };
+        let Some(to) = siblings.iter().position(|folder| folder.id == target_id) else {
+            self.status = StatusMessage::error("Reorder failed: folder not found");
+            return;
+        };
+        let moved = siblings.remove(from);
+        // Indices shift left once the dragged folder leaves the list.
+        let insert_at = if from < to { to - 1 } else { to };
+        siblings.insert(insert_at, moved);
+
+        let mut changed = Vec::new();
+        for (index, mut folder) in siblings.into_iter().enumerate() {
+            let order = i32::try_from(index).unwrap_or(i32::MAX);
+            if folder.sort_order != order {
+                folder.sort_order = order;
+                changed.push(folder);
+            }
+        }
+        if changed.is_empty() {
+            self.status = StatusMessage::warning(format!(
+                "Folder '{}' is already before '{}'",
+                dragged.name, target.name
+            ));
+            return;
+        }
+
+        let message = "vault: reorder folders";
+        let result = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let vmk = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let mut paths = Vec::with_capacity(changed.len());
+            for folder in &changed {
+                let path = repository
+                    .save_folder(folder, vmk)
+                    .map_err(|error| format!("cannot write folder: {error}"))?;
+                paths.push(path);
+            }
+            let git = self.git_repo()?;
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            commit_vault(&git, &paths, message)?;
+            Ok(())
+        })();
+
+        match result.and_then(|()| self.reload_catalog()) {
+            Ok(()) => {
+                self.refresh_git();
+                self.status = StatusMessage::success(format!(
+                    "Moved folder '{}' before '{}'",
+                    dragged.name, target.name
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Reorder failed: {error}"));
             }
         }
     }
@@ -8450,7 +8554,7 @@ mod tests {
     #[test]
     fn pane_widths_clamp_and_reset() {
         let mut state = state();
-        assert_eq!(state.panes.sidebar_width, 240.0);
+        assert_eq!(state.panes.sidebar_width, 268.0);
         assert_eq!(state.panes.inspector_width, 340.0);
 
         state.set_sidebar_width(320.0);
@@ -11186,6 +11290,97 @@ mod tests {
         state.move_folder(staging, true);
         assert_eq!(state.status.tone, Tone::Error);
         assert_eq!(roots(&state), ["Lab", "Production", "Staging"]);
+    }
+
+    #[test]
+    fn dragging_a_folder_before_a_sibling_persists_sort_order_and_commits() {
+        let temp = TempDir::new("folder-drag-order");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        state.settings_path = None;
+
+        fn roots(state: &AppState) -> Vec<String> {
+            state
+                .folder_tree()
+                .into_iter()
+                .filter(|node| node.depth == 0)
+                .map(|node| node.folder.name)
+                .collect()
+        }
+
+        for name in ["Folder A", "Folder B", "Folder C"] {
+            state.new_folder_input = Some(name.to_owned());
+            state.save_new_folder();
+            assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        }
+        let order = roots(&state);
+        let start = order
+            .iter()
+            .position(|name| name == "Folder A")
+            .expect("Folder A");
+        assert_eq!(
+            &order[start..start + 3],
+            ["Folder A", "Folder B", "Folder C"]
+        );
+
+        let folder_a = folder_id(&state, "Folder A");
+        let folder_c = folder_id(&state, "Folder C");
+        state.reorder_folder_before(folder_c, folder_a);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        let order = roots(&state);
+        let start = order
+            .iter()
+            .position(|name| name == "Folder C")
+            .expect("Folder C");
+        assert_eq!(
+            &order[start..start + 3],
+            ["Folder C", "Folder A", "Folder B"],
+            "the dragged folder lands before the drop target"
+        );
+        assert_eq!(
+            state
+                .git_history
+                .first()
+                .map(|commit| commit.subject.clone()),
+            Some("vault: reorder folders".to_owned()),
+            "the drop is one Git commit"
+        );
+
+        // A fresh open reads the same normalized order back from disk.
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        let sort_order = |state: &AppState, name: &str| {
+            state
+                .folders
+                .iter()
+                .find(|folder| folder.name == name)
+                .expect("folder")
+                .sort_order
+        };
+        assert_eq!(sort_order(&reloaded, "Folder C"), 0);
+        assert_eq!(sort_order(&reloaded, "Folder A"), 1);
+        assert_eq!(sort_order(&reloaded, "Folder B"), 2);
+        assert!(sort_order(&reloaded, "Folder B") < sort_order(&reloaded, "Lab"));
+
+        // Dropping a folder onto itself, across parents, or already in place
+        // never writes a commit.
+        state.reorder_folder_before(folder_c, folder_c);
+        assert_eq!(state.status.tone, Tone::Success);
+        let commits = state.git_history.len();
+        let folder_b = folder_id(&state, "Folder B");
+        state.reorder_folder_before(folder_a, folder_b);
+        assert_eq!(state.status.tone, Tone::Warning);
+        let production = folder_id(&state, "Production");
+        let bastions = folder_id(&state, "Bastions");
+        state.reorder_folder_before(bastions, production);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(state.git_history.len(), commits, "no-ops never commit");
+
+        // A locked vault refuses the drop.
+        state.vault_encrypted = true;
+        state.locked = true;
+        state.reorder_folder_before(folder_c, folder_a);
+        assert_eq!(state.status.tone, Tone::Error);
     }
 
     #[test]

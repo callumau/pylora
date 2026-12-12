@@ -34,6 +34,7 @@ use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogSummary, TimeBucket,
     classify_time_bucket, current_unix_secs, format_human_timestamp,
 };
+use uuid::Uuid;
 
 /// Which identity list an inline editor writes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,22 @@ struct PaneDrag {
     origin_width: f32,
 }
 
+/// An in-flight folder drag inside the navigator tree.
+///
+/// A press only becomes a drag once the pointer travels more than five pixels
+/// vertically, so ordinary clicks still select folders.
+#[derive(Debug, Clone, Copy)]
+struct FolderDragState {
+    /// Folder that was pressed.
+    folder_id: Uuid,
+    /// Pointer `y` when the press started.
+    origin_y: f32,
+    /// True once the pointer crossed the drag threshold.
+    active: bool,
+    /// Sibling row currently under the pointer.
+    over_folder_id: Option<Uuid>,
+}
+
 /// Root GPUI view for the three-band Pylora window.
 pub struct PyloraApp {
     state: AppState,
@@ -68,6 +85,8 @@ pub struct PyloraApp {
     palette: CommandPaletteState,
     /// Splitter currently being dragged, if any.
     pane_drag: Option<PaneDrag>,
+    /// Folder row currently being dragged for reordering, if any.
+    folder_drag: Option<FolderDragState>,
     /// Whether the startup provider probe has been dispatched.
     providers_probed: bool,
     /// True while the text caret is in its visible blink phase.
@@ -95,6 +114,7 @@ impl PyloraApp {
             state,
             palette: CommandPaletteState::new(),
             pane_drag: None,
+            folder_drag: None,
             providers_probed: false,
             cursor_visible: true,
             blink_started: false,
@@ -178,8 +198,8 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .justify_between()
-            .h(px(44.))
-            .px_3()
+            .h(px(48.))
+            .px_4()
             .flex_none()
             .bg(rgb(theme::panel()))
             .border_b_1()
@@ -194,7 +214,7 @@ impl PyloraApp {
                         div()
                             .px_2()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded_md()
                             .bg(rgb(theme::accent()))
                             .text_color(rgb(theme::canvas()))
                             .font_weight(FontWeight::BOLD)
@@ -241,15 +261,25 @@ impl PyloraApp {
             )
     }
 
+    /// One grouped segmented control: only the active segment is filled.
     fn protocol_pills(&self, cx: &mut Context<Self>) -> Div {
-        let mut pills = div().flex().flex_row().items_center().gap_1();
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_md()
+            .bg(rgb(theme::canvas()))
+            .border_1()
+            .border_color(rgb(theme::border()));
         for (index, filter) in ProtocolFilter::ALL.iter().enumerate() {
             let filter = *filter;
             let active = self.state.protocol_filter == filter;
             pills = pills.child(
                 div()
                     .id(("protocol-filter", index))
-                    .px_2()
+                    .px_2p5()
                     .py_0p5()
                     .rounded_sm()
                     .cursor_pointer()
@@ -257,20 +287,19 @@ impl PyloraApp {
                     .bg(if active {
                         rgb(theme::surface())
                     } else {
-                        rgb(theme::panel())
+                        rgb(theme::canvas())
                     })
                     .text_color(if active {
-                        rgb(theme::accent())
+                        rgb(theme::text())
                     } else {
                         rgb(theme::muted())
                     })
-                    .border_1()
-                    .border_color(if active {
-                        rgb(theme::accent())
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
                     } else {
-                        rgb(theme::border())
+                        FontWeight::NORMAL
                     })
-                    .hover(|style| style.bg(rgb(theme::surface())))
+                    .hover(|style| style.text_color(rgb(theme::text())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_protocol_filter(filter);
                         cx.notify();
@@ -281,60 +310,82 @@ impl PyloraApp {
         pills
     }
 
-    fn vault_pill(&self) -> Div {
+    /// Calm soft-tinted status chip: neutral text plus a coloured status dot.
+    fn status_chip(&self, id: &'static str, label: String, tone: Tone) -> Stateful<Div> {
+        let color = tone_color(tone);
         div()
-            .px_2()
-            .py_0p5()
-            .rounded_sm()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
             .bg(rgb(theme::surface()))
             .border_1()
             .border_color(rgb(theme::border()))
             .text_xs()
             .text_color(rgb(theme::text()))
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(color),
+            )
+            .child(label)
+    }
+
+    fn vault_pill(&self) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(theme::surface()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .text_xs()
+            .text_color(rgb(theme::text()))
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(theme::accent())),
+            )
             .child(format!(
-                "Vault: {} · {}",
+                "{} · {}",
                 self.state.active_vault.name, self.state.active_vault.branch
             ))
     }
 
     fn lock_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = tone_color(self.state.vault_lock_tone());
-        div()
-            .id("pqc-lock")
-            .px_2()
-            .py_0p5()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(rgb(theme::surface()))
-            .border_1()
-            .border_color(color)
-            .text_xs()
-            .text_color(color)
-            .hover(|style| style.opacity(0.85))
-            .on_click(cx.listener(|this, _, _, cx| {
-                // Locked: prompt for the password. Encrypted: drop the VMK.
-                // Plaintext: route to the encryption card instead of a dead end.
-                this.state.toggle_lock();
-                cx.notify();
-            }))
-            .child(self.state.vault_lock_label())
+        self.status_chip(
+            "pqc-lock",
+            self.state.vault_lock_label().to_owned(),
+            self.state.vault_lock_tone(),
+        )
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme::canvas())))
+        .on_click(cx.listener(|this, _, _, cx| {
+            // Locked: prompt for the password. Encrypted: drop the VMK.
+            // Plaintext: route to the encryption card instead of a dead end.
+            this.state.toggle_lock();
+            cx.notify();
+        }))
     }
 
     fn provider_pill_button(&self, id: &'static str, label: String, tone: Tone) -> Stateful<Div> {
-        let color = tone_color(tone);
-        div()
-            .id(id)
-            .px_2()
-            .py_0p5()
-            .rounded_sm()
+        self.status_chip(id, label, tone)
             .cursor_pointer()
-            .bg(rgb(theme::surface()))
-            .border_1()
-            .border_color(color)
-            .text_xs()
-            .text_color(color)
-            .hover(|style| style.opacity(0.85))
-            .child(label)
+            .hover(|style| style.bg(rgb(theme::canvas())))
     }
 
     fn navigator(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -453,24 +504,20 @@ impl PyloraApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .pt_2()
-                    .child(
-                        settings_pill(("vault-new", 0), "+ New Vault", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.state.open_vault_create();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        settings_pill(("vault-clone", 0), "+ Clone Git", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.state.open_vault_clone();
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                    .child(ghost_sidebar_button(
+                        ("vault-new", 0),
+                        "+ New Vault",
+                        cx,
+                        |view| view.state.open_vault_create(),
+                    ))
+                    .child(ghost_sidebar_button(
+                        ("vault-clone", 0),
+                        "+ Clone Git",
+                        cx,
+                        |view| view.state.open_vault_clone(),
+                    )),
             );
 
             // Workspace identities live right below the vault tree rather than
@@ -486,12 +533,10 @@ impl PyloraApp {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded_md()
                     .cursor_pointer()
                     .bg(rgb(theme::surface()))
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .hover(|style| style.border_color(rgb(theme::accent())))
+                    .hover(|style| style.bg(rgb(theme::canvas())))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.open_identities_modal();
                         cx.notify();
@@ -514,8 +559,9 @@ impl PyloraApp {
         section
     }
 
-    /// One vault row: chevron, name, branch, then a fixed-width action column
-    /// (`+` new top-level folder, `⚙` vault settings, right-aligned count).
+    /// One vault row: borderless chevron, lock dot plus name, compact ghost
+    /// actions (`+` new top-level folder, `⚙` vault settings) and a count that
+    /// shares the folder rows' right edge.
     fn vault_row(
         &self,
         vault: &crate::state::VaultSummary,
@@ -538,36 +584,30 @@ impl PyloraApp {
         let menu_open = self
             .state
             .context_menu_target_is(&ContextMenuTarget::Vault(root.clone()));
-        // The lock glyph rides in the name column so vault and folder names
-        // line up on the same left edge.
-        let label = format!("{} {}", if encrypted { "🔒" } else { "🔓" }, vault.name);
+        let accent: Hsla = rgb(theme::accent()).into();
 
         div()
             .id(("vault", index))
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_1p5()
+            .h(px(34.))
             .px_2()
-            .py_1()
-            .rounded_sm()
+            .rounded_md()
             .cursor_pointer()
             .text_xs()
             .bg(if active || menu_open {
-                rgb(theme::surface())
+                accent.alpha(0.12)
             } else {
-                rgb(theme::panel())
+                Hsla::from(rgb(theme::panel()))
             })
-            .text_color(if active {
-                rgb(theme::text())
-            } else {
-                rgb(theme::muted())
-            })
+            .text_color(rgb(theme::text()))
             .border_1()
             .border_color(if active || menu_open {
-                rgb(theme::accent())
+                accent.alpha(0.35)
             } else {
-                rgb(theme::border())
+                transparent_black()
             })
             .hover(|style| style.bg(rgb(theme::surface())))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -588,16 +628,12 @@ impl PyloraApp {
             .child(
                 div()
                     .id(("vault-chevron", index))
-                    .w(px(22.))
-                    .h(px(22.))
+                    .w(px(16.))
+                    .h(px(16.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::canvas()))
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(if expanded {
@@ -606,11 +642,7 @@ impl PyloraApp {
                         rgb(theme::muted())
                     })
                     .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(rgb(theme::surface()))
-                            .border_color(rgb(theme::accent()))
-                    })
+                    .hover(|style| style.text_color(rgb(theme::accent())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.toggle_vault_expanded(root.clone());
@@ -620,19 +652,26 @@ impl PyloraApp {
             )
             .child(
                 div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if encrypted {
+                        rgb(theme::green())
+                    } else {
+                        rgb(theme::muted())
+                    })
+                    .opacity(0.85),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w(px(0.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(theme::muted()))
-                    .opacity(0.8)
-                    .child(vault.branch.clone()),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(vault.name.clone()),
             )
             .child(
                 div()
@@ -833,33 +872,30 @@ impl PyloraApp {
                 self.state.folder_filter == Some(folder_id) && !self.state.show_discovered_folder;
             let depth = node.depth;
             let pending_delete = self.state.pending_delete_folder_id == Some(folder_id);
-            let menu_open = self
-                .state
-                .context_menu_target_is(&ContextMenuTarget::Folder(folder_id));
+
+            let drag = self.folder_drag;
+            let dragging = drag.is_some_and(|drag| drag.active && drag.folder_id == folder_id);
+            let drop_target = drag.is_some_and(|drag| {
+                drag.active && drag.folder_id != folder_id && drag.over_folder_id == Some(folder_id)
+            });
+            let accent: Hsla = rgb(theme::accent()).into();
+            let hover_fill = Hsla::from(rgb(theme::surface())).alpha(0.6);
 
             let mut chevron_cell = div()
                 .id(("folder-chevron", index))
-                .w(px(22.))
-                .h(px(22.))
+                .w(px(16.))
+                .h(px(16.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_sm()
                 .text_sm()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme::muted()));
             if node.has_children {
                 chevron_cell = chevron_cell
                     .cursor_pointer()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::canvas()))
-                    .hover(|style| {
-                        style
-                            .bg(rgb(theme::surface()))
-                            .border_color(rgb(theme::accent()))
-                    })
+                    .hover(|style| style.text_color(rgb(theme::accent())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.toggle_folder_expanded(folder_id);
@@ -894,36 +930,6 @@ impl PyloraApp {
                                     cx.notify();
                                 })),
                         );
-            } else if !locked {
-                actions = actions
-                    .child(sidebar_icon_button(
-                        ("folder-add-child", index),
-                        "+",
-                        "New subfolder",
-                        cx,
-                        move |view| view.state.open_new_subfolder(folder_id),
-                    ))
-                    .child(sidebar_icon_button(
-                        ("folder-move-up", index),
-                        "↑",
-                        "Move folder up",
-                        cx,
-                        move |view| view.state.move_folder(folder_id, true),
-                    ))
-                    .child(sidebar_icon_button(
-                        ("folder-move-down", index),
-                        "↓",
-                        "Move folder down",
-                        cx,
-                        move |view| view.state.move_folder(folder_id, false),
-                    ))
-                    .child(sidebar_icon_button(
-                        ("folder-delete", index),
-                        "×",
-                        "Delete folder",
-                        cx,
-                        move |view| view.state.request_delete_folder(folder_id),
-                    ));
             }
 
             let row = div()
@@ -931,25 +937,38 @@ impl PyloraApp {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .pl(px(depth as f32 * 14.0))
-                .pr_1()
-                .py_1()
-                .rounded_sm()
+                .gap_1p5()
+                .h(px(30.))
+                .pl(px(8.0 + depth as f32 * 14.0))
+                .pr_2()
+                .rounded_md()
                 .cursor_pointer()
                 .text_xs()
-                .bg(if active || menu_open {
-                    rgb(theme::surface())
+                .bg(if active {
+                    accent.alpha(0.14)
                 } else {
-                    rgb(theme::panel())
+                    Hsla::from(rgb(theme::panel()))
                 })
-                .text_color(if active || menu_open {
-                    rgb(theme::text())
+                .text_color(if active {
+                    rgb(theme::accent())
                 } else {
                     rgb(theme::muted())
                 })
-                .hover(|style| style.bg(rgb(theme::surface())))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .opacity(if dragging { 0.45 } else { 1.0 })
+                .when(drop_target, |this| {
+                    this.border_t_2().border_color(rgb(theme::accent()))
+                })
+                .hover(move |style| style.bg(hover_fill))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // A drag that just ended must not also select the folder.
+                    if this.folder_drag.is_some_and(|drag| drag.active) {
+                        return;
+                    }
                     this.state.select_folder(folder_id);
                     cx.notify();
                 }))
@@ -961,6 +980,53 @@ impl PyloraApp {
                         let y: f32 = event.position.y.into();
                         this.state
                             .open_context_menu(x, y, ContextMenuTarget::Folder(folder_id));
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        // Normal click selection stays live until the pointer
+                        // actually travels far enough to become a drag.
+                        this.folder_drag = Some(FolderDragState {
+                            folder_id,
+                            origin_y: event.position.y.into(),
+                            active: false,
+                            over_folder_id: None,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    let Some(mut drag) = this.folder_drag else {
+                        return;
+                    };
+                    let current_y: f32 = event.position.y.into();
+                    if !drag.active {
+                        if (current_y - drag.origin_y).abs() <= 5.0 {
+                            return;
+                        }
+                        drag.active = true;
+                    }
+                    drag.over_folder_id = Some(folder_id);
+                    this.folder_drag = Some(drag);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                        let Some(drag) = this.folder_drag.take() else {
+                            return;
+                        };
+                        if !drag.active {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        if let Some(target_id) = drag.over_folder_id
+                            && target_id != drag.folder_id
+                        {
+                            this.state.reorder_folder_before(drag.folder_id, target_id);
+                        }
                         cx.notify();
                     }),
                 )
@@ -1247,8 +1313,8 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(32.))
-            .px_3()
+            .h(px(34.))
+            .px_4()
             .flex_none()
             .bg(rgb(theme::panel()))
             .border_b_1()
@@ -1274,6 +1340,9 @@ impl PyloraApp {
         let color = protocol_color(&label);
         let locked = self.state.locked;
         let row_id = device.id.clone();
+        let accent: Hsla = rgb(theme::accent()).into();
+        let hairline: Hsla = rgb(theme::border()).into();
+        let hairline = hairline.alpha(0.45);
 
         div()
             .id(("discovered-row", index))
@@ -1281,15 +1350,15 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_1p5()
+            .px_4()
+            .py_2()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(theme::border()))
+            .border_color(hairline)
             .bg(if selected {
-                rgb(theme::surface())
+                accent.alpha(0.10)
             } else {
-                rgb(theme::canvas())
+                Hsla::from(rgb(theme::canvas()))
             })
             .hover(|style| style.bg(rgb(theme::surface())))
             .cursor_pointer()
@@ -1389,8 +1458,8 @@ impl PyloraApp {
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(32.))
-            .px_3()
+            .h(px(34.))
+            .px_4()
             .flex_none()
             .bg(rgb(theme::panel()))
             .border_b_1()
@@ -1425,6 +1494,9 @@ impl PyloraApp {
         let row_id = conn.id;
         let launch_id = conn.id;
         let menu_id = conn.id;
+        let accent: Hsla = rgb(theme::accent()).into();
+        let hairline: Hsla = rgb(theme::border()).into();
+        let hairline = hairline.alpha(0.45);
 
         let mut tags = div()
             .w(px(150.))
@@ -1445,105 +1517,123 @@ impl PyloraApp {
             );
         }
 
+        // The selection bar lives on the wrapper so the row keeps its subtle
+        // bottom hairline instead of tinting every border accent-coloured.
         div()
-            .id(("row", index))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1p5()
             .flex_none()
-            .border_b_1()
-            .border_color(rgb(theme::border()))
-            .bg(if selected || menu_open {
-                rgb(theme::surface())
-            } else {
-                rgb(theme::canvas())
+            .when(selected, |this| {
+                this.border_l_2().border_color(rgb(theme::accent()))
             })
-            .hover(|style| style.bg(rgb(theme::surface())))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.select_connection(row_id);
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    let x: f32 = event.position.x.into();
-                    let y: f32 = event.position.y.into();
-                    this.state
-                        .open_context_menu(x, y, ContextMenuTarget::Connection(menu_id));
-                    cx.notify();
-                }),
-            )
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(140.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(rgb(theme::text()))
-                    .child(conn.name.clone()),
-            )
-            .child(
-                div()
-                    .w(px(64.))
-                    .child(badge(label, color, rgb(theme::surface()).into())),
-            )
-            .child(
-                div()
-                    .w(px(190.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .text_color(rgb(theme::muted()))
-                    .child(format!("{host}:{port}")),
-            )
-            .child(
-                div()
-                    .w(px(76.))
-                    .text_xs()
-                    .text_color(if overridden {
-                        rgb(theme::green())
-                    } else {
-                        rgb(theme::muted())
-                    })
-                    .child(if overridden { "● local" } else { "—" }),
-            )
-            .child(tags)
-            .child(
-                div()
-                    .id(("launch", index))
-                    .w(px(72.))
-                    .flex_none()
+                    .id(("row", index))
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(if locked {
-                        rgb(theme::surface())
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(hairline)
+                    .bg(if selected || menu_open {
+                        accent.alpha(0.10)
                     } else {
-                        rgb(theme::accent())
+                        Hsla::from(rgb(theme::canvas()))
                     })
-                    .text_color(if locked {
-                        rgb(theme::muted())
-                    } else {
-                        rgb(theme::canvas())
-                    })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_xs()
+                    .hover(|style| style.bg(rgb(theme::surface())))
                     .cursor_pointer()
-                    .hover(|style| style.opacity(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.launch(launch_id);
+                        this.state.select_connection(row_id);
                         cx.notify();
                     }))
-                    .child(if locked { "Locked" } else { "Launch" }),
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let x: f32 = event.position.x.into();
+                            let y: f32 = event.position.y.into();
+                            this.state.open_context_menu(
+                                x,
+                                y,
+                                ContextMenuTarget::Connection(menu_id),
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(theme::text()))
+                            .child(conn.name.clone()),
+                    )
+                    .child(
+                        div().w(px(64.)).child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(color.alpha(0.14))
+                                .text_color(color)
+                                .text_xs()
+                                .child(label),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(px(190.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(rgb(theme::muted()))
+                            .child(format!("{host}:{port}")),
+                    )
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .text_xs()
+                            .text_color(if overridden {
+                                rgb(theme::green())
+                            } else {
+                                rgb(theme::muted())
+                            })
+                            .child(if overridden { "● local" } else { "—" }),
+                    )
+                    .child(tags)
+                    .child(
+                        div()
+                            .id(("launch", index))
+                            .w(px(72.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(if locked {
+                                rgb(theme::surface())
+                            } else {
+                                rgb(theme::accent())
+                            })
+                            .text_color(if locked {
+                                rgb(theme::muted())
+                            } else {
+                                rgb(theme::canvas())
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.launch(launch_id);
+                                cx.notify();
+                            }))
+                            .child(if locked { "Locked" } else { "Launch" }),
+                    ),
             )
     }
 
@@ -1570,32 +1660,30 @@ impl PyloraApp {
 
     fn new_connection_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let locked = self.state.locked;
-        let color = if locked {
-            rgb(theme::muted())
-        } else {
-            rgb(theme::accent())
-        };
         div()
             .id("new-connection")
-            .px_2()
-            .py_0p5()
-            .rounded_sm()
+            .px_3()
+            .py_1()
+            .rounded_md()
             .cursor_pointer()
             .text_xs()
-            .bg(rgb(theme::surface()))
-            .text_color(color)
-            .border_1()
-            .border_color(if locked {
-                rgb(theme::border())
+            .bg(if locked {
+                rgb(theme::surface())
             } else {
                 rgb(theme::accent())
             })
-            .hover(|style| style.opacity(0.85))
+            .text_color(if locked {
+                rgb(theme::muted())
+            } else {
+                rgb(theme::canvas())
+            })
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|style| style.opacity(0.88))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.open_add_connection();
                 cx.notify();
             }))
-            .child("+ New Connection")
+            .child("+ New")
     }
 
     fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -4118,14 +4206,14 @@ impl PyloraApp {
             .child(content)
     }
 
+    /// Linear/GitHub-style underline tabs: one hairline, one accent underline.
     fn inspector_tabs(&self, cx: &mut Context<Self>) -> Div {
         let mut tabs = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
-            .h(px(36.))
-            .px_2()
+            .gap_4()
+            .px_3()
             .flex_none()
             .border_b_1()
             .border_color(rgb(theme::border()));
@@ -4135,22 +4223,26 @@ impl PyloraApp {
             tabs = tabs.child(
                 div()
                     .id(("inspector-tab", index))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .py_2()
                     .cursor_pointer()
                     .text_xs()
-                    .bg(if active {
-                        rgb(theme::surface())
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
                     } else {
-                        rgb(theme::panel())
+                        FontWeight::NORMAL
                     })
                     .text_color(if active {
-                        rgb(theme::accent())
+                        rgb(theme::text())
                     } else {
                         rgb(theme::muted())
                     })
-                    .hover(|style| style.bg(rgb(theme::surface())))
+                    .border_b_2()
+                    .border_color(if active {
+                        Hsla::from(rgb(theme::accent()))
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(|style| style.text_color(rgb(theme::text())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_inspector_tab(tab);
                         cx.notify();
@@ -6847,6 +6939,15 @@ impl Render for PyloraApp {
                     }
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    // A folder drag released outside any folder row is dropped.
+                    if this.folder_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
                 // Typing keeps the caret solid instead of mid-blink.
@@ -7316,22 +7417,54 @@ fn count_badge(count: usize) -> Div {
         .child(count.to_string())
 }
 
-/// Fixed-width, right-aligned monospace count so sidebar columns never jitter.
+/// Fixed-width, right-aligned count so vault and folder counts share one edge.
 fn count_badge_width(value: String) -> Div {
+    let muted: Hsla = rgb(theme::muted()).into();
     div()
-        .w(px(28.))
+        .w(px(24.))
         .flex_none()
         .text_right()
-        .font_family("monospace")
         .text_xs()
-        .text_color(rgb(theme::muted()))
-        .opacity(0.8)
+        .text_color(muted.alpha(0.75))
         .child(value)
 }
 
-/// Uniform 22×22 bordered square icon button used by the navigator rows.
+/// Borderless, full-width sidebar action (`+ New Vault`, `+ Clone Git`).
+fn ghost_sidebar_button(
+    id: (&'static str, usize),
+    label: &'static str,
+    cx: &mut Context<PyloraApp>,
+    action: impl Fn(&mut PyloraApp) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .text_xs()
+        .bg(rgb(theme::surface()))
+        .text_color(rgb(theme::text()))
+        .hover(|style| {
+            style
+                .bg(rgb(theme::canvas()))
+                .text_color(rgb(theme::accent()))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            action(this);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+/// Uniform 20×20 ghost icon button used by the navigator rows.
 ///
-/// Hovering reports `hint` to the status bar, so every glyph explains itself.
+/// Borderless at rest so rows stay calm; hovering reveals the surface.
+/// Hovering also reports `hint` to the status bar, so every glyph explains
+/// itself.
 fn sidebar_icon_button(
     id: (&'static str, usize),
     glyph: &'static str,
@@ -7341,23 +7474,19 @@ fn sidebar_icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(22.))
-        .h(px(22.))
+        .w(px(20.))
+        .h(px(20.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .rounded_sm()
-        .border_1()
-        .border_color(rgb(theme::border()))
-        .bg(rgb(theme::canvas()))
         .text_sm()
         .text_color(rgb(theme::muted()))
         .cursor_pointer()
         .hover(|style| {
             style
                 .bg(rgb(theme::surface()))
-                .border_color(rgb(theme::accent()))
                 .text_color(rgb(theme::accent()))
         })
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
