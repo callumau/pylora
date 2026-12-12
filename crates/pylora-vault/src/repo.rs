@@ -438,6 +438,24 @@ impl VaultRepository {
         Ok(None)
     }
 
+    /// Delete a folder file if present, returning its relative path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Io`] when an existing file cannot be removed.
+    pub fn delete_folder(&self, id: Uuid) -> Result<Option<String>, VaultError> {
+        for extension in [PLAINTEXT_EXT, ENCRYPTED_EXT] {
+            let rel = format!("{FOLDERS_DIR}/{id}.{extension}");
+            let path = self.root.join(&rel);
+            match fs::remove_file(&path) {
+                Ok(()) => return Ok(Some(rel)),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path, error)),
+            }
+        }
+        Ok(None)
+    }
+
     /// Load every folder and connection, decrypting when the vault is sealed.
     ///
     /// # Errors

@@ -293,6 +293,77 @@ impl PyloraApp {
     }
 
     fn navigator(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Top: live search over hosts, folders and tags.
+        let query = self.state.search_query.clone();
+        let focused = self.state.search_focused;
+        let empty = query.trim().is_empty();
+        let placeholder = "Search hosts, folders, #tags… (Ctrl+F)";
+        let label = if empty {
+            if focused {
+                format!("▌ {placeholder}")
+            } else {
+                placeholder.to_owned()
+            }
+        } else if focused {
+            format!("{query}▌")
+        } else {
+            query.clone()
+        };
+        let mut search = div()
+            .id("search-bar")
+            .mx_3()
+            .mt_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(theme::surface()))
+            .border_1()
+            .border_color(if focused {
+                rgb(theme::accent())
+            } else {
+                rgb(theme::border())
+            })
+            .text_xs()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.focus_search();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if empty {
+                        rgb(theme::muted())
+                    } else {
+                        rgb(theme::text())
+                    })
+                    .child(label),
+            );
+        if !empty {
+            search = search.child(
+                div()
+                    .id("search-clear")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(theme::muted()))
+                    .hover(|style| style.text_color(rgb(theme::red())))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.clear_search();
+                        cx.notify();
+                    }))
+                    .child("×"),
+            );
+        }
+
         // Top: Vaults — foldable so the folder tree can dominate the sidebar.
         let mut vaults = div()
             .flex_none()
@@ -454,6 +525,24 @@ impl PyloraApp {
         );
 
         // Middle: the hierarchical folder tree, plus the virtual discovered folder.
+        let mut folder_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(section_title("FOLDERS"));
+        let mut add_folder = settings_pill(("folder-new", 0), "+ Folder", false);
+        add_folder = if self.state.locked {
+            add_folder.opacity(0.4)
+        } else {
+            add_folder.on_click(cx.listener(|this, _, _, cx| {
+                this.state.open_new_folder();
+                cx.notify();
+            }))
+        };
+        folder_header = folder_header.child(add_folder);
+
         let mut folders = div()
             .id("navigator-scroll")
             .flex_1()
@@ -464,7 +553,52 @@ impl PyloraApp {
             .flex()
             .flex_col()
             .gap_1()
-            .child(section_title("FOLDERS"));
+            .child(folder_header);
+
+        if let Some(buffer) = self.state.new_folder_input.clone() {
+            folders =
+                folders.child(
+                    div()
+                        .id("new-folder-row")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(theme::surface()))
+                        .border_1()
+                        .border_color(rgb(theme::accent()))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(rgb(theme::text()))
+                                .child(format!("{buffer}▌")),
+                        )
+                        .child(settings_pill(("folder-save", 0), "Save", true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.save_new_folder();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            settings_pill(("folder-cancel", 0), "Cancel", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.cancel_new_folder();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+        }
 
         let all_active = self.state.folder_filter.is_none() && !self.state.show_discovered_folder;
         folders = folders.child(
@@ -529,46 +663,84 @@ impl PyloraApp {
                     .child(if node.expanded { "▾" } else { "▸" });
             }
 
-            folders = folders.child(
-                div()
-                    .id(("folder", index))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .pl(px(8.0 + node.depth as f32 * 14.0))
-                    .pr_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if active {
-                        rgb(theme::surface())
-                    } else {
-                        rgb(theme::panel())
-                    })
-                    .text_color(if active {
-                        rgb(theme::text())
-                    } else {
-                        rgb(theme::muted())
-                    })
-                    .hover(|style| style.bg(rgb(theme::surface())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.select_folder(folder_id);
-                        cx.notify();
-                    }))
-                    .child(chevron_cell)
-                    .child(
+            let mut row = div()
+                .id(("folder", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .pl(px(8.0 + node.depth as f32 * 14.0))
+                .pr_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .bg(if active {
+                    rgb(theme::surface())
+                } else {
+                    rgb(theme::panel())
+                })
+                .text_color(if active {
+                    rgb(theme::text())
+                } else {
+                    rgb(theme::muted())
+                })
+                .hover(|style| style.bg(rgb(theme::surface())))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.select_folder(folder_id);
+                    cx.notify();
+                }))
+                .child(chevron_cell)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(node.folder.name.clone()),
+                )
+                .child(count_badge(node.count));
+
+            if !self.state.locked {
+                if self.state.pending_delete_folder_id == Some(folder_id) {
+                    row = row
+                        .child(
+                            settings_pill(("folder-delete-confirm", index), "Confirm", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.request_delete_folder(folder_id);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            settings_pill(("folder-delete-cancel", index), "Cancel", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.cancel_pending_delete_folder();
+                                    cx.notify();
+                                })),
+                        );
+                } else {
+                    row = row.child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(node.folder.name.clone()),
-                    )
-                    .child(count_badge(node.count)),
-            );
+                            .id(("folder-delete", index))
+                            .flex_none()
+                            .px_1()
+                            .cursor_pointer()
+                            .text_color(rgb(theme::muted()))
+                            .hover(|style| style.text_color(rgb(theme::red())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.request_delete_folder(folder_id);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    );
+                }
+            }
+
+            folders = folders.child(row);
         }
 
         let discovered_active = self.state.show_discovered_folder;
@@ -704,6 +876,7 @@ impl PyloraApp {
             .bg(rgb(theme::panel()))
             .border_r_1()
             .border_color(rgb(theme::border()))
+            .child(search)
             .child(vaults)
             .child(folders)
             .child(tags)
@@ -4204,28 +4377,37 @@ impl PyloraApp {
                 .raw_bytes
                 .or(session.clean_bytes)
                 .unwrap_or_default();
-            content = content.child(
-                div()
-                    .id(("session", index))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::surface()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(rgb(theme::text()))
-                            .child(session.session_id.clone())
-                            .child(format!("{bytes} B")),
-                    )
-                    .child(div().text_xs().text_color(rgb(theme::muted())).child(path)),
-            );
+            let mut card = div()
+                .id(("session", index))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme::surface()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(rgb(theme::text()))
+                        .child(session.session_id.clone())
+                        .child(format!("{bytes} B")),
+                )
+                .child(div().text_xs().text_color(rgb(theme::muted())).child(path));
+            if let Some(clean_path) = session.clean_path.clone() {
+                card = card.child(div().flex().flex_row().justify_end().pt_1().child(
+                    settings_pill(("open-session-log", index), "Open .log", false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.open_session_log(&clean_path);
+                            cx.notify();
+                        }),
+                    ),
+                ));
+            }
+            content = content.child(card);
         }
         content
     }
@@ -6052,6 +6234,42 @@ impl Render for PyloraApp {
                         this.state.close_settings();
                         cx.notify();
                     }
+                    return;
+                }
+                // The inline folder editor owns typing while it is open.
+                if this.state.new_folder_input.is_some() {
+                    if command {
+                        return;
+                    }
+                    this.state
+                        .new_folder_key(keystroke.key.as_str(), keystroke.key_char.as_deref());
+                    cx.notify();
+                    return;
+                }
+                // The navigator search bar owns plain typing while focused.
+                if this.state.search_focused {
+                    if command {
+                        return;
+                    }
+                    this.state
+                        .search_key(keystroke.key.as_str(), keystroke.key_char.as_deref());
+                    cx.notify();
+                    return;
+                }
+                // Essential workspace shortcuts.
+                if command && keystroke.key.eq_ignore_ascii_case("f") {
+                    this.state.focus_search();
+                    cx.notify();
+                    return;
+                }
+                if command && keystroke.key.eq_ignore_ascii_case("n") {
+                    this.state.open_add_connection();
+                    cx.notify();
+                    return;
+                }
+                if command && keystroke.key.eq_ignore_ascii_case("l") {
+                    this.state.toggle_lock();
+                    cx.notify();
                     return;
                 }
                 // Leave chords to future shortcuts; plain keys drive the table.

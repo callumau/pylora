@@ -452,6 +452,14 @@ pub struct AppState {
     pub protocol_filter: ProtocolFilter,
     pub folder_filter: Option<Uuid>,
     pub tag_filters: BTreeSet<String>,
+    /// Live text filter typed into the navigator search bar.
+    pub search_query: String,
+    /// True while the navigator search bar owns typing.
+    pub search_focused: bool,
+    /// Folder whose inline `+ Folder` editor is open, if any.
+    pub new_folder_input: Option<String>,
+    /// Folder whose inline `×` delete button awaits a second click.
+    pub pending_delete_folder_id: Option<Uuid>,
     /// Folders whose subtrees are folded shut in the navigator.
     pub collapsed_folders: BTreeSet<Uuid>,
     /// True while the virtual `Discovered (SSH)` folder is selected.
@@ -707,6 +715,10 @@ impl AppState {
             protocol_filter: ProtocolFilter::All,
             folder_filter: None,
             tag_filters: BTreeSet::new(),
+            search_query: String::new(),
+            search_focused: false,
+            new_folder_input: None,
+            pending_delete_folder_id: None,
             collapsed_folders: BTreeSet::new(),
             show_discovered_folder: false,
             vaults_expanded: true,
@@ -808,6 +820,10 @@ impl AppState {
             protocol_filter: ProtocolFilter::All,
             folder_filter: None,
             tag_filters: BTreeSet::new(),
+            search_query: String::new(),
+            search_focused: false,
+            new_folder_input: None,
+            pending_delete_folder_id: None,
             collapsed_folders: BTreeSet::new(),
             show_discovered_folder: false,
             vaults_expanded: true,
@@ -956,6 +972,10 @@ impl AppState {
         self.selected_discovered = None;
         self.folder_filter = None;
         self.tag_filters.clear();
+        self.search_query.clear();
+        self.search_focused = false;
+        self.new_folder_input = None;
+        self.pending_delete_folder_id = None;
         self.show_discovered_folder = false;
         self.connection_form = None;
         self.identity_form = None;
@@ -1340,7 +1360,36 @@ impl AppState {
             .tag_filters
             .iter()
             .all(|tag| conn.tags.iter().any(|candidate| candidate == tag));
-        self.protocol_filter.matches(&conn.protocol) && folder_matches && tag_matches
+        self.protocol_filter.matches(&conn.protocol)
+            && folder_matches
+            && tag_matches
+            && self.matches_search(conn)
+    }
+
+    /// Case-insensitive live search over name, host, username, folder and tag.
+    fn matches_search(&self, conn: &ConnectionEntry) -> bool {
+        let query = self.search_query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        // `#prod` and `prod` both match the `prod` tag (and any text field).
+        let needle = query.strip_prefix('#').unwrap_or(&query);
+        let folder_name = conn
+            .folder_id
+            .and_then(|id| self.folder_name(id))
+            .unwrap_or_default()
+            .to_lowercase();
+        conn.name.to_lowercase().contains(needle)
+            || conn.host.to_lowercase().contains(needle)
+            || conn
+                .username
+                .as_deref()
+                .is_some_and(|username| username.to_lowercase().contains(needle))
+            || folder_name.contains(needle)
+            || conn
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(needle))
     }
 
     /// `root` plus every folder nested beneath it, guarding against cycles.
@@ -1845,6 +1894,36 @@ impl AppState {
         };
     }
 
+    /// Open one recorded session log with the OS launcher (non-blocking).
+    ///
+    /// The path is passed strictly as an argument (never through a shell), so a
+    /// crafted session filename cannot inject a command.
+    pub fn open_session_log(&mut self, path: &Path) {
+        if !path.is_file() {
+            self.status = StatusMessage::error(format!(
+                "Cannot open session log: {} is missing",
+                path.display()
+            ));
+            return;
+        }
+        match Command::new(FILE_MANAGER)
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_child) => {
+                self.status = StatusMessage::success(format!("Opened {}", path.display()));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!(
+                    "Cannot open {} with {FILE_MANAGER}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
     /// Open this vault's log directory in the OS file manager (non-blocking).
     ///
     /// The directory is created owner-only (`0700`) and, unless it already sits
@@ -1985,6 +2064,53 @@ impl AppState {
         self.tag_filters.clear();
         if !only_this {
             self.tag_filters.insert(tag.to_owned());
+        }
+        self.sync_selection();
+    }
+
+    /// Focus the navigator search bar from a click or `Ctrl+F`.
+    pub fn focus_search(&mut self) {
+        self.search_focused = true;
+        self.status = StatusMessage::idle(
+            "Search hosts, folders and #tags — Esc clears, Enter keeps the filter",
+        );
+    }
+
+    /// Clear the live search query and restore the full visible catalog.
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.sync_selection();
+    }
+
+    /// Apply one keystroke while the search bar is focused.
+    pub fn search_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "escape" => {
+                self.search_query.clear();
+                self.search_focused = false;
+                self.status = StatusMessage::idle("Search cleared");
+            }
+            "enter" => {
+                self.search_focused = false;
+                self.status = if self.search_query.trim().is_empty() {
+                    StatusMessage::idle("Search cleared")
+                } else {
+                    StatusMessage::idle(format!(
+                        "Filtering by '{}' — {} match(es)",
+                        self.search_query.trim(),
+                        self.visible_connections().len()
+                    ))
+                };
+            }
+            "backspace" => {
+                self.search_query.pop();
+            }
+            _ => {
+                if let Some(text) = typed {
+                    self.search_query
+                        .extend(text.chars().filter(|ch| !ch.is_control()));
+                }
+            }
         }
         self.sync_selection();
     }
@@ -2194,6 +2320,192 @@ impl AppState {
     pub fn cancel_pending_delete(&mut self) {
         self.pending_delete_id = None;
         self.status = StatusMessage::idle("Delete cancelled");
+    }
+
+    /// Open the inline `+ Folder` editor below the navigator heading.
+    pub fn open_new_folder(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        self.pending_delete_folder_id = None;
+        self.new_folder_input = Some(String::new());
+        self.status = StatusMessage::idle("New folder — Enter saves, Esc cancels");
+    }
+
+    /// Apply one keystroke while the inline `+ Folder` editor is open.
+    pub fn new_folder_key(&mut self, key: &str, typed: Option<&str>) {
+        match key {
+            "enter" => {
+                self.save_new_folder();
+                return;
+            }
+            "escape" => {
+                self.cancel_new_folder();
+                return;
+            }
+            _ => {}
+        }
+        let Some(buffer) = self.new_folder_input.as_mut() else {
+            return;
+        };
+        match key {
+            "backspace" => {
+                buffer.pop();
+            }
+            _ => {
+                if let Some(text) = typed {
+                    buffer.extend(text.chars().filter(|ch| !ch.is_control()));
+                }
+            }
+        }
+    }
+
+    /// Close the inline folder editor without writing anything.
+    pub fn cancel_new_folder(&mut self) {
+        self.new_folder_input = None;
+        self.status = StatusMessage::idle("Folder creation cancelled");
+    }
+
+    /// Validate the inline folder name, persist it, commit it and reload.
+    pub fn save_new_folder(&mut self) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(buffer) = self.new_folder_input.clone() else {
+            return;
+        };
+        let name = match self.validate_folder_name(&buffer) {
+            Ok(name) => name,
+            Err(error) => {
+                self.status = StatusMessage::error(error);
+                return;
+            }
+        };
+        let folder = FolderEntry {
+            id: Uuid::new_v4(),
+            name,
+            parent_id: None,
+            defaults: BTreeMap::new(),
+        };
+        let message = format!("vault: add folder {}", folder.name);
+        match self.persist_folder(&folder, &message) {
+            Ok(_) => {
+                self.new_folder_input = None;
+                self.status = StatusMessage::success(format!(
+                    "Created folder '{}' and committed it to Git",
+                    folder.name
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Save failed: {error}"));
+            }
+        }
+    }
+
+    /// Validate a new folder name: non-empty, no control characters, unique.
+    fn validate_folder_name(&self, raw: &str) -> Result<String, String> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("Folder name must not be empty".to_owned());
+        }
+        if name.chars().any(char::is_control) {
+            return Err("Folder name must not contain control characters".to_owned());
+        }
+        if self
+            .folders
+            .iter()
+            .any(|folder| folder.name.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("a folder named '{name}' already exists"));
+        }
+        Ok(name.to_owned())
+    }
+
+    /// Delete a folder on the second click, moving its connections to Root.
+    ///
+    /// The first call only arms `pending_delete_folder_id`, mirroring the
+    /// connection and identity delete guards so a stray click cannot destroy
+    /// vault data.
+    pub fn request_delete_folder(&mut self, id: Uuid) {
+        if self.locked {
+            self.status = StatusMessage::error("Unlock the vault first");
+            return;
+        }
+        let Some(folder) = self.folders.iter().find(|folder| folder.id == id).cloned() else {
+            self.status = StatusMessage::error("Delete failed: folder not found");
+            return;
+        };
+        if self.pending_delete_folder_id != Some(id) {
+            self.pending_delete_folder_id = Some(id);
+            self.status = StatusMessage::warning(format!(
+                "Confirm delete of folder '{}' — click × again to remove it",
+                folder.name
+            ));
+            return;
+        }
+        self.pending_delete_folder_id = None;
+
+        let connections = self
+            .connections
+            .iter()
+            .filter(|conn| conn.folder_id == Some(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let moved = connections.len();
+        let deleted = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let vmk = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let mut paths = Vec::with_capacity(connections.len() + 1);
+            for mut connection in connections {
+                connection.folder_id = None;
+                let path = repository
+                    .save_connection(&connection, vmk)
+                    .map_err(|error| format!("cannot move connection to Root: {error}"))?;
+                paths.push(path);
+            }
+            if let Some(path) = repository
+                .delete_folder(id)
+                .map_err(|error| format!("cannot delete folder: {error}"))?
+            {
+                paths.push(path);
+            }
+            if !paths.is_empty() {
+                let git = self.git_repo()?;
+                let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+                commit_vault(
+                    &git,
+                    &paths,
+                    &format!("vault: remove folder {}", folder.name),
+                )?;
+            }
+            Ok(())
+        })();
+
+        match deleted.and_then(|()| self.reload_catalog()) {
+            Ok(()) => {
+                if self.folder_filter == Some(id) {
+                    self.folder_filter = None;
+                }
+                self.collapsed_folders.remove(&id);
+                self.refresh_git();
+                self.sync_selection();
+                self.status = StatusMessage::success(format!(
+                    "Removed folder '{}' and moved {moved} connection(s) to Root",
+                    folder.name
+                ));
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Delete failed: {error}"));
+            }
+        }
+    }
+
+    /// Drop an armed inline folder delete without touching the vault.
+    pub fn cancel_pending_delete_folder(&mut self) {
+        self.pending_delete_folder_id = None;
+        self.status = StatusMessage::idle("Folder delete cancelled");
     }
 
     /// Switch inspector tab.
@@ -4025,6 +4337,10 @@ impl AppState {
         self.selected_discovered = None;
         self.pending_delete_id = None;
         self.pending_delete_identity_id = None;
+        self.pending_delete_folder_id = None;
+        self.new_folder_input = None;
+        self.search_query.clear();
+        self.search_focused = false;
         self.key_picker_open = false;
         self.local_ssh_keys.clear();
         self.status = StatusMessage::idle(
@@ -4454,6 +4770,19 @@ impl AppState {
         let path = repository
             .save_connection(connection, self.unlocked_key.as_ref().map(UnlockedKey::key))
             .map_err(|error| format!("cannot write connection: {error}"))?;
+        let git = self.git_repo()?;
+        commit_vault(&git, &[path.as_str()], message)?;
+        self.reload_catalog()?;
+        self.refresh_git();
+        Ok(path)
+    }
+
+    /// Save one folder, commit it, and reload catalog plus Git state.
+    fn persist_folder(&mut self, folder: &FolderEntry, message: &str) -> Result<String, String> {
+        let repository = self.repository()?;
+        let path = repository
+            .save_folder(folder, self.unlocked_key.as_ref().map(UnlockedKey::key))
+            .map_err(|error| format!("cannot write folder: {error}"))?;
         let git = self.git_repo()?;
         commit_vault(&git, &[path.as_str()], message)?;
         self.reload_catalog()?;
@@ -5766,6 +6095,11 @@ mod tests {
             .collect()
     }
 
+    fn search(state: &mut AppState, query: &str) {
+        state.search_query = query.to_owned();
+        state.sync_selection();
+    }
+
     fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter()
             .position(|arg| arg == flag)
@@ -5879,6 +6213,40 @@ mod tests {
 
         state.select_tag("bastion", true);
         assert_eq!(state.visible_connections().len(), 6);
+    }
+
+    #[test]
+    fn search_filters_by_name_host_folder_and_tag_and_syncs_selection() {
+        let mut state = state();
+
+        state.search_query = "PROD-BASTION".to_owned();
+        state.sync_selection();
+        assert_eq!(names(&state), ["prod-bastion-1"]);
+
+        search(&mut state, "db1.prod");
+        assert_eq!(names(&state), ["prod-db-primary"]);
+
+        search(&mut state, "Databases");
+        assert_eq!(names(&state), ["prod-db-primary"]);
+
+        search(&mut state, "#bastion");
+        assert_eq!(names(&state), ["prod-bastion-1", "lab-serial-01"]);
+
+        // A hidden selection falls back to the first matching row.
+        let staging = connection(&state, "staging-web").id;
+        state.select_connection(staging);
+        search(&mut state, "bastion");
+        assert_eq!(
+            state.selected,
+            Some(connection(&state, "prod-bastion-1").id)
+        );
+
+        state.clear_search();
+        assert_eq!(state.visible_connections().len(), 6);
+        assert_eq!(
+            state.selected,
+            Some(connection(&state, "prod-bastion-1").id)
+        );
     }
 
     #[test]
@@ -6553,6 +6921,112 @@ mod tests {
                 .iter()
                 .any(|conn| conn.name == "staging-web")
         );
+    }
+
+    #[test]
+    fn folder_create_and_two_click_delete_commit_to_git() {
+        let temp = TempDir::new("folder-crud");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let history_before = state.git_history.len();
+
+        state.open_new_folder();
+        assert!(state.new_folder_input.is_some());
+        for character in "Edge".chars() {
+            let typed = character.to_string();
+            state.new_folder_key("", Some(&typed));
+        }
+        state.new_folder_key("enter", None);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.new_folder_input.is_none());
+        let edge = folder_id(&state, "Edge");
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(state.git_history[0].subject, "vault: add folder Edge");
+        assert!(
+            vault_root
+                .join("folders")
+                .join(format!("{edge}.json"))
+                .is_file()
+        );
+
+        // Empty, control-character and duplicate names are rejected.
+        state.open_new_folder();
+        state.save_new_folder();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(state.new_folder_input.is_some());
+        state.new_folder_input = Some("bad\nname".to_owned());
+        state.save_new_folder();
+        assert_eq!(state.status.tone, Tone::Error);
+        state.new_folder_input = Some("edge".to_owned());
+        state.save_new_folder();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(state.folders.len(), 7);
+        state.cancel_new_folder();
+
+        // Deleting Staging must move both of its connections to Root first.
+        let staging = folder_id(&state, "Staging");
+        state.request_delete_folder(staging);
+        assert_eq!(state.pending_delete_folder_id, Some(staging));
+        assert_eq!(state.status.tone, Tone::Warning);
+        assert!(state.folders.iter().any(|folder| folder.id == staging));
+        assert_eq!(state.git_history.len(), history_before + 1);
+
+        state.request_delete_folder(staging);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.folders.iter().any(|folder| folder.id == staging));
+        for name in ["staging-web", "staging-grafana"] {
+            assert_eq!(connection(&state, name).folder_id, None);
+        }
+        assert_eq!(state.git_history.len(), history_before + 2);
+        assert_eq!(state.git_history[0].subject, "vault: remove folder Staging");
+        assert!(
+            !vault_root
+                .join("folders")
+                .join(format!("{staging}.json"))
+                .exists()
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert!(!reloaded.folders.iter().any(|folder| folder.id == staging));
+        assert!(reloaded.folders.iter().any(|folder| folder.name == "Edge"));
+        assert!(
+            reloaded
+                .connections
+                .iter()
+                .filter(|conn| conn.name.starts_with("staging-"))
+                .all(|conn| conn.folder_id.is_none())
+        );
+    }
+
+    #[test]
+    fn locked_vault_blocks_folder_create_and_delete() {
+        let temp = TempDir::new("folder-lock");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let staging = folder_id(&state, "Staging");
+        let folders_before = state.folders.len();
+        state.locked = true;
+
+        state.open_new_folder();
+        assert!(state.new_folder_input.is_none());
+        assert_eq!(state.status.tone, Tone::Error);
+
+        state.new_folder_input = Some("Blocked".to_owned());
+        state.save_new_folder();
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(state.folders.len(), folders_before);
+        assert!(!state.folders.iter().any(|folder| folder.name == "Blocked"));
+
+        state.request_delete_folder(staging);
+        state.request_delete_folder(staging);
+        assert_eq!(state.pending_delete_folder_id, None);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert_eq!(state.folders.len(), folders_before);
+        assert!(state.folders.iter().any(|folder| folder.id == staging));
     }
 
     #[test]
