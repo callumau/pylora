@@ -8,8 +8,9 @@
 //!
 //! Every value that reaches `argv` is validated first: refs and remotes may not
 //! start with `-` (option injection such as `--upload-pack=…`), contain
-//! whitespace, control characters, NUL bytes or `..` traversal, and config keys
-//! may not be blank or option-shaped.
+//! whitespace, control characters, NUL bytes or `..` traversal, config keys may
+//! not be blank or option-shaped, and commit SHAs must be 7–40 ASCII hex digits
+//! so they can never be re-read as an option or as a rev expression.
 
 #![deny(unsafe_code)]
 
@@ -25,6 +26,12 @@ pub use runner::{CommitSummary, GitOutput, GitRepo, StatusEntry};
 const GIT_PROGRAM: &str = "git";
 const PATHSPEC_SEPARATOR: &str = "--";
 const NO_PAGER: &str = "--no-pager";
+
+/// Shortest SHA-1 abbreviation Git resolves unambiguously by default.
+const MIN_COMMIT_SHA_LEN: usize = 7;
+
+/// Longest SHA-1 object name (`git` also accepts full SHA-256 object names).
+const MAX_COMMIT_SHA_LEN: usize = 40;
 
 /// Machine-readable `git log` record: hash, author, ISO-8601 date, subject,
 /// separated by the ASCII unit separator (`\x1f`).
@@ -43,6 +50,10 @@ pub enum GitError {
     InvalidArgument(String),
     #[error("invalid Git ref name: {0}")]
     InvalidRefName(String),
+    #[error("invalid commit SHA: {0}")]
+    InvalidCommitSha(String),
+    #[error("could not revert {sha}: {stderr} (the revert was aborted)")]
+    RevertFailed { sha: String, stderr: String },
     #[error("repository path does not exist: {}", .0.display())]
     RepoPathMissing(PathBuf),
     #[error("filesystem error: {0}")]
@@ -212,6 +223,46 @@ impl GitInvocation {
             LOG_FORMAT.to_owned(),
             PATHSPEC_SEPARATOR.to_owned(),
         ]))
+    }
+
+    /// `git show --stat --format= <sha> --`
+    ///
+    /// Emits only the per-file summary of `sha`, so a commit with an encrypted
+    /// vault blob never streams the blob itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits.
+    pub fn show_commit_files(&self, sha: &str) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        Ok(self.clone().with_args([
+            "show".to_owned(),
+            "--stat".to_owned(),
+            "--format=".to_owned(),
+            sha.to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+        ]))
+    }
+
+    /// `git revert --no-edit <sha>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits; a hex-only `sha` can never be re-read as an option.
+    pub fn revert_commit(&self, sha: &str) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        Ok(self
+            .clone()
+            .with_args(["revert".to_owned(), "--no-edit".to_owned(), sha.to_owned()]))
+    }
+
+    /// `git revert --abort`
+    #[must_use]
+    pub fn revert_abort(&self) -> Self {
+        self.clone()
+            .with_args(["revert".to_owned(), "--abort".to_owned()])
     }
 
     /// `git fetch -- <remote>`
@@ -403,6 +454,19 @@ fn validate_ref_name(name: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Reject a commit SHA that `git` could read as an option or a rev expression.
+///
+/// Only 7–40 ASCII hex digits are accepted: no leading `-`, no whitespace, no
+/// control characters, no NUL bytes, no `..` and no rev syntax (`HEAD~1`).
+fn validate_commit_sha(sha: &str) -> Result<(), GitError> {
+    let valid = (MIN_COMMIT_SHA_LEN..=MAX_COMMIT_SHA_LEN).contains(&sha.len())
+        && sha.chars().all(|character| character.is_ascii_hexdigit());
+    if !valid {
+        return Err(GitError::InvalidCommitSha(sha.to_owned()));
+    }
+    Ok(())
+}
+
 /// Reject an unusable pathspec entry.
 fn validate_path(path: &str) -> Result<(), GitError> {
     if path.is_empty() {
@@ -577,6 +641,91 @@ mod tests {
             GitInvocation::new().log(0),
             Err(GitError::InvalidArgument(
                 "max_count must be at least 1".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn show_commit_files_emits_only_a_quiet_stat_summary() {
+        let invocation = GitInvocation::new()
+            .show_commit_files("deadbeef")
+            .expect("show");
+        assert_eq!(
+            args(&invocation),
+            ["show", "--stat", "--format=", "deadbeef", "--"]
+        );
+        assert_eq!(invocation.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
+    }
+
+    #[test]
+    fn revert_invocations_never_prompt_for_an_editor() {
+        let revert = GitInvocation::new()
+            .revert_commit("deadbeef")
+            .expect("revert");
+        assert_eq!(args(&revert), ["revert", "--no-edit", "deadbeef"]);
+        assert_eq!(revert.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
+        assert_eq!(
+            args(&GitInvocation::new().revert_abort()),
+            ["revert", "--abort"]
+        );
+    }
+
+    #[test]
+    fn rejects_commit_shas_that_are_not_plain_hex() {
+        for sha in [
+            "",
+            "abc",
+            "-n",
+            "--no-edit",
+            "HEAD~1",
+            "deadbeef;id",
+            "zzzzzzz",
+            "dead beef",
+            "deadbeef\n",
+            "deadbeef\0",
+            "dead..beef",
+            "../../etc",
+            "sha256:deadbeef",
+        ] {
+            assert_eq!(
+                GitInvocation::new().show_commit_files(sha),
+                Err(GitError::InvalidCommitSha(sha.to_owned())),
+                "sha {sha:?}"
+            );
+            assert_eq!(
+                GitInvocation::new().revert_commit(sha),
+                Err(GitError::InvalidCommitSha(sha.to_owned())),
+                "sha {sha:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_short_abbreviated_and_full_commit_shas() {
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .show_commit_files("deadbee")
+                    .expect("short")
+            ),
+            ["show", "--stat", "--format=", "deadbee", "--"]
+        );
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .revert_commit("DEADBEEF0123456789ABCDEF0123456789ABCDEF")
+                    .expect("full uppercase")
+            ),
+            [
+                "revert",
+                "--no-edit",
+                "DEADBEEF0123456789ABCDEF0123456789ABCDEF"
+            ]
+        );
+        assert_eq!(
+            GitInvocation::new().show_commit_files("DEADBEEF0123456789ABCDEF0123456789ABCDEF0"),
+            Err(GitError::InvalidCommitSha(
+                "DEADBEEF0123456789ABCDEF0123456789ABCDEF0".to_owned()
             ))
         );
     }
