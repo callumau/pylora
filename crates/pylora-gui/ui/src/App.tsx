@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Loader2, TriangleAlert } from 'lucide-react'
-import { api, hasGitRemote, isVaultMutation } from '@/lib/api'
+import { api, hasGitRemote, isVaultMutation, subscribeUnlocking } from '@/lib/api'
 import type {
   AppSnapshot,
   ConnectionDto,
@@ -31,11 +31,38 @@ import VaultModals, { ConfirmDialog } from '@/components/VaultModals'
 import IdentitiesModal from '@/components/IdentitiesModal'
 import SettingsView from '@/components/SettingsView'
 import TourModal from '@/components/TourModal'
+import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
 
-const MIN_SIDEBAR = 200
-const MAX_SIDEBAR = 420
-const MIN_INSPECTOR = 300
-const MAX_INSPECTOR = 620
+const DEFAULT_NAV_WIDTH = 260
+const MIN_NAV_WIDTH = 200
+const MAX_NAV_WIDTH = 420
+const NAV_WIDTH_STORAGE_KEY = 'pylora.pane.navWidth'
+const DEFAULT_INSPECTOR_WIDTH = 360
+const MIN_INSPECTOR_WIDTH = 280
+const MAX_INSPECTOR_WIDTH = 540
+const INSPECTOR_WIDTH_STORAGE_KEY = 'pylora.pane.inspectorWidth'
+
+function clampPaneWidth(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
+}
+
+function loadPaneWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === null) return fallback
+    const parsed = Number.parseInt(raw, 10)
+    return Number.isFinite(parsed) ? clampPaneWidth(parsed, min, max) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function formatAutoLockCountdown(remainingSecs: number): string {
+  const totalSecs = Math.max(0, Math.ceil(remainingSecs))
+  const minutes = Math.floor(totalSecs / 60)
+  const seconds = totalSecs % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
 
 /** Primary text floor for bundled presets (WCAG AAA body text is 7:1). */
 const MIN_TEXT_CONTRAST = 7.5
@@ -131,7 +158,15 @@ function applyThemePalette(settings: SettingsDto): void {
   root.dataset.theme = isLightColor(palette.canvas) ? 'light' : 'dark'
 }
 
-function Splitter({ onDrag, label }: { onDrag: (deltaX: number) => void; label: string }) {
+function Splitter({
+  onDrag,
+  label,
+  onDoubleClick,
+}: {
+  onDrag: (deltaX: number) => void
+  label: string
+  onDoubleClick?: () => void
+}) {
   const [dragging, setDragging] = useState(false)
   const lastX = useRef(0)
   const dragRef = useRef(onDrag)
@@ -171,14 +206,16 @@ function Splitter({ onDrag, label }: { onDrag: (deltaX: number) => void; label: 
         setDragging(true)
         event.preventDefault()
       }}
-      className="group relative z-20 -mx-[2px] w-[5px] shrink-0 cursor-col-resize touch-none select-none"
+      onDoubleClick={() => onDoubleClick?.()}
+      title="Drag to resize · Double-click to reset"
+      className="group relative z-20 -mx-[2px] w-[4px] shrink-0 cursor-col-resize touch-none select-none"
     >
       <span
         className={cn(
           'absolute inset-y-0 left-1/2 w-px -translate-x-1/2 transition-colors',
           dragging
             ? 'bg-[var(--accent)]'
-            : 'bg-transparent group-hover:bg-[var(--border-color)]',
+            : 'bg-transparent group-hover:bg-[var(--accent)]',
         )}
       />
     </div>
@@ -190,8 +227,21 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [pending, setPending] = useState(0)
   const [localNotice, setLocalNotice] = useState<NoticeDto | null>(null)
-  const [sidebarWidth, setSidebarWidth] = useState(256)
-  const [inspectorWidth, setInspectorWidth] = useState(380)
+  const [navWidth, setNavWidth] = useState(() =>
+    loadPaneWidth(NAV_WIDTH_STORAGE_KEY, DEFAULT_NAV_WIDTH, MIN_NAV_WIDTH, MAX_NAV_WIDTH),
+  )
+  const [inspectorWidth, setInspectorWidth] = useState(() =>
+    loadPaneWidth(
+      INSPECTOR_WIDTH_STORAGE_KEY,
+      DEFAULT_INSPECTOR_WIDTH,
+      MIN_INSPECTOR_WIDTH,
+      MAX_INSPECTOR_WIDTH,
+    ),
+  )
+  const [autoLockRemainingSecs, setAutoLockRemainingSecs] = useState<number | null>(null)
+  const [unlockingVault, setUnlockingVault] = useState(false)
+
+  useEffect(() => subscribeUnlocking(setUnlockingVault), [])
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window === 'undefined' ? 1400 : window.innerWidth,
   )
@@ -204,18 +254,42 @@ export default function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('appearance')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+  const toastTimersRef = useRef(new Map<string, number>())
+  const toastSeqRef = useRef(0)
+  const toastsRef = useRef<ToastItem[]>([])
   const noticeTimer = useRef<number | null>(null)
   const snapshotRef = useRef<AppSnapshot | null>(null)
+  const lastActivityRef = useRef(Date.now())
+  const autoLockFiredRef = useRef(false)
+  const lockedByTimeoutVaultIdRef = useRef<string | null>(null)
   /** Bumped by every action so a late background sync cannot overwrite it. */
   const runSeq = useRef(0)
 
   snapshotRef.current = snapshot
+  toastsRef.current = toasts
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(NAV_WIDTH_STORAGE_KEY, String(navWidth))
+    } catch {
+      // Pane persistence is best-effort; a full/blocked storage must not break the shell.
+    }
+  }, [navWidth])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(inspectorWidth))
+    } catch {
+      // Pane persistence is best-effort; a full/blocked storage must not break the shell.
+    }
+  }, [inspectorWidth])
 
   useEffect(() => {
     let cancelled = false
@@ -249,14 +323,81 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current)
+      for (const timer of toastTimersRef.current.values()) window.clearTimeout(timer)
+      toastTimersRef.current.clear()
     }
   }, [])
 
-  const notify = useCallback((message: string, tone: ToneId = 'idle') => {
-    setLocalNotice({ message, tone })
-    if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current)
-    noticeTimer.current = window.setTimeout(() => setLocalNotice(null), 6000)
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      toastTimersRef.current.delete(id)
+    }
+    setToasts(current => current.filter(toast => toast.id !== id))
   }, [])
+
+  const scheduleToastDismiss = useCallback(
+    (id: string, tone: ToastTone, loading?: boolean) => {
+      const existing = toastTimersRef.current.get(id)
+      if (existing !== undefined) window.clearTimeout(existing)
+      const delay = loading
+        ? 30000
+        : tone === 'warning'
+          ? 5000
+          : tone === 'error'
+            ? 6500
+            : 3800
+      const timer = window.setTimeout(() => dismissToast(id), delay)
+      toastTimersRef.current.set(id, timer)
+    },
+    [dismissToast],
+  )
+
+  const pushToast = useCallback(
+    (message: string, tone: ToastTone = 'info', loading?: boolean): string => {
+      const id = `toast-${++toastSeqRef.current}`
+      const toast: ToastItem = loading ? { id, tone, message, loading } : { id, tone, message }
+      // Newest on top, at most four visible.
+      setToasts(current => [toast, ...current].slice(0, 4))
+      scheduleToastDismiss(id, tone, loading)
+      return id
+    },
+    [scheduleToastDismiss],
+  )
+
+  const updateToast = useCallback(
+    (id: string, patch: Partial<Omit<ToastItem, 'id'>>) => {
+      const existing = toastsRef.current.find(toast => toast.id === id)
+      setToasts(current =>
+        current.map(toast => (toast.id === id ? { ...toast, ...patch } : toast)),
+      )
+      scheduleToastDismiss(
+        id,
+        patch.tone ?? existing?.tone ?? 'info',
+        patch.loading ?? existing?.loading,
+      )
+    },
+    [scheduleToastDismiss],
+  )
+
+  const notify = useCallback(
+    (message: string, tone: ToneId = 'idle') => {
+      setLocalNotice({ message, tone })
+      if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current)
+      noticeTimer.current = window.setTimeout(() => setLocalNotice(null), 6000)
+      const toastTone: ToastTone =
+        tone === 'success'
+          ? 'success'
+          : tone === 'warning'
+            ? 'warning'
+            : tone === 'error'
+              ? 'error'
+              : 'info'
+      pushToast(message, toastTone)
+    },
+    [pushToast],
+  )
 
   const run = useCallback(
     async (promise: Promise<AppSnapshot>): Promise<AppSnapshot | null> => {
@@ -314,6 +455,95 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [autoPullMins, canAutoPull])
 
+  // Auto-lock: while an encrypted vault is unlocked, count down idle time
+  // and lock it once the configured inactivity window elapses.
+  const activeVaultId = snapshot?.activeVault.root ?? null
+  const activeVaultName = snapshot?.activeVault.name ?? ''
+  const activeVaultLocked = snapshot?.activeVault.locked ?? false
+  const activeVaultHasKeychain = snapshot?.activeVault.hasKeychainPassphrase ?? false
+  const autoLockMins = snapshot?.settings.autoLockMins ?? 0
+  const autoLockEnabled =
+    snapshot !== null &&
+    snapshot.activeVault.encrypted &&
+    !snapshot.activeVault.locked &&
+    snapshot.settings.autoLockMins > 0
+  useEffect(() => {
+    if (!autoLockEnabled) {
+      setAutoLockRemainingSecs(null)
+      return
+    }
+    lastActivityRef.current = Date.now()
+    autoLockFiredRef.current = false
+    const markActivity = () => {
+      lastActivityRef.current = Date.now()
+    }
+    const activityEvents: Array<[string, AddEventListenerOptions?]> = [
+      ['mousemove', { passive: true }],
+      ['keydown', undefined],
+      ['mousedown', undefined],
+      ['wheel', { passive: true }],
+      ['focus', undefined],
+    ]
+    for (const [eventName, options] of activityEvents) {
+      window.addEventListener(eventName, markActivity, options)
+    }
+    const tick = () => {
+      const deadline = lastActivityRef.current + autoLockMins * 60_000
+      const remainingSecs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+      setAutoLockRemainingSecs(remainingSecs)
+      if (remainingSecs <= 0 && !autoLockFiredRef.current) {
+        autoLockFiredRef.current = true
+        lockedByTimeoutVaultIdRef.current = activeVaultId
+        void run(api.lockVault())
+      }
+    }
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => {
+      window.clearInterval(timer)
+      for (const [eventName, options] of activityEvents) {
+        window.removeEventListener(eventName, markActivity, options)
+      }
+    }
+  }, [autoLockEnabled, autoLockMins, activeVaultId, run])
+
+  // Auto-unlock on user interaction when a vault was locked by inactivity
+  // timeout and has its passphrase saved in the OS keychain.
+  useEffect(() => {
+    if (!activeVaultLocked || lockedByTimeoutVaultIdRef.current !== activeVaultId) {
+      if (!activeVaultLocked) lockedByTimeoutVaultIdRef.current = null
+      return
+    }
+    if (!activeVaultHasKeychain) return
+
+    let triggered = false
+    const onInteract = () => {
+      if (triggered) return
+      triggered = true
+      lockedByTimeoutVaultIdRef.current = null
+      void (async () => {
+        const result = await run(api.unlockVaultFromKeychain())
+        if (!result || result.activeVault.locked) {
+          setVaultModal('unlock')
+        }
+      })()
+    }
+
+    const events: Array<[string, AddEventListenerOptions?]> = [
+      ['pointerdown', { passive: true }],
+      ['mousedown', { passive: true }],
+      ['keydown', undefined],
+    ]
+    for (const [eventName, options] of events) {
+      window.addEventListener(eventName, onInteract, options)
+    }
+    return () => {
+      for (const [eventName, options] of events) {
+        window.removeEventListener(eventName, onInteract, options)
+      }
+    }
+  }, [activeVaultId, activeVaultName, activeVaultLocked, activeVaultHasKeychain, run])
+
   /**
    * Runs an action and keeps the exact failure message.
    *
@@ -333,6 +563,75 @@ export default function App() {
       return { snapshot: next, error: rejection ?? noticeError }
     },
     [run],
+  )
+
+  const launchConnection = useCallback(
+    async (id: string, forceNew = false): Promise<AppSnapshot | null> => {
+      const name = snapshotRef.current?.connections.find(c => c.id === id)?.name ?? 'connection'
+      const toastId = pushToast(`Launching ${name}…`, 'info', true)
+      const outcome = await runCaptured(api.launchConnection(id, forceNew))
+      if (outcome.error !== null) {
+        updateToast(toastId, { tone: 'error', message: outcome.error, loading: false })
+      } else if (outcome.snapshot) {
+        const noticeTone = outcome.snapshot.notice.tone
+        if (noticeTone === 'error') {
+          updateToast(toastId, {
+            tone: 'error',
+            message: outcome.snapshot.notice.message,
+            loading: false,
+          })
+        } else if (noticeTone === 'warning') {
+          updateToast(toastId, {
+            tone: 'warning',
+            message: outcome.snapshot.notice.message,
+            loading: false,
+          })
+        } else {
+          updateToast(toastId, {
+            tone: 'success',
+            message: outcome.snapshot.notice.message,
+            loading: false,
+          })
+        }
+      }
+      return outcome.snapshot
+    },
+    [pushToast, runCaptured, updateToast],
+  )
+
+  const launchDiscovered = useCallback(
+    async (index: number): Promise<AppSnapshot | null> => {
+      const name =
+        snapshotRef.current?.discovered.find(d => d.index === index)?.name ?? 'host'
+      const toastId = pushToast(`Launching ${name}…`, 'info', true)
+      const outcome = await runCaptured(api.launchDiscovered(index))
+      if (outcome.error !== null) {
+        updateToast(toastId, { tone: 'error', message: outcome.error, loading: false })
+      } else if (outcome.snapshot) {
+        const noticeTone = outcome.snapshot.notice.tone
+        if (noticeTone === 'error') {
+          updateToast(toastId, {
+            tone: 'error',
+            message: outcome.snapshot.notice.message,
+            loading: false,
+          })
+        } else if (noticeTone === 'warning') {
+          updateToast(toastId, {
+            tone: 'warning',
+            message: outcome.snapshot.notice.message,
+            loading: false,
+          })
+        } else {
+          updateToast(toastId, {
+            tone: 'success',
+            message: outcome.snapshot.notice.message,
+            loading: false,
+          })
+        }
+      }
+      return outcome.snapshot
+    },
+    [pushToast, runCaptured, updateToast],
   )
 
   const openConnectionEditor = useCallback(
@@ -377,6 +676,11 @@ export default function App() {
         setFocusSearchSignal(signal => signal + 1)
         return
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'r') {
+        event.preventDefault()
+        void run(api.refreshDiscovered())
+        return
+      }
       if (modalOpen || inField) return
       if (typeof document !== 'undefined' && document.querySelector('[role="menu"]')) return
       if (target instanceof HTMLElement && target.closest('[data-no-table-nav]')) return
@@ -393,7 +697,7 @@ export default function App() {
         if (current.selection.showDiscoveredFolder) {
           if (current.selection.discoveredIndex !== null) {
             event.preventDefault()
-            void run(api.launchDiscovered(current.selection.discoveredIndex))
+            void launchDiscovered(current.selection.discoveredIndex)
           }
           return
         }
@@ -402,7 +706,7 @@ export default function App() {
         )
         if (selected) {
           event.preventDefault()
-          void run(api.launchConnection(selected.id))
+          void launchConnection(selected.id)
         }
         return
       }
@@ -438,7 +742,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [modalOpen, run])
+  }, [launchConnection, launchDiscovered, modalOpen, run])
 
   if (loadError) {
     return (
@@ -465,20 +769,29 @@ export default function App() {
   }
 
   const notice: NoticeDto = localNotice ?? snapshot.notice
-  const effectiveSidebar = Math.min(
-    sidebarWidth,
-    Math.max(MIN_SIDEBAR, viewportWidth - MIN_INSPECTOR - 460),
+  const effectiveNavWidth = Math.min(
+    navWidth,
+    Math.max(MIN_NAV_WIDTH, viewportWidth - MIN_INSPECTOR_WIDTH - 460),
   )
   const effectiveInspector = Math.min(
     inspectorWidth,
-    Math.max(MIN_INSPECTOR, viewportWidth - effectiveSidebar - 460),
+    Math.max(MIN_INSPECTOR_WIDTH, viewportWidth - effectiveNavWidth - 460),
   )
+  const autoLockCountdown =
+    snapshot.activeVault.encrypted &&
+    !snapshot.activeVault.locked &&
+    snapshot.settings.autoLockMins > 0 &&
+    autoLockRemainingSecs !== null
+      ? formatAutoLockCountdown(autoLockRemainingSecs)
+      : undefined
 
   const workspace: WorkspaceValue = {
     snapshot,
     busy: pending > 0,
     run,
     runCaptured,
+    launchConnection,
+    launchDiscovered,
     notify,
     openPalette: () => setPaletteOpen(true),
     openConnectionEditor,
@@ -497,16 +810,15 @@ export default function App() {
     <TooltipProvider>
       <WorkspaceContext.Provider value={workspace}>
         <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-          <Header />
+          <Header autoLockCountdown={autoLockCountdown} />
           <div className="flex min-h-0 flex-1">
-            <Navigator width={effectiveSidebar} focusSignal={focusSearchSignal} />
+            <Navigator width={effectiveNavWidth} focusSignal={focusSearchSignal} />
             <Splitter
               label="Resize navigator"
               onDrag={delta => {
-                setSidebarWidth(width =>
-                  Math.min(MAX_SIDEBAR, Math.max(MIN_SIDEBAR, width + delta)),
-                )
+                setNavWidth(width => clampPaneWidth(width + delta, MIN_NAV_WIDTH, MAX_NAV_WIDTH))
               }}
+              onDoubleClick={() => setNavWidth(DEFAULT_NAV_WIDTH)}
             />
             {settingsOpen ? (
               <>
@@ -523,9 +835,10 @@ export default function App() {
                   label="Resize inspector"
                   onDrag={delta => {
                     setInspectorWidth(width =>
-                      Math.min(MAX_INSPECTOR, Math.max(MIN_INSPECTOR, width - delta)),
+                      clampPaneWidth(width - delta, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH),
                     )
                   }}
+                  onDoubleClick={() => setInspectorWidth(DEFAULT_INSPECTOR_WIDTH)}
                 />
                 <Inspector width={effectiveInspector} />
               </>
@@ -538,6 +851,19 @@ export default function App() {
           <ConfirmDialog options={confirmState} onClose={() => setConfirmState(null)} />
           <IdentitiesModal open={identitiesOpen} onOpenChange={setIdentitiesOpen} />
           <TourModal />
+          <ToastStack toasts={toasts} onDismiss={dismissToast} />
+          {unlockingVault ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="fixed inset-0 z-[80] flex items-center justify-center bg-black/45"
+            >
+              <div className="flex items-center gap-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] px-4 py-3 text-[12.5px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-panel)]">
+                <Loader2 size={15} className="animate-spin text-[var(--accent)]" />
+                <span>Unlocking ‘{snapshot.activeVault.name}’…</span>
+              </div>
+            </div>
+          ) : null}
         </div>
       </WorkspaceContext.Provider>
     </TooltipProvider>

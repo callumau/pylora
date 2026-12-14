@@ -24,7 +24,7 @@ import {
   Terminal,
   Undo2,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { api } from '@/lib/api'
 import type { ConnectionDto, SessionDto } from '@/lib/types'
 import {
@@ -42,9 +42,7 @@ import {
   Button,
   IconButton,
   KeyValueRow,
-  Select,
   Tooltip,
-  inputClass,
 } from '@/components/ui'
 
 function ProtocolIcon({ protocol, size = 15 }: { protocol: string; size?: number }) {
@@ -63,6 +61,8 @@ export default function Inspector({ width }: { width: number }) {
   const {
     snapshot,
     run,
+    launchConnection,
+    launchDiscovered,
     notify,
     openConnectionEditor,
     openInspectorTab,
@@ -96,7 +96,28 @@ export default function Inspector({ width }: { width: number }) {
     inspectedRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   }, [inspector.inspectedCommitHash])
 
+  useEffect(() => {
+    if (inspectorTab !== 'logs' || snapshot.activeVault.locked) return
+    const refresh = () => {
+      void run(api.refreshSessions())
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 3000)
+    window.addEventListener('focus', refresh)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [inspectorTab, snapshot.activeVault.locked, run])
+
   const probing = snapshot.probingConnectionId !== null && snapshot.probingConnectionId === selected?.id
+
+  const selectedVaultIdentity = selected?.identityId
+    ? snapshot.identities.vaultIdentities.find(identity => identity.id === selected.identityId)
+    : undefined
+  const selectedIdentityDisplay = selectedVaultIdentity?.linkedPersonalIdentity
+    ? `${selectedVaultIdentity.name} → ${selectedVaultIdentity.linkedPersonalIdentity}`
+    : (selectedVaultIdentity?.name ?? selected?.identityName ?? '—')
 
   const tabBadge = (tab: InspectorTabId): number | null => {
     if (tab === 'git') return inspector.gitCommits.length || null
@@ -143,9 +164,10 @@ export default function Inspector({ width }: { width: number }) {
             <Button
               variant="primary"
               size="xs"
-              onClick={() => {
-                void run(api.launchConnection(selected.id))
+              onClick={event => {
+                void launchConnection(selected.id, event.shiftKey)
               }}
+              title="Launch (focuses existing session; Shift+Click for new)"
             >
               <Play size={12} />
               Launch
@@ -200,7 +222,7 @@ export default function Inspector({ width }: { width: number }) {
               variant="primary"
               size="xs"
               onClick={() => {
-                void run(api.launchDiscovered(discovered.index))
+                void launchDiscovered(discovered.index)
               }}
             >
               <Play size={12} />
@@ -307,13 +329,7 @@ export default function Inspector({ width }: { width: number }) {
               connection={selected}
               locked={snapshot.activeVault.locked}
               probing={probing}
-              identityOptions={snapshot.identities.personalIdentities.map(identity => ({
-                value: identity.id,
-                label: identity.name,
-              }))}
-              boundToSharedVaultIdentity={snapshot.identities.vaultIdentities.some(
-                i => i.id === selected.identityId,
-              )}
+              identityDisplay={selectedIdentityDisplay}
               onApproveSecret={() => {
                 const pendingRef = selected.pendingSecretRef
                 const pendingHost = selected.pendingSecretHost
@@ -326,14 +342,6 @@ export default function Inspector({ width }: { width: number }) {
                     await run(api.approveSecretHost(selected.id, pendingRef, pendingHost))
                   },
                 })
-              }}
-              onSaveLocalOverride={(username, identityId) => {
-                void run(
-                  api.saveLocalOverride(selected.id, username || null, identityId || null),
-                )
-              }}
-              onClearLocalOverride={() => {
-                void run(api.clearLocalOverride(selected.id))
               }}
               onProbe={() => {
                 void run(api.probeSshCiphers(selected.id))
@@ -590,40 +598,19 @@ function DetailsTab({
   connection,
   locked,
   probing,
-  identityOptions,
-  boundToSharedVaultIdentity,
+  identityDisplay,
   onApproveSecret,
-  onSaveLocalOverride,
-  onClearLocalOverride,
   onProbe,
   onCopy,
 }: {
   connection: ConnectionDto
   locked: boolean
   probing: boolean
-  identityOptions: { value: string; label: string }[]
-  boundToSharedVaultIdentity: boolean
+  identityDisplay: string
   onApproveSecret: () => void
-  onSaveLocalOverride: (username: string, identityId: string | null) => void
-  onClearLocalOverride: () => void
   onProbe: () => void
   onCopy: () => void
 }) {
-  const [overrideUsername, setOverrideUsername] = useState(
-    connection.localOverrideUsername ?? '',
-  )
-  const [overrideIdentityId, setOverrideIdentityId] = useState(
-    connection.localOverrideIdentityId ?? '',
-  )
-
-  useEffect(() => {
-    setOverrideUsername(connection.localOverrideUsername ?? '')
-    setOverrideIdentityId(connection.localOverrideIdentityId ?? '')
-  }, [connection.id, connection.localOverrideUsername, connection.localOverrideIdentityId])
-  const showLocalOverride =
-    connection.hasLocalOverride ||
-    Boolean(connection.localOverrideUsername) ||
-    Boolean(connection.localOverrideIdentityId)
   const tierTone =
     connection.sshCipherTier?.includes('CNSA') || connection.sshCipherTier?.includes('Hybrid')
       ? 'green'
@@ -673,12 +660,7 @@ function DetailsTab({
           {connection.username ?? '—'}
         </KeyValueRow>
         <KeyValueRow label="Resolved user" mono>
-          <span className="inline-flex items-center gap-1.5">
-            {connection.resolvedUsername ?? '—'}
-            {showLocalOverride ? (
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--green)]" title="Local override active" />
-            ) : null}
-          </span>
+          {connection.resolvedUsername ?? '—'}
         </KeyValueRow>
         <KeyValueRow label="Auth method">
           <Badge>{connection.authMethodLabel}</Badge>
@@ -686,7 +668,7 @@ function DetailsTab({
         <KeyValueRow label="Identity">
           <span className="inline-flex items-center gap-1.5">
             <KeyRound size={11} className="text-[var(--text-muted)]" />
-            {connection.identityName ?? '—'}
+            {identityDisplay}
           </span>
         </KeyValueRow>
         <KeyValueRow label="Secret ref" mono>
@@ -732,59 +714,6 @@ function DetailsTab({
           {connection.folderPath}
         </KeyValueRow>
       </div>
-
-      {!locked ? (
-        <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
-          <div className="border-b border-[var(--border-color)] px-3 py-2">
-            <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
-              <Lock size={12} />
-              Local override (private · never pushed to Git)
-            </span>
-          </div>
-          <div className="space-y-2 p-3">
-            <input
-              className={inputClass}
-              value={overrideUsername}
-              onChange={event => setOverrideUsername(event.target.value)}
-              placeholder="Local username override"
-              aria-label="Local username override"
-            />
-            {boundToSharedVaultIdentity ? (
-              <Select
-                value={overrideIdentityId}
-                onValueChange={setOverrideIdentityId}
-                options={[{ value: '', label: 'No linked identity' }, ...identityOptions]}
-                placeholder="No linked identity"
-                ariaLabel="Local identity override"
-              />
-            ) : (
-              <p className="text-[11.5px] text-[var(--text-muted)]">
-                Identity linking is available when this connection is bound to a shared vault
-                identity.
-              </p>
-            )}
-            <div className="flex items-center gap-1.5">
-              <Button
-                variant="primary"
-                size="xs"
-                onClick={() =>
-                  onSaveLocalOverride(
-                    overrideUsername,
-                    boundToSharedVaultIdentity ? overrideIdentityId : null,
-                  )
-                }
-              >
-                Save override
-              </Button>
-              {showLocalOverride ? (
-                <Button variant="ghost" size="xs" onClick={onClearLocalOverride}>
-                  Clear
-                </Button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
 
       <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
         <div className="flex items-center justify-between border-b border-[var(--border-color)] px-3 py-2">
@@ -835,8 +764,18 @@ function LogsTab({
           {logDir}
         </p>
         <div className="mt-2 flex items-center justify-between gap-2">
-          <span className="text-[11.5px] text-[var(--text-muted)]">Layout: {layout}</span>
-          <Button variant="secondary" size="xs" onClick={onOpenFolder}>
+          <span
+            className="min-w-0 truncate text-[11.5px] text-[var(--text-muted)]"
+            title={`Layout: ${layout}`}
+          >
+            Layout: {layout}
+          </span>
+          <Button
+            variant="secondary"
+            size="xs"
+            className="shrink-0 whitespace-nowrap"
+            onClick={onOpenFolder}
+          >
             <ExternalLink size={12} />
             Open folder
           </Button>

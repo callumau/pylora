@@ -42,6 +42,7 @@ export default function CommandPalette({
   const {
     snapshot,
     run,
+    launchConnection,
     openConnectionEditor,
     openSettings,
     openVaultModal,
@@ -68,7 +69,7 @@ export default function CommandPalette({
       icon: <Terminal size={15} />,
       haystack: `${connection.name} ${connection.host} ${connection.folderPath} ${connection.tags.join(' ')}`,
       action: () => {
-        void run(api.launchConnection(connection.id))
+        void launchConnection(connection.id)
       },
     }))
 
@@ -275,6 +276,7 @@ export default function CommandPalette({
     snapshot,
     query,
     run,
+    launchConnection,
     openConnectionEditor,
     openSettings,
     openVaultModal,

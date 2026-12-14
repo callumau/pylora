@@ -81,6 +81,8 @@ export default function ConnectionTable() {
   const {
     snapshot,
     run,
+    launchConnection,
+    launchDiscovered,
     openConnectionEditor,
     openInspectorTab,
     openVaultModal,
@@ -107,6 +109,15 @@ export default function ConnectionTable() {
 
   const connectionActions = (connection: ConnectionDto) => (
     <>
+      <DropdownMenu.Item
+        className={menuItemClass}
+        onSelect={() => {
+          void launchConnection(connection.id, true)
+        }}
+      >
+        <Terminal size={15} className="text-[var(--text-muted)]" />
+        Open New Session
+      </DropdownMenu.Item>
       <DropdownMenu.Item
         className={menuItemClass}
         disabled={snapshot.activeVault.locked}
@@ -163,11 +174,20 @@ export default function ConnectionTable() {
         <ContextMenu.Item
           className={menuItemClass}
           onSelect={() => {
-            void run(api.launchConnection(connection.id))
+            void launchConnection(connection.id)
           }}
         >
           <Play size={15} className="text-[var(--text-muted)]" />
           Launch
+        </ContextMenu.Item>
+        <ContextMenu.Item
+          className={menuItemClass}
+          onSelect={() => {
+            void launchConnection(connection.id, true)
+          }}
+        >
+          <Terminal size={15} className="text-[var(--text-muted)]" />
+          Open New Session
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
@@ -338,7 +358,7 @@ export default function ConnectionTable() {
                       }}
                       onDoubleClick={event => {
                         event.stopPropagation()
-                        void run(api.launchDiscovered(host.index))
+                        void launchDiscovered(host.index)
                       }}
                       className={cn(
                         'group h-11 cursor-default select-none border-b border-[var(--border-color)]/60 transition-colors',
@@ -382,7 +402,7 @@ export default function ConnectionTable() {
                             size="xs"
                             onClick={event => {
                               event.stopPropagation()
-                              void run(api.launchDiscovered(host.index))
+                              void launchDiscovered(host.index)
                             }}
                           >
                             <Play size={12} />
@@ -450,7 +470,7 @@ export default function ConnectionTable() {
                         }}
                         onDoubleClick={event => {
                           event.stopPropagation()
-                          void run(api.launchConnection(connection.id))
+                          void launchConnection(connection.id, event.shiftKey)
                         }}
                         className={cn(
                           'group h-11 cursor-default select-none border-b border-[var(--border-color)]/60 transition-colors',
@@ -541,9 +561,9 @@ export default function ConnectionTable() {
                               size="xs"
                               onClick={event => {
                                 event.stopPropagation()
-                                void run(api.launchConnection(connection.id))
+                                void launchConnection(connection.id, event.shiftKey)
                               }}
-                              title="Launch into external client"
+                              title="Launch (focuses existing session; Shift+Click for new)"
                             >
                               <Play size={12} />
                               Launch

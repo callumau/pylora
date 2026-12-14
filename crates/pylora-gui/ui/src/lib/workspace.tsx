@@ -37,6 +37,8 @@ export interface WorkspaceValue {
    * instead of relying on the status toast alone.
    */
   runCaptured: (promise: Promise<AppSnapshot>) => Promise<RunOutcome>
+  launchConnection: (id: string, forceNew?: boolean) => Promise<AppSnapshot | null>
+  launchDiscovered: (index: number) => Promise<AppSnapshot | null>
   notify: (message: string, tone?: ToneId) => void
   openPalette: () => void
   openConnectionEditor: (connection?: ConnectionDto | null, folderId?: string | null) => void
