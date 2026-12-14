@@ -5,7 +5,7 @@
 //! here so they can be unit-tested without GPUI, a window, or a display. The
 //! view layer only renders this state.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -481,6 +481,17 @@ pub struct BulkSshProbeTarget {
     pub resolve_error: Option<String>,
 }
 
+/// Provenance of one completed bulk SSH probe, recorded at probe time so
+/// [`AppState::apply_bulk_ssh_probes`] can reject tiers applied against a
+/// different vault, host, port or tier than the one actually probed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedBulkProbe {
+    pub vault_root: PathBuf,
+    pub host: String,
+    pub port: Option<u16>,
+    pub tier: pylora_launcher::ssh_probe::SshSecurityTier,
+}
+
 /// Floating right-click menu anchored at the pointer's window coordinates.
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
@@ -724,6 +735,9 @@ pub struct AppState {
     /// probe started, so a result landing after a vault/host change is
     /// discarded instead of being persisted against the wrong target.
     pub probing_target: Option<(PathBuf, Uuid, String)>,
+    /// Bulk-probe results recorded in this review session, keyed by
+    /// connection. Cleared on (re)prepare, lock, vault switch and apply.
+    pub bulk_probe_results: HashMap<Uuid, RecordedBulkProbe>,
     /// Local vault registry pinning canonical roots to vault ids/encryption.
     pub vault_registry: Option<VaultRegistry>,
     /// Locally approved `(vault_root, secret_ref, host)` launch approvals.
@@ -1042,6 +1056,7 @@ impl AppState {
             },
             probing_connection_id: None,
             probing_target: None,
+            bulk_probe_results: HashMap::new(),
             vault_registry,
             approved_secret_hosts,
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
@@ -1184,6 +1199,7 @@ impl AppState {
             ),
             probing_connection_id: None,
             probing_target: None,
+            bulk_probe_results: HashMap::new(),
             vault_registry: None,
             approved_secret_hosts: ApprovedSecretHosts::default(),
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
@@ -1378,6 +1394,7 @@ impl AppState {
         self.encryption.reset();
         self.probing_connection_id = None;
         self.probing_target = None;
+        self.bulk_probe_results.clear();
         self.local_ssh_keys.clear();
         self.filename_template_editor = None;
         self.vault_root = vault_root.clone();
@@ -2922,9 +2939,12 @@ impl AppState {
     /// Collect SSH connections in the whole vault or a folder subtree for a
     /// bulk cipher probe, sorted by `(folder_name, name, connection_id)`.
     pub fn prepare_bulk_ssh_probe(
-        &self,
+        &mut self,
         folder_id: Option<Uuid>,
     ) -> Result<Vec<BulkSshProbeTarget>, String> {
+        // A fresh review session invalidates every probe recorded for the
+        // previous one; only probes recorded after this point may apply.
+        self.bulk_probe_results.clear();
         if self.locked {
             return Err("Probe blocked: vault is locked — unlock it before probing".to_owned());
         }
@@ -3013,6 +3033,27 @@ impl AppState {
         Ok((host, conn.port))
     }
 
+    /// Record a completed bulk probe dry-run so [`Self::apply_bulk_ssh_probes`]
+    /// can verify provenance (vault, resolved host/port and tier) at apply time.
+    pub fn record_bulk_ssh_probe(
+        &mut self,
+        connection_id: Uuid,
+        vault_root: PathBuf,
+        host: String,
+        port: Option<u16>,
+        tier: pylora_launcher::ssh_probe::SshSecurityTier,
+    ) {
+        self.bulk_probe_results.insert(
+            connection_id,
+            RecordedBulkProbe {
+                vault_root,
+                host,
+                port,
+                tier,
+            },
+        );
+    }
+
     /// Persist probed tiers for many connections in a single Git commit.
     pub fn apply_bulk_ssh_probes(
         &mut self,
@@ -3024,18 +3065,56 @@ impl AppState {
         }
         let profiles = pylora_launcher::ssh_probe::security_profiles();
         let mut updated: Vec<ConnectionEntry> = Vec::new();
+        let mut originals: Vec<ConnectionEntry> = Vec::new();
         for (connection_id, tier) in items {
             let Some(profile) = profiles.iter().find(|profile| profile.tier == *tier) else {
                 return Err(format!("Unknown SSH security tier: {tier:?}"));
             };
+            // Provenance guard: every tier must come from a probe recorded
+            // in this review session, against this vault, and the
+            // connection's currently-resolved host/port must still match
+            // what was probed. Anything else is stale (TOCTOU) and applies
+            // nothing.
+            let Some(recorded) = self.bulk_probe_results.get(connection_id) else {
+                return Err(format!(
+                    "Bulk SSH probe apply rejected: no recorded probe for connection {connection_id} \u{2014} re-run the probe"
+                ));
+            };
+            if recorded.vault_root != vault_root || recorded.tier != *tier {
+                return Err(format!(
+                    "Bulk SSH probe apply rejected: recorded probe for connection {connection_id} is stale \u{2014} re-run the probe"
+                ));
+            }
+            let recorded_host = recorded.host.clone();
+            let recorded_port = recorded.port;
             let Some(existing) = self
                 .connections
                 .iter()
                 .find(|conn| conn.id == *connection_id)
                 .filter(|conn| matches!(conn.protocol, ProtocolKind::Ssh))
             else {
-                continue;
+                return Err(format!(
+                    "Bulk SSH probe apply rejected: connection {connection_id} not found \u{2014} re-run the probe"
+                ));
             };
+            let (current_host, current_port) = match self.resolve_ssh_probe_target(*connection_id) {
+                Ok(target) => target,
+                Err(_) => {
+                    return Err(format!(
+                        "Bulk SSH probe apply rejected: cannot resolve host for connection {} \u{2014} re-run the probe",
+                        existing.name
+                    ));
+                }
+            };
+            if current_host != recorded_host || current_port != recorded_port {
+                return Err(format!(
+                    "Bulk SSH probe apply rejected: host or port for connection '{}' changed since probing \u{2014} re-run the probe",
+                    existing.name
+                ));
+            }
+            if !originals.iter().any(|conn| conn.id == *connection_id) {
+                originals.push(existing.clone());
+            }
             let mut conn = existing.clone();
             pylora_launcher::ssh_probe::apply_profile_to_extra(&mut conn.extra, profile);
             if let Some(slot) = updated.iter_mut().find(|conn| conn.id == *connection_id) {
@@ -3046,25 +3125,42 @@ impl AppState {
         }
         let applied = updated.len();
         if applied == 0 {
+            self.bulk_probe_results.clear();
             return Ok(0);
         }
-        let repository = self.repository()?;
-        let key = self.unlocked_key.as_ref().map(UnlockedKey::key);
-        let mut paths: Vec<String> = Vec::with_capacity(applied);
-        for conn in &updated {
-            paths.push(
-                repository
-                    .save_connection(conn, key)
-                    .map_err(|error| format!("cannot write connection: {error}"))?,
-            );
+        let write_result = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let key = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let mut paths: Vec<String> = Vec::with_capacity(applied);
+            for conn in &updated {
+                paths.push(
+                    repository
+                        .save_connection(conn, key)
+                        .map_err(|error| format!("cannot write connection: {error}"))?,
+                );
+            }
+            let git = self.git_repo()?;
+            let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            commit_vault(
+                &git,
+                &path_refs,
+                &format!("vault: apply ssh cipher probes ({applied} connections)"),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            // Best-effort rollback: restore every pre-edit clone on disk so
+            // a partial write never leaves a half-applied batch behind.
+            if let Ok(repository) = self.repository() {
+                let key = self.unlocked_key.as_ref().map(UnlockedKey::key);
+                for original in &originals {
+                    let _ = repository.save_connection(original, key);
+                }
+            }
+            let _ = self.reload_catalog();
+            return Err(error);
         }
-        let git = self.git_repo()?;
-        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        commit_vault(
-            &git,
-            &path_refs,
-            &format!("vault: apply ssh cipher probes ({applied} connections)"),
-        )?;
+        self.bulk_probe_results.clear();
         self.reload_catalog()?;
         self.refresh_git();
         self.status = StatusMessage::success(format!(
@@ -5696,6 +5792,7 @@ impl AppState {
         self.git_sync_message = None;
         self.probing_connection_id = None;
         self.probing_target = None;
+        self.bulk_probe_results.clear();
         self.expanded_commit_hash = None;
         self.expanded_commit_files.clear();
         self.show_vault_git_modal = false;
@@ -9922,7 +10019,7 @@ mod tests {
 
     #[test]
     fn prepare_bulk_ssh_probe_scopes_to_folder_subtree_and_vault() {
-        let state = state();
+        let mut state = state();
         let all = state.prepare_bulk_ssh_probe(None).expect("whole vault");
         assert_eq!(
             all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
@@ -10007,6 +10104,18 @@ mod tests {
         state.locked = false;
         assert_eq!(state.git_history.len(), history_before);
 
+        // Record probes (vault, resolved host/port, tier) as the dry-run
+        // IPC path does after each successful probe.
+        for (connection_id, tier) in [
+            (bastion, SshSecurityTier::Modern),
+            (db, SshSecurityTier::Compat),
+        ] {
+            let (host, port) = state
+                .resolve_ssh_probe_target(connection_id)
+                .expect("resolve probe target");
+            state.record_bulk_ssh_probe(connection_id, vault_root.clone(), host, port, tier);
+        }
+
         let applied = state
             .apply_bulk_ssh_probes(
                 &vault_root,
@@ -10017,6 +10126,7 @@ mod tests {
             )
             .expect("apply bulk probes");
         assert_eq!(applied, 2);
+        assert!(state.bulk_probe_results.is_empty());
         assert_eq!(state.git_history.len(), history_before + 1);
         assert_eq!(
             state.git_history[0].subject,
@@ -10045,6 +10155,53 @@ mod tests {
                 .get("ssh_security_tier")
                 .and_then(|v| v.as_str()),
             Some("Modern")
+        );
+    }
+
+    #[test]
+    fn apply_bulk_ssh_probes_rejects_unprobed_and_host_changed() {
+        let temp = TempDir::new("bulk-probe-guard");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let vault_root = temp.join("vault");
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        let bastion = connection(&state, "prod-bastion-1").id;
+        let history_before = state.git_history.len();
+
+        // Unprobed (connection_id, tier): no recorded entry, nothing applies.
+        let unprobed =
+            state.apply_bulk_ssh_probes(&vault_root, &[(bastion, SshSecurityTier::Modern)]);
+        assert!(
+            matches!(&unprobed, Err(error) if error.contains("no recorded probe")),
+            "{unprobed:?}"
+        );
+        assert_eq!(state.git_history.len(), history_before);
+
+        // Record the probe, then change the host before applying: the
+        // recorded host no longer matches the resolved host, so the
+        // apply is rejected as stale and nothing is persisted.
+        let (host, port) = state
+            .resolve_ssh_probe_target(bastion)
+            .expect("resolve probe target");
+        state.record_bulk_ssh_probe(
+            bastion,
+            vault_root.clone(),
+            host,
+            port,
+            SshSecurityTier::Modern,
+        );
+        if let Some(conn) = state.connections.iter_mut().find(|conn| conn.id == bastion) {
+            conn.host = "changed.acme.internal".to_owned();
+        }
+        let stale = state.apply_bulk_ssh_probes(&vault_root, &[(bastion, SshSecurityTier::Modern)]);
+        assert!(
+            matches!(&stale, Err(error) if error.contains("changed since probing")),
+            "{stale:?}"
+        );
+        assert_eq!(state.git_history.len(), history_before);
+        assert!(
+            !connection(&state, "prod-bastion-1")
+                .extra
+                .contains_key("ssh_security_tier")
         );
     }
 

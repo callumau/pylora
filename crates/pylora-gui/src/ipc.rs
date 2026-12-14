@@ -1457,16 +1457,26 @@ pub async fn probe_ssh_ciphers_dry_run(
     connection_id: String,
 ) -> Result<BulkSshProbeResultDto, String> {
     let connection_uuid = parse_uuid(&connection_id)?;
-    let (host, port) = {
+    let (vault_root, host, port) = {
         let state = lock(&state)?;
-        state.resolve_ssh_probe_target(connection_uuid)?
+        let vault_root = state.vault_root.clone();
+        let (host, port) = state.resolve_ssh_probe_target(connection_uuid)?;
+        (vault_root, host, port)
     };
+    let probe_host = host.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        pylora_launcher::probe_ssh_algorithms(&host, port)
+        pylora_launcher::probe_ssh_algorithms(&probe_host, port)
     })
     .await
     .map_err(|error| format!("SSH probe failed: {error}"))?
     .map_err(|error| error.to_string())?;
+    // Record provenance against the vault/host/port captured when the
+    // probe started, so apply can reject results that went stale while
+    // this probe was in flight.
+    {
+        let mut state = lock(&state)?;
+        state.record_bulk_ssh_probe(connection_uuid, vault_root, host, port, result.profile.tier);
+    }
     Ok(BulkSshProbeResultDto {
         connection_id: connection_uuid.to_string(),
         host: result.host,
