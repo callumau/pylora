@@ -14018,7 +14018,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(reconnected, "{}", state.status.text);
-        assert!(wake.load(std::sync::atomic::Ordering::SeqCst));
+        // The broker's RECONNECT line reaches the client's reader thread
+        // asynchronously, so poll the wake flag with a bounded deadline
+        // instead of asserting it was set synchronously.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !wake.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wake.load(std::sync::atomic::Ordering::SeqCst),
+            "RECONNECT must set the client's wake flag"
+        );
 
         // force_new bypasses reuse entirely: preparation runs and fails on
         // the deliberately unresolvable var:// secret instead of focusing.
