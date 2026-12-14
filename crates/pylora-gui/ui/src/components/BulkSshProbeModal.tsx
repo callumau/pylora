@@ -34,10 +34,18 @@ function tierTone(tier: string): 'green' | 'accent' | 'amber' | 'red' | 'neutral
     case 'Legacy':
       return 'amber'
     case 'AncientLegacy':
-      return 'red'
+      return 'amber'
     default:
       return 'neutral'
   }
+}
+
+function isRowApplicable(row: ProbeRow): boolean {
+  return (
+    row.status === 'ready' &&
+    row.result !== null &&
+    row.result.tier !== row.target.currentTier
+  )
 }
 
 function isDowngrade(currentTier: string | null, newTier: string): boolean {
@@ -219,22 +227,21 @@ export default function BulkSshProbeModal({
   const failedCount = rows.filter(row => row.status === 'failed').length
   const completed = succeeded + failedCount
   const total = rows.length
-  const selectedRows = rows.filter(row => row.selected && row.result)
+  const selectedRows = rows.filter(row => row.selected && isRowApplicable(row))
   const progress = total > 0 ? Math.round((completed / total) * 100) : 0
 
-  const selectChanged = () =>
+  const toggleRow = (connectionId: string, checked: boolean) => {
     setRows(current =>
-      current.map(row => ({
-        ...row,
-        selected:
-          row.status === 'ready' && row.result !== null
-            ? row.result.tier !== row.target.currentTier
-            : false,
-      })),
+      current.map(row =>
+        row.target.connectionId === connectionId
+          ? { ...row, selected: checked && isRowApplicable(row) }
+          : row,
+      ),
     )
+  }
   const selectAll = () =>
     setRows(current =>
-      current.map(row => ({ ...row, selected: row.status === 'ready' })),
+      current.map(row => ({ ...row, selected: isRowApplicable(row) })),
     )
   const selectNone = () =>
     setRows(current => current.map(row => ({ ...row, selected: false })))
@@ -242,10 +249,12 @@ export default function BulkSshProbeModal({
   const apply = async () => {
     if (!plan || selectedRows.length === 0 || running || applying) return
     setApplying(true)
-    const items = selectedRows.map(row => ({
-      connectionId: row.target.connectionId,
-      tier: row.result!.tier,
-    }))
+    const items = selectedRows
+      .filter(row => isRowApplicable(row))
+      .map(row => ({
+        connectionId: row.target.connectionId,
+        tier: row.result!.tier,
+      }))
     const next = await run(api.applyBulkSshProbes(plan.vaultRoot, items))
     setApplying(false)
     if (next) close()
@@ -315,9 +324,6 @@ export default function BulkSshProbeModal({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="ghost" size="xs" onClick={selectChanged} disabled={applying}>
-                Select changed
-              </Button>
               <Button variant="ghost" size="xs" onClick={selectAll} disabled={applying}>
                 Select all
               </Button>
@@ -354,11 +360,9 @@ export default function BulkSshProbeModal({
                   <input
                     type="checkbox"
                     className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)] disabled:opacity-40"
-                    checked={row.selected}
-                    disabled={row.status !== 'ready' || applying}
-                    onChange={event =>
-                      patchRow(row.target.connectionId, { selected: event.target.checked })
-                    }
+                    checked={row.selected && isRowApplicable(row)}
+                    disabled={!isRowApplicable(row) || applying}
+                    onChange={event => toggleRow(row.target.connectionId, event.target.checked)}
                     aria-label={`Apply probed tier to ${row.target.name}`}
                   />
                   <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -400,7 +404,12 @@ export default function BulkSshProbeModal({
                       <Badge tone="red">Failed</Badge>
                     ) : result ? (
                       <>
-                        <Badge tone={tierTone(result.tier)}>
+                        <Badge
+                          tone={tierTone(result.tier)}
+                          className={
+                            unchanged ? 'border-sky-500/30 bg-sky-500/10 text-sky-400' : undefined
+                          }
+                        >
                           {unchanged
                             ? 'Unchanged'
                             : `${row.target.currentTier ?? '—'} → ${result.tier}`}

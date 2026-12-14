@@ -120,7 +120,7 @@ static SECURITY_PROFILES: [SshCryptoProfile; 5] = [
         host_key_algorithms: Some("ssh-rsa"),
         pubkey_accepted_algorithms: Some("ssh-rsa"),
         warning: Some(
-            "ANCIENT LEGACY profile selected: Group1-SHA1 key exchange, CBC ciphers, and ssh-rsa keys are insecure; use only for isolated out-of-band gear.",
+            "ANCIENT LEGACY profile selected: Group1-SHA1 key exchange, CBC ciphers, and ssh-rsa keys are insecure; use only for isolated out-of-band gear or over a trusted VPN.",
         ),
     },
 ];
