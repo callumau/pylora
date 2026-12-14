@@ -17,7 +17,7 @@
 //!   snapshot of the state it just changed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use secrecy::SecretString;
@@ -544,6 +544,48 @@ pub struct SettingsPatchInput {
     pub git_sync_mode: Option<String>,
     pub git_auto_pull_mins: Option<u32>,
     pub auto_lock_mins: Option<u32>,
+}
+
+/// One SSH connection queued by a bulk cipher probe.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSshProbeTargetDto {
+    pub connection_id: String,
+    pub name: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub folder_name: Option<String>,
+    pub current_tier: Option<String>,
+    pub resolve_error: Option<String>,
+}
+
+/// Bulk SSH probe plan for one vault (or one folder subtree).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSshProbePlanDto {
+    pub vault_root: String,
+    pub targets: Vec<BulkSshProbeTargetDto>,
+}
+
+/// Dry-run probe result for one connection; nothing is persisted yet.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSshProbeResultDto {
+    pub connection_id: String,
+    pub host: String,
+    pub port: u16,
+    pub tier: String,
+    pub kex_algorithms: String,
+    pub ciphers: String,
+    pub warnings: Vec<String>,
+}
+
+/// One user-approved tier application from the bulk probe review modal.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyBulkSshProbeItemInput {
+    pub connection_id: String,
+    pub tier: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,6 +1414,91 @@ pub async fn probe_ssh_ciphers(
     };
     let mut state = lock(&state)?;
     state.finish_ssh_probe(connection_id, result);
+    Ok(snapshot(&state))
+}
+
+/// Prepare a bulk SSH cipher probe for a whole vault or folder subtree.
+#[tauri::command]
+pub fn prepare_bulk_ssh_probe(
+    state: State<'_, SharedState>,
+    vault_root: Option<String>,
+    folder_id: Option<String>,
+) -> Result<BulkSshProbePlanDto, String> {
+    let folder_uuid = folder_id.as_deref().map(parse_uuid).transpose()?;
+    let mut state = lock(&state)?;
+    if let Some(root) = vault_root.as_deref() {
+        let managed_root = managed_vault_root(&mut state, root)?;
+        if managed_root != state.vault_root {
+            state.select_vault_all_connections(managed_root);
+        }
+    }
+    let targets = state.prepare_bulk_ssh_probe(folder_uuid)?;
+    Ok(BulkSshProbePlanDto {
+        vault_root: state.vault_root.display().to_string(),
+        targets: targets
+            .into_iter()
+            .map(|target| BulkSshProbeTargetDto {
+                connection_id: target.connection_id.to_string(),
+                name: target.name,
+                host: target.host,
+                port: target.port,
+                folder_name: target.folder_name,
+                current_tier: target.current_tier,
+                resolve_error: target.resolve_error,
+            })
+            .collect(),
+    })
+}
+
+/// Probe one SSH connection's algorithms without persisting anything.
+#[tauri::command]
+pub async fn probe_ssh_ciphers_dry_run(
+    state: State<'_, SharedState>,
+    connection_id: String,
+) -> Result<BulkSshProbeResultDto, String> {
+    let connection_uuid = parse_uuid(&connection_id)?;
+    let (host, port) = {
+        let state = lock(&state)?;
+        state.resolve_ssh_probe_target(connection_uuid)?
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::probe_ssh_algorithms(&host, port)
+    })
+    .await
+    .map_err(|error| format!("SSH probe failed: {error}"))?
+    .map_err(|error| error.to_string())?;
+    Ok(BulkSshProbeResultDto {
+        connection_id: connection_uuid.to_string(),
+        host: result.host,
+        port: result.port,
+        tier: result.profile.tier.as_str().to_owned(),
+        kex_algorithms: result.profile.kex_algorithms.to_owned(),
+        ciphers: result.profile.ciphers.to_owned(),
+        warnings: result.warnings,
+    })
+}
+
+/// Apply user-selected bulk probe tiers in one commit.
+#[tauri::command]
+pub fn apply_bulk_ssh_probes(
+    state: State<'_, SharedState>,
+    vault_root: String,
+    items: Vec<ApplyBulkSshProbeItemInput>,
+) -> Result<AppSnapshot, String> {
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let tier = match item.tier.as_str() {
+            "PostQuantum" => pylora_launcher::ssh_probe::SshSecurityTier::PostQuantum,
+            "Modern" => pylora_launcher::ssh_probe::SshSecurityTier::Modern,
+            "Compat" => pylora_launcher::ssh_probe::SshSecurityTier::Compat,
+            "Legacy" => pylora_launcher::ssh_probe::SshSecurityTier::Legacy,
+            "AncientLegacy" => pylora_launcher::ssh_probe::SshSecurityTier::AncientLegacy,
+            other => return Err(format!("unknown SSH security tier '{other}'")),
+        };
+        parsed.push((parse_uuid(&item.connection_id)?, tier));
+    }
+    let mut state = lock(&state)?;
+    state.apply_bulk_ssh_probes(Path::new(&vault_root), &parsed)?;
     Ok(snapshot(&state))
 }
 

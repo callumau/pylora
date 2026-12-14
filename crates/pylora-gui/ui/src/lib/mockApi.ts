@@ -9,7 +9,10 @@
  */
 
 import type {
+  ApplyBulkSshProbeItemInput,
   AppSnapshot,
+  BulkSshProbePlanDto,
+  BulkSshProbeResultDto,
   BindingDto,
   CommitDto,
   ConnectionDto,
@@ -1987,6 +1990,118 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
         `SSH algorithms probed for '${connection.name}' — mlkem768x25519-sha256 available`,
         'success',
       )
+      return snapshot()
+    }
+
+    case 'prepare_bulk_ssh_probe': {
+      const vaultRoot = optionalStringArg(args, 'vaultRoot')
+      if (vaultRoot && vaultRoot !== vault.root) {
+        const index = db.vaults.findIndex(row => row.root === vaultRoot)
+        if (index < 0) throw new Error(`unknown vault '${vaultRoot}'`)
+        db.activeIndex = index
+        vault = active()
+        db.folderFilter = null
+        db.showDiscovered = false
+      }
+      if (vault.locked) {
+        throw new Error('Probe blocked: vault is locked — unlock it before probing')
+      }
+      const folderId = optionalStringArg(args, 'folderId')
+      let allowed: Set<string> | null = null
+      if (folderId) {
+        if (!folderById(vault, folderId)) throw new Error('Probe failed: folder not found')
+        allowed = folderSubtree(vault, folderId)
+      }
+      const targets = vault.connections
+        .filter(conn => conn.protocol === 'ssh')
+        .filter(conn => !allowed || (conn.folderId !== null && allowed.has(conn.folderId)))
+        .map(conn => {
+          const resolved = tryResolveTemplate(conn.host, variableMap(vault, conn))
+          return {
+            connectionId: conn.id,
+            name: conn.name,
+            host: resolved ?? conn.host,
+            port: conn.port,
+            folderName: folderById(vault, conn.folderId)?.name ?? null,
+            currentTier: conn.extra.ssh_security_tier ?? null,
+            resolveError: resolved === null ? 'cannot resolve host template' : null,
+          }
+        })
+        .sort(
+          (left, right) =>
+            String(left.folderName ?? '').localeCompare(String(right.folderName ?? '')) ||
+            left.name.localeCompare(right.name) ||
+            left.connectionId.localeCompare(right.connectionId),
+        )
+      const plan: BulkSshProbePlanDto = { vaultRoot: vault.root, targets }
+      return plan as unknown as AppSnapshot
+    }
+
+    case 'probe_ssh_ciphers_dry_run': {
+      const connectionId = stringArg(args, 'connectionId')
+      if (vault.locked) {
+        throw new Error('Probe blocked: vault is locked — unlock it before probing')
+      }
+      const connection = vault.connections.find(conn => conn.id === connectionId)
+      if (!connection) throw new Error('Probe failed: connection not found')
+      if (connection.protocol !== 'ssh') throw new Error('Probe failed: connection is not SSH')
+      const host = tryResolveTemplate(connection.host, variableMap(vault, connection))
+      if (host === null) throw new Error(`Probe failed: cannot resolve host '${connection.host}'`)
+      await delay(320)
+      const isLegacy = connection.name.includes('serial')
+      const result: BulkSshProbeResultDto = isLegacy
+        ? {
+            connectionId: connection.id,
+            host,
+            port: connection.port,
+            tier: 'Legacy',
+            kexAlgorithms: 'diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1',
+            ciphers: 'aes256-ctr,aes128-ctr,aes256-cbc,aes128-cbc',
+            warnings: [
+              'LEGACY profile selected: SHA-1 key exchange and ssh-rsa host keys are cryptographically weak and should be upgraded.',
+            ],
+          }
+        : {
+            connectionId: connection.id,
+            host,
+            port: connection.port,
+            tier: 'Modern',
+            kexAlgorithms:
+              'curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256',
+            ciphers: 'chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com',
+            warnings: [],
+          }
+      return result as unknown as AppSnapshot
+    }
+
+    case 'apply_bulk_ssh_probes': {
+      const vaultRoot = stringArg(args, 'vaultRoot')
+      if (vault.locked || vaultRoot !== vault.root) {
+        throw new Error('Vault changed or locked while reviewing probes')
+      }
+      const items = (args?.items as ApplyBulkSshProbeItemInput[] | undefined) ?? []
+      const validTiers = ['PostQuantum', 'Modern', 'Compat', 'Legacy', 'AncientLegacy']
+      let applied = 0
+      const paths: string[] = []
+      for (const item of items) {
+        if (!validTiers.includes(item.tier)) {
+          throw new Error(`unknown SSH security tier '${item.tier}'`)
+        }
+        const connection = vault.connections.find(conn => conn.id === item.connectionId)
+        if (!connection || connection.protocol !== 'ssh') continue
+        connection.extra.ssh_security_tier = item.tier
+        applied += 1
+        paths.push(`connections/${connection.id}.json`)
+      }
+      if (applied > 0) {
+        pushCommit(
+          vault,
+          `vault: apply ssh cipher probes (${applied} connections)`,
+          paths,
+          paths[0] ?? 'connections',
+        )
+      }
+      setNotice(`Applied SSH cipher probes to ${applied} connection(s)`, 'success')
       return snapshot()
     }
 

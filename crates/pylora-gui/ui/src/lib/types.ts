@@ -339,6 +339,40 @@ export interface SaveIdentityInput {
   personal: boolean
 }
 
+export type BulkSshProbeScope =
+  | { kind: 'vault'; vaultRoot: string; label: string }
+  | { kind: 'folder'; folderId: string; label: string }
+
+export interface BulkSshProbeTargetDto {
+  connectionId: string
+  name: string
+  host: string
+  port: number | null
+  folderName: string | null
+  currentTier: string | null
+  resolveError: string | null
+}
+
+export interface BulkSshProbePlanDto {
+  vaultRoot: string
+  targets: BulkSshProbeTargetDto[]
+}
+
+export interface BulkSshProbeResultDto {
+  connectionId: string
+  host: string
+  port: number
+  tier: string
+  kexAlgorithms: string
+  ciphers: string
+  warnings: string[]
+}
+
+export interface ApplyBulkSshProbeItemInput {
+  connectionId: string
+  tier: string
+}
+
 export interface SettingsPatchInput {
   themePreset?: string
   fontFamily?: string

@@ -9,7 +9,10 @@
 import { invoke } from '@tauri-apps/api/core'
 import { mockInvoke, mockListSecretItems } from './mockApi'
 import type {
+  ApplyBulkSshProbeItemInput,
   AppSnapshot,
+  BulkSshProbePlanDto,
+  BulkSshProbeResultDto,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
@@ -118,6 +121,18 @@ export const api = {
   importDiscovered: (index: number) => mutation('import_discovered', { index }),
 
   probeSshCiphers: (id: string) => mutation('probe_ssh_ciphers', { id }),
+
+  prepareBulkSshProbe: (vaultRoot?: string | null, folderId?: string | null) =>
+    send<BulkSshProbePlanDto>('prepare_bulk_ssh_probe', {
+      vaultRoot: vaultRoot ?? null,
+      folderId: folderId ?? null,
+    }),
+
+  probeSshCiphersDryRun: (connectionId: string) =>
+    send<BulkSshProbeResultDto>('probe_ssh_ciphers_dry_run', { connectionId }),
+
+  applyBulkSshProbes: (vaultRoot: string, items: ApplyBulkSshProbeItemInput[]) =>
+    mutation('apply_bulk_ssh_probes', { vaultRoot, items }),
 
   saveConnection: (payload: SaveConnectionInput) => mutation('save_connection', { payload }),
 

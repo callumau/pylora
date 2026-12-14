@@ -5,7 +5,7 @@
 //! here so they can be unit-tested without GPUI, a window, or a display. The
 //! view layer only renders this state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -467,6 +467,18 @@ pub struct FolderTreeNode {
     pub has_children: bool,
     pub expanded: bool,
     pub count: usize,
+}
+
+/// One SSH connection queued for a bulk cipher probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkSshProbeTarget {
+    pub connection_id: Uuid,
+    pub name: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub folder_name: Option<String>,
+    pub current_tier: Option<String>,
+    pub resolve_error: Option<String>,
 }
 
 /// Floating right-click menu anchored at the pointer's window coordinates.
@@ -2905,6 +2917,160 @@ impl AppState {
             }
             None => StatusMessage::success(format!("Probed {}: {tier} (saved)", probe_result.host)),
         };
+    }
+
+    /// Collect SSH connections in the whole vault or a folder subtree for a
+    /// bulk cipher probe, sorted by `(folder_name, name, connection_id)`.
+    pub fn prepare_bulk_ssh_probe(
+        &self,
+        folder_id: Option<Uuid>,
+    ) -> Result<Vec<BulkSshProbeTarget>, String> {
+        if self.locked {
+            return Err("Probe blocked: vault is locked — unlock it before probing".to_owned());
+        }
+        let allowed_folders: HashSet<Uuid> = match folder_id {
+            Some(root_id) => {
+                if !self.folders.iter().any(|folder| folder.id == root_id) {
+                    return Err("Probe failed: folder not found".to_owned());
+                }
+                let mut allowed = HashSet::new();
+                let mut stack = vec![root_id];
+                while let Some(id) = stack.pop() {
+                    if !allowed.insert(id) {
+                        continue;
+                    }
+                    for folder in &self.folders {
+                        if folder.parent_id == Some(id) {
+                            stack.push(folder.id);
+                        }
+                    }
+                }
+                allowed
+            }
+            None => HashSet::new(),
+        };
+        let mut targets: Vec<BulkSshProbeTarget> = Vec::new();
+        for conn in &self.connections {
+            if !matches!(conn.protocol, ProtocolKind::Ssh) {
+                continue;
+            }
+            if folder_id.is_some()
+                && !conn
+                    .folder_id
+                    .is_some_and(|id| allowed_folders.contains(&id))
+            {
+                continue;
+            }
+            let (host, resolve_error) =
+                match resolve_template(&conn.host, &self.variable_layers(conn)) {
+                    Ok(host) => (host, None),
+                    Err(error) => (conn.host.clone(), Some(error.to_string())),
+                };
+            targets.push(BulkSshProbeTarget {
+                connection_id: conn.id,
+                name: conn.name.clone(),
+                host,
+                port: conn.port,
+                folder_name: conn
+                    .folder_id
+                    .and_then(|id| self.folders.iter().find(|f| f.id == id))
+                    .map(|folder| folder.name.clone()),
+                current_tier: conn
+                    .extra
+                    .get("ssh_security_tier")
+                    .and_then(|value| value.as_str())
+                    .map(ToOwned::to_owned),
+                resolve_error,
+            });
+        }
+        targets.sort_by(|left, right| {
+            left.folder_name
+                .cmp(&right.folder_name)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.connection_id.cmp(&right.connection_id))
+        });
+        Ok(targets)
+    }
+
+    /// Resolve `(host, port)` for one SSH connection without mutating state.
+    pub fn resolve_ssh_probe_target(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<(String, Option<u16>), String> {
+        if self.locked {
+            return Err("Probe blocked: vault is locked — unlock it before probing".to_owned());
+        }
+        let conn = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .ok_or_else(|| "Probe failed: connection not found".to_owned())?;
+        if !matches!(conn.protocol, ProtocolKind::Ssh) {
+            return Err("Probe failed: connection is not SSH".to_owned());
+        }
+        let host = resolve_template(&conn.host, &self.variable_layers(conn))
+            .map_err(|error| format!("Probe failed: cannot resolve host: {error}"))?;
+        Ok((host, conn.port))
+    }
+
+    /// Persist probed tiers for many connections in a single Git commit.
+    pub fn apply_bulk_ssh_probes(
+        &mut self,
+        vault_root: &Path,
+        items: &[(Uuid, pylora_launcher::ssh_probe::SshSecurityTier)],
+    ) -> Result<usize, String> {
+        if self.locked || self.vault_root != vault_root {
+            return Err("Vault changed or locked while reviewing probes".to_owned());
+        }
+        let profiles = pylora_launcher::ssh_probe::security_profiles();
+        let mut updated: Vec<ConnectionEntry> = Vec::new();
+        for (connection_id, tier) in items {
+            let Some(profile) = profiles.iter().find(|profile| profile.tier == *tier) else {
+                return Err(format!("Unknown SSH security tier: {tier:?}"));
+            };
+            let Some(existing) = self
+                .connections
+                .iter()
+                .find(|conn| conn.id == *connection_id)
+                .filter(|conn| matches!(conn.protocol, ProtocolKind::Ssh))
+            else {
+                continue;
+            };
+            let mut conn = existing.clone();
+            pylora_launcher::ssh_probe::apply_profile_to_extra(&mut conn.extra, profile);
+            if let Some(slot) = updated.iter_mut().find(|conn| conn.id == *connection_id) {
+                *slot = conn;
+            } else {
+                updated.push(conn);
+            }
+        }
+        let applied = updated.len();
+        if applied == 0 {
+            return Ok(0);
+        }
+        let repository = self.repository()?;
+        let key = self.unlocked_key.as_ref().map(UnlockedKey::key);
+        let mut paths: Vec<String> = Vec::with_capacity(applied);
+        for conn in &updated {
+            paths.push(
+                repository
+                    .save_connection(conn, key)
+                    .map_err(|error| format!("cannot write connection: {error}"))?,
+            );
+        }
+        let git = self.git_repo()?;
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        commit_vault(
+            &git,
+            &path_refs,
+            &format!("vault: apply ssh cipher probes ({applied} connections)"),
+        )?;
+        self.reload_catalog()?;
+        self.refresh_git();
+        self.status = StatusMessage::success(format!(
+            "Applied SSH cipher probes to {applied} connection(s)"
+        ));
+        Ok(applied)
     }
 
     /// Ask for confirmation before deleting one connection.
@@ -9751,6 +9917,134 @@ mod tests {
         assert_eq!(
             state.status.text,
             "SSH probe failed: adapter error: ssh missing"
+        );
+    }
+
+    #[test]
+    fn prepare_bulk_ssh_probe_scopes_to_folder_subtree_and_vault() {
+        let state = state();
+        let all = state.prepare_bulk_ssh_probe(None).expect("whole vault");
+        assert_eq!(
+            all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            [
+                "prod-bastion-1",
+                "prod-db-primary",
+                "staging-web",
+                "lab-serial-01"
+            ]
+        );
+        assert_eq!(all[0].folder_name.as_deref(), Some("Bastions"));
+        assert_eq!(all[0].host, "bastion1.acme.internal");
+        assert_eq!(all[0].port, Some(22));
+        assert_eq!(all[0].current_tier, None);
+        assert_eq!(all[0].resolve_error, None);
+
+        // Production includes Bastions/Databases subfolders, excludes the
+        // RDP connection in Production itself and sibling folders.
+        let production = folder_id(&state, "Production");
+        let scoped = state
+            .prepare_bulk_ssh_probe(Some(production))
+            .expect("folder scope");
+        assert_eq!(
+            scoped.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["prod-bastion-1", "prod-db-primary"]
+        );
+
+        let bastions = folder_id(&state, "Bastions");
+        let nested = state
+            .prepare_bulk_ssh_probe(Some(bastions))
+            .expect("nested");
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].name, "prod-bastion-1");
+
+        assert!(state.prepare_bulk_ssh_probe(Some(Uuid::new_v4())).is_err());
+
+        // Resolving a dry-run target never starts a single-connection probe.
+        let target = all[0].connection_id;
+        assert_eq!(
+            state.resolve_ssh_probe_target(target),
+            Ok(("bastion1.acme.internal".to_owned(), Some(22)))
+        );
+        assert_eq!(state.probing_connection_id, None);
+        let rdp = connection(&state, "prod-win-jump").id;
+        assert!(state.resolve_ssh_probe_target(rdp).is_err());
+        assert!(state.resolve_ssh_probe_target(Uuid::new_v4()).is_err());
+    }
+
+    #[test]
+    fn prepare_bulk_ssh_probe_fails_when_locked() {
+        let mut state = state();
+        state.locked = true;
+        assert_eq!(
+            state.prepare_bulk_ssh_probe(None),
+            Err("Probe blocked: vault is locked — unlock it before probing".to_owned())
+        );
+        let bastion = connection(&state, "prod-bastion-1").id;
+        assert!(state.resolve_ssh_probe_target(bastion).is_err());
+    }
+
+    #[test]
+    fn apply_bulk_ssh_probes_persists_in_one_commit_and_rejects_stale() {
+        let temp = TempDir::new("bulk-probe");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let vault_root = temp.join("vault");
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let bastion = connection(&state, "prod-bastion-1").id;
+        let db = connection(&state, "prod-db-primary").id;
+        let history_before = state.git_history.len();
+
+        // Stale vault root and locked vault apply nothing.
+        assert_eq!(
+            state.apply_bulk_ssh_probes(&temp.join("other"), &[(bastion, SshSecurityTier::Modern)]),
+            Err("Vault changed or locked while reviewing probes".to_owned())
+        );
+        state.locked = true;
+        assert!(
+            state
+                .apply_bulk_ssh_probes(&vault_root, &[(bastion, SshSecurityTier::Modern)])
+                .is_err()
+        );
+        state.locked = false;
+        assert_eq!(state.git_history.len(), history_before);
+
+        let applied = state
+            .apply_bulk_ssh_probes(
+                &vault_root,
+                &[
+                    (bastion, SshSecurityTier::Modern),
+                    (db, SshSecurityTier::Compat),
+                ],
+            )
+            .expect("apply bulk probes");
+        assert_eq!(applied, 2);
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: apply ssh cipher probes (2 connections)"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        assert_eq!(
+            connection(&state, "prod-bastion-1")
+                .extra
+                .get("ssh_security_tier")
+                .and_then(|v| v.as_str()),
+            Some("Modern")
+        );
+        assert_eq!(
+            connection(&state, "prod-db-primary")
+                .extra
+                .get("ssh_security_tier")
+                .and_then(|v| v.as_str()),
+            Some("Compat")
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(
+            connection(&reloaded, "prod-bastion-1")
+                .extra
+                .get("ssh_security_tier")
+                .and_then(|v| v.as_str()),
+            Some("Modern")
         );
     }
 

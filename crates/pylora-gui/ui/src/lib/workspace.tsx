@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { AppSnapshot, ConnectionDto, ToneId } from './types'
+import type { AppSnapshot, BulkSshProbeScope, ConnectionDto, ToneId } from './types'
 
 export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'git' | 'providers'
 
@@ -45,6 +45,7 @@ export interface WorkspaceValue {
   openIdentities: () => void
   openSettings: (section?: SettingsSectionId) => void
   openVaultModal: (kind: VaultModalKind) => void
+  openBulkSshProbe: (scope: BulkSshProbeScope) => void
   openTour: () => void
   confirm: (options: ConfirmOptions) => void
   inspectorTab: InspectorTabId

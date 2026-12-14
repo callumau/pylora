@@ -3,6 +3,7 @@ import { Loader2, TriangleAlert } from 'lucide-react'
 import { api, hasGitRemote, isVaultMutation, subscribeUnlocking } from '@/lib/api'
 import type {
   AppSnapshot,
+  BulkSshProbeScope,
   ConnectionDto,
   NoticeDto,
   SettingsDto,
@@ -29,6 +30,7 @@ import CommandPalette from '@/components/CommandPalette'
 import ConnectionModal, { type ConnectionEditorState } from '@/components/ConnectionModal'
 import VaultModals, { ConfirmDialog } from '@/components/VaultModals'
 import IdentitiesModal from '@/components/IdentitiesModal'
+import BulkSshProbeModal from '@/components/BulkSshProbeModal'
 import SettingsView from '@/components/SettingsView'
 import TourModal from '@/components/TourModal'
 import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
@@ -249,6 +251,7 @@ export default function App() {
   const [identitiesOpen, setIdentitiesOpen] = useState(false)
   const [connectionEditor, setConnectionEditor] = useState<ConnectionEditorState | null>(null)
   const [vaultModal, setVaultModal] = useState<VaultModalKind | null>(null)
+  const [bulkSshProbeScope, setBulkSshProbeScope] = useState<BulkSshProbeScope | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('appearance')
@@ -656,6 +659,7 @@ export default function App() {
     vaultModal !== null ||
     confirmState !== null ||
     settingsOpen ||
+    bulkSshProbeScope !== null ||
     Boolean(snapshot?.tour.open)
 
   useEffect(() => {
@@ -798,6 +802,7 @@ export default function App() {
     openIdentities: () => setIdentitiesOpen(true),
     openSettings,
     openVaultModal: kind => setVaultModal(kind),
+    openBulkSshProbe: scope => setBulkSshProbeScope(scope),
     openTour: () => {
       void run(api.tourAction('open'))
     },
@@ -850,6 +855,7 @@ export default function App() {
           <VaultModals modal={vaultModal} onClose={() => setVaultModal(null)} />
           <ConfirmDialog options={confirmState} onClose={() => setConfirmState(null)} />
           <IdentitiesModal open={identitiesOpen} onOpenChange={setIdentitiesOpen} />
+          <BulkSshProbeModal scope={bulkSshProbeScope} onClose={() => setBulkSshProbeScope(null)} />
           <TourModal />
           <ToastStack toasts={toasts} onDismiss={dismissToast} />
           {unlockingVault ? (

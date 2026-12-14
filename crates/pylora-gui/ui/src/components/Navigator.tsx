@@ -138,6 +138,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
     openConnectionEditor,
     openIdentities,
     openVaultModal,
+    openBulkSshProbe,
     confirm,
   } = useWorkspace()
   const [query, setQuery] = useState(snapshot.selection.searchQuery)
@@ -257,6 +258,15 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
+          onSelect={() =>
+            openBulkSshProbe({ kind: 'vault', vaultRoot: vault.root, label: vault.name })
+          }
+        >
+          <Radar size={15} className="text-[var(--text-muted)]" />
+          Probe SSH Ciphers…
+        </ContextMenu.Item>
+        <ContextMenu.Item
+          className={menuItemClass}
           onSelect={() => {
             if (!vault.active) void run(api.selectVault(vault.root))
             openVaultModal('vault-settings')
@@ -331,6 +341,15 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
         >
           <Plus size={15} className="text-[var(--text-muted)]" />
           New Connection Here
+        </ContextMenu.Item>
+        <ContextMenu.Item
+          className={menuItemClass}
+          onSelect={() =>
+            openBulkSshProbe({ kind: 'folder', folderId: folder.id, label: folder.name })
+          }
+        >
+          <Radar size={15} className="text-[var(--text-muted)]" />
+          Probe SSH Ciphers…
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
