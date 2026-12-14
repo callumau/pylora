@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, secret_from_stdout};
+use crate::{ProviderStatus, output_with_busy_retry, secret_from_stdout};
 
 const DEFAULT_BINARY: &str = "keepassxc-cli";
 
@@ -54,11 +54,9 @@ impl KeePassXcProvider {
     /// Probe the CLI: missing binary, or a working `--version`.
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
-        match Command::new(&self.binary)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-        {
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("--version").stdin(Stdio::null());
+        match output_with_busy_retry(&mut cmd) {
             Ok(output) if output.status.success() => ProviderStatus::Connected {
                 detail: "KeePassXC CLI ready".to_owned(),
             },
@@ -84,16 +82,15 @@ impl SecretProvider for KeePassXcProvider {
     fn resolve(&self, secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
         let (database, entry) = keepassxc_parts(secret_ref)?;
 
-        let output = Command::new(&self.binary)
-            .args(["show", "-s", "-a", "Password", "--", database, entry])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-                }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["show", "-s", "-a", "Password", "--", database, entry])
+            .stdin(Stdio::null());
+        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+            }
+            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+        })?;
 
         if !output.status.success() {
             return Err(CoreError::SecretNotFound {

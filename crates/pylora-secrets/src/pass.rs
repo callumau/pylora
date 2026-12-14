@@ -16,7 +16,7 @@ use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
-use crate::{ProviderStatus, SecretCatalogItem};
+use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry};
 
 const DEFAULT_BINARY: &str = "pass";
 const STORE_DIR_ENV: &str = "PASSWORD_STORE_DIR";
@@ -173,11 +173,9 @@ impl PassProvider {
     /// Probe the CLI: missing binary, or a working `pass version`.
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
-        match Command::new(&self.binary)
-            .arg("version")
-            .stdin(Stdio::null())
-            .output()
-        {
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("version").stdin(Stdio::null());
+        match output_with_busy_retry(&mut cmd) {
             Ok(output) if output.status.success() => ProviderStatus::Connected {
                 detail: "pass store ready".to_owned(),
             },
@@ -203,16 +201,14 @@ impl SecretProvider for PassProvider {
     fn resolve(&self, secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
         let entry = pass_entry(secret_ref)?;
 
-        let output = Command::new(&self.binary)
-            .args(["show", "--", entry])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-                }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["show", "--", entry]).stdin(Stdio::null());
+        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+            }
+            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+        })?;
 
         if !output.status.success() {
             return Err(CoreError::SecretNotFound {

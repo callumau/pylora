@@ -131,6 +131,38 @@ impl SecretProvider for MemoryMockProvider {
 /// Per-stream cap on captured CLI output (16 MiB).
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Retry `operation` while it fails with
+/// [`io::ErrorKind::ExecutableFileBusy`] (`ETXTBSY`), up to 5 retries with
+/// `10ms * attempt` backoff.
+///
+/// On Linux a parallel thread's `fork()` can briefly inherit a write handle
+/// to an executable being written (e.g. a test mock CLI), so `execve` fails
+/// with `ETXTBSY` for a few milliseconds even after an atomic rename. The
+/// busy handle is transient, so a short retry absorbs it; every other error
+/// is returned immediately.
+fn retry_executable_busy<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const MAX_RETRIES: u32 = 5;
+    let mut attempt = 0;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < MAX_RETRIES =>
+            {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Run `cmd`, retrying briefly on [`io::ErrorKind::ExecutableFileBusy`]
+/// (`ETXTBSY`). See [`retry_executable_busy`].
+pub(crate) fn output_with_busy_retry(cmd: &mut Command) -> io::Result<Output> {
+    retry_executable_busy(|| cmd.output())
+}
+
 /// Run `cmd` with detached stdin and piped stdout/stderr, bounded by `timeout`.
 ///
 /// Stdout and stderr are drained on two short-lived reader threads (each
@@ -145,7 +177,7 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<O
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let mut child = retry_executable_busy(|| cmd.spawn())?;
     let stdout_pipe = child.stdout.take().expect("stdout was piped");
     let stderr_pipe = child.stderr.take().expect("stderr was piped");
     let stdout_thread = thread::spawn(move || {

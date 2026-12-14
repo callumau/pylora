@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, SecretCatalogItem, secret_from_stdout};
+use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry, secret_from_stdout};
 
 const DEFAULT_BINARY: &str = "op";
 
@@ -61,11 +61,10 @@ impl OnePasswordProvider {
     /// and as [`ProviderStatus::Unavailable`] otherwise.
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
-        let output = match Command::new(&self.binary)
-            .args(["account", "list", "--format=json"])
-            .stdin(Stdio::null())
-            .output()
-        {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["account", "list", "--format=json"])
+            .stdin(Stdio::null());
+        let output = match output_with_busy_retry(&mut cmd) {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return ProviderStatus::CliMissing {
@@ -108,16 +107,15 @@ impl OnePasswordProvider {
     /// Returns [`CoreError::Adapter`] when the CLI is missing, exits non-zero,
     /// or reports something other than a JSON item array.
     pub fn list_items(&self) -> Result<Vec<SecretCatalogItem>, CoreError> {
-        let output = Command::new(&self.binary)
-            .args(["item", "list", "--format=json"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-                }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["item", "list", "--format=json"])
+            .stdin(Stdio::null());
+        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+            }
+            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+        })?;
 
         if !output.status.success() {
             return Err(CoreError::Adapter(format!(
@@ -169,16 +167,15 @@ impl SecretProvider for OnePasswordProvider {
         }
         let reference = secret_ref.as_uri();
 
-        let output = Command::new(&self.binary)
-            .args(["read", "--no-newline", "--", reference.as_str()])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-                }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["read", "--no-newline", "--", reference.as_str()])
+            .stdin(Stdio::null());
+        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+            }
+            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+        })?;
 
         // `op` reports a missing item/session on stderr; only the exit status
         // and reference are echoed, never the CLI output.

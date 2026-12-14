@@ -389,6 +389,16 @@ mod tests {
     }
 
     #[test]
+    fn preferred_kex_algorithms_keep_pqc_first() {
+        // Pure ordering of the advertised defaults, independent of the
+        // host `ssh -Q kex` probe used by `default_ssh_kex_algorithms`.
+        assert_eq!(
+            SSH_KEX_ALGORITHMS,
+            "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256"
+        );
+    }
+
+    #[test]
     fn builds_ssh_argv_with_pqc_kex_and_option_terminator() {
         let spec = SshProtocolAdapter
             .build_launch_spec(
@@ -397,12 +407,25 @@ mod tests {
             )
             .expect("launch spec");
 
+        // The host `ssh` may not support every advertised PQC algorithm
+        // (e.g. Windows' bundled OpenSSH only advertises
+        // `curve25519-sha256`), so compare against the adapter's KEX
+        // selector rather than the unfiltered defaults.
+        let expected_kex = default_ssh_kex_algorithms();
+        assert!(
+            expected_kex
+                .split(',')
+                .any(|algorithm| algorithm == "curve25519-sha256"),
+            "curve25519-sha256 must always be present in {expected_kex}"
+        );
+        let expected_kex_arg = format!("KexAlgorithms={expected_kex}");
+
         assert_eq!(spec.program, "ssh");
         assert_eq!(
             spec.args,
             [
                 "-o",
-                "KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256",
+                expected_kex_arg.as_str(),
                 "-p",
                 "2222",
                 "--",

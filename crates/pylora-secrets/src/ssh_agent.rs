@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, SecretCatalogItem};
+use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry};
 
 const DEFAULT_BINARY: &str = "ssh-add";
 const AGENT_SOCKET_ENV: &str = "SSH_AUTH_SOCK";
@@ -58,11 +58,9 @@ impl SshAgentProvider {
             return ProviderStatus::Unavailable(format!("{AGENT_SOCKET_ENV} is not set"));
         }
 
-        match Command::new(&self.binary)
-            .arg("-L")
-            .stdin(Stdio::null())
-            .output()
-        {
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("-L").stdin(Stdio::null());
+        match output_with_busy_retry(&mut cmd) {
             Ok(output) if output.status.success() => {
                 let keys = String::from_utf8_lossy(&output.stdout)
                     .lines()
@@ -91,16 +89,14 @@ impl SshAgentProvider {
     /// listing is attempted unconditionally (the result is public key material
     /// only, never a private key).
     fn list_public_keys(&self) -> Result<String, CoreError> {
-        let output = Command::new(&self.binary)
-            .arg("-L")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' is not installed", self.binary))
-                }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("-L").stdin(Stdio::null());
+        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Adapter(format!("'{}' is not installed", self.binary))
+            }
+            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+        })?;
 
         if !output.status.success() {
             return Err(CoreError::Adapter(format!(

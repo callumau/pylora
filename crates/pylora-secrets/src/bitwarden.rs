@@ -16,7 +16,7 @@ use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 use serde::Deserialize;
 
-use crate::{ProviderStatus, SecretCatalogItem, secret_from_stdout};
+use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry, secret_from_stdout};
 
 const DEFAULT_BINARY: &str = "bw";
 
@@ -98,11 +98,9 @@ impl BitwardenProvider {
     /// field of the JSON summary, so no vault data is ever parsed or logged.
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
-        let output = match Command::new(&self.binary)
-            .arg("status")
-            .stdin(Stdio::null())
-            .output()
-        {
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("status").stdin(Stdio::null());
+        let output = match output_with_busy_retry(&mut cmd) {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return ProviderStatus::CliMissing {
@@ -177,16 +175,14 @@ impl BitwardenProvider {
 
     /// Run `bw` with an argv array and detached stdin.
     fn run(&self, args: &[&str]) -> Result<Output, CoreError> {
-        Command::new(&self.binary)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => {
-                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-                }
-                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-            })
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(args).stdin(Stdio::null());
+        output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+            }
+            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+        })
     }
 }
 
