@@ -21,7 +21,69 @@ use thiserror::Error;
 
 mod runner;
 
-pub use runner::{CommitSummary, GitOutput, GitRepo, StatusEntry};
+pub use runner::{CommitSummary, GitOutput, GitRepo, StatusEntry, ls_remote_at};
+
+/// Optional per-vault SSH authentication for Git transport.
+///
+/// Carries only a key path (never key material or a passphrase); when set,
+/// network operations pin `ssh -i <path> -o IdentitiesOnly=yes
+/// -o BatchMode=yes` through `GIT_SSH_COMMAND` so the system `ssh`
+/// configuration and agent are untouched for other remotes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitSshAuth {
+    pub identity_file: Option<PathBuf>,
+}
+
+impl GitSshAuth {
+    #[must_use]
+    pub fn new(identity_file: Option<PathBuf>) -> Self {
+        Self { identity_file }
+    }
+
+    /// Build the safely-quoted `GIT_SSH_COMMAND` value, if a key is pinned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] for an empty, non-UTF-8,
+    /// option-shaped (`-…`) or control-bearing identity path.
+    pub fn git_ssh_command(&self) -> Result<Option<String>, GitError> {
+        let Some(path) = self.identity_file.as_deref() else {
+            return Ok(None);
+        };
+        build_ssh_command(path)
+    }
+}
+
+/// Validate an SSH identity path and build the pinned `GIT_SSH_COMMAND`.
+///
+/// The path is single-quoted on Unix (`'` escaped as `'\''`) and
+/// double-quoted with `"` escaped on Windows, so a path containing spaces
+/// or shell metacharacters can never inject extra `ssh` arguments.
+///
+/// # Errors
+///
+/// Returns [`GitError::InvalidArgument`] for an empty, non-UTF-8,
+/// option-shaped or control-bearing path.
+pub fn build_ssh_command(path: &Path) -> Result<Option<String>, GitError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| GitError::InvalidArgument(path.to_string_lossy().into_owned()))?;
+    let unsafe_path = raw.is_empty()
+        || raw.starts_with('-')
+        || raw.contains('\0')
+        || raw.contains('\r')
+        || raw.contains('\n');
+    if unsafe_path {
+        return Err(GitError::InvalidArgument(raw.to_owned()));
+    }
+    #[cfg(windows)]
+    let quoted = format!("\"{}\"", raw.replace('"', "\\\""));
+    #[cfg(not(windows))]
+    let quoted = format!("'{}'", raw.replace('\'', "'\\''"));
+    Ok(Some(format!(
+        "ssh -i {quoted} -o IdentitiesOnly=yes -o BatchMode=yes"
+    )))
+}
 
 const GIT_PROGRAM: &str = "git";
 const PATHSPEC_SEPARATOR: &str = "--";
@@ -125,6 +187,21 @@ impl GitInvocation {
     #[must_use]
     pub fn env_var(&self, key: &str) -> Option<&str> {
         self.env.get(key).map(String::as_str)
+    }
+
+    /// Pin `GIT_SSH_COMMAND` from `auth` (no-op when `None` or keyless).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] for an unsafe identity path
+    /// (see [`GitSshAuth::git_ssh_command`]).
+    pub fn with_ssh_auth(mut self, auth: Option<GitSshAuth>) -> Result<Self, GitError> {
+        if let Some(auth) = auth
+            && let Some(command) = auth.git_ssh_command()?
+        {
+            self.env.insert("GIT_SSH_COMMAND".to_owned(), command);
+        }
+        Ok(self)
     }
 
     /// `git status --porcelain=v1 -- .`
@@ -374,6 +451,55 @@ impl GitInvocation {
             PATHSPEC_SEPARATOR.to_owned(),
             remote.to_owned(),
             branch.to_owned(),
+        ]))
+    }
+
+    /// `git push -u -- <remote> <branch>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `remote` or `branch` is unsafe.
+    pub fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        validate_ref_name(branch)?;
+        Ok(self.clone().with_args([
+            "push".to_owned(),
+            "-u".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
+            branch.to_owned(),
+        ]))
+    }
+
+    /// `git ls-remote -- <url>`
+    ///
+    /// `--exit-code` is deliberately omitted: an empty, brand-new
+    /// repository exits 0 with empty output, which is a valid result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] for an unsafe `url`.
+    pub fn ls_remote(&self, url: &str) -> Result<Self, GitError> {
+        validate_url(url)?;
+        Ok(self.clone().with_args([
+            "ls-remote".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            url.to_owned(),
+        ]))
+    }
+
+    /// `git remote remove -- <remote>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] when `remote` is unsafe.
+    pub fn remote_remove(&self, remote: &str) -> Result<Self, GitError> {
+        validate_ref_name(remote)?;
+        Ok(self.clone().with_args([
+            "remote".to_owned(),
+            "remove".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            remote.to_owned(),
         ]))
     }
 
@@ -1312,6 +1438,101 @@ mod tests {
             ),
             ["pull", "--ff-only", "--", "origin", "main"]
         );
+    }
+
+    #[test]
+    fn ssh_auth_quoting_and_injection_rejection() {
+        // Plain path, and a path needing Unix single-quote escaping.
+        let plain = GitSshAuth::new(Some(PathBuf::from("/home/u/.ssh/id_ed25519")))
+            .git_ssh_command()
+            .expect("plain")
+            .expect("cmd");
+        #[cfg(not(windows))]
+        assert_eq!(
+            plain,
+            "ssh -i '/home/u/.ssh/id_ed25519' -o IdentitiesOnly=yes -o BatchMode=yes"
+        );
+        let tricky = GitSshAuth::new(Some(PathBuf::from("/tmp/a'b; rm -rf ~")))
+            .git_ssh_command()
+            .expect("tricky")
+            .expect("cmd");
+        #[cfg(not(windows))]
+        assert_eq!(
+            tricky,
+            "ssh -i '/tmp/a'\\''b; rm -rf ~' -o IdentitiesOnly=yes -o BatchMode=yes"
+        );
+        #[cfg(windows)]
+        assert!(tricky.contains("\""));
+
+        for bad in ["", "-oProxyCommand=evil", "-i", "a\0b", "a\rb", "a\nb"] {
+            assert!(
+                matches!(
+                    GitSshAuth::new(Some(PathBuf::from(bad))).git_ssh_command(),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "path {bad:?}"
+            );
+            assert!(matches!(
+                GitInvocation::new().with_ssh_auth(Some(GitSshAuth::new(Some(PathBuf::from(bad))))),
+                Err(GitError::InvalidArgument(_))
+            ));
+        }
+        // None / keyless auth leaves the environment untouched.
+        assert_eq!(GitSshAuth::default().git_ssh_command().expect("none"), None);
+        let inv = GitInvocation::new().with_ssh_auth(None).expect("no auth");
+        assert_eq!(inv.env_var("GIT_SSH_COMMAND"), None);
+        let inv = GitInvocation::new()
+            .with_ssh_auth(Some(GitSshAuth::new(Some(PathBuf::from("/k")))))
+            .expect("auth");
+        assert!(inv.env_var("GIT_SSH_COMMAND").is_some());
+        // Env survives argument building.
+        assert!(inv.status().env_var("GIT_SSH_COMMAND").is_some());
+    }
+
+    #[test]
+    fn remote_remove_ls_remote_and_push_set_upstream_args() {
+        assert_eq!(
+            args(&GitInvocation::new().remote_remove("origin").expect("rm")),
+            ["remote", "remove", "--", "origin"]
+        );
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .ls_remote("git@example.com:org/repo.git")
+                    .expect("ls")
+            ),
+            ["ls-remote", "--", "git@example.com:org/repo.git"]
+        );
+        assert_eq!(
+            args(
+                &GitInvocation::new()
+                    .push_set_upstream("origin", "main")
+                    .expect("push -u")
+            ),
+            ["push", "-u", "--", "origin", "main"]
+        );
+        for bad_remote in ["", "-x", "a b", "a\0b"] {
+            assert_eq!(
+                GitInvocation::new().remote_remove(bad_remote),
+                Err(GitError::InvalidRefName(bad_remote.to_owned()))
+            );
+            assert!(
+                GitInvocation::new()
+                    .push_set_upstream(bad_remote, "main")
+                    .is_err()
+            );
+        }
+        assert!(
+            GitInvocation::new()
+                .push_set_upstream("origin", "-evil")
+                .is_err()
+        );
+        for bad_url in ["", "-u", "ext::sh", "a b"] {
+            assert!(matches!(
+                GitInvocation::new().ls_remote(bad_url),
+                Err(GitError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]

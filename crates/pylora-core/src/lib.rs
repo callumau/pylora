@@ -12,8 +12,8 @@ pub mod traits;
 pub mod validation;
 
 pub use model::{
-    AuthMethod, ConnectionEntry, FieldValue, FolderEntry, IdentityAuthMethod, IdentityEntry,
-    ProtocolKind, SecretRef, VaultManifest,
+    AuthMethod, ConnectionEntry, FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod,
+    IdentityEntry, ProtocolKind, SecretRef, VaultManifest, default_git_auto_pull_mins,
 };
 pub use overlay::{OverlayError, VariableLayers, resolve_template};
 pub use traits::{

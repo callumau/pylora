@@ -4,7 +4,6 @@ import {
   ExternalLink,
   FileTerminal,
   Folder,
-  GitBranch,
   Lock,
   Palette,
   RefreshCw,
@@ -14,8 +13,8 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
-import { api, hasGitRemote } from '@/lib/api'
-import type { GitSyncModeId, SettingsPatchInput, ThemePresetDto } from '@/lib/types'
+import { api } from '@/lib/api'
+import type { SettingsPatchInput, ThemePresetDto } from '@/lib/types'
 import { cn, toneClass, toneDotClass } from '@/lib/utils'
 import { useWorkspace, type SettingsSectionId } from '@/lib/workspace'
 import {
@@ -37,7 +36,6 @@ const SECTIONS: {
   { id: 'appearance', label: 'Appearance', description: 'Themes, fonts and colours', icon: Palette },
   { id: 'terminal', label: 'Terminal', description: 'Where SSH sessions open', icon: SquareTerminal },
   { id: 'logging', label: 'Logging', description: 'Lossless session transcripts', icon: FileTerminal },
-  { id: 'git', label: 'Git Sync', description: 'How the vault syncs with its remote', icon: GitBranch },
   { id: 'providers', label: 'Secrets & Providers', description: 'Resolved at launch', icon: ShieldCheck },
 ]
 
@@ -54,28 +52,11 @@ const SECTION_COPY: Record<SettingsSectionId, { title: string; description: stri
     title: 'Session Logging',
     description: 'Raw PTY capture, clean VT100 transcripts and asciicast v2 artifacts.',
   },
-  git: {
-    title: 'Git Sync',
-    description: 'Every vault edit is committed locally; choose when it reaches the remote.',
-  },
   providers: {
     title: 'Secrets & Providers',
     description: 'Vault entries hold references only; values are resolved at launch time.',
   },
 }
-
-const GIT_SYNC_MODES: { id: GitSyncModeId; label: string }[] = [
-  { id: 'instant', label: 'Instant (Auto pull & push on change)' },
-  { id: 'manual', label: 'Manual' },
-]
-
-const GIT_AUTO_PULL_OPTIONS: { mins: number; label: string }[] = [
-  { mins: 0, label: 'Off' },
-  { mins: 1, label: '1 min' },
-  { mins: 5, label: '5 min' },
-  { mins: 15, label: '15 min' },
-  { mins: 30, label: '30 min' },
-]
 
 const AUTO_LOCK_OPTIONS: { mins: number; label: string }[] = [
   { mins: 0, label: 'Off' },
@@ -188,7 +169,6 @@ export default function SettingsView({
 }) {
   const { snapshot, run, openTour, openVaultModal } = useWorkspace()
   const settings = snapshot.settings
-  const hasRemote = hasGitRemote(snapshot)
   const [customBg, setCustomBg] = useState(settings.customBg ?? '')
   const [customText, setCustomText] = useState(settings.customText ?? '')
   const [filenameTemplate, setFilenameTemplate] = useState(settings.filenameTemplate)
@@ -624,94 +604,6 @@ export default function SettingsView({
                   <div className="mt-2 flex items-center gap-2">
                     <Badge tone="green">0600 · outside Git vaults</Badge>
                     <Badge>{settings.logLayout === 'flat' ? 'Flat layout' : 'YYYY/MM layout'}</Badge>
-                  </div>
-                </Card>
-              </>
-            ) : null}
-
-            {section === 'git' ? (
-              <>
-                <Card>
-                  <h3 className="text-[13px] font-semibold">Sync mode</h3>
-                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    Every vault edit is committed locally. Instant mode also pulls and pushes it
-                    right away; manual mode only syncs when you press Sync.
-                  </p>
-                  <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {GIT_SYNC_MODES.map(mode => {
-                      const selected = settings.gitSyncMode === mode.id
-                      return (
-                        <button
-                          key={mode.id}
-                          type="button"
-                          onClick={() => patchSettings({ gitSyncMode: mode.id })}
-                          className={cn(
-                            'focus-ring flex items-center gap-2.5 rounded-md border px-3 py-2.5 text-left transition-colors',
-                            selected
-                              ? 'border-[var(--accent-border)] bg-[var(--accent-tint)]'
-                              : 'border-[var(--border-color)] bg-[var(--bg-canvas)] hover:border-[var(--accent-border)]',
-                          )}
-                        >
-                          <GitBranch
-                            size={14}
-                            className={
-                              selected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
-                            }
-                          />
-                          <span className="min-w-0 flex-1 text-[12px] font-medium">
-                            {mode.label}
-                          </span>
-                          {selected ? (
-                            <Check size={14} className="shrink-0 text-[var(--accent)]" />
-                          ) : null}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </Card>
-
-                <Card>
-                  <h3 className="text-[13px] font-semibold">Auto-pull interval</h3>
-                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    Quietly fast-forwards from the remote in the background, so teammates' commits
-                    show up without asking.
-                  </p>
-                  <div className="mt-3 flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-0.5">
-                    {GIT_AUTO_PULL_OPTIONS.map(option => (
-                      <button
-                        key={option.mins}
-                        type="button"
-                        onClick={() => patchSettings({ gitAutoPullMins: option.mins })}
-                        className={cn(
-                          'focus-ring h-8 flex-1 rounded px-2 text-[11.5px] font-medium transition-colors',
-                          settings.gitAutoPullMins === option.mins
-                            ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
-                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-                        )}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="mono mt-3 break-all text-[10.5px] text-[var(--text-muted)]">
-                    {snapshot.activeVault.gitRemote}
-                  </p>
-                  <div className="mt-2 flex items-center gap-2">
-                    <Badge tone={hasRemote ? 'green' : 'amber'}>
-                      {hasRemote ? 'Remote configured' : 'No remote configured'}
-                    </Badge>
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      className="ml-auto"
-                      disabled={!hasRemote}
-                      onClick={() => {
-                        void run(api.gitSyncNow())
-                      }}
-                    >
-                      <RefreshCw size={12} />
-                      Sync now
-                    </Button>
                   </div>
                 </Card>
               </>

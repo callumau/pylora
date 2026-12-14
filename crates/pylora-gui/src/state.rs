@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use pylora_core::{
     AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
-    FolderEntry, IdentityAuthMethod, IdentityEntry, LaunchSpec, ProtocolAdapter, ProtocolKind,
-    SecretProvider, SecretRef, TerminalAdapter, VariableLayers, resolve_template,
+    FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchSpec, ProtocolAdapter,
+    ProtocolKind, SecretProvider, SecretRef, TerminalAdapter, VariableLayers, VaultManifest,
+    resolve_template,
 };
-use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
+use pylora_git::{CommitSummary, GitError, GitRepo, GitSshAuth, StatusEntry};
 #[cfg(not(unix))]
 use pylora_launcher::attach_ssh_askpass;
 #[cfg(unix)]
@@ -42,10 +43,10 @@ use pylora_secrets::{
 };
 use pylora_vault::crypto::{Argon2Params, VaultMasterKey};
 use pylora_vault::{
-    IdentityLocalOverride, ImportReport, LocalOverlay, OverlayStore, PersonalIdentityStore,
-    ResolvedIdentity, VaultError, VaultRegistry, VaultRepository, export_to_csv, export_to_json,
-    import_into_vault, parse_import_csv, parse_import_json, resolve_identity,
-    resolve_identity_with_personal,
+    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, OverlayStore,
+    PersonalIdentityStore, ResolvedIdentity, VaultError, VaultRegistry, VaultRepository,
+    export_to_csv, export_to_json, import_into_vault, parse_import_csv, parse_import_json,
+    resolve_identity, resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -650,6 +651,9 @@ impl ApprovedSecretHosts {
 /// Everything the GPUI view needs, produced headlessly.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    /// Active vault's `vault.json` manifest (source of truth for the
+    /// per-vault Git sync settings).
+    pub manifest: VaultManifest,
     pub active_vault: VaultSummary,
     pub vaults: Vec<VaultSummary>,
     pub folders: Vec<FolderEntry>,
@@ -1002,7 +1006,9 @@ impl AppState {
             .and_then(|store| store.load().ok())
             .unwrap_or_default();
 
+        let manifest = repository.manifest().clone();
         let mut state = Self {
+            manifest,
             vaults: Vec::new(),
             active_vault,
             folders,
@@ -1138,6 +1144,14 @@ impl AppState {
             log_dir_display(settings.logging.custom_dir.as_deref(), active_vault.id);
 
         Self {
+            manifest: VaultManifest {
+                vault_id: overlay.vault_id,
+                name: "acme-infra".to_owned(),
+                schema_version: 1,
+                encrypted: false,
+                git_sync_mode: GitSyncMode::default(),
+                git_auto_pull_mins: pylora_core::default_git_auto_pull_mins(),
+            },
             vaults: vec![
                 active_vault.clone(),
                 VaultSummary {
@@ -6072,6 +6086,196 @@ impl AppState {
         GitRepo::open(&self.vault_root).map_err(|error| format!("Git unavailable: {error}"))
     }
 
+    /// Git handle carrying this vault's saved SSH auth (from the local
+    /// overlay), for pull/push/sync and other network operations.
+    fn git_repo_with_auth(&self) -> Result<GitRepo, String> {
+        Ok(self.git_repo()?.with_ssh_auth(self.git_ssh_auth()))
+    }
+
+    /// Resolve the active vault's [`GitSshAuth`] from `LocalOverlay.git_auth`.
+    ///
+    /// A `personal_identity_id` wins: the linked personal identity's text
+    /// `identity_file` is used when present. Otherwise the directly saved
+    /// `identity_file` is used. `SystemDefault` yields no pinned key.
+    #[must_use]
+    pub fn git_ssh_auth(&self) -> Option<GitSshAuth> {
+        git_ssh_auth_from(&self.overlay.git_auth, &self.personal_identities)
+    }
+
+    /// Resolve SSH auth from explicit test inputs, falling back to the
+    /// vault's saved auth when neither input is given.
+    pub fn git_ssh_auth_for_test(
+        &self,
+        identity_file: Option<&str>,
+        personal_identity_id: Option<Uuid>,
+    ) -> Option<GitSshAuth> {
+        if let Some(id) = personal_identity_id
+            && let Some(identity) = self.personal_identity(id)
+            && let Some(path) = field_value_text(identity.identity_file.as_ref())
+            && !path.trim().is_empty()
+        {
+            return Some(GitSshAuth::new(Some(PathBuf::from(path))));
+        }
+        if let Some(path) = identity_file
+            && !path.trim().is_empty()
+        {
+            return Some(GitSshAuth::new(Some(PathBuf::from(path))));
+        }
+        if identity_file.is_none() && personal_identity_id.is_none() {
+            return self.git_ssh_auth();
+        }
+        None
+    }
+
+    /// Update the active vault's per-vault Git sync settings in `vault.json`
+    /// and commit the manifest locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the vault is locked, has no manifest on disk,
+    /// or the write/commit fails.
+    pub fn update_vault_git_sync(
+        &mut self,
+        git_sync_mode: Option<GitSyncMode>,
+        git_auto_pull_mins: Option<u32>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before changing Git sync settings".to_owned());
+        }
+        let mut repository = self.repository()?;
+        if let Some(mode) = git_sync_mode {
+            repository.manifest_mut().git_sync_mode = mode;
+        }
+        if let Some(mins) = git_auto_pull_mins {
+            repository.manifest_mut().git_auto_pull_mins = mins;
+        }
+        repository
+            .save_manifest()
+            .map_err(|error| format!("cannot save vault manifest: {error}"))?;
+        self.manifest = repository.manifest().clone();
+        // Also mirror into legacy app settings so existing settings-channel
+        // readers stay consistent until they migrate to the manifest.
+        if let Some(mode) = git_sync_mode {
+            self.settings.git_sync_mode = mode;
+        }
+        if let Some(mins) = git_auto_pull_mins {
+            self.settings.git_auto_pull_mins = mins;
+        }
+        let git = self.git_repo()?;
+        commit_vault(
+            &git,
+            &["vault.json"],
+            "chore(vault): update Git sync settings",
+        )?;
+        self.refresh_git();
+        Ok(())
+    }
+
+    /// Save this vault's Git SSH auth into the strictly-local overlay.
+    /// Never touches Git-tracked files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when no overlay store is configured or the write
+    /// fails.
+    pub fn set_vault_git_auth(&mut self, config: GitAuthConfig) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before changing Git SSH auth".to_owned());
+        }
+        self.overlay.git_auth = config;
+        self.persist_overlay()
+    }
+
+    /// Remove the `origin` remote from the active vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when locked or Git fails.
+    pub fn remove_git_remote(&mut self) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before removing the Git remote".to_owned());
+        }
+        self.git_repo()?
+            .remote_remove(GIT_REMOTE)
+            .map_err(|error| redact_url_credentials(&error.to_string()))?;
+        self.git_remote_url = None;
+        self.refresh_git();
+        Ok(())
+    }
+
+    /// Point `origin` at `url`, optionally pushing the current branch with
+    /// `-u` using the vault's saved SSH auth.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when locked, the URL is unsafe, or Git fails.
+    pub fn connect_git_remote(&mut self, url: &str, push_initial: bool) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before connecting a Git remote".to_owned());
+        }
+        // Reuse the validating setter (which also updates state), then push.
+        self.set_git_remote_url(url)?;
+        if push_initial {
+            let git = self.git_repo_with_auth()?;
+            let branch = git
+                .current_branch()
+                .map_err(|error| git_sync_error("push", &error))?;
+            git.push_set_upstream(GIT_REMOTE, &branch)
+                .map_err(|error| git_sync_error("push", &error))?;
+        }
+        self.refresh_git();
+        Ok(())
+    }
+
+    /// Test `url` reachability with `git ls-remote` using the given auth
+    /// (or the vault's saved auth when no override is given). Credentials
+    /// in any error message are redacted.
+    #[must_use]
+    pub fn test_git_remote(
+        &self,
+        url: &str,
+        identity_file: Option<&str>,
+        personal_identity_id: Option<Uuid>,
+    ) -> GitRemoteTestResult {
+        if self.locked {
+            return GitRemoteTestResult {
+                ok: false,
+                message: "Vault is locked — unlock it before testing a Git remote".to_owned(),
+            };
+        }
+        let url = url.trim();
+        if url.is_empty() {
+            return GitRemoteTestResult {
+                ok: false,
+                message: "Git remote URL must not be empty".to_owned(),
+            };
+        }
+        let auth = self.git_ssh_auth_for_test(identity_file, personal_identity_id);
+        let dir = if self.vault_root.is_dir() {
+            self.vault_root.clone()
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let display_url = redact_url_credentials(url);
+        match pylora_git::ls_remote_at(&dir, url, auth.as_ref()) {
+            Ok(output) => {
+                let refs = output.stdout.lines().count();
+                GitRemoteTestResult {
+                    ok: true,
+                    message: if refs == 0 {
+                        format!("Connected to {display_url} (empty repository)")
+                    } else {
+                        format!("Connected to {display_url} ({refs} ref(s))")
+                    },
+                }
+            }
+            Err(error) => GitRemoteTestResult {
+                ok: false,
+                message: redact_url_credentials(&error.to_string()),
+            },
+        }
+    }
+
     /// Verify the active vault against the local registry pin, loading the
     /// registry from its isolated path on first use. A silent encryption
     /// downgrade or a `vault_id` already owned by another root is rejected.
@@ -6115,6 +6319,7 @@ impl AppState {
         self.folders = catalog.folders;
         self.connections = catalog.connections;
         self.identities = catalog.identities;
+        self.manifest = catalog.manifest.clone();
         self.vault_encrypted = repository.manifest().encrypted;
         Ok(())
     }
@@ -6261,7 +6466,7 @@ impl AppState {
     pub fn git_pull(&mut self) {
         match self.begin_git_sync("pull") {
             Ok((repo_root, branch)) => {
-                let result = pull_vault_blocking(&repo_root, &branch);
+                let result = pull_vault_blocking(&repo_root, &branch, self.git_ssh_auth());
                 self.finish_git_pull(branch, result);
             }
             Err(message) => self.report_git_sync(StatusMessage::error(message)),
@@ -6272,7 +6477,7 @@ impl AppState {
     pub fn git_push(&mut self) {
         match self.begin_git_sync("push") {
             Ok((repo_root, branch)) => {
-                let result = push_vault_blocking(&repo_root, &branch);
+                let result = push_vault_blocking(&repo_root, &branch, self.git_ssh_auth());
                 self.finish_git_push(branch, result);
             }
             Err(message) => self.report_git_sync(StatusMessage::error(message)),
@@ -8627,6 +8832,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             BTreeMap::from([("user".to_owned(), "dba".to_owned())]),
         )]),
         identity_overrides: BTreeMap::new(),
+        ..LocalOverlay::default()
     };
 
     (folders, connections, overlay)
@@ -9111,6 +9317,49 @@ fn status_label(status: &ProviderStatus) -> String {
     }
 }
 
+/// Outcome of a `git ls-remote` connectivity test against a candidate remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRemoteTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Plain-text payload of a [`FieldValue`], if it is a literal text value.
+fn field_value_text(value: Option<&FieldValue>) -> Option<String> {
+    match value {
+        Some(FieldValue::Text(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// Resolve [`GitSshAuth`] from a saved [`GitAuthConfig`] and the personal
+/// identities available to this user.
+#[must_use]
+pub fn git_ssh_auth_from(
+    config: &GitAuthConfig,
+    personal_identities: &[IdentityEntry],
+) -> Option<GitSshAuth> {
+    let GitAuthConfig::SshKey {
+        identity_file,
+        personal_identity_id,
+        ..
+    } = config
+    else {
+        return None;
+    };
+    if let Some(id) = personal_identity_id
+        && let Some(identity) = personal_identities.iter().find(|entry| entry.id == *id)
+        && let Some(path) = field_value_text(identity.identity_file.as_ref())
+        && !path.trim().is_empty()
+    {
+        return Some(GitSshAuth::new(Some(PathBuf::from(path))));
+    }
+    identity_file
+        .as_ref()
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| GitSshAuth::new(Some(PathBuf::from(path))))
+}
+
 /// Run `git fetch` + `git pull --ff-only` for one vault (blocking).
 ///
 /// Callers on the IPC thread hand this to a blocking worker; the vault root and
@@ -9121,8 +9370,14 @@ fn status_label(status: &ProviderStatus) -> String {
 ///
 /// Returns a user-facing message for a missing repository, remote, or a
 /// non-fast-forward pull.
-pub fn pull_vault_blocking(repo_root: &Path, branch: &str) -> Result<(), String> {
-    let git = GitRepo::open(repo_root).map_err(|error| format!("Git unavailable: {error}"))?;
+pub fn pull_vault_blocking(
+    repo_root: &Path,
+    branch: &str,
+    ssh_auth: Option<GitSshAuth>,
+) -> Result<(), String> {
+    let git = GitRepo::open(repo_root)
+        .map_err(|error| format!("Git unavailable: {error}"))?
+        .with_ssh_auth(ssh_auth);
     git.fetch(GIT_REMOTE)
         .map_err(|error| git_sync_error("fetch", &error))?;
     git.pull_ff_only(GIT_REMOTE, branch)
@@ -9136,8 +9391,14 @@ pub fn pull_vault_blocking(repo_root: &Path, branch: &str) -> Result<(), String>
 ///
 /// Returns a user-facing message for a missing repository, remote, or a
 /// rejected push.
-pub fn push_vault_blocking(repo_root: &Path, branch: &str) -> Result<(), String> {
-    let git = GitRepo::open(repo_root).map_err(|error| format!("Git unavailable: {error}"))?;
+pub fn push_vault_blocking(
+    repo_root: &Path,
+    branch: &str,
+    ssh_auth: Option<GitSshAuth>,
+) -> Result<(), String> {
+    let git = GitRepo::open(repo_root)
+        .map_err(|error| format!("Git unavailable: {error}"))?
+        .with_ssh_auth(ssh_auth);
     git.push(GIT_REMOTE, branch)
         .map_err(|error| git_sync_error("push", &error))?;
     Ok(())
@@ -14864,6 +15125,151 @@ mod tests {
                 username: Some("alice".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn vault_git_sync_settings_persist_commit_and_reload() {
+        let temp = TempDir::new("vault-git-sync");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        assert_eq!(state.manifest.git_sync_mode, GitSyncMode::Instant);
+        assert_eq!(state.manifest.git_auto_pull_mins, 5);
+        let history_before = state.git_history.len();
+
+        state
+            .update_vault_git_sync(Some(GitSyncMode::Manual), Some(15))
+            .expect("update git sync");
+        assert_eq!(state.manifest.git_sync_mode, GitSyncMode::Manual);
+        assert_eq!(state.manifest.git_auto_pull_mins, 15);
+        let on_disk = std::fs::read_to_string(vault_root.join("vault.json")).expect("manifest");
+        assert!(
+            on_disk.contains("\"git_sync_mode\": \"manual\""),
+            "{on_disk}"
+        );
+        assert!(on_disk.contains("\"git_auto_pull_mins\": 15"), "{on_disk}");
+        assert!(
+            state.git_history.len() > history_before,
+            "committed locally"
+        );
+        assert!(
+            state.git_status.is_empty(),
+            "clean after commit: {:?}",
+            state.git_status
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.manifest.git_sync_mode, GitSyncMode::Manual);
+        assert_eq!(reloaded.manifest.git_auto_pull_mins, 15);
+    }
+
+    #[test]
+    fn vault_git_auth_is_local_only_and_resolves_personal_identity() {
+        let temp = TempDir::new("vault-git-auth");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let history_before = state.git_history.len();
+
+        let personal = IdentityEntry {
+            id: Uuid::from_u128(0xa17),
+            name: "work".to_owned(),
+            auth_method: IdentityAuthMethod::SshKey,
+            share_bindings: false,
+            username: None,
+            secret_ref: None,
+            identity_file: Some(FieldValue::Text("/keys/personal_id".to_owned())),
+            custom_fields: BTreeMap::new(),
+        };
+        state.personal_identities = vec![personal.clone()];
+        state
+            .set_vault_git_auth(GitAuthConfig::SshKey {
+                identity_file: Some("/keys/direct_id".to_owned()),
+                personal_identity_id: Some(personal.id),
+                ssh_agent_ref: None,
+            })
+            .expect("set git auth");
+        // Personal identity wins over the direct path.
+        assert_eq!(
+            state.git_ssh_auth().and_then(|auth| auth.identity_file),
+            Some(PathBuf::from("/keys/personal_id"))
+        );
+        // Nothing Git-tracked changed: overlay is outside the vault.
+        assert_eq!(state.git_history.len(), history_before);
+        state.refresh_git();
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        let manifest = std::fs::read_to_string(vault_root.join("vault.json")).expect("manifest");
+        assert!(!manifest.contains("personal_id"), "{manifest}");
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.overlay.git_auth, state.overlay.git_auth);
+    }
+
+    #[test]
+    fn remove_and_connect_git_remote_and_locked_rejection() {
+        let temp = TempDir::new("vault-git-remote");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let bare = temp.join("bare.git");
+        git_cli(
+            &temp.path,
+            &["init", "--bare", bare.to_str().expect("bare")],
+        );
+        let bare_url = bare.to_str().expect("bare url").to_owned();
+
+        state
+            .connect_git_remote(&bare_url, true)
+            .expect("connect+push");
+        assert_eq!(state.git_remote_url.as_deref(), Some(bare_url.as_str()));
+        let refs = git_cli(&bare, &["show-ref"]);
+        assert!(refs.contains("refs/heads/main"), "{refs}");
+
+        state.remove_git_remote().expect("remove remote");
+        assert_eq!(state.git_remote_url, None);
+
+        state.locked = true;
+        assert!(
+            state
+                .remove_git_remote()
+                .expect_err("locked")
+                .contains("locked")
+        );
+        assert!(
+            state
+                .update_vault_git_sync(Some(GitSyncMode::Manual), None)
+                .expect_err("locked")
+                .contains("locked")
+        );
+        assert!(
+            state
+                .connect_git_remote(&bare_url, false)
+                .expect_err("locked")
+                .contains("locked")
+        );
+    }
+
+    #[test]
+    fn test_git_remote_against_empty_local_repo_and_redaction() {
+        let temp = TempDir::new("vault-git-test");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let state = AppState::load_from_paths(vault_root, store);
+        let bare = temp.join("empty.git");
+        git_cli(
+            &temp.path,
+            &["init", "--bare", bare.to_str().expect("bare")],
+        );
+
+        let ok = state.test_git_remote(bare.to_str().expect("url"), None, None);
+        assert!(ok.ok, "{}", ok.message);
+
+        let bad = state.test_git_remote("ext::sh -c id", None, None);
+        assert!(!bad.ok);
+        let cred = state.test_git_remote("https://example.com/r.git?token=hunter2", None, None);
+        assert!(!cred.ok);
+        assert!(!cred.message.contains("hunter2"), "{}", cred.message);
+        assert!(!state.test_git_remote("", None, None).ok);
     }
 
     #[test]
