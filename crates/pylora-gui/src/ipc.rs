@@ -750,7 +750,11 @@ fn snapshot(state: &AppState) -> AppSnapshot {
             git_remote: state.git_remote_display(),
             git_sync_mode: state.manifest.git_sync_mode.id().to_owned(),
             git_auto_pull_mins: state.manifest.git_auto_pull_mins,
-            git_auth: git_auth_snapshot(&state.overlay.git_auth),
+            git_auth: if state.locked {
+                git_auth_snapshot(&pylora_vault::GitAuthConfig::SystemDefault)
+            } else {
+                git_auth_snapshot(&state.overlay.git_auth)
+            },
             working_tree_summary: working_tree_summary(state),
             has_keychain_passphrase: state.keychain_passphrase,
         },

@@ -6179,6 +6179,9 @@ impl AppState {
     /// Returns a message when no overlay store is configured or the write
     /// fails.
     pub fn set_vault_git_auth(&mut self, config: GitAuthConfig) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before changing Git SSH auth".to_owned());
+        }
         self.overlay.git_auth = config;
         self.persist_overlay()
     }
@@ -6234,6 +6237,12 @@ impl AppState {
         identity_file: Option<&str>,
         personal_identity_id: Option<Uuid>,
     ) -> GitRemoteTestResult {
+        if self.locked {
+            return GitRemoteTestResult {
+                ok: false,
+                message: "Vault is locked — unlock it before testing a Git remote".to_owned(),
+            };
+        }
         let url = url.trim();
         if url.is_empty() {
             return GitRemoteTestResult {
@@ -6247,15 +6256,16 @@ impl AppState {
         } else {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         };
+        let display_url = redact_url_credentials(url);
         match pylora_git::ls_remote_at(&dir, url, auth.as_ref()) {
             Ok(output) => {
                 let refs = output.stdout.lines().count();
                 GitRemoteTestResult {
                     ok: true,
                     message: if refs == 0 {
-                        format!("Connected to {url} (empty repository)")
+                        format!("Connected to {display_url} (empty repository)")
                     } else {
-                        format!("Connected to {url} ({refs} ref(s))")
+                        format!("Connected to {display_url} ({refs} ref(s))")
                     },
                 }
             }
