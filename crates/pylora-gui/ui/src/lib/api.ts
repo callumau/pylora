@@ -21,11 +21,14 @@ export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-async function send(command: string, args?: Record<string, unknown>): Promise<AppSnapshot> {
+async function send<T = AppSnapshot>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
   if (isTauri()) {
-    return invoke<AppSnapshot>(command, args)
+    return invoke<T>(command, args)
   }
-  return mockInvoke(command, args)
+  return mockInvoke(command, args) as Promise<T>
 }
 
 /**
@@ -54,6 +57,30 @@ export function hasGitRemote(snapshot: AppSnapshot): boolean {
   return remote !== '' && remote !== 'No remote configured'
 }
 
+const unlockListeners = new Set<(unlocking: boolean) => void>()
+let activeUnlocks = 0
+
+export function subscribeUnlocking(listener: (unlocking: boolean) => void): () => void {
+  unlockListeners.add(listener)
+  listener(activeUnlocks > 0)
+  return () => {
+    unlockListeners.delete(listener)
+  }
+}
+
+function trackUnlock<T>(promise: Promise<T>): Promise<T> {
+  activeUnlocks += 1
+  if (activeUnlocks === 1) {
+    for (const listener of unlockListeners) listener(true)
+  }
+  return promise.finally(() => {
+    activeUnlocks = Math.max(0, activeUnlocks - 1)
+    if (activeUnlocks === 0) {
+      for (const listener of unlockListeners) listener(false)
+    }
+  })
+}
+
 export const api = {
   getSnapshot: () => send('get_snapshot'),
 
@@ -73,6 +100,8 @@ export const api = {
 
   selectDiscoveredFolder: () => send('select_discovered_folder'),
 
+  refreshDiscovered: () => send<AppSnapshot>('refresh_discovered'),
+
   toggleTag: (tag: string, multi: boolean) => send('toggle_tag', { tag, multi }),
 
   clearFilters: () => send('clear_filters'),
@@ -81,7 +110,8 @@ export const api = {
 
   selectDiscovered: (index: number) => send('select_discovered', { index }),
 
-  launchConnection: (id: string) => send('launch_connection', { id }),
+  launchConnection: (id: string, forceNew = false) =>
+    send('launch_connection', { id, forceNew }),
 
   launchDiscovered: (index: number) => send('launch_discovered', { index }),
 
@@ -116,9 +146,9 @@ export const api = {
   cloneVault: (name: string, url: string) => send('clone_vault', { name, url }),
 
   unlockVault: (password: string, rememberInKeychain = true) =>
-    send('unlock_vault', { password, rememberInKeychain }),
+    trackUnlock(send('unlock_vault', { password, rememberInKeychain })),
 
-  unlockVaultFromKeychain: () => send('unlock_vault_from_keychain'),
+  unlockVaultFromKeychain: () => trackUnlock(send('unlock_vault_from_keychain')),
 
   lockVault: () => send('lock_vault'),
 
@@ -158,10 +188,8 @@ export const api = {
       ? send('delete_identity', { id, personal })
       : mutation('delete_identity', { id, personal }),
 
-  saveLocalOverride: (connectionId: string, username: string | null, identityId: string | null) =>
-    send('save_local_override', { connectionId, username, identityId }),
-
-  clearLocalOverride: (connectionId: string) => send('clear_local_override', { connectionId }),
+  linkVaultIdentity: (vaultIdentityId: string, personalIdentityId: string | null) =>
+    send('link_vault_identity', { vaultIdentityId, personalIdentityId }),
 
   approveSecretHost: (connectionId: string, secretRef: string, host: string) =>
     send('approve_secret_host', { connectionId, secretRef, host }),
@@ -170,6 +198,8 @@ export const api = {
     send('open_session_log', { sessionId, artifact }),
 
   openLogsFolder: () => send('open_logs_folder'),
+
+  refreshSessions: () => send('refresh_sessions'),
 
   updateSettings: (patch: SettingsPatchInput) => send('update_settings', { patch }),
 

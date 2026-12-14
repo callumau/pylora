@@ -77,6 +77,14 @@ const GIT_AUTO_PULL_OPTIONS: { mins: number; label: string }[] = [
   { mins: 30, label: '30 min' },
 ]
 
+const AUTO_LOCK_OPTIONS: { mins: number; label: string }[] = [
+  { mins: 0, label: 'Off' },
+  { mins: 5, label: '5 min' },
+  { mins: 15, label: '15 min' },
+  { mins: 30, label: '30 min' },
+  { mins: 60, label: '60 min' },
+]
+
 function Card({ children, className }: { children: ReactNode; className?: string }) {
   return (
     <div className={cn('rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-4', className)}>
@@ -727,6 +735,31 @@ export default function SettingsView({
                       }))}
                     />
                   </Field>
+                </Card>
+
+                <Card>
+                  <h3 className="text-[13px] font-semibold">Auto-Lock After Inactivity</h3>
+                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                    Lock encrypted vaults automatically after this much idle time. The countdown
+                    shows in the header lock pill while unlocked.
+                  </p>
+                  <div className="mt-3 flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-0.5">
+                    {AUTO_LOCK_OPTIONS.map(option => (
+                      <button
+                        key={option.mins}
+                        type="button"
+                        onClick={() => patchSettings({ autoLockMins: option.mins })}
+                        className={cn(
+                          'focus-ring h-8 flex-1 rounded px-2 text-[11.5px] font-medium transition-colors',
+                          settings.autoLockMins === option.mins
+                            ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
                 </Card>
 
                 <Card>

@@ -8,6 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 
 use pylora_core::{
     AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
@@ -18,12 +21,15 @@ use pylora_git::{CommitSummary, GitError, GitRepo, StatusEntry};
 #[cfg(not(unix))]
 use pylora_launcher::attach_ssh_askpass;
 #[cfg(unix)]
-use pylora_launcher::{AskpassExpectation, attach_ssh_askpass_with_expectation};
 use pylora_launcher::{
-    DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, SshConfigDiscovery,
-    SshProtocolAdapter, TerminalKind, VncProtocolAdapter, detect_available_terminals,
-    discover_local_ssh_keys, enable_rdp_stdin_password, launch_in_terminal, spawn_launch_spec,
-    spawn_vnc_with_secret, spawn_with_stdin_secret,
+    AskpassExpectation, AskpassServer, SessionTarget, attach_session_broker_arg,
+    attach_ssh_askpass_with_expectation, launch_in_terminal_with_info,
+};
+use pylora_launcher::{
+    DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, ReuseOutcome,
+    SessionBroker, SshConfigDiscovery, SshProtocolAdapter, TerminalKind, VncProtocolAdapter,
+    detect_available_terminals, discover_local_ssh_keys, enable_rdp_stdin_password,
+    launch_in_terminal, spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
@@ -773,6 +779,9 @@ pub struct AppState {
     pub log_dir_display: String,
     /// `pylora` CLI beside this executable, used to wrap recorded sessions.
     pylora_bin: Option<PathBuf>,
+    /// Live-session broker for focus/reconnect reuse (Unix; `None` until the
+    /// shell starts it, and on platforms without Unix sockets).
+    pub session_broker: Option<Arc<SessionBroker>>,
     /// First-launch welcome guide overlay.
     pub tour: TourState,
 }
@@ -830,6 +839,11 @@ impl AppState {
         if first_launch {
             let git = GitRepo::init(vault_root, Some("main"))
                 .map_err(|error| format!("cannot initialise vault Git repository: {error}"))?;
+            #[cfg(test)]
+            {
+                let _ = git.config_local("commit.gpgsign", "false");
+                let _ = git.config_local("tag.gpgsign", "false");
+            }
             git.ensure_vault_gitignore()
                 .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
 
@@ -1070,6 +1084,7 @@ impl AppState {
             available_terminals: detect_available_terminals(),
             log_dir_display,
             pylora_bin: sibling_pylora_binary(),
+            session_broker: None,
             tour,
         };
         state.refresh_vaults();
@@ -1197,6 +1212,7 @@ impl AppState {
             available_terminals: detect_available_terminals(),
             log_dir_display,
             pylora_bin: sibling_pylora_binary(),
+            session_broker: None,
             tour: TourState::new(false),
         }
     }
@@ -1214,6 +1230,27 @@ impl AppState {
         self.doppler_status = probes.doppler;
         self.infisical_status = probes.infisical;
         self.ssh_agent = probes.ssh_agent;
+    }
+
+    /// Re-run live SSH-config discovery, replacing the discovered list and
+    /// any previous discovery error. A selection pointing at a host that
+    /// no longer appears in `~/.ssh/config` is cleared.
+    pub fn refresh_discovered(&mut self) {
+        match SshConfigDiscovery::new().discover() {
+            Ok(devices) => {
+                self.discovered = devices;
+                self.discovery_error = None;
+            }
+            Err(error) => {
+                self.discovered = Vec::new();
+                self.discovery_error = Some(error.to_string());
+            }
+        }
+        if let Some(selected) = &self.selected_discovered
+            && !self.discovered.iter().any(|device| &device.id == selected)
+        {
+            self.selected_discovered = None;
+        }
     }
 
     /// Directory that holds every vault (`vaults_root` of the active vault).
@@ -1348,6 +1385,10 @@ impl AppState {
                 next.collapsed_vaults = std::mem::take(&mut self.collapsed_vaults);
                 next.collapsed_vaults.remove(&vault_root);
                 next.collapsed_folders = std::mem::take(&mut self.collapsed_folders);
+                // The broker is process-global, not vault-scoped: carry it
+                // across the switch so live sessions stay reusable (their
+                // reconnect auth re-checks the active vault root).
+                next.session_broker = self.session_broker.clone();
                 *self = next;
 
                 let unlock_attempted = key.is_some();
@@ -1504,6 +1545,11 @@ impl AppState {
         let outcome = (|| -> Result<Option<VaultMasterKey>, String> {
             let git = GitRepo::init(&root, Some("main"))
                 .map_err(|error| format!("cannot initialise Git repository: {error}"))?;
+            #[cfg(test)]
+            {
+                let _ = git.config_local("commit.gpgsign", "false");
+                let _ = git.config_local("tag.gpgsign", "false");
+            }
             git.ensure_vault_gitignore()
                 .map_err(|error| format!("cannot write vault .gitignore: {error}"))?;
 
@@ -6530,39 +6576,37 @@ impl AppState {
         }
     }
 
-    /// Build the spec and spawn it, updating the status bar with the outcome.
+    /// Resolve everything a launch (initial or reconnect) may use: the
+    /// effective connection plus its auto-login secret, if any.
     ///
-    /// SSH goes through [`launch_in_terminal`], which opens a new tab in the
-    /// user's installed terminal (auto-detected across Linux, macOS, and
-    /// Windows) and wraps the command in `pylora exec --hold-on-error` so a
-    /// failed login stays on screen for copying. Connections with logging
-    /// enabled run inside `pylora record` first.
-    /// Anything holding a resolved secret is dropped before this returns.
-    pub fn launch(&mut self, connection_id: Uuid) {
+    /// Enforces the vault lock, connection existence, the shared-vault
+    /// secret-host approval gate, and secret resolution — the exact checks
+    /// both the first launch and a broker reconnect re-resolution need. The
+    /// returned secret is dropped by the caller after hand-off; nothing here
+    /// retains plaintext.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message (never a secret value) for each refusal.
+    fn prepare_connection_auth(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<(ConnectionEntry, Option<SecretString>), String> {
         if self.locked {
-            self.status = StatusMessage::error(
-                "Launch blocked: vault is locked — unlock it before launching a connection",
+            return Err(
+                "Launch blocked: vault is locked — unlock it before launching a connection"
+                    .to_owned(),
             );
-            return;
         }
 
-        let Some(conn) = self
+        let conn = self
             .connections
             .iter()
             .find(|conn| conn.id == connection_id)
             .cloned()
-        else {
-            self.status = StatusMessage::error("Launch failed: connection not found");
-            return;
-        };
+            .ok_or_else(|| "connection not found".to_owned())?;
 
-        let conn = match self.effective_connection(&conn) {
-            Ok(conn) => conn,
-            Err(error) => {
-                self.status = StatusMessage::error(format!("Launch failed: {error}"));
-                return;
-            }
-        };
+        let conn = self.effective_connection(&conn)?;
 
         // Shared/remote-backed vaults: a vault-authored secret reference may
         // only resolve against a host the operator has locally approved for
@@ -6575,37 +6619,170 @@ impl AppState {
         if self.git_remote_url.is_some()
             && let Some(secret_ref) = conn.secret_ref.as_ref()
         {
-            let resolved_host = match self.resolved_host_for_connection(&conn) {
-                Ok(host) => host,
-                Err(error) => {
-                    self.status = StatusMessage::error(format!("Launch failed: {error}"));
-                    return;
-                }
-            };
-            let resolved_secret_ref = match self.resolve_secret_ref(&conn, secret_ref) {
-                Ok(reference) => reference,
-                Err(error) => {
-                    self.status = StatusMessage::error(format!("Launch failed: {error}"));
-                    return;
-                }
-            };
+            let resolved_host = self.resolved_host_for_connection(&conn)?;
+            let resolved_secret_ref = self.resolve_secret_ref(&conn, secret_ref)?;
             let secret_uri = resolved_secret_ref.as_uri();
             let vault_root = canonical_vault_root_str(&self.vault_root);
             if !self
                 .approved_secret_hosts
                 .is_approved(&vault_root, &secret_uri, &resolved_host)
             {
-                self.status = StatusMessage::error(format!(
+                return Err(format!(
                     "Shared vault secret '{secret_uri}' is not approved for host '{resolved_host}'; approve it before launching"
                 ));
-                return;
             }
         }
 
-        let secret = match self.resolve_launch_secret(&conn) {
-            Ok(secret) => secret,
+        let secret = self.resolve_launch_secret(&conn)?;
+        Ok((conn, secret))
+    }
+
+    /// Host and username with templates resolved through `layers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when a template variable is unbound.
+    fn resolved_target_host_username(
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+    ) -> Result<(String, Option<String>), String> {
+        let host = resolve_template(&conn.host, layers)
+            .map_err(|error| format!("cannot resolve host: {error}"))?;
+        let username = conn
+            .username
+            .as_deref()
+            .map(|template| resolve_template(template, layers))
+            .transpose()
+            .map_err(|error| format!("cannot resolve username: {error}"))?;
+        Ok((host, username))
+    }
+
+    /// Re-resolve askpass credentials for a broker reconnect (`AUTH_REQUEST`).
+    ///
+    /// A reconnect is a fresh act of trust, so it re-checks everything the
+    /// original launch checked against the *current* state: the vault must be
+    /// unlocked and still active, the connection must still resolve to the
+    /// exact host/username captured at launch, shared-vault secret-host
+    /// approvals must still hold, and only then is a brand-new one-shot
+    /// askpass handoff minted. Nothing plaintext is retained: the secret
+    /// moves straight into the detached one-shot server and is dropped after
+    /// serving (or after its 30 s reaper).
+    ///
+    /// # Errors
+    ///
+    /// Returns a secret-free refusal reason for the broker to relay.
+    #[cfg(unix)]
+    pub fn resolve_reconnect_askpass(
+        &self,
+        target: &SessionTarget,
+    ) -> Result<Option<PathBuf>, String> {
+        if self.locked {
+            return Err("vault is locked — unlock Pylora to reuse credentials".to_owned());
+        }
+        if self.vault_root != target.vault_root {
+            return Err("active vault changed".to_owned());
+        }
+        let (conn, secret) = self.prepare_connection_auth(target.connection_id)?;
+        let layers = self.variable_layers(&conn);
+        let (host, username) = Self::resolved_target_host_username(&conn, &layers)
+            .map_err(|_| "connection host or user changed since launch".to_owned())?;
+        if host != target.resolved_host || username != target.resolved_username {
+            return Err("connection host or user changed since launch".to_owned());
+        }
+        let Some(secret) = secret else {
+            return Ok(None);
+        };
+        let expectation =
+            Self::ssh_askpass_expectation(&conn, &layers).map_err(|error| error.to_string())?;
+        let pylora_bin = self.pylora_bin.clone().ok_or_else(|| {
+            "SSH password auto-login requires the 'pylora' CLI helper binary".to_owned()
+        })?;
+        let mut server = AskpassServer::with_expectation(secret, expectation)
+            .map_err(|error| error.to_string())?;
+        let handoff = server
+            .write_handoff_file(&pylora_bin)
+            .map_err(|error| error.to_string())?;
+        // Detached one-shot serving with the same 30 s reaper new launches
+        // use: an unconsumed handoff never keeps its secret alive.
+        let socket = server.socket_path().to_path_buf();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            let _ = std::os::unix::net::UnixStream::connect(&socket);
+        });
+        std::thread::spawn(move || {
+            let _ = server.serve_once();
+        });
+        Ok(Some(handoff))
+    }
+
+    /// Build the spec and spawn it, updating the status bar with the outcome.
+    ///
+    /// SSH goes through [`launch_in_terminal`], which opens a new tab in the
+    /// user's installed terminal (auto-detected across Linux, macOS, and
+    /// Windows) and wraps the command in `pylora exec --hold-on-error` so a
+    /// failed login stays on screen for copying. Connections with logging
+    /// enabled run inside `pylora record` first.
+    /// Anything holding a resolved secret is dropped before this returns.
+    pub fn launch(&mut self, connection_id: Uuid) {
+        self.launch_with_options(connection_id, false);
+    }
+
+    /// Launch a connection, reusing its live session unless `force_new`.
+    ///
+    /// Without `force_new`, an SSH connection with a live broker session is
+    /// focused (or told to reconnect in place when waiting) instead of
+    /// spawning a duplicate terminal. `force_new` (Shift+Click / "Open New
+    /// Session") always opens a fresh session.
+    pub fn launch_with_options(&mut self, connection_id: Uuid, force_new: bool) {
+        if self.locked {
+            self.status = StatusMessage::error(
+                "Launch blocked: vault is locked — unlock it before launching a connection",
+            );
+            return;
+        }
+
+        let Some(existing) = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+        else {
+            self.status = StatusMessage::error("Launch failed: connection not found");
+            return;
+        };
+
+        if !force_new && existing.protocol == ProtocolKind::Ssh {
+            let outcome = self
+                .session_broker
+                .as_ref()
+                .and_then(|broker| broker.reuse_session(&self.vault_root, existing.id));
+            match outcome {
+                Some(ReuseOutcome::Focused) => {
+                    self.status = StatusMessage::success(format!(
+                        "Focused existing session: {}",
+                        existing.name
+                    ));
+                    return;
+                }
+                Some(ReuseOutcome::Reconnecting) => {
+                    self.status = StatusMessage::success(format!(
+                        "Reconnecting existing session: {}",
+                        existing.name
+                    ));
+                    return;
+                }
+                None => {}
+            }
+        }
+
+        let (conn, secret) = match self.prepare_connection_auth(connection_id) {
+            Ok(prepared) => prepared,
             Err(error) => {
-                self.status = StatusMessage::error(format!("Launch failed: {error}"));
+                self.status = if error.starts_with("Shared vault secret") {
+                    StatusMessage::error(error)
+                } else {
+                    StatusMessage::error(format!("Launch failed: {error}"))
+                };
                 return;
             }
         };
@@ -7069,6 +7246,72 @@ impl AppState {
                     #[cfg(not(unix))]
                     {
                         let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
+                    }
+                }
+                // Register with the session broker (Unix) so a later launch
+                // can focus/reconnect this tab instead of duplicating it.
+                // Registration happens right before the terminal spawn; a
+                // spawn failure cancels the pending session and wipes its
+                // handoff, leaving nothing claimable behind.
+                #[cfg(unix)]
+                if let (Some(broker), Some(pylora_bin)) =
+                    (&self.session_broker, self.pylora_bin.as_deref())
+                {
+                    // Best-effort: any broker registration failure falls
+                    // through to the plain launch below rather than
+                    // failing the SSH launch.
+                    if let Ok((resolved_host, resolved_username)) =
+                        Self::resolved_target_host_username(conn, &layers)
+                    {
+                        let guessed_terminal = self.preferred_terminal().unwrap_or_else(|| {
+                            detect_available_terminals()
+                                .into_iter()
+                                .next()
+                                .unwrap_or(TerminalKind::Ghostty)
+                        });
+                        if let Ok(pending) = broker.register_session(
+                            SessionTarget {
+                                vault_root: self.vault_root.clone(),
+                                connection_id: conn.id,
+                                resolved_host,
+                                resolved_username,
+                            },
+                            guessed_terminal,
+                            conn.name.clone(),
+                        ) {
+                            match attach_session_broker_arg(
+                                &mut spec,
+                                pylora_bin,
+                                &pending.handoff_path,
+                            ) {
+                                Ok(()) => {
+                                    match launch_in_terminal_with_info(
+                                        &spec,
+                                        Some(&conn.name),
+                                        self.preferred_terminal(),
+                                    ) {
+                                        Ok(result) => {
+                                            broker.update_session_terminal(
+                                                &pending.token,
+                                                result.terminal,
+                                                result.pane_id.clone(),
+                                            );
+                                            return Ok(format!(
+                                                "{}: {}",
+                                                result.message, conn.name
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            broker.cancel_pending(&pending.token);
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    broker.cancel_pending(&pending.token);
+                                }
+                            }
+                        }
                     }
                 }
                 let outcome =
@@ -7801,6 +8044,85 @@ impl AppState {
             "Local override for '{}' saved to your overlay (never in Git)",
             connection.name
         ));
+        Ok(())
+    }
+
+    /// Link (or clear the link of) a shared vault identity to one of this
+    /// user's personal identities, at the vault level rather than per
+    /// connection. Only the local overlay is written (0600, outside every
+    /// Git working tree); the shared vault identity file is untouched.
+    /// `None` clears the link.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, either
+    /// identity is unknown, or the overlay cannot be written.
+    pub fn link_vault_identity(
+        &mut self,
+        vault_identity_id: Uuid,
+        personal_identity_id: Option<Uuid>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".to_owned());
+        }
+        let Some(vault_identity) = self
+            .identities
+            .iter()
+            .find(|identity| identity.id == vault_identity_id)
+            .cloned()
+        else {
+            return Err("Link failed: vault identity not found".to_owned());
+        };
+        let personal_name = match personal_identity_id {
+            Some(personal_id) => Some(
+                self.personal_identity(personal_id)
+                    .ok_or_else(|| "Link failed: personal identity not found".to_owned())?
+                    .name
+                    .clone(),
+            ),
+            None => None,
+        };
+
+        let previous = self
+            .overlay
+            .identity_overrides
+            .get(&vault_identity_id)
+            .cloned();
+        let mut entry = previous.clone().unwrap_or_default();
+        entry.linked_personal_identity_id = personal_identity_id;
+        let empty = entry.linked_personal_identity_id.is_none()
+            && entry.username.is_none()
+            && entry.secret_ref.is_none()
+            && entry.identity_file.is_none()
+            && entry.custom_fields.is_empty();
+        if empty {
+            self.overlay.identity_overrides.remove(&vault_identity_id);
+        } else {
+            self.overlay
+                .identity_overrides
+                .insert(vault_identity_id, entry);
+        }
+
+        if let Err(err) = self.persist_overlay() {
+            match previous {
+                Some(old) => {
+                    self.overlay
+                        .identity_overrides
+                        .insert(vault_identity_id, old);
+                }
+                None => {
+                    self.overlay.identity_overrides.remove(&vault_identity_id);
+                }
+            }
+            return Err(err);
+        }
+        self.status = StatusMessage::success(match personal_name {
+            Some(name) => format!(
+                "Linked '{}' to local identity '{}' (saved locally, never in Git)",
+                vault_identity.name, name
+            ),
+            None => format!("Cleared local identity link for '{}'", vault_identity.name),
+        });
         Ok(())
     }
 
@@ -8832,6 +9154,7 @@ mod tests {
     fn git_cli(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .current_dir(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()
@@ -10845,6 +11168,8 @@ mod tests {
         let vault_root = temp.join("vault");
         std::fs::create_dir_all(&vault_root).expect("vault dir");
         let git = GitRepo::init(&vault_root, Some("main")).expect("git init");
+        let _ = git.config_local("commit.gpgsign", "false");
+        let _ = git.config_local("tag.gpgsign", "false");
         git.ensure_vault_gitignore().expect("gitignore");
 
         let password = SecretString::from("correct horse battery".to_owned());
@@ -11967,6 +12292,87 @@ mod tests {
             .expect("overlay")
             .expect("overlay file");
         assert!(!overlay.identity_overrides.contains_key(&personal_id));
+    }
+
+    #[test]
+    fn link_vault_identity_links_clears_and_rejects_unknown_ids() {
+        let temp = TempDir::new("link-vault-identity");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let vault_id = add_identity(&mut state, "team-slot", true);
+        let personal =
+            personal_identity("alice-local", "alice", "op://Personal/alice-local/password");
+        let personal_id = personal.id;
+        state.personal_identities = vec![personal];
+
+        // Unknown vault identity is rejected.
+        let error = state
+            .link_vault_identity(Uuid::new_v4(), Some(personal_id))
+            .expect_err("unknown vault identity must fail");
+        assert!(error.contains("vault identity not found"), "{error}");
+        assert!(!state.overlay.identity_overrides.contains_key(&vault_id));
+
+        // Unknown personal identity is rejected.
+        let error = state
+            .link_vault_identity(vault_id, Some(Uuid::new_v4()))
+            .expect_err("unknown personal identity must fail");
+        assert!(error.contains("personal identity not found"), "{error}");
+        assert!(!state.overlay.identity_overrides.contains_key(&vault_id));
+
+        // Linking stores only the link id in the local overlay.
+        state
+            .link_vault_identity(vault_id, Some(personal_id))
+            .expect("link vault identity to personal identity");
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("team-slot"),
+            "{}",
+            state.status.text
+        );
+        assert!(
+            state.status.text.contains("alice-local"),
+            "{}",
+            state.status.text
+        );
+        let persisted = store
+            .load(state.active_vault.id)
+            .expect("load overlay")
+            .expect("overlay file");
+        let local = persisted
+            .identity_overrides
+            .get(&vault_id)
+            .expect("linked override");
+        assert_eq!(local.linked_personal_identity_id, Some(personal_id));
+        assert!(local.username.is_none(), "only the link id is written");
+        assert!(local.secret_ref.is_none());
+        let resolved = state
+            .resolved_identity(vault_id)
+            .expect("resolved identity");
+        assert_eq!(resolved.linked_personal_identity_id, Some(personal_id));
+        assert_eq!(
+            resolved.linked_personal_identity_name.as_deref(),
+            Some("alice-local")
+        );
+
+        // Clearing removes the entry cleanly (when nothing else is overridden).
+        state
+            .link_vault_identity(vault_id, None)
+            .expect("clear vault identity link");
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(!state.overlay.identity_overrides.contains_key(&vault_id));
+        let persisted = store
+            .load(state.active_vault.id)
+            .expect("load overlay")
+            .expect("overlay file");
+        assert!(!persisted.identity_overrides.contains_key(&vault_id));
+
+        // A locked vault refuses to link.
+        state.locked = true;
+        let error = state
+            .link_vault_identity(vault_id, Some(personal_id))
+            .expect_err("locked vault must fail");
+        assert!(error.contains("Unlock"), "{error}");
     }
 
     #[test]
@@ -13486,6 +13892,151 @@ mod tests {
         state.close_identities_modal();
     }
 
+    #[cfg(unix)]
+    fn reconnect_fixture() -> (AppState, ConnectionEntry, SessionTarget) {
+        let mut state = state();
+        state.vault_root = PathBuf::from("/tmp/pylora-test-vault");
+        let conn = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: "reconnect-target".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: "prod.example.com".to_owned(),
+            port: Some(22),
+            username: Some("alice".to_owned()),
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            auth_method: Some(AuthMethod::Password),
+            identity_id: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            extra: BTreeMap::new(),
+        };
+        state.connections.push(conn.clone());
+        let target = SessionTarget {
+            vault_root: state.vault_root.clone(),
+            connection_id: conn.id,
+            resolved_host: "prod.example.com".to_owned(),
+            resolved_username: Some("alice".to_owned()),
+        };
+        (state, conn, target)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_reconnect_askpass_enforces_lock_vault_host_user_and_approval() {
+        let (mut state, conn, target) = reconnect_fixture();
+
+        // Key/agent-shaped connection (no secret ref): re-resolution is a
+        // clean Ok(None) with no askpass handoff minted.
+        assert_eq!(state.resolve_reconnect_askpass(&target), Ok(None));
+
+        // Locked vault: refused with the unlock guidance, before anything else.
+        state.locked = true;
+        assert_eq!(
+            state.resolve_reconnect_askpass(&target),
+            Err("vault is locked — unlock Pylora to reuse credentials".to_owned())
+        );
+        state.locked = false;
+
+        // A session minted under another vault root is never honored here.
+        let mut other_vault = target.clone();
+        other_vault.vault_root = PathBuf::from("/tmp/some-other-vault");
+        assert_eq!(
+            state.resolve_reconnect_askpass(&other_vault),
+            Err("active vault changed".to_owned())
+        );
+
+        // Host or user drift since launch refuses the reconnect.
+        let mut other_host = target.clone();
+        other_host.resolved_host = "evil.example.com".to_owned();
+        assert_eq!(
+            state.resolve_reconnect_askpass(&other_host),
+            Err("connection host or user changed since launch".to_owned())
+        );
+        let mut other_user = target.clone();
+        other_user.resolved_username = Some("bob".to_owned());
+        assert_eq!(
+            state.resolve_reconnect_askpass(&other_user),
+            Err("connection host or user changed since launch".to_owned())
+        );
+
+        // Shared-vault secret-host approval is re-enforced on reconnect: an
+        // unapproved (secret_ref, host) pair is refused before any secret
+        // resolution happens.
+        state.git_remote_url = Some("https://example.com/team-vault.git".to_owned());
+        for stored in &mut state.connections {
+            if stored.id == conn.id {
+                stored.secret_ref = Some(SecretRef::Keychain("pylora/reconnect".to_owned()));
+            }
+        }
+        let error = state
+            .resolve_reconnect_askpass(&target)
+            .expect_err("unapproved secret host must be refused");
+        assert!(
+            error.contains("not approved for host 'prod.example.com'"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_with_options_reuses_live_session_unless_forced_new() {
+        use pylora_launcher::{SessionClient, SessionState};
+
+        let (mut state, conn, target) = reconnect_fixture();
+        let broker = Arc::new(SessionBroker::new(Arc::new(|_| Ok(None))).expect("session broker"));
+        let pending = broker
+            .register_session(target, TerminalKind::Ghostty, conn.name.clone())
+            .expect("register session");
+        let client =
+            SessionClient::connect_from_handoff(&pending.handoff_path).expect("broker client");
+        client.notify_state(SessionState::Running);
+        state.session_broker = Some(Arc::clone(&broker));
+
+        // Plain launch focuses the live session; nothing new is spawned.
+        state.launch_with_options(conn.id, false);
+        assert_eq!(state.status.tone, Tone::Success);
+        assert!(
+            state.status.text.contains("Focused existing session"),
+            "{}",
+            state.status.text
+        );
+
+        // While waiting at the reconnect prompt, a plain launch reconnects
+        // the existing tab in place instead.
+        client.notify_state(SessionState::Waiting);
+        let wake = client.wake_flag();
+        let mut reconnected = false;
+        for _ in 0..200 {
+            state.launch_with_options(conn.id, false);
+            if state.status.text.contains("Reconnecting existing session") {
+                reconnected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reconnected, "{}", state.status.text);
+        assert!(wake.load(std::sync::atomic::Ordering::SeqCst));
+
+        // force_new bypasses reuse entirely: preparation runs and fails on
+        // the deliberately unresolvable var:// secret instead of focusing.
+        for stored in &mut state.connections {
+            if stored.id == conn.id {
+                stored.secret_ref = Some(SecretRef::Variable("missing".to_owned()));
+            }
+        }
+        state.launch_with_options(conn.id, true);
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(
+            state.status.text.contains("cannot resolve the var secret"),
+            "{}",
+            state.status.text
+        );
+        assert!(!state.status.text.contains("existing session"));
+    }
+
     #[test]
     fn shared_vault_unapproved_secret_launch_blocked_until_approved() {
         let mut state = state();
@@ -14268,5 +14819,34 @@ mod tests {
             local.username.is_none() && local.secret_ref.is_none() && local.identity_file.is_none()
         );
         assert_eq!(local.linked_personal_identity_id, Some(personal_id));
+    }
+
+    #[test]
+    fn refresh_discovered_replaces_stale_discovery_results() {
+        let mut state = state();
+        state.discovered = vec![DiscoveredDevice {
+            id: "ssh-config:pylora-refresh-sentinel".to_owned(),
+            label: "pylora-refresh-sentinel".to_owned(),
+            protocol: ProtocolKind::Ssh,
+            endpoint: "sentinel.example.com".to_owned(),
+            source: "ssh-config".to_owned(),
+        }];
+        state.selected_discovered = Some("ssh-config:pylora-refresh-sentinel".to_owned());
+        state.discovery_error = Some("stale discovery error".to_owned());
+
+        state.refresh_discovered();
+
+        // Whatever the host's real ~/.ssh/config holds, the sentinel and
+        // the stale error are gone and the result matches a fresh scan.
+        let (expected_devices, expected_error) = match SshConfigDiscovery::new().discover() {
+            Ok(devices) => (devices, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        assert_eq!(state.discovered, expected_devices);
+        assert_eq!(state.discovery_error, expected_error);
+        assert!(
+            state.selected_discovered.is_none(),
+            "a selection the fresh scan no longer returns must be cleared"
+        );
     }
 }

@@ -323,6 +323,7 @@ interface MockDb {
   passwordManager: string
   gitSyncMode: GitSyncModeId
   gitAutoPullMins: number
+  autoLockMins: number
   tour: { open: boolean; step: number }
 }
 
@@ -885,6 +886,7 @@ function initialDb(): MockDb {
     passwordManager: 'auto',
     gitSyncMode: 'instant',
     gitAutoPullMins: 5,
+    autoLockMins: 15,
     tour: { open: false, step: 0 },
   }
 }
@@ -1426,6 +1428,7 @@ function identityDto(row: IdentityRow, personal: boolean, vault: VaultState): Id
     resolvedIdentityFile: resolve(linked?.identityFile ?? '', row.identityFile),
     hasLocalOverride: Boolean(linked),
     linkedPersonalIdentity: linked?.name ?? null,
+    linkedPersonalIdentityId: linked?.id ?? null,
   }
 }
 
@@ -1511,6 +1514,7 @@ function settingsDto(): SettingsDto {
     passwordManagers: PASSWORD_MANAGERS.map(choice => ({ ...choice })),
     gitSyncMode: db.gitSyncMode,
     gitAutoPullMins: db.gitAutoPullMins,
+    autoLockMins: db.autoLockMins,
   }
 }
 
@@ -1815,6 +1819,16 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
       return snapshot()
     }
 
+    case 'refresh_discovered': {
+      db.discovered = discoveredHosts()
+      if (!db.discovered.some(host => host.id === db.selectedDiscoveredId)) {
+        db.selectedDiscoveredId = db.showDiscovered ? (db.discovered[0]?.id ?? null) : null
+      }
+      syncSelection()
+      setNotice(`Refreshed discovered hosts — ${db.discovered.length} host(s) from ~/.ssh/config`, 'success')
+      return snapshot()
+    }
+
     case 'toggle_tag': {
       const tag = stringArg(args, 'tag')
       const multi = boolArg(args, 'multi')
@@ -1871,6 +1885,7 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
 
     case 'launch_connection': {
       const id = stringArg(args, 'id')
+      const forceNew = boolArg(args, 'forceNew')
       const connection = vault.connections.find(conn => conn.id === id)
       if (!connection) {
         setNotice('Launch failed: connection not found', 'error')
@@ -1896,7 +1911,12 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
           : connection.protocol === 'rdp'
             ? 'FreeRDP'
             : 'TigerVNC'
-      setNotice(`Launching '${connection.name}' into ${target}`, 'success')
+      setNotice(
+        forceNew
+          ? `Opening new session '${connection.name}' in ${target}`
+          : `Launching '${connection.name}' into ${target}`,
+        'success',
+      )
       return snapshot()
     }
 
@@ -2596,60 +2616,36 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
       return snapshot()
     }
 
-    case 'save_local_override': {
-      const connectionId = stringArg(args, 'connectionId')
-      const username = optionalStringArg(args, 'username')
-      const identityId = optionalStringArg(args, 'identityId')
+    case 'link_vault_identity': {
+      const vaultIdentityId = stringArg(args, 'vaultIdentityId')
+      const rawPersonal = optionalStringArg(args, 'personalIdentityId')
+      const personalIdentityId = rawPersonal?.trim() ? rawPersonal.trim() : null
       if (vault.locked) {
         setNotice('Unlock the vault first', 'error')
         return snapshot()
       }
-      const connection = vault.connections.find(conn => conn.id === connectionId)
-      if (!connection) {
-        setNotice('Override failed: connection not found', 'error')
+      const vaultIdentity = vault.identities.find(row => row.id === vaultIdentityId)
+      if (!vaultIdentity) {
+        setNotice('Link failed: vault identity not found', 'error')
         return snapshot()
       }
-      if (identityId && !personalIdentities.some(row => row.id === identityId)) {
-        setNotice('Override failed: personal identity not found', 'error')
+      const personalIdentity = personalIdentityId
+        ? personalIdentities.find(row => row.id === personalIdentityId)
+        : undefined
+      if (personalIdentityId && !personalIdentity) {
+        setNotice('Link failed: personal identity not found', 'error')
         return snapshot()
       }
-      if (identityId && !connection.identityId) {
-        setNotice('Override failed: the connection is not bound to a shared identity', 'error')
-        return snapshot()
+      if (personalIdentityId) {
+        vault.overlay.identityOverrides[vaultIdentityId] = personalIdentityId
+      } else {
+        delete vault.overlay.identityOverrides[vaultIdentityId]
       }
-      const vars = { ...(vault.overlay.connectionOverrides[connectionId] ?? {}) }
-      if (username) vars.username = username
-      else delete vars.username
-      if (Object.keys(vars).length > 0) vault.overlay.connectionOverrides[connectionId] = vars
-      else delete vault.overlay.connectionOverrides[connectionId]
-      if (identityId && connection.identityId) {
-        vault.overlay.identityOverrides[connection.identityId] = identityId
-      } else if (connection.identityId) {
-        delete vault.overlay.identityOverrides[connection.identityId]
-      }
-      setNotice(`Saved local override for '${connection.name}'`, 'success')
-      return snapshot()
-    }
-
-    case 'clear_local_override': {
-      const connectionId = stringArg(args, 'connectionId')
-      if (vault.locked) {
-        setNotice('Unlock the vault first', 'error')
-        return snapshot()
-      }
-      const connection = vault.connections.find(conn => conn.id === connectionId)
-      if (!connection) {
-        setNotice('Override failed: connection not found', 'error')
-        return snapshot()
-      }
-      const existed = Boolean(vault.overlay.connectionOverrides[connectionId])
-      delete vault.overlay.connectionOverrides[connectionId]
-      if (connection.identityId) delete vault.overlay.identityOverrides[connection.identityId]
       setNotice(
-        existed
-          ? `Local override for '${connection.name}' cleared — shared bindings apply again`
-          : `No local override for '${connection.name}'`,
-        existed ? 'success' : 'idle',
+        personalIdentity
+          ? `Linked '${vaultIdentity.name}' to local identity '${personalIdentity.name}' (saved locally, never in Git)`
+          : `Cleared local identity link for '${vaultIdentity.name}'`,
+        'success',
       )
       return snapshot()
     }
@@ -2724,6 +2720,9 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
       setNotice(`Opened ${active().logDir}`, 'success')
       return snapshot()
 
+    case 'refresh_sessions':
+      return snapshot()
+
     case 'update_settings': {
       const patch = payloadArg<SettingsPatchInput>(args, 'patch')
       let themeChanged = false
@@ -2796,6 +2795,9 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
       }
       if (patch.gitAutoPullMins !== undefined) {
         db.gitAutoPullMins = Math.max(0, Math.round(patch.gitAutoPullMins))
+      }
+      if (patch.autoLockMins !== undefined) {
+        db.autoLockMins = Math.min(1440, Math.max(0, Math.round(patch.autoLockMins)))
       }
       if (themeChanged) setNotice(`Theme: ${presetFor(db.themePreset).label}`, 'success')
       else setNotice('Settings saved', 'success')

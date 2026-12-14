@@ -186,6 +186,130 @@ impl VaultRepository {
         self.remove_entity_files(PLAINTEXT_EXT)
     }
 
+    /// Rotate the vault master key to a fresh random key wrapped by a new
+    /// vault password, re-sealing every entity under the new VMK.
+    ///
+    /// The full catalog is first loaded with `current_vmk`, a fresh random
+    /// VMK is generated and wrapped with `new_password`, every folder,
+    /// connection and identity is re-sealed under the new VMK through the
+    /// atomic [`write_private_file`] path, and the new `vault.key.json` is
+    /// published last as the commit point. Recipient wraps for the old VMK
+    /// cannot survive rotation, so the new keyring carries only the
+    /// password wrap. On any error before completion the old
+    /// `vault.key.json` and old ciphertext files are restored on a
+    /// best-effort basis and `self.keyring` is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::NotEncrypted`] when the vault is plaintext,
+    /// [`VaultError::EmptyPassword`] for an empty new password, and
+    /// [`VaultError`] when loading, wrapping, sealing, or writing fails
+    /// (including authentication failure for a wrong `current_vmk`).
+    pub fn rotate_vmk_with_password(
+        &mut self,
+        current_vmk: &VaultMasterKey,
+        new_password: &SecretString,
+        params: Argon2Params,
+    ) -> Result<VaultMasterKey, VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        if new_password.expose_secret().is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
+
+        let catalog = self.load_all(Some(current_vmk))?;
+        let new_vmk = VaultMasterKey::generate()?;
+        let new_keyring = VaultKeyring {
+            password_wrap: Some(wrap_vmk_with_password(
+                &new_vmk,
+                new_password,
+                self.manifest.vault_id,
+                params,
+            )?),
+            recipient_wraps: Vec::new(),
+        };
+        let new_keyring_contents = to_canonical_json(&new_keyring)?;
+
+        // Snapshot the old wrapping material and ciphertexts (public
+        // material, never plaintext or keys) so a failed rotation can be
+        // rolled back to a still-unlockable vault.
+        let keyring_path = self.root.join(KEYRING_FILE);
+        let old_keyring_contents = match fs::read(&keyring_path) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(io_error(&keyring_path, error)),
+        };
+        let mut old_entities: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for (dir, ids) in [
+            (
+                FOLDERS_DIR,
+                catalog
+                    .folders
+                    .iter()
+                    .map(|folder| folder.id)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                CONNECTIONS_DIR,
+                catalog
+                    .connections
+                    .iter()
+                    .map(|connection| connection.id)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                IDENTITIES_DIR,
+                catalog
+                    .identities
+                    .iter()
+                    .map(|identity| identity.id)
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            for id in ids {
+                let rel = format!("{dir}/{id}.{ENCRYPTED_EXT}");
+                let path = self.root.join(&rel);
+                let contents = fs::read(&path).map_err(|error| io_error(&path, error))?;
+                old_entities.push((path, contents));
+            }
+        }
+
+        // Re-seal under the new VMK first and publish the new keyring last:
+        // until that final write the vault still unlocks with the old
+        // password, and a failure anywhere restores the snapshot above.
+        let attempt = (|| -> Result<(), VaultError> {
+            for folder in &catalog.folders {
+                self.save_folder(folder, Some(&new_vmk))?;
+            }
+            for connection in &catalog.connections {
+                self.save_connection(connection, Some(&new_vmk))?;
+            }
+            for identity in &catalog.identities {
+                self.save_identity(identity, Some(&new_vmk))?;
+            }
+            self.write_contents(KEYRING_FILE, &new_keyring_contents)
+        })();
+
+        if let Err(error) = attempt {
+            match &old_keyring_contents {
+                Some(contents) => {
+                    let _ = write_private_file(&keyring_path, contents);
+                }
+                None => {
+                    let _ = fs::remove_file(&keyring_path);
+                }
+            }
+            for (path, contents) in &old_entities {
+                let _ = write_private_file(path, contents);
+            }
+            return Err(error);
+        }
+
+        self.keyring = Some(new_keyring);
+        Ok(new_vmk)
+    }
+
     /// Open an existing vault without unlocking it.
     ///
     /// Opening also migrates an existing vault on disk to owner-only
@@ -1832,5 +1956,104 @@ mod tests {
             .expect("save private identity");
         let private_on_disk = fs::read_to_string(root.join(&private_rel)).expect("read private");
         assert!(!private_on_disk.contains("local-only-token"));
+    }
+
+    #[test]
+    fn rotate_vmk_with_password_unlocks_with_new_password_only() {
+        let temp = TempDir::new("rotate-vmk");
+        let root = temp.path().join("vault");
+        let old_password = password("old vault password");
+        let (mut repository, vmk) = VaultRepository::init_encrypted_password(
+            &root,
+            "Team",
+            &old_password,
+            Argon2Params::default(),
+        )
+        .expect("init");
+
+        let fol = folder(Uuid::from_u128(71), "prod");
+        let conn = connection(Uuid::from_u128(72), "web", "secret.example.internal");
+        let ident = identity(Uuid::from_u128(73), "prod-team", true);
+        repository
+            .save_folder(&fol, Some(&vmk))
+            .expect("save folder");
+        repository
+            .save_connection(&conn, Some(&vmk))
+            .expect("save connection");
+        repository
+            .save_identity(&ident, Some(&vmk))
+            .expect("save identity");
+
+        // An empty replacement password is refused before anything moves.
+        assert!(matches!(
+            repository.rotate_vmk_with_password(&vmk, &password(""), Argon2Params::default()),
+            Err(VaultError::EmptyPassword)
+        ));
+        assert_eq!(
+            repository
+                .unlock_with_password(&old_password)
+                .expect("old password still unlocks after refused rotation")
+                .as_bytes(),
+            vmk.as_bytes()
+        );
+
+        let new_password = password("new vault password");
+        let new_vmk = repository
+            .rotate_vmk_with_password(&vmk, &new_password, Argon2Params::default())
+            .expect("rotate vmk");
+        assert_ne!(
+            new_vmk.as_bytes(),
+            vmk.as_bytes(),
+            "rotation mints a fresh VMK"
+        );
+
+        // The live handle's keyring now unwraps only with the new password.
+        assert_eq!(
+            repository
+                .unlock_with_password(&new_password)
+                .expect("unlock with new password")
+                .as_bytes(),
+            new_vmk.as_bytes()
+        );
+        assert!(matches!(
+            repository.unlock_with_password(&old_password),
+            Err(VaultError::AuthenticationFailed)
+        ));
+
+        // A freshly reopened vault decrypts every entity intact under the
+        // new password and rejects the old one.
+        let reopened = VaultRepository::open(&root).expect("reopen");
+        assert!(matches!(
+            reopened.unlock_with_password(&old_password),
+            Err(VaultError::AuthenticationFailed)
+        ));
+        let unlocked = reopened
+            .unlock_with_password(&new_password)
+            .expect("reopen unlocks with new password");
+        assert_eq!(unlocked.as_bytes(), new_vmk.as_bytes());
+        let catalog = reopened.load_all(Some(&unlocked)).expect("load all");
+        assert_eq!(catalog.folders, vec![fol]);
+        assert_eq!(catalog.connections, vec![conn]);
+        assert_eq!(catalog.identities, vec![ident]);
+    }
+
+    #[test]
+    fn rotate_vmk_with_password_rejects_plaintext_vaults() {
+        let temp = TempDir::new("rotate-vmk-plaintext");
+        let root = temp.path().join("vault");
+        let mut repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+        let vmk = VaultMasterKey::generate().expect("generate");
+
+        assert!(matches!(
+            repository.rotate_vmk_with_password(
+                &vmk,
+                &password("new password"),
+                Argon2Params::default(),
+            ),
+            Err(VaultError::NotEncrypted)
+        ));
+        assert!(!repository.manifest().encrypted);
+        assert!(repository.keyring().is_none());
+        assert!(!root.join(KEYRING_FILE).exists());
     }
 }

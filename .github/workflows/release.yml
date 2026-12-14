@@ -149,7 +149,7 @@ jobs:
           key: release-${{ matrix.target_label }}
 
       - name: Build release binaries (pylora CLI & pylora-gui)
-        run: cargo build --release -p pylora-cli -p pylora-gui
+        run: cargo build --release --locked -p pylora-cli -p pylora-gui
 
       - name: Package release archive (Unix)
         if: matrix.archive == 'tar.gz'

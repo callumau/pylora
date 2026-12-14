@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -202,6 +203,62 @@ pub fn read_post_session_key() -> PostSessionAction {
     platform_read_post_session_key()
 }
 
+/// Like [`read_post_session_key`], but a broker reconnect signal wakes the wait.
+///
+/// The `wake` flag is checked before waiting and again on every 100 ms read
+/// timeout tick (Unix, via `VMIN=0 VTIME=1`), so launching the same connection
+/// again in Pylora reconnects this session in place without a keypress. A
+/// non-terminal stdin still closes immediately.
+pub fn read_post_session_key_with_wake(wake: &AtomicBool) -> PostSessionAction {
+    #[cfg(unix)]
+    {
+        platform_read_post_session_key_with_wake(wake)
+    }
+    #[cfg(not(unix))]
+    {
+        if wake.swap(false, Ordering::AcqRel) {
+            return PostSessionAction::Reconnect;
+        }
+        platform_read_post_session_key()
+    }
+}
+
+/// Unix wakeable wait: poll the wake flag on 100 ms kernel read timeouts.
+#[cfg(unix)]
+fn platform_read_post_session_key_with_wake(wake: &AtomicBool) -> PostSessionAction {
+    if !std::io::stdin().is_terminal() {
+        return PostSessionAction::Close;
+    }
+    if wake.swap(false, Ordering::AcqRel) {
+        return PostSessionAction::Reconnect;
+    }
+    let Some(_raw) = RawModeGuard::enter_with_timeout() else {
+        return platform_read_post_session_key();
+    };
+    let mut stdin = std::io::stdin();
+    let mut byte = [0_u8; 1];
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(1) => match byte[0] {
+                b'\r' | b'\n' => return PostSessionAction::Reconnect,
+                0x1b | 0x03 | 0x04 | b'q' | b'Q' => return PostSessionAction::Close,
+                _ => {}
+            },
+            Ok(0) => {
+                // VTIME timeout tick: the only path where the wake flag runs.
+                if wake.swap(false, Ordering::AcqRel) {
+                    return PostSessionAction::Reconnect;
+                }
+                if !std::io::stdin().is_terminal() {
+                    return PostSessionAction::Close;
+                }
+            }
+            // A 1-byte buffer can never yield more; treat it as EOF.
+            Ok(_) | Err(_) => return PostSessionAction::Close,
+        }
+    }
+}
+
 /// Unix reads exactly one byte at a time in raw mode, so a lone Esc works too.
 #[cfg(unix)]
 fn platform_read_post_session_key() -> PostSessionAction {
@@ -253,8 +310,18 @@ struct RawModeGuard {
 
 #[cfg(unix)]
 impl RawModeGuard {
+    /// Raw mode with a 100 ms kernel read timeout (`VMIN=0 VTIME=1`), so a
+    /// caller can poll a wake flag between keys instead of blocking forever.
+    fn enter_with_timeout() -> Option<Self> {
+        Self::enter_with_stty_args(&["raw", "-echo", "min", "0", "time", "1"])
+    }
+
     /// Switch the outer terminal to raw mode, or `None` when `stty` is absent.
     fn enter() -> Option<Self> {
+        Self::enter_with_stty_args(&["raw", "-echo"])
+    }
+
+    fn enter_with_stty_args(args: &[&str]) -> Option<Self> {
         let saved = Command::new("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
@@ -270,7 +337,7 @@ impl RawModeGuard {
         }
 
         let switched = Command::new("stty")
-            .args(["raw", "-echo"])
+            .args(args)
             .stdin(Stdio::inherit())
             .status()
             .is_ok_and(|status| status.success());

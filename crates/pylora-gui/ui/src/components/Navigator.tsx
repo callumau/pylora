@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Tag,
   Trash2,
+  TriangleAlert,
   Unlock,
   X,
 } from 'lucide-react'
@@ -30,6 +31,7 @@ import type { FolderDto, VaultDto } from '@/lib/types'
 import { cn, toneDotClass } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
 import {
+  Tooltip,
   menuContentClass,
   menuDangerClass,
   menuItemClass,
@@ -199,6 +201,10 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
     }
     return { kind: 'inside', folderId: folder.id }
   }
+
+  const unboundVaultIdentities = snapshot.identities.vaultIdentities.filter(
+    identity => !identity.shareBindings && !identity.linkedPersonalIdentityId,
+  ).length
 
   const unlockFromKeychain = async () => {
     const result = await run(api.unlockVaultFromKeychain())
@@ -779,6 +785,18 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
         >
           <KeyRound size={14} className="text-[var(--text-muted)]" />
           <span className="min-w-0 flex-1 truncate">Identities</span>
+          {unboundVaultIdentities > 0 ? (
+            <Tooltip
+              label={`${unboundVaultIdentities} vault ${unboundVaultIdentities === 1 ? 'identity needs' : 'identities need'} a local identity link`}
+            >
+              <span
+                className="inline-flex shrink-0"
+                title={`${unboundVaultIdentities} vault ${unboundVaultIdentities === 1 ? 'identity needs' : 'identities need'} a local identity link`}
+              >
+                <TriangleAlert size={12} className="text-[var(--amber)]" />
+              </span>
+            </Tooltip>
+          ) : null}
           <span className="mono rounded border border-[var(--border-color)] px-1 text-[10px] text-[var(--text-muted)]">
             {snapshot.identities.personalIdentities.length + snapshot.identities.vaultIdentities.length}
           </span>

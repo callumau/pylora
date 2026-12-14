@@ -8,11 +8,12 @@
  * displayed or stored.
  */
 
-import { Check, Loader2, RefreshCw, Search, ShieldCheck } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Check, Loader2, RefreshCw, Search, ShieldCheck, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '@/lib/api'
 import type { SecretCatalogItemDto } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { useWorkspace } from '@/lib/workspace'
 import { Button, inputClass, Modal } from '@/components/ui'
 
 const SCHEMES = [
@@ -91,8 +92,21 @@ export default function SecretBrowser({
   currentRef: string
   onSelect: (reference: string) => void
 }) {
+  const { snapshot } = useWorkspace()
+  const activeSchemes = useMemo(() => {
+    const activeIds = new Set(
+      snapshot.providers.items
+        .filter(provider => provider.tone === 'success' || provider.tone === 'warning')
+        .map(provider => provider.scheme.replace(/:\/\/$/, '')),
+    )
+    const currentScheme = schemeFromReference(currentRef)
+    return SCHEMES.filter(row => activeIds.has(row.id) || row.id === currentScheme)
+  }, [snapshot.providers.items, currentRef])
+
   const [open, setOpen] = useState(false)
-  const [scheme, setScheme] = useState(() => schemeFromReference(currentRef) ?? 'op')
+  const [scheme, setScheme] = useState(
+    () => schemeFromReference(currentRef) ?? activeSchemes[0]?.id ?? '',
+  )
   const [items, setItems] = useState<SecretCatalogItemDto[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -100,23 +114,48 @@ export default function SecretBrowser({
   const [selected, setSelected] = useState<SecretCatalogItemDto | null>(null)
   const [attribute, setAttribute] = useState<AttributeId>('password')
   const [custom, setCustom] = useState('')
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const loadSeqRef = useRef(0)
+
+  useEffect(() => {
+    if (!open) return
+    if (activeSchemes.length === 0) {
+      setScheme('')
+      return
+    }
+    if (!activeSchemes.some(row => row.id === scheme)) {
+      setScheme(schemeFromReference(currentRef) ?? activeSchemes[0].id)
+    }
+  }, [open, activeSchemes, scheme, currentRef])
 
   const load = useCallback(async (nextScheme: string) => {
+    const seq = ++loadSeqRef.current
+    if (!nextScheme) {
+      setItems([])
+      setError(null)
+      setLoading(false)
+      return
+    }
+    setItems([])
     setLoading(true)
     setError(null)
     try {
       const catalog = await api.listSecretItems(nextScheme)
+      if (loadSeqRef.current !== seq) return
       setItems(catalog)
     } catch (cause) {
+      if (loadSeqRef.current !== seq) return
       setItems([])
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setLoading(false)
+      if (loadSeqRef.current === seq) {
+        setLoading(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || !scheme) return
     void load(scheme)
   }, [open, scheme, load])
 
@@ -128,12 +167,28 @@ export default function SecretBrowser({
     setAttribute('password')
   }, [open, scheme])
 
+  useEffect(() => {
+    if (listRef.current) {
+      listRef.current.scrollTop = 0
+    }
+  }, [query, scheme])
+
   const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    if (!needle) return items
-    return items.filter(item =>
-      `${item.vaultOrGroup} ${item.itemName} ${item.secretRef}`.toLowerCase().includes(needle),
-    )
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) return items
+    const matches = items.filter(item => {
+      const refWithoutScheme = item.secretRef.replace(/^[a-z0-9+-]+:\/\//i, '')
+      const haystack = `${item.itemName} ${item.vaultOrGroup} ${refWithoutScheme}`.toLowerCase()
+      return tokens.every(token => haystack.includes(token))
+    })
+    return matches.sort((a, b) => {
+      const aName = a.itemName.toLowerCase()
+      const bName = b.itemName.toLowerCase()
+      const aInName = tokens.every(token => aName.includes(token))
+      const bInName = tokens.every(token => bName.includes(token))
+      if (aInName !== bInName) return aInName ? -1 : 1
+      return aName.localeCompare(bName)
+    })
   }, [items, query])
 
   const reference = selected
@@ -185,30 +240,38 @@ export default function SecretBrowser({
       >
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center gap-1">
-            {SCHEMES.map(row => (
+            {activeSchemes.length > 0 ? (
+              activeSchemes.map(row => (
+                <button
+                  key={row.id}
+                  type="button"
+                  onClick={() => setScheme(row.id)}
+                  className={cn(
+                    'focus-ring h-7 shrink-0 whitespace-nowrap rounded px-2 text-[11.5px] font-medium transition-colors',
+                    scheme === row.id
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {row.label}
+                </button>
+              ))
+            ) : (
+              <span className="text-[11.5px] text-[var(--text-muted)]">
+                No active secret providers detected — check Settings → Secret Providers.
+              </span>
+            )}
+            {scheme ? (
               <button
-                key={row.id}
                 type="button"
-                onClick={() => setScheme(row.id)}
-                className={cn(
-                  'focus-ring h-7 shrink-0 whitespace-nowrap rounded px-2 text-[11.5px] font-medium transition-colors',
-                  scheme === row.id
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                )}
+                onClick={() => void load(scheme)}
+                aria-label="Refresh secret catalog"
+                title="Refresh"
+                className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                {row.label}
+                {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
               </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => void load(scheme)}
-              aria-label="Refresh secret catalog"
-              title="Refresh"
-              className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-            </button>
+            ) : null}
           </div>
 
           <div className="relative">
@@ -222,23 +285,46 @@ export default function SecretBrowser({
               onChange={event => setQuery(event.target.value)}
               placeholder="Filter vault, item or reference…"
               aria-label="Filter secret records"
-              className={cn(inputClass, 'h-8 pl-7 text-[12px]')}
+              className={cn(inputClass, 'h-8 pl-7 pr-16 text-[12px]')}
               spellCheck={false}
             />
+            <div className="absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
+              {items.length > 0 ? (
+                <span className="mono text-[10px] text-[var(--text-muted)]">
+                  {query.trim() ? `${filtered.length}/${items.length}` : items.length}
+                </span>
+              ) : null}
+              {query ? (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear filter"
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X size={12} />
+                </button>
+              ) : null}
+            </div>
           </div>
 
-          <div className="max-h-[300px] overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-canvas)] p-1">
+          <div
+            ref={listRef}
+            className="max-h-[300px] overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-canvas)] p-1"
+          >
             {loading && items.length === 0 ? (
               <div className="flex items-center justify-center gap-2 px-3 py-8 text-[11.5px] text-[var(--text-muted)]">
                 <Loader2 size={13} className="animate-spin text-[var(--accent)]" />
                 Reading the {scheme} catalog…
               </div>
             ) : filtered.length > 0 ? (
-              filtered.map(item => {
-                const active = selected?.secretRef === item.secretRef
+              filtered.map((item, index) => {
+                const active =
+                  selected?.secretRef === item.secretRef &&
+                  selected?.itemName === item.itemName &&
+                  selected?.vaultOrGroup === item.vaultOrGroup
                 return (
                   <button
-                    key={`${item.scheme}-${item.secretRef}`}
+                    key={`${item.scheme}-${item.vaultOrGroup}-${item.itemName}-${item.secretRef}-${index}`}
                     type="button"
                     onClick={() => {
                       setSelected(item)

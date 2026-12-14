@@ -9,6 +9,7 @@
 pub mod autologin;
 mod discovery;
 mod rdp;
+pub mod session;
 pub mod ssh_probe;
 pub mod terminals;
 mod vnc;
@@ -38,11 +39,18 @@ pub use discovery::{
     parse_ssh_config,
 };
 pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
+pub use session::{
+    AuthReply, AuthResolver, PendingSession, ReuseOutcome, SESSION_BROKER_FLAG, SessionBroker,
+    SessionClient, SessionState, SessionTarget, attach_session_broker_arg,
+};
 pub use ssh_probe::{
     SshCryptoProfile, SshProbeResult, SshSecurityTier, probe_ssh_algorithms,
     probe_ssh_algorithms_with_legacy, validate_ssh_algorithm_list,
 };
-pub use terminals::{TerminalKind, detect_available_terminals, launch_in_terminal};
+pub use terminals::{
+    LaunchTerminalResult, TerminalKind, detect_available_terminals, focus_session_target,
+    launch_in_terminal, launch_in_terminal_with_info,
+};
 pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
 
 #[cfg(unix)]

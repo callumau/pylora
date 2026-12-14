@@ -33,7 +33,7 @@ mod tour;
 #[allow(dead_code)]
 mod vault_keychain;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use state::AppState;
 
@@ -41,8 +41,35 @@ fn main() {
     let mut state = AppState::load_default();
     state.load_sessions();
 
+    // Shared behind an `Arc` so the session broker's auth resolver can lock
+    // the same state the IPC handlers use — the broker runs on its own
+    // threads and re-resolves credentials only while a session waits.
+    let shared = Arc::new(Mutex::new(state));
+    #[cfg(unix)]
+    {
+        let resolver_shared = Arc::clone(&shared);
+        let resolver: pylora_launcher::AuthResolver =
+            Arc::new(move |target: &pylora_launcher::SessionTarget| {
+                let state = resolver_shared
+                    .lock()
+                    .map_err(|_| "application state unavailable".to_owned())?;
+                state.resolve_reconnect_askpass(target)
+            });
+        match pylora_launcher::SessionBroker::new(resolver) {
+            Ok(broker) => {
+                let broker = Arc::new(broker);
+                if let Ok(mut state) = shared.lock() {
+                    state.session_broker = Some(broker);
+                }
+            }
+            Err(error) => {
+                eprintln!("pylora: session broker unavailable ({error}) — launches still work");
+            }
+        }
+    }
+
     tauri::Builder::default()
-        .manage(ipc::SharedState(Mutex::new(state)))
+        .manage(ipc::SharedState(shared))
         .invoke_handler(tauri::generate_handler![
             ipc::get_snapshot,
             ipc::probe_providers,
@@ -54,6 +81,7 @@ fn main() {
             ipc::select_folder,
             ipc::toggle_folder_expanded,
             ipc::select_discovered_folder,
+            ipc::refresh_discovered,
             ipc::toggle_tag,
             ipc::clear_filters,
             ipc::select_connection,
@@ -87,11 +115,11 @@ fn main() {
             ipc::set_git_remote,
             ipc::save_identity,
             ipc::delete_identity,
-            ipc::save_local_override,
-            ipc::clear_local_override,
+            ipc::link_vault_identity,
             ipc::approve_secret_host,
             ipc::open_session_log,
             ipc::open_logs_folder,
+            ipc::refresh_sessions,
             ipc::update_settings,
             ipc::tour_action,
         ])

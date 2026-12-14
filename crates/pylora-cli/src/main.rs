@@ -19,12 +19,12 @@ use pylora_core::{
     VariableLayers,
 };
 use pylora_launcher::{
-    ASKPASS_HANDOFF_FLAG, RdpProtocolAdapter, SshConfigDiscovery, SshProtocolAdapter,
-    VncProtocolAdapter, spawn_launch_spec,
+    ASKPASS_HANDOFF_FLAG, AuthReply, RdpProtocolAdapter, SESSION_BROKER_FLAG, SessionClient,
+    SessionState, SshConfigDiscovery, SshProtocolAdapter, VncProtocolAdapter, spawn_launch_spec,
 };
 use pylora_logging::{
     LogFolderLayout, PostSessionAction, PtyRecordConfig, SessionLogStore, read_post_session_key,
-    run_pty_recorded,
+    read_post_session_key_with_wake, run_pty_recorded,
 };
 use pylora_secrets::{
     BitwardenProvider, DashlaneProvider, DopplerProvider, InfisicalProvider, KeePassXcProvider,
@@ -54,12 +54,16 @@ Usage:
                 [--no-raw] [--no-clean] [--askpass-handoff <path>]
                 -- <cmd> [args...]
                                     Record a command's output into session logs
-  pylora exec [--hold-on-error] [--askpass-handoff <path>] -- <cmd> [args...]
+  pylora exec [--hold-on-error] [--askpass-handoff <path>] [--session-broker <path>]
+                -- <cmd> [args...]
                                     Run a command in this TTY, optionally keeping the
                                     tab open on failure: Enter reconnects and Esc
                                     closes, with the old session output still above;
                                     --askpass-handoff consumes a one-shot SSH_ASKPASS
-                                    handoff file (never the secret itself)
+                                    handoff file (never the secret itself);
+                                    --session-broker claims a GUI session so a
+                                    relaunch can focus/reconnect this tab and
+                                    re-resolve credentials on reconnect
   pylora connect [--vault <path>] [--dry-run] <query>
   pylora launch  [--vault <path>] [--dry-run] <query>
                                     Launch the vault connection matching <query> (a
@@ -397,6 +401,7 @@ fn parse_log_layout(raw: &str) -> Result<LogFolderLayout, String> {
 struct ExecArgs {
     hold_on_error: bool,
     askpass_handoff: Option<PathBuf>,
+    session_broker: Option<PathBuf>,
     command: Vec<String>,
 }
 
@@ -429,17 +434,56 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
 
     // Only an interactive, held session may prompt: a piped or headless run must
     // never wait for a key it cannot receive.
+    // Claim the GUI session broker, if any. The handoff file is wiped and
+    // unlinked by the connect; failure only loses focus/reconnect reuse, so
+    // the session still runs (and still holds the tab on error).
+    let broker_client: Option<SessionClient> = match &parsed.session_broker {
+        Some(path) => match SessionClient::connect_from_handoff(path) {
+            Ok(client) => Some(client),
+            Err(error) => {
+                eprintln!("[pylora] session broker unavailable ({error}) — continuing without it");
+                None
+            }
+        },
+        None => None,
+    };
+    let mut pending_handoff_path: Option<PathBuf> = None;
+
     let interactive = parsed.hold_on_error && std::io::stdin().is_terminal();
     let mut child_args = parsed.command[1..].to_vec();
     let mut first_attempt = true;
 
     loop {
+        if let Some(client) = &broker_client {
+            client.notify_state(SessionState::Running);
+        }
         // Inherited stdio, no shell and no pipes: the child owns the real TTY.
         let mut command = Command::new(program);
-        command.args(&child_args);
+        let mut attempt_args = child_args.clone();
         if first_attempt {
             command.envs(&askpass_env);
+        } else if let Some(handoff_path) = pending_handoff_path.take() {
+            // Reconnect credentials minted by the GUI for exactly this retry.
+            // A `pylora record` child must receive them as its own
+            // `--askpass-handoff` argv (never the helper env, which would
+            // dispatch record into askpass helper mode); a direct client
+            // consumes the handoff here and gets the variables itself.
+            if attempt_args.first().map(String::as_str) == Some("record") {
+                inject_askpass_handoff_arg(&mut attempt_args, &handoff_path);
+            } else {
+                match askpass_handoff_env(Some(&handoff_path)) {
+                    Ok(env) => {
+                        command.envs(&env);
+                    }
+                    Err(message) => {
+                        eprintln!(
+                            "[pylora] reconnect handoff unusable ({message}) — continuing with manual prompt"
+                        );
+                    }
+                }
+            }
         }
+        command.args(&attempt_args);
         first_attempt = false;
 
         let status = command.status();
@@ -458,17 +502,41 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
         let code = status
             .as_ref()
             .map_or(-1, |status| status.code().unwrap_or(-1));
+        if let Some(client) = &broker_client {
+            client.notify_state(SessionState::Waiting);
+        }
         // No screen clearing: everything the session printed stays above this.
         eprint!(
             "\r\n[pylora] Session ended (exit {code}) — press Enter to reconnect, or Esc to close... "
         );
         let _ = std::io::stderr().flush();
 
-        match read_post_session_key() {
+        let action = match &broker_client {
+            Some(client) => {
+                let wake = client.wake_flag();
+                read_post_session_key_with_wake(&wake)
+            }
+            None => read_post_session_key(),
+        };
+        match action {
             PostSessionAction::Reconnect => {
                 eprint!("\r\n[pylora] Reconnecting...\r\n");
                 let _ = std::io::stderr().flush();
                 child_args = strip_one_shot_flags_for_retry(&child_args);
+                // The broker still sees `Waiting` here (the next loop turn
+                // reports Running), so this re-resolution is state-gated on.
+                if let Some(client) = &broker_client {
+                    match client.request_auth() {
+                        AuthReply::Handoff(path) => pending_handoff_path = Some(path),
+                        AuthReply::None => {}
+                        AuthReply::Error(reason) => {
+                            eprint!(
+                                "[pylora] Could not re-resolve credentials ({reason}) — continuing with manual prompt...\r\n"
+                            );
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
+                }
             }
             PostSessionAction::Close => {
                 eprint!("\r\n");
@@ -486,6 +554,22 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
 /// `--askpass-handoff <path>` is dropped and `--session-id` is bumped (`sess-1`
 /// → `sess-1-r2` → `sess-1-r3`). Everything after the `--` terminator is the
 /// child's own argv and stays verbatim; non-`record` commands are unchanged.
+/// Insert `--askpass-handoff <path>` into a `pylora record` child argv right
+/// before its `--` terminator (or append it when there is none).
+///
+/// The handoff travels in argv for record children only: putting
+/// `PYLORA_ASKPASS_HELPER=1` into record's environment would dispatch it
+/// into `run_askpass` instead of recording. The file holds a socket path
+/// and token, never the secret.
+fn inject_askpass_handoff_arg(args: &mut Vec<String>, handoff_path: &Path) {
+    let insert_at = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(insert_at, handoff_path.display().to_string());
+    args.insert(insert_at, ASKPASS_HANDOFF_FLAG.to_owned());
+}
+
 fn strip_one_shot_flags_for_retry(args: &[String]) -> Vec<String> {
     if args.first().map(String::as_str) != Some("record") {
         return args.to_vec();
@@ -536,6 +620,7 @@ fn bump_session_id(session_id: &str) -> String {
 fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, String> {
     let mut hold_on_error = false;
     let mut askpass_handoff = None;
+    let mut session_broker = None;
     let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -543,6 +628,9 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
             "--hold-on-error" => hold_on_error = true,
             "--askpass-handoff" => {
                 askpass_handoff = Some(PathBuf::from(take_value(&mut args, ASKPASS_HANDOFF_FLAG)?));
+            }
+            SESSION_BROKER_FLAG => {
+                session_broker = Some(PathBuf::from(take_value(&mut args, SESSION_BROKER_FLAG)?));
             }
             "--" => {
                 command.extend(args);
@@ -564,6 +652,7 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
     Ok(ExecArgs {
         hold_on_error,
         askpass_handoff,
+        session_broker,
         command,
     })
 }
@@ -1692,6 +1781,89 @@ mod tests {
 
         let error = parse_exec_args(args(&["--askpass-handoff"])).expect_err("dangling flag");
         assert_eq!(error, "missing value for --askpass-handoff");
+    }
+
+    #[test]
+    fn parses_exec_session_broker_before_the_separator() {
+        let parsed = parse_exec_args(args(&[
+            "--hold-on-error",
+            "--session-broker",
+            "/run/user/1000/ps-0123456789ab/h-0123456789ab",
+            "--",
+            "ssh",
+            "--session-broker",
+            "--",
+            "alice@example.com",
+        ]))
+        .expect("parse");
+
+        assert_eq!(
+            parsed.session_broker,
+            Some(PathBuf::from(
+                "/run/user/1000/ps-0123456789ab/h-0123456789ab"
+            ))
+        );
+        // Anything after the first `--` belongs to the child, verbatim.
+        assert_eq!(
+            parsed.command,
+            ["ssh", "--session-broker", "--", "alice@example.com"].map(str::to_owned)
+        );
+
+        let plain = parse_exec_args(args(&["--", "true"])).expect("parse");
+        assert!(plain.session_broker.is_none());
+
+        let error = parse_exec_args(args(&["--session-broker"])).expect_err("dangling flag");
+        assert_eq!(error, "missing value for --session-broker");
+    }
+
+    #[test]
+    fn reconnect_injects_the_askpass_handoff_into_record_argv_before_separator() {
+        let mut record = [
+            "record",
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1-r2",
+            "--",
+            "ssh",
+            "--",
+            "alice@example.com",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+
+        inject_askpass_handoff_arg(&mut record, Path::new("/run/user/1000/pa-0123456789ab/h"));
+
+        // The flag pair lands before record's `--`, so record parses it as its
+        // own one-shot handoff — never via PYLORA_ASKPASS_HELPER in the env,
+        // which would dispatch record into askpass helper mode.
+        assert_eq!(
+            record,
+            [
+                "record",
+                "--vault-root",
+                "/tmp/vault",
+                "--vault-id",
+                "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+                "--session-id",
+                "sess-1-r2",
+                "--askpass-handoff",
+                "/run/user/1000/pa-0123456789ab/h",
+                "--",
+                "ssh",
+                "--",
+                "alice@example.com",
+            ]
+            .map(str::to_owned)
+        );
+        // And record's parser consumes exactly that pair.
+        let parsed = parse_record_args(record.iter().skip(1).cloned()).expect("record parse");
+        assert_eq!(
+            parsed.askpass_handoff,
+            Some(PathBuf::from("/run/user/1000/pa-0123456789ab/h"))
+        );
     }
 
     #[test]

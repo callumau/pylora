@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ use crate::vault_keychain;
 /// Key material, decrypted catalogs and the local overlay stay inside this
 /// mutex; commands borrow it for the duration of one call and hand back plain
 /// DTOs.
-pub struct SharedState(pub Mutex<AppState>);
+pub struct SharedState(pub Arc<Mutex<AppState>>);
 
 fn lock<'a>(
     state: &'a State<'_, SharedState>,
@@ -284,6 +284,7 @@ pub struct IdentityDto {
     pub resolved_identity_file: String,
     pub has_local_override: bool,
     pub linked_personal_identity: Option<String>,
+    pub linked_personal_identity_id: Option<String>,
 }
 
 /// Both identity tabs of the Identities modal.
@@ -404,6 +405,8 @@ pub struct SettingsDto {
     pub git_sync_mode: String,
     /// Background pull interval in minutes; `0` disables it.
     pub git_auto_pull_mins: u32,
+    /// Idle minutes before the vault locks itself; `0` disables auto-lock.
+    pub auto_lock_mins: u32,
 }
 
 /// Ambient status-bar line.
@@ -540,6 +543,7 @@ pub struct SettingsPatchInput {
     pub password_manager: Option<String>,
     pub git_sync_mode: Option<String>,
     pub git_auto_pull_mins: Option<u32>,
+    pub auto_lock_mins: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +998,9 @@ fn vault_identity_dto(state: &AppState, identity: &IdentityEntry) -> IdentityDto
         linked_personal_identity: resolved
             .as_ref()
             .and_then(|resolved| resolved.linked_personal_identity_name.clone()),
+        linked_personal_identity_id: resolved
+            .as_ref()
+            .and_then(|r| r.linked_personal_identity_id.map(|id| id.to_string())),
     }
 }
 
@@ -1013,6 +1020,7 @@ fn personal_identity_dto(identity: &IdentityEntry) -> IdentityDto {
         resolved_identity_file: field_text(identity.identity_file.as_ref()),
         has_local_override: false,
         linked_personal_identity: None,
+        linked_personal_identity_id: None,
     }
 }
 
@@ -1086,6 +1094,7 @@ fn settings_dto(state: &AppState) -> SettingsDto {
             .collect(),
         git_sync_mode: state.settings.git_sync_mode.id().to_owned(),
         git_auto_pull_mins: state.settings.git_auto_pull_mins,
+        auto_lock_mins: state.settings.auto_lock_mins,
     }
 }
 
@@ -1232,6 +1241,14 @@ pub fn select_discovered_folder(state: State<'_, SharedState>) -> Result<AppSnap
     Ok(snapshot(&state))
 }
 
+/// Re-run live SSH-config discovery and return the refreshed snapshot.
+#[tauri::command]
+pub fn refresh_discovered(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.refresh_discovered();
+    Ok(snapshot(&state))
+}
+
 /// Toggle one tag chip (`multi` keeps the other chips selected).
 #[tauri::command]
 pub fn toggle_tag(
@@ -1286,10 +1303,14 @@ pub fn select_discovered(
 /// Runs on a blocking worker: resolving an `op://`/keychain secret reference
 /// shells out to a password-manager CLI and must never stall the IPC thread.
 #[tauri::command(async)]
-pub fn launch_connection(state: State<'_, SharedState>, id: String) -> Result<AppSnapshot, String> {
+pub fn launch_connection(
+    state: State<'_, SharedState>,
+    id: String,
+    force_new: Option<bool>,
+) -> Result<AppSnapshot, String> {
     let id = parse_uuid(&id)?;
     let mut state = lock(&state)?;
-    state.launch(id);
+    state.launch_with_options(id, force_new.unwrap_or(false));
     Ok(snapshot(&state))
 }
 
@@ -1830,30 +1851,24 @@ pub fn delete_identity(
     Ok(snapshot(&state))
 }
 
-/// Write this user's private bindings for one connection (never to Git).
+/// Link (or clear the link of) a shared vault identity to a local personal
+/// identity. The link is stored only in the local overlay (never in Git).
+/// An empty/whitespace `personal_identity_id` clears the link.
 #[tauri::command]
-pub fn save_local_override(
+pub fn link_vault_identity(
     state: State<'_, SharedState>,
-    connection_id: String,
-    username: Option<String>,
-    identity_id: Option<String>,
+    vault_identity_id: String,
+    personal_identity_id: Option<String>,
 ) -> Result<AppSnapshot, String> {
-    let connection_id = parse_uuid(&connection_id)?;
-    let identity_id = identity_id.as_deref().map(parse_uuid).transpose()?;
+    let vault_id = parse_uuid(&vault_identity_id)?;
+    let personal_id = personal_identity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(parse_uuid)
+        .transpose()?;
     let mut state = lock(&state)?;
-    state.save_local_override(connection_id, username, identity_id)?;
-    Ok(snapshot(&state))
-}
-
-/// Drop this user's private bindings for one connection.
-#[tauri::command]
-pub fn clear_local_override(
-    state: State<'_, SharedState>,
-    connection_id: String,
-) -> Result<AppSnapshot, String> {
-    let connection_id = parse_uuid(&connection_id)?;
-    let mut state = lock(&state)?;
-    state.clear_local_override(connection_id)?;
+    state.link_vault_identity(vault_id, personal_id)?;
     Ok(snapshot(&state))
 }
 
@@ -1912,6 +1927,15 @@ pub fn open_logs_folder(state: State<'_, SharedState>) -> Result<AppSnapshot, St
         return Ok(snapshot(&state));
     }
     state.open_logs_folder();
+    Ok(snapshot(&state))
+}
+
+#[tauri::command]
+pub fn refresh_sessions(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    if !state.locked {
+        state.load_sessions();
+    }
     Ok(snapshot(&state))
 }
 
@@ -2169,7 +2193,7 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
         let mode = parse_git_sync_mode(&mode)?;
         if state.settings.git_sync_mode != mode {
             state.settings.git_sync_mode = mode;
-            persist_git_sync_settings(state, format!("Git sync: {}", mode.label()));
+            persist_settings_patch(state, format!("Git sync: {}", mode.label()));
         }
     }
     if let Some(mins) = patch.git_auto_pull_mins
@@ -2181,7 +2205,20 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
         } else {
             format!("Automatic Git pull every {mins} min")
         };
-        persist_git_sync_settings(state, message);
+        persist_settings_patch(state, message);
+    }
+    if let Some(mins) = patch.auto_lock_mins {
+        // `0` disables auto-lock; anything above a day is clamped to 1440.
+        let clamped = mins.min(1440);
+        if state.settings.auto_lock_mins != clamped {
+            state.settings.auto_lock_mins = clamped;
+            let message = if clamped == 0 {
+                "Automatic vault lock disabled".to_owned()
+            } else {
+                format!("Automatic vault lock after {clamped} min")
+            };
+            persist_settings_patch(state, message);
+        }
     }
     if let Some(layout) = patch.log_layout {
         state.set_log_layout(parse_log_layout(&layout)?);
@@ -2222,11 +2259,11 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
 // Parsers and formatting helpers
 // ---------------------------------------------------------------------------
 
-/// Persist the Git sync preferences after a patch and report the outcome.
+/// Persist the settings after a patch and report the outcome.
 ///
 /// Mirrors `AppState`'s settings setters: the status bar carries the message,
 /// and a settings file that cannot be written is reported instead of lost.
-fn persist_git_sync_settings(state: &mut AppState, message: String) {
+fn persist_settings_patch(state: &mut AppState, message: String) {
     let error = state
         .settings_path
         .as_ref()
@@ -2985,5 +3022,44 @@ mod tests {
             "secret values must never cross IPC: {json}"
         );
         assert!(!json.contains("secretValue"), "{json}");
+    }
+
+    #[test]
+    fn auto_lock_mins_patch_defaults_clamps_and_serializes() {
+        let (temp, mut state) = state();
+        // Persist into the temp dir, never the developer's real settings.
+        state.settings_path = Some(temp.join("settings.json"));
+        // Pin the starting value: load_from_paths may have read a real
+        // settings.json on a developer machine.
+        state.settings.auto_lock_mins = 15;
+        assert_eq!(settings_dto(&state).auto_lock_mins, 15);
+        let json = serde_json::to_string(&settings_dto(&state)).expect("serialize settings dto");
+        assert!(json.contains("\"autoLockMins\":15"), "{json}");
+
+        // Absent field leaves the value untouched.
+        apply_settings_patch(&mut state, SettingsPatchInput::default()).expect("empty patch");
+        assert_eq!(state.settings.auto_lock_mins, 15);
+
+        // The camelCase wire name decodes, and out-of-range values clamp.
+        let patch: SettingsPatchInput =
+            serde_json::from_str("{\"autoLockMins\": 9999}").expect("decode patch");
+        assert_eq!(patch.auto_lock_mins, Some(9999));
+        apply_settings_patch(&mut state, patch).expect("clamping patch");
+        assert_eq!(state.settings.auto_lock_mins, 1440);
+        assert_eq!(settings_dto(&state).auto_lock_mins, 1440);
+
+        // `0` disables auto-lock and persists like any other change.
+        apply_settings_patch(
+            &mut state,
+            SettingsPatchInput {
+                auto_lock_mins: Some(0),
+                ..SettingsPatchInput::default()
+            },
+        )
+        .expect("disabling patch");
+        assert_eq!(state.settings.auto_lock_mins, 0);
+        let persisted =
+            std::fs::read_to_string(temp.join("settings.json")).expect("persisted settings");
+        assert!(persisted.contains("\"auto_lock_mins\": 0"), "{persisted}");
     }
 }

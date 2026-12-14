@@ -34,7 +34,7 @@ import {
   menuSeparatorClass,
 } from '@/components/ui'
 
-export default function Header() {
+export default function Header({ autoLockCountdown }: { autoLockCountdown?: string }) {
   const { snapshot, run, openPalette, openConnectionEditor, openVaultModal, openSettings } =
     useWorkspace()
   const vault = snapshot.activeVault
@@ -253,8 +253,17 @@ export default function Header() {
           <span className={lockTone === 'success' ? 'text-[var(--green)]' : 'text-[var(--amber)]'}>
             {lockIcon}
           </span>
-          <span className="hidden xl:inline">{vault.lockLabel}</span>
-          <span className="xl:hidden">{vault.locked ? 'Locked' : 'PQC'}</span>
+          {vault.encrypted && !vault.locked && autoLockCountdown ? (
+            <>
+              <span className="hidden xl:inline">Unlocked · {autoLockCountdown}</span>
+              <span className="mono xl:hidden">{autoLockCountdown}</span>
+            </>
+          ) : (
+            <>
+              <span className="hidden xl:inline">{vault.lockLabel}</span>
+              <span className="xl:hidden">{vault.locked ? 'Locked' : 'PQC'}</span>
+            </>
+          )}
         </button>
 
         <Popover.Root

@@ -34,7 +34,8 @@ pub enum LoggingError {
 }
 
 pub use pty::{
-    PostSessionAction, PtyRecordConfig, PtyRecordOutcome, read_post_session_key, run_pty_recorded,
+    PostSessionAction, PtyRecordConfig, PtyRecordOutcome, read_post_session_key,
+    read_post_session_key_with_wake, run_pty_recorded,
 };
 pub use redact::{
     MAX_PEM_BLOCK_BYTES, MAX_STREAM_PENDING_BYTES, REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor,

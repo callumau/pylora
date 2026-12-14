@@ -892,6 +892,7 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .current_dir(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()

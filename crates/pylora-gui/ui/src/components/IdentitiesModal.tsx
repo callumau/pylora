@@ -1,5 +1,19 @@
+import * as Popover from '@radix-ui/react-popover'
 import * as Tabs from '@radix-ui/react-tabs'
-import { Fingerprint, KeyRound, Loader2, Pencil, Plus, Trash2, UserRound, X } from 'lucide-react'
+import {
+  Check,
+  ChevronDown,
+  Fingerprint,
+  KeyRound,
+  Loader2,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  TriangleAlert,
+  UserRound,
+  X,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
 import type { IdentityDto, SaveIdentityInput } from '@/lib/types'
@@ -26,6 +40,123 @@ const AUTH_OPTIONS = [
   { value: 'ssh-agent', label: 'SSH Agent' },
 ]
 
+function LocalIdentityPicker({
+  value,
+  onChange,
+  personalIdentities,
+  ariaLabel,
+  className,
+}: {
+  value: string
+  onChange: (value: string) => void
+  personalIdentities: IdentityDto[]
+  ariaLabel: string
+  className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const selected = personalIdentities.find(personal => personal.id === value)
+  const normalizedQuery = query.trim().toLowerCase()
+  const filtered = normalizedQuery
+    ? personalIdentities.filter(personal =>
+        [personal.name, personal.username, personal.authMethodLabel, personal.secretRef].some(
+          field => field.toLowerCase().includes(normalizedQuery),
+        ),
+      )
+    : personalIdentities
+
+  const choose = (next: string) => {
+    onChange(next)
+    setOpen(false)
+    setQuery('')
+  }
+
+  return (
+    <Popover.Root
+      open={open}
+      onOpenChange={next => {
+        setOpen(next)
+        if (!next) setQuery('')
+      }}
+    >
+      <Popover.Trigger asChild>
+        <button
+          type="button"
+          aria-label={ariaLabel}
+          className={cn(
+            inputClass,
+            'flex h-6 cursor-pointer items-center justify-between gap-2 text-left',
+            className,
+          )}
+        >
+          <span className="min-w-0 flex-1 truncate">
+            {selected ? selected.name : 'No linked local identity'}
+          </span>
+          <ChevronDown size={12} className="shrink-0 text-[var(--text-muted)]" />
+        </button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          align="start"
+          sideOffset={4}
+          aria-label={ariaLabel}
+          className="z-[90] w-[280px] max-w-[calc(100vw-2rem)] rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-1.5 shadow-[var(--shadow-panel)] outline-none"
+        >
+          <div className="relative mb-1.5">
+            <Search
+              size={13}
+              className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+            />
+            <input
+              autoFocus
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+              placeholder="Search local identities…"
+              aria-label="Search local identities"
+              className="h-8 w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] pl-7 pr-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+            />
+          </div>
+          <div className="max-h-[240px] overflow-y-auto">
+            <button
+              type="button"
+              onClick={() => choose('')}
+              className="flex h-7 w-full items-center justify-between gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)] outline-none hover:bg-[var(--bg-hover)]"
+            >
+              <span className="truncate text-[var(--text-muted)]">No linked local identity</span>
+              {value === '' ? <Check size={13} className="shrink-0 text-[var(--accent)]" /> : null}
+            </button>
+            {filtered.map(personal => (
+              <button
+                key={personal.id}
+                type="button"
+                onClick={() => choose(personal.id)}
+                className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left outline-none hover:bg-[var(--bg-hover)]"
+              >
+                <span className="min-w-0">
+                  <span className="block truncate text-[12px] font-medium text-[var(--text-primary)]">
+                    {personal.name}
+                  </span>
+                  <span className="mono block truncate text-[10px] text-[var(--text-muted)]">
+                    {personal.username} · {personal.authMethodLabel} · {personal.secretRef}
+                  </span>
+                </span>
+                {value === personal.id ? (
+                  <Check size={13} className="shrink-0 text-[var(--accent)]" />
+                ) : null}
+              </button>
+            ))}
+            {filtered.length === 0 ? (
+              <p className="px-2 py-2 text-[11px] leading-snug text-[var(--text-muted)]">
+                No local identities match &lsquo;{query.trim()}&rsquo;.
+              </p>
+            ) : null}
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  )
+}
+
 export default function IdentitiesModal({
   open,
   onOpenChange,
@@ -45,10 +176,18 @@ export default function IdentitiesModal({
   const [shareBindings, setShareBindings] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  // Vault identity awaiting a local-identity link prompt (just created).
+  const [pendingLink, setPendingLink] = useState<IdentityDto | null>(null)
+  const [pendingLinkPersonalId, setPendingLinkPersonalId] = useState('')
+  // Vault identity to auto-link once a new personal identity is created.
+  const [linkAfterCreate, setLinkAfterCreate] = useState<IdentityDto | null>(null)
 
   const resetForm = () => {
     setEditing(null)
     setFormOpen(false)
+    setPendingLink(null)
+    setPendingLinkPersonalId('')
+    setLinkAfterCreate(null)
     setName('')
     setAuthMethod('ssh-key')
     setUsername('')
@@ -68,10 +207,24 @@ export default function IdentitiesModal({
 
   const startAdd = () => {
     resetForm()
+    // A new vault identity is a per-user slot by default: each teammate
+    // supplies their own auth method and bindings via a linked local identity.
+    setShareBindings(tab !== 'vault')
     setFormOpen(true)
   }
 
+  const startCreateLocalFor = (shared: IdentityDto) => {
+    resetForm()
+    setLinkAfterCreate(shared)
+    setTab('personal')
+    setFormOpen(true)
+    setName(`${shared.name}-local`)
+    setAuthMethod(shared.authMethod)
+  }
+
   const startEdit = (identity: IdentityDto) => {
+    setPendingLink(null)
+    setLinkAfterCreate(null)
     setEditing(identity)
     setFormOpen(true)
     setError(null)
@@ -87,6 +240,11 @@ export default function IdentitiesModal({
   // file, and an agent identity resolves both the key and the secret from the
   // agent itself. Hidden fields are submitted as `null` so a stale value from a
   // previous auth method can never be written into the vault.
+  const isVaultForm = !(editing?.personal ?? tab === 'personal')
+  // A per-user vault slot (`shareBindings: false`) stores no bindings in Git:
+  // auth method, username, secret ref and key file come from each teammate's
+  // linked local identity instead.
+  const hideSharedFields = isVaultForm && !shareBindings
   const showsIdentityFile = authMethod !== 'password' && authMethod !== 'ssh-agent'
   const showsSecretRef = authMethod !== 'ssh-agent'
 
@@ -100,13 +258,23 @@ export default function IdentitiesModal({
     const payload: SaveIdentityInput = {
       id: editing?.id ?? null,
       name: name.trim(),
-      authMethod,
+      authMethod: hideSharedFields ? 'ssh-key' : authMethod,
       shareBindings,
-      username: username.trim() || null,
-      secretRef: showsSecretRef ? secretRef.trim() || null : null,
-      identityFile: showsIdentityFile ? identityFile.trim() || null : null,
+      username: hideSharedFields ? null : username.trim() || null,
+      secretRef: hideSharedFields ? null : showsSecretRef ? secretRef.trim() || null : null,
+      identityFile: hideSharedFields
+        ? null
+        : showsIdentityFile
+          ? identityFile.trim() || null
+          : null,
       personal,
     }
+    const isNewVaultIdentity = !editing && tab === 'vault'
+    const vaultIdsBefore = new Set(snapshot.identities.vaultIdentities.map(item => item.id))
+    const personalIdsBefore = new Set(
+      snapshot.identities.personalIdentities.map(item => item.id),
+    )
+    const vaultToLinkAfterCreate = linkAfterCreate
     setSubmitting(true)
     try {
       const { snapshot: next, error: failure } = await runCaptured(api.saveIdentity(payload))
@@ -114,13 +282,35 @@ export default function IdentitiesModal({
         setError(failure)
         return
       }
-      if (next) resetForm()
+      if (next) {
+        resetForm()
+        if (isNewVaultIdentity) {
+          const created = next.identities.vaultIdentities.find(
+            item => !vaultIdsBefore.has(item.id),
+          )
+          if (created && !created.shareBindings) {
+            setPendingLink(created)
+            setPendingLinkPersonalId(next.identities.personalIdentities[0]?.id ?? '')
+          }
+        }
+        if (vaultToLinkAfterCreate && personal && !editing) {
+          const createdPersonal = next.identities.personalIdentities.find(
+            item => !personalIdsBefore.has(item.id),
+          )
+          if (createdPersonal) {
+            await run(api.linkVaultIdentity(vaultToLinkAfterCreate.id, createdPersonal.id))
+          }
+        }
+      }
     } finally {
       setSubmitting(false)
     }
   }
 
   const identities = tab === 'vault' ? snapshot.identities.vaultIdentities : snapshot.identities.personalIdentities
+  const unboundCount = snapshot.identities.vaultIdentities.filter(
+    identity => !identity.shareBindings && !identity.linkedPersonalIdentityId,
+  ).length
 
   const remove = (identity: IdentityDto) => {
     confirm({
@@ -173,6 +363,14 @@ export default function IdentitiesModal({
               <span className="mono ml-1.5 text-[9.5px] opacity-70">
                 {snapshot.identities.vaultIdentities.length}
               </span>
+              {unboundCount > 0 ? (
+                <span
+                  className="ml-1.5 inline-flex"
+                  title={`${unboundCount} vault ${unboundCount === 1 ? 'identity needs' : 'identities need'} a local identity link`}
+                >
+                  <TriangleAlert size={12} className="text-[var(--amber)]" />
+                </span>
+              ) : null}
             </Tabs.Trigger>
             <Tabs.Trigger
               value="personal"
@@ -224,6 +422,29 @@ export default function IdentitiesModal({
                   autoFocus
                 />
               </Field>
+              {isVaultForm ? (
+                <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-[12px] font-medium">Share reference</p>
+                    <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
+                      Share this secret reference with team members in Git (never the secret
+                      value).
+                    </p>
+                  </div>
+                  <Switch
+                    checked={shareBindings}
+                    onCheckedChange={setShareBindings}
+                    label="Share secret reference"
+                  />
+                </div>
+              ) : null}
+              {hideSharedFields ? (
+                <p className="text-[11px] leading-snug text-[var(--text-muted)] sm:col-span-2">
+                  Each teammate links their own local identity (with their own auth method,
+                  username, and key/secret).
+                </p>
+              ) : null}
+              {!hideSharedFields ? (
               <Field label="Auth method" htmlFor="identity-auth">
                 <Select
                   id="identity-auth"
@@ -235,6 +456,8 @@ export default function IdentitiesModal({
                   options={AUTH_OPTIONS}
                 />
               </Field>
+              ) : null}
+              {!hideSharedFields ? (
               <Field label="Username" htmlFor="identity-username">
                 <input
                   id="identity-username"
@@ -248,7 +471,8 @@ export default function IdentitiesModal({
                   spellCheck={false}
                 />
               </Field>
-              {showsSecretRef ? (
+              ) : null}
+              {!hideSharedFields && showsSecretRef ? (
                 <Field
                   label={authMethod === 'ssh-key' ? 'Passphrase secret ref' : 'Secret ref'}
                   htmlFor="identity-secret"
@@ -280,7 +504,7 @@ export default function IdentitiesModal({
                   </div>
                 </Field>
               ) : null}
-              {showsIdentityFile ? (
+              {!hideSharedFields && showsIdentityFile ? (
                 <Field label="Identity file" htmlFor="identity-file">
                   <input
                     id="identity-file"
@@ -294,22 +518,6 @@ export default function IdentitiesModal({
                     spellCheck={false}
                   />
                 </Field>
-              ) : null}
-              {tab === 'vault' && !editing?.personal ? (
-                <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-3 py-2">
-                  <div className="min-w-0">
-                    <p className="text-[12px] font-medium">Share reference</p>
-                    <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
-                      Share this secret reference with team members in Git (never the secret
-                      value).
-                    </p>
-                  </div>
-                  <Switch
-                    checked={shareBindings}
-                    onCheckedChange={setShareBindings}
-                    label="Share secret reference"
-                  />
-                </div>
               ) : null}
             </div>
             <div className="mt-3 flex items-center justify-end gap-2">
@@ -330,6 +538,52 @@ export default function IdentitiesModal({
                   <Plus size={12} />
                 )}
                 {submitting ? 'Saving…' : editing ? 'Save identity' : 'Add identity'}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {pendingLink && !formOpen ? (
+          <div className="mt-3 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-tint)] p-3">
+            <p className="flex items-center gap-2 text-[12.5px] font-semibold">
+              <Fingerprint size={14} className="text-[var(--accent)]" />
+              Link a local identity to &lsquo;{pendingLink.name}&rsquo;?
+            </p>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              The link is stored only in your local overlay (never in Git). Each teammate links
+              their own personal identity to this shared vault identity.
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <LocalIdentityPicker
+                value={pendingLinkPersonalId}
+                onChange={setPendingLinkPersonalId}
+                personalIdentities={snapshot.identities.personalIdentities}
+                ariaLabel={`Local identity to link to ${pendingLink.name}`}
+                className="h-7 min-w-[180px] flex-1"
+              />
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={!pendingLinkPersonalId}
+                onClick={() => {
+                  const vaultId = pendingLink.id
+                  const personalId = pendingLinkPersonalId
+                  setPendingLink(null)
+                  void run(api.linkVaultIdentity(vaultId, personalId || null))
+                }}
+              >
+                Link
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => startCreateLocalFor(pendingLink)}
+              >
+                <Plus size={12} />
+                Create new local identity
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => setPendingLink(null)}>
+                Skip for now
               </Button>
             </div>
           </div>
@@ -356,9 +610,15 @@ export default function IdentitiesModal({
                   <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className="truncate text-[12.5px] font-medium">{identity.name}</span>
-                      <Badge tone={identity.personal ? 'green' : 'accent'}>
-                        {identity.authMethodLabel}
-                      </Badge>
+                      {!identity.personal &&
+                      !identity.shareBindings &&
+                      !identity.linkedPersonalIdentityId ? (
+                        <Badge>Per-user</Badge>
+                      ) : (
+                        <Badge tone={identity.personal ? 'green' : 'accent'}>
+                          {identity.authMethodLabel}
+                        </Badge>
+                      )}
                       {identity.shareBindings ? <Badge>shared</Badge> : null}
                       {identity.hasLocalOverride ? (
                         <Badge tone="amber">local link</Badge>
@@ -375,6 +635,33 @@ export default function IdentitiesModal({
                       <span className="truncate">key: {identity.identityFile}</span>
                       <span className="truncate">secret: {identity.secretRef}</span>
                     </div>
+                    {!identity.personal ? (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                          Local identity
+                        </span>
+                        <LocalIdentityPicker
+                          value={identity.linkedPersonalIdentityId ?? ''}
+                          onChange={value => {
+                            void run(api.linkVaultIdentity(identity.id, value || null))
+                          }}
+                          personalIdentities={snapshot.identities.personalIdentities}
+                          ariaLabel={`Local identity for ${identity.name}`}
+                          className="h-6 min-w-[160px] text-[11px]"
+                        />
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => startCreateLocalFor(identity)}
+                        >
+                          <Plus size={11} />
+                          New local
+                        </Button>
+                        {!identity.shareBindings && !identity.linkedPersonalIdentityId ? (
+                          <Badge tone="amber">Needs local identity</Badge>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {identity.hasLocalOverride ? (
                       <p className="mono mt-0.5 truncate text-[10px] text-[var(--green)]">
                         resolves as {identity.resolvedUsername} · {identity.resolvedIdentityFile}

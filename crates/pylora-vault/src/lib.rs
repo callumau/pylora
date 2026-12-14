@@ -59,6 +59,8 @@ pub enum VaultError {
     VaultLocked,
     #[error("vault is already encrypted")]
     AlreadyEncrypted,
+    #[error("vault is not encrypted")]
+    NotEncrypted,
     #[error("vault password must not be empty")]
     EmptyPassword,
     #[error("vault keyring is missing or has no matching wrap block")]

@@ -38,6 +38,10 @@ fn default_git_auto_pull_mins() -> u32 {
     5
 }
 
+fn default_auto_lock_mins() -> u32 {
+    15
+}
+
 /// How the desktop shell keeps the vault in sync with its Git remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -215,6 +219,10 @@ pub struct AppSettings {
     /// Background pull interval in minutes; `0` disables periodic pulls.
     #[serde(default = "default_git_auto_pull_mins")]
     pub git_auto_pull_mins: u32,
+    /// Idle minutes before the vault locks itself; `0` disables auto-lock.
+    /// Clamped to `0..=1440` when patched over IPC.
+    #[serde(default = "default_auto_lock_mins")]
+    pub auto_lock_mins: u32,
 }
 
 impl Default for AppSettings {
@@ -227,6 +235,7 @@ impl Default for AppSettings {
             welcome_tour_completed: false,
             git_sync_mode: GitSyncMode::default(),
             git_auto_pull_mins: default_git_auto_pull_mins(),
+            auto_lock_mins: default_auto_lock_mins(),
         }
     }
 }
@@ -397,6 +406,7 @@ mod tests {
             welcome_tour_completed: true,
             git_sync_mode: GitSyncMode::Manual,
             git_auto_pull_mins: 15,
+            auto_lock_mins: 30,
             appearance: AppearanceSettings {
                 theme: ThemePreset::Nord,
                 font_family: Some("JetBrains Mono".to_owned()),
@@ -444,6 +454,33 @@ mod tests {
         assert_eq!(settings.password_manager, PasswordManagerChoice::Auto);
         assert_eq!(settings.git_sync_mode, GitSyncMode::Instant);
         assert_eq!(settings.git_auto_pull_mins, 5);
+        assert_eq!(settings.auto_lock_mins, 15);
+    }
+
+    #[test]
+    fn auto_lock_mins_defaults_and_round_trips() {
+        assert_eq!(AppSettings::default().auto_lock_mins, 15);
+
+        for mins in [0_u32, 1, 15, 1440] {
+            let settings = AppSettings {
+                auto_lock_mins: mins,
+                ..AppSettings::default()
+            };
+            let encoded = to_canonical_json(&settings).expect("serialize settings");
+            assert!(
+                encoded.contains(&format!("\"auto_lock_mins\": {mins}")),
+                "{encoded}"
+            );
+            let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded.auto_lock_mins, mins);
+        }
+
+        // A settings file written before the field existed keeps loading
+        // with the 15-minute default.
+        let legacy: AppSettings =
+            serde_json::from_str("{\"git_auto_pull_mins\": 9}").expect("legacy settings");
+        assert_eq!(legacy.auto_lock_mins, 15);
+        assert_eq!(legacy.git_auto_pull_mins, 9);
     }
 
     #[test]

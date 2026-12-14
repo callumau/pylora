@@ -17,5 +17,16 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'react-vendor', test: /node_modules\/(react|react-dom|scheduler)\// },
+            { name: 'radix-vendor', test: /node_modules\/@radix-ui\// },
+            { name: 'icons-vendor', test: /node_modules\/lucide-react\// },
+          ],
+        },
+      },
+    },
   },
 })

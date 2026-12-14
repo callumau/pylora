@@ -176,6 +176,7 @@ export interface IdentityDto {
   resolvedIdentityFile: string
   hasLocalOverride: boolean
   linkedPersonalIdentity: string | null
+  linkedPersonalIdentityId: string | null
 }
 
 export interface IdentitiesDto {
@@ -267,6 +268,8 @@ export interface SettingsDto {
   gitSyncMode: GitSyncModeId
   /** Background pull interval in minutes; `0` disables it. */
   gitAutoPullMins: number
+  /** Lock the vault after this many inactive minutes; `0` disables it. */
+  autoLockMins: number
 }
 
 export interface NoticeDto {
@@ -353,4 +356,5 @@ export interface SettingsPatchInput {
   passwordManager?: string
   gitSyncMode?: GitSyncModeId
   gitAutoPullMins?: number
+  autoLockMins?: number
 }

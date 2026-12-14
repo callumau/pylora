@@ -152,16 +152,10 @@ export default function ConnectionModal({
       value: identity.id,
       label: `Vault · ${identity.name}`,
     })),
-    ...snapshot.identities.personalIdentities.map(identity => ({
-      value: identity.id,
-      label: `Personal · ${identity.name}`,
-    })),
   ]
 
   const selectedIdentity: IdentityDto | undefined = form.identityId
-    ? [...snapshot.identities.vaultIdentities, ...snapshot.identities.personalIdentities].find(
-        identity => identity.id === form.identityId,
-      )
+    ? snapshot.identities.vaultIdentities.find(identity => identity.id === form.identityId)
     : undefined
 
   const submit = async () => {

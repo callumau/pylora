@@ -136,6 +136,7 @@ pub fn resolve_identity_with_personal(
     }
 
     if let Some(personal) = linked {
+        resolved.auth_method = personal.auth_method;
         resolved.username = personal.username.clone().or(resolved.username);
         resolved.secret_ref = personal.secret_ref.clone().or(resolved.secret_ref);
         resolved.identity_file = personal.identity_file.clone().or(resolved.identity_file);
@@ -1502,6 +1503,41 @@ mod tests {
         assert_eq!(dangling.linked_personal_identity_id, None);
         assert_eq!(dangling.linked_personal_identity_name, None);
         assert!(dangling.has_local_override);
+    }
+
+    #[test]
+    fn linked_personal_identity_supplies_auth_method() {
+        let mut vault_identity = shared_identity(Uuid::from_u128(84));
+        vault_identity.auth_method = IdentityAuthMethod::SshKey;
+        let personal = IdentityEntry {
+            id: Uuid::from_u128(85),
+            name: "My Password Login".to_owned(),
+            auth_method: IdentityAuthMethod::Password,
+            share_bindings: true,
+            username: Some(FieldValue::Text("bob".to_owned())),
+            secret_ref: Some(SecretRef::Keychain("pylora/bob-password".to_owned())),
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        };
+        let overlay = LocalOverlay {
+            vault_id: vault_id(),
+            identity_overrides: BTreeMap::from([(
+                vault_identity.id,
+                IdentityLocalOverride {
+                    linked_personal_identity_id: Some(personal.id),
+                    ..IdentityLocalOverride::default()
+                },
+            )]),
+            ..LocalOverlay::default()
+        };
+
+        let resolved = resolve_identity_with_personal(
+            &vault_identity,
+            &overlay,
+            std::slice::from_ref(&personal),
+        );
+        assert_eq!(resolved.auth_method, IdentityAuthMethod::Password);
+        assert_eq!(resolved.auth_method, personal.auth_method);
     }
 
     #[test]

@@ -542,7 +542,7 @@ pub fn fetch_askpass_secret_for_prompt(
 /// socket and the handoff file never touch persistent storage. It is only used
 /// when it is an absolute, existing directory short enough to keep the socket
 /// path inside `sun_path`. Everywhere else the system temp directory is used.
-fn askpass_base_dir() -> PathBuf {
+pub(crate) fn askpass_base_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
         && dir.is_absolute()
@@ -565,7 +565,7 @@ fn validate_handoff_field(name: &str, value: &str) -> Result<(), CoreError> {
 }
 
 /// Overwrite `path` with zeros (best effort), then unlink it.
-fn wipe_and_unlink_handoff(path: &Path, len: usize) -> Result<(), CoreError> {
+pub(crate) fn wipe_and_unlink_handoff(path: &Path, len: usize) -> Result<(), CoreError> {
     if len > 0 {
         let zeros = Zeroizing::new(vec![0_u8; len]);
         if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
@@ -581,7 +581,7 @@ fn wipe_and_unlink_handoff(path: &Path, len: usize) -> Result<(), CoreError> {
 }
 
 /// Create a `0700` directory, refusing to reuse an existing one.
-fn create_private_dir(dir: &Path) -> Result<(), CoreError> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), CoreError> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)

@@ -1,10 +1,10 @@
 ---
-title: Pylora Desktop UI Layout (GPUI)
+title: Pylora Desktop UI Layout (Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI)
 tags:
   - pylora
   - design
   - ui
-  - gpui
+  - tauri
 status: active
 created: 2026-12-06
 ---
@@ -12,20 +12,20 @@ created: 2026-12-06
 <!-- markdownlint-disable MD025 -- frontmatter `title` is the document title; the H1 keeps plain Markdown viewers readable -->
 
 
-# Pylora Desktop UI Layout — GPUI Specification
+# Pylora Desktop UI Layout — Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI Specification
 
 - **Date:** 2026-12-06
 - **Status:** active — living design document
 - **Related:** [[docs/README|Map of Content]] · [[0001-workspace-and-headless-core]] · [[0004-terminal-logging-and-vt100]]
 
 The desktop app is presentation only ([[0001-workspace-and-headless-core]]):
-GPUI + `gpui-component`, rendering state produced by `pylora-core`,
+Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI, rendering state produced by `pylora-core`,
 `pylora-vault`, `pylora-git`, `pylora-secrets` and `pylora-launcher`. No
 business rule may live in a view.
 
 ## Rendered Excalidraw Wireframe
 
-![Pylora GPUI Desktop Layout](./pylora-ui-layout.png)
+![Pylora Desktop Layout](./pylora-ui-layout.png)
 
 *(Exported with embedded editable Excalidraw scene metadata — open directly in Excalidraw or view live at `http://127.0.0.1:3000` when the local Excalidraw MCP canvas server is running.)*
 
