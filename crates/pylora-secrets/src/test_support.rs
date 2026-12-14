@@ -65,11 +65,21 @@ impl Drop for TempDir {
 /// Write an executable `#!/bin/sh` mock CLI into `dir` and return its path.
 ///
 /// Holds the script test lock so the write cannot race a concurrent exec.
+/// The script is written (and its handle dropped) under a sibling `.tmp`
+/// name, chmodded, then atomically renamed into place: the executed path is
+/// therefore never open for writing, so a `fork` in a parallel test thread
+/// can never inherit a write handle to it and trip `ETXTBSY` at exec time.
 pub(crate) fn mock_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
     script_test_lock();
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write mock script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod mock script");
+    let tmp_path = dir.join(format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp_path, format!("#!/bin/sh\n{body}")).expect("write mock script");
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o700)).expect("chmod mock script");
+    fs::rename(&tmp_path, &path).expect("rename mock script into place");
     path
 }
 

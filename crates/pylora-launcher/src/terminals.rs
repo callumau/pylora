@@ -383,6 +383,7 @@ fn is_valid_pane_id(pane_id: &str) -> bool {
 #[allow(unsafe_code)]
 fn focus_window_by_windows_class(class: &str) {
     const SW_RESTORE: i32 = 9;
+    #[link(name = "user32")]
     unsafe extern "system" {
         fn FindWindowW(
             lp_class_name: *const u16,

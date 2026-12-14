@@ -433,7 +433,6 @@ mod tests {
     #[test]
     fn resolves_secret_from_mock_keychain_cli() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -465,11 +464,9 @@ mod tests {
             }
         }
 
-        crate::test_support::script_test_lock();
         let temp = TempDir::new();
-        let script = temp.0.join("keychain-cli");
-        fs::write(&script, "#!/bin/sh\nprintf '%s' 'hunter2'\n").expect("write mock script");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod script");
+        let script =
+            crate::test_support::mock_cli(&temp.0, "keychain-cli", "printf '%s' 'hunter2'\n");
 
         let provider = KeychainProvider::with_binary(script.to_str().expect("utf-8 temp path"));
         let reference = SecretRef::parse("keychain://pylora/prod-db").expect("parse ref");

@@ -399,6 +399,18 @@ impl SessionBroker {
                 while !shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // The listener is non-blocking, and on
+                            // macOS/BSD (unlike Linux) an accepted socket
+                            // inherits `O_NONBLOCK`. Handler threads rely
+                            // on blocking reads with `SO_RCVTIMEO` timeouts,
+                            // so clear the flag before handing the stream
+                            // off; with it set, `read_bounded_line` would
+                            // see `WouldBlock` on an idle socket and the
+                            // handler would spuriously exit and reap the
+                            // session.
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
                             // Cap concurrent unauthenticated pre-HELLO
                             // handlers: drop the stream immediately at cap.
                             let pending_count = pending_handshakes.fetch_add(1, Ordering::AcqRel);

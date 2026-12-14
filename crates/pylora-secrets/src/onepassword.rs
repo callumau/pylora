@@ -235,13 +235,7 @@ mod tests {
     ///
     /// Holds the script test lock so the write cannot race a concurrent exec.
     fn mock_op(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        crate::test_support::script_test_lock();
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write mock script");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod mock script");
-        path
+        crate::test_support::mock_cli(dir, name, body)
     }
 
     fn as_str(path: &Path) -> &str {
