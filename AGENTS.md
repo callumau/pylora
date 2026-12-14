@@ -136,3 +136,14 @@ cargo audit
 
 - Write unit tests for variable resolution, canonical JSON determinism, AEAD encryption/tamper-detection (AAD mismatch), injection validation, VT100 log cleaning, and mock `SecretProvider` / `Launcher` adapters.
 - Document major architectural choices as short ADRs under `docs/architecture/`.
+
+---
+
+## 8. Git Workflow & Branching Policy
+
+All code changes MUST be tracked cleanly in Git for easy revert, bisect, and regression testing:
+
+1. **Branch per task/session:** Create a dedicated branch off `main` (e.g., `feat/<topic>`, `fix/<topic>`, `chore/<topic>`) before making edits; avoid accumulating uncommitted work directly on `main`.
+2. **Commit all logical units of work:** Commit frequently with clear, focused commit messages so every feature, fix, or refactor can be reverted or bisected independently. Never leave finished work uncommitted in the working tree.
+3. **Review & verify before merging:** Once the session's changes pass all verification checks and independent review, merge the branch into `main` (and delete the merged branch when no longer needed).
+4. **Push to remote:** Push `main` to `origin` after merging (or when requested by the user) so GitHub stays in sync.
