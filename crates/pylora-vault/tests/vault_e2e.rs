@@ -191,6 +191,7 @@ fn encrypted_vault_overlay_resolution_and_manifest_signature_round_trip()
             BTreeMap::from([("user".to_owned(), "conn-alice".to_owned())]),
         )]),
         identity_overrides: BTreeMap::new(),
+        ..LocalOverlay::default()
     };
 
     let store = OverlayStore::new(temp.path().join("overlays"));

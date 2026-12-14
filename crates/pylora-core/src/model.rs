@@ -282,6 +282,47 @@ pub struct FolderEntry {
     pub defaults: BTreeMap<String, String>,
 }
 
+/// How the desktop shell keeps one vault in sync with its Git remote.
+///
+/// Stored per-vault in `vault.json` so every team member inherits the
+/// shared choice; personal bindings (Git SSH auth) stay in the local
+/// overlay instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitSyncMode {
+    /// Commit locally, then pull and push the moment a vault edit lands.
+    #[default]
+    Instant,
+    /// Only sync when the user asks, from the Git toolbar.
+    Manual,
+}
+
+impl GitSyncMode {
+    /// Stable identifier used over IPC (`instant`, `manual`).
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Instant => "instant",
+            Self::Manual => "manual",
+        }
+    }
+
+    /// Pill label in the Git Sync settings card.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Instant => "Instant (Auto pull & push on change)",
+            Self::Manual => "Manual",
+        }
+    }
+}
+
+/// Default background auto-pull interval for a vault manifest (minutes).
+#[must_use]
+pub fn default_git_auto_pull_mins() -> u32 {
+    5
+}
+
 /// Vault root manifest (`vault.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultManifest {
@@ -289,11 +330,41 @@ pub struct VaultManifest {
     pub name: String,
     pub schema_version: u32,
     pub encrypted: bool,
+    /// Per-vault Git sync mode; absent in legacy manifests (defaults to
+    /// [`GitSyncMode::Instant`]).
+    #[serde(default)]
+    pub git_sync_mode: GitSyncMode,
+    /// Background auto-pull interval in minutes; `0` disables it. Absent in
+    /// legacy manifests (defaults to 5).
+    #[serde(default = "default_git_auto_pull_mins")]
+    pub git_auto_pull_mins: u32,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_manifest_legacy_json_defaults_git_sync_fields() {
+        let id = Uuid::from_u128(7);
+        let legacy = format!(
+            "{{\"vault_id\":\"{id}\",\"name\":\"team\",\"schema_version\":1,\"encrypted\":false}}"
+        );
+        let manifest: VaultManifest = serde_json::from_str(&legacy).expect("legacy manifest");
+        assert_eq!(manifest.git_sync_mode, GitSyncMode::Instant);
+        assert_eq!(manifest.git_sync_mode.id(), "instant");
+        assert_eq!(manifest.git_auto_pull_mins, 5);
+
+        let manual = format!(
+            "{{\"vault_id\":\"{id}\",\"name\":\"team\",\"schema_version\":1,\"encrypted\":true,\"git_sync_mode\":\"manual\",\"git_auto_pull_mins\":0}}"
+        );
+        let manifest: VaultManifest = serde_json::from_str(&manual).expect("manual manifest");
+        assert_eq!(manifest.git_sync_mode, GitSyncMode::Manual);
+        assert_eq!(manifest.git_sync_mode.id(), "manual");
+        assert!(!manifest.git_sync_mode.label().is_empty());
+        assert_eq!(manifest.git_auto_pull_mins, 0);
+        assert_eq!(default_git_auto_pull_mins(), 5);
+    }
 
     #[test]
     fn parses_every_supported_scheme() {

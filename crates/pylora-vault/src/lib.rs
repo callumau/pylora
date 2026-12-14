@@ -84,8 +84,8 @@ pub enum VaultError {
 pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
 pub use overlay_store::{
-    IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, VaultPin, VaultRegistry,
-    resolve_identity, resolve_identity_with_personal,
+    GitAuthConfig, IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, VaultPin,
+    VaultRegistry, resolve_identity, resolve_identity_with_personal,
 };
 pub use personal_identities::PersonalIdentityStore;
 pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};

@@ -20,6 +20,40 @@ use crate::{VaultError, to_canonical_json};
 
 const OVERLAY_FILE: &str = "overlay.json";
 
+/// This user's Git SSH authentication for one vault.
+///
+/// Strictly local: stored only in [`LocalOverlay`] (outside every Git
+/// working tree) and never serialized into a shared vault file, so a
+/// personal key path or personal identity binding can never be pushed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum GitAuthConfig {
+    /// Use the system SSH configuration and agent untouched.
+    #[default]
+    SystemDefault,
+    /// Pin a specific SSH identity for Git transport to this vault's remote.
+    SshKey {
+        /// Explicit private-key path (`-i`), when given directly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_file: Option<String>,
+        /// Personal identity (in the personal identity store) whose
+        /// `identity_file` supplies the key, when given indirectly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        personal_identity_id: Option<Uuid>,
+        /// SSH-agent reference hint, when the key lives in an agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh_agent_ref: Option<String>,
+    },
+}
+
+impl GitAuthConfig {
+    /// Whether this is the untouched system-default configuration.
+    #[must_use]
+    pub fn is_system_default(&self) -> bool {
+        matches!(self, Self::SystemDefault)
+    }
+}
+
 /// One user's private bindings for a single shared vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalOverlay {
@@ -44,6 +78,9 @@ pub struct LocalOverlay {
     /// reference (e.g. a team 1Password item) with a personal one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub identity_overrides: BTreeMap<Uuid, IdentityLocalOverride>,
+    /// This user's Git SSH auth for the vault's remote; never in Git.
+    #[serde(default, skip_serializing_if = "GitAuthConfig::is_system_default")]
+    pub git_auth: GitAuthConfig,
 }
 
 /// One user's private bindings for a shared [`IdentityEntry`].
@@ -934,7 +971,36 @@ mod tests {
                 BTreeMap::from([("identity_file".to_owned(), "~/.ssh/id_ed25519".to_owned())]),
             )]),
             identity_overrides: BTreeMap::new(),
+            git_auth: GitAuthConfig::default(),
         }
+    }
+
+    #[test]
+    fn git_auth_round_trips_and_default_is_omitted() {
+        let mut overlay = sample_overlay();
+        // Default serializes without a git_auth key and reloads as default.
+        let encoded = to_canonical_json(&overlay).expect("canonical");
+        assert!(!encoded.contains("git_auth"), "{encoded}");
+        let decoded: LocalOverlay = serde_json::from_str(&encoded).expect("decode");
+        assert!(decoded.git_auth.is_system_default());
+
+        let pid = Uuid::from_u128(42);
+        overlay.git_auth = GitAuthConfig::SshKey {
+            identity_file: Some("~/.ssh/id_work".to_owned()),
+            personal_identity_id: Some(pid),
+            ssh_agent_ref: Some("ssh-agent://work".to_owned()),
+        };
+        let encoded = to_canonical_json(&overlay).expect("canonical");
+        assert!(encoded.contains("\"mode\": \"ssh-key\""), "{encoded}");
+        let decoded: LocalOverlay = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded.git_auth, overlay.git_auth);
+        assert!(!decoded.git_auth.is_system_default());
+
+        // Legacy overlay JSON without git_auth still loads.
+        let legacy: LocalOverlay =
+            serde_json::from_str("{\"vault_id\":\"12345678-9abc-def0-1234-56789abcdef0\"}")
+                .expect("legacy overlay");
+        assert!(legacy.git_auth.is_system_default());
     }
 
     #[test]
@@ -1030,6 +1096,7 @@ mod tests {
                 BTreeMap::from([("user".to_owned(), "connection".to_owned())]),
             )]),
             identity_overrides: BTreeMap::new(),
+            git_auth: GitAuthConfig::default(),
         };
         let shared = BTreeMap::from([("user".to_owned(), "shared".to_owned())]);
 

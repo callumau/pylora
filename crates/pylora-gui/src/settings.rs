@@ -34,44 +34,18 @@ fn default_font_size() -> u16 {
     13
 }
 
-fn default_git_auto_pull_mins() -> u32 {
-    5
-}
-
 fn default_auto_lock_mins() -> u32 {
     15
 }
 
-/// How the desktop shell keeps the vault in sync with its Git remote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GitSyncMode {
-    /// Commit locally, then pull and push the moment a vault edit lands.
-    #[default]
-    Instant,
-    /// Only sync when the user asks, from the Git toolbar.
-    Manual,
-}
-
-impl GitSyncMode {
-    /// Stable identifier used over IPC (`instant`, `manual`).
-    #[must_use]
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Instant => "instant",
-            Self::Manual => "manual",
-        }
-    }
-
-    /// Pill label in the Git Sync settings card.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Instant => "Instant (Auto pull & push on change)",
-            Self::Manual => "Manual",
-        }
-    }
-}
+/// How a vault is kept in sync with its Git remote.
+///
+/// The type now lives in `pylora-core` ([`pylora_core::GitSyncMode`]) and
+/// is stored per-vault in `vault.json`; it is re-exported here so existing
+/// `settings` call sites keep working. `AppSettings` keeps the fields
+/// (with serde defaults) only so legacy `settings.json` files still load;
+/// the active vault's manifest is the source of truth for sync.
+pub use pylora_core::{GitSyncMode, default_git_auto_pull_mins};
 
 /// Vendor-agnostic password-manager preference shown in the header pill.
 ///

@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    GitError, GitInvocation, redact_arg_credentials, redact_credentials, validate_commit_sha,
+    GitError, GitInvocation, GitSshAuth, redact_arg_credentials, redact_credentials,
+    validate_commit_sha,
 };
 
 /// Defence-in-depth `.gitignore` entries for a vault working tree.
@@ -90,6 +91,7 @@ pub struct CommitSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRepo {
     root: PathBuf,
+    ssh_auth: Option<GitSshAuth>,
 }
 
 impl GitRepo {
@@ -110,7 +112,10 @@ impl GitRepo {
         }
         let git_path = root.join(".git");
         match fs::symlink_metadata(&git_path) {
-            Ok(metadata) if !metadata.file_type().is_symlink() => Ok(Self { root }),
+            Ok(metadata) if !metadata.file_type().is_symlink() => Ok(Self {
+                root,
+                ssh_auth: None,
+            }),
             Ok(_) => Err(GitError::RepoPathMissing(git_path)),
             Err(_) => Err(GitError::RepoPathMissing(git_path)),
         }
@@ -133,7 +138,10 @@ impl GitRepo {
         }
 
         // Bypass `open`: there is no `.git` until `git init` below creates it.
-        let repo = Self { root };
+        let repo = Self {
+            root,
+            ssh_auth: None,
+        };
         repo.run(&GitInvocation::new().init(initial_branch)?)?;
         // Vault JSON is canonical LF; never let Git rewrite it to CRLF.
         repo.config_local("core.autocrlf", "false")?;
@@ -222,6 +230,56 @@ impl GitRepo {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Carry optional SSH auth applied to network operations
+    /// (`fetch`, pull, push, `ls_remote`, `push_set_upstream`).
+    /// Path validation errors surface when such an operation runs.
+    #[must_use]
+    pub fn with_ssh_auth(mut self, auth: Option<GitSshAuth>) -> Self {
+        self.ssh_auth = auth;
+        self
+    }
+
+    /// SSH auth currently carried by this handle, if any.
+    #[must_use]
+    pub fn ssh_auth(&self) -> Option<&GitSshAuth> {
+        self.ssh_auth.as_ref()
+    }
+
+    fn ssh_invocation(&self) -> Result<GitInvocation, GitError> {
+        GitInvocation::new().with_ssh_auth(self.ssh_auth.clone())
+    }
+
+    /// Remove `remote` (`git remote remove -- <remote>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for an unsafe remote and
+    /// [`GitError::CommandFailed`] when git fails (e.g. no such remote).
+    pub fn remote_remove(&self, remote: &str) -> Result<GitOutput, GitError> {
+        self.run(&GitInvocation::new().remote_remove(remote)?)
+    }
+
+    /// List refs at `url` without touching this repository's remotes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidArgument`] for an unsafe URL,
+    /// [`GitError::InvalidArgument`] for an unsafe pinned identity path,
+    /// and [`GitError::CommandFailed`] when the remote is unreachable.
+    pub fn ls_remote(&self, url: &str) -> Result<GitOutput, GitError> {
+        ls_remote_at(&self.root, url, self.ssh_auth.as_ref())
+    }
+
+    /// Push `branch` to `remote` and set its upstream (`git push -u`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidRefName`] for unsafe arguments and
+    /// [`GitError::CommandFailed`] when the push is rejected.
+    pub fn push_set_upstream(&self, remote: &str, branch: &str) -> Result<GitOutput, GitError> {
+        self.run(&self.ssh_invocation()?.push_set_upstream(remote, branch)?)
     }
 
     /// Spawn `git` with the invocation's argv and captured output.
@@ -389,7 +447,7 @@ impl GitRepo {
     /// Returns [`GitError::InvalidRefName`] for an unsafe remote and
     /// [`GitError::CommandFailed`] when the fetch fails.
     pub fn fetch(&self, remote: &str) -> Result<GitOutput, GitError> {
-        self.run(&GitInvocation::new().fetch(remote)?)
+        self.run(&self.ssh_invocation()?.fetch(remote)?)
     }
 
     /// Fast-forward-only pull of `branch` from `remote`.
@@ -399,7 +457,7 @@ impl GitRepo {
     /// Returns [`GitError::InvalidRefName`] for unsafe arguments and
     /// [`GitError::CommandFailed`] when a rebase/merge would be required.
     pub fn pull_ff_only(&self, remote: &str, branch: &str) -> Result<GitOutput, GitError> {
-        self.run(&GitInvocation::new().pull_ff_only(remote, branch)?)
+        self.run(&self.ssh_invocation()?.pull_ff_only(remote, branch)?)
     }
 
     /// Push `branch` to `remote`.
@@ -409,7 +467,7 @@ impl GitRepo {
     /// Returns [`GitError::InvalidRefName`] for unsafe arguments and
     /// [`GitError::CommandFailed`] when the push is rejected.
     pub fn push(&self, remote: &str, branch: &str) -> Result<GitOutput, GitError> {
-        self.run(&GitInvocation::new().push(remote, branch)?)
+        self.run(&self.ssh_invocation()?.push(remote, branch)?)
     }
 
     /// Name of the currently checked-out branch.
@@ -619,6 +677,25 @@ fn write_file_atomically(path: &Path, contents: &str) -> Result<(), GitError> {
         path.display(),
         parent.display()
     )))
+}
+
+/// Run `git ls-remote -- <url>` in `current_dir` (no repository required),
+/// optionally pinning SSH auth. Empty output with exit 0 (a brand-new empty
+/// repository) is a valid success.
+///
+/// # Errors
+///
+/// Returns the underlying [`GitError`] for an unsafe URL/identity path,
+/// spawn failure, or a non-zero `git` exit (credentials redacted).
+pub fn ls_remote_at(
+    current_dir: &Path,
+    url: &str,
+    auth: Option<&GitSshAuth>,
+) -> Result<GitOutput, GitError> {
+    let invocation = GitInvocation::new()
+        .with_ssh_auth(auth.cloned())?
+        .ls_remote(url)?;
+    run_git(current_dir, &invocation)
 }
 
 /// Spawn `git` in `current_dir` with the invocation's argv and captured
@@ -1645,11 +1722,45 @@ mod tests {
         // real git failure instead of reporting the remote as absent.
         let repo = GitRepo {
             root: temp.path().to_path_buf(),
+            ssh_auth: None,
         };
         assert!(matches!(
             repo.remote_url("origin"),
             Err(GitError::CommandFailed { .. })
         ));
+    }
+
+    #[test]
+    fn remote_remove_ls_remote_and_push_upstream_round_trip() {
+        let temp = TempDir::new("remote-ops");
+        let repo = init_repo(&temp.path().join("vault"));
+        fs::write(repo.root().join("vault.json"), "{}\n").expect("write");
+        repo.add(&["vault.json".to_owned()]).expect("add");
+        repo.commit("vault: initial").expect("commit");
+
+        // ls-remote against a local (empty) bare repo succeeds with no refs.
+        let bare = temp.path().join("bare.git");
+        git(
+            temp.path(),
+            &["init", "--bare", bare.to_str().expect("bare path")],
+        );
+        let out = repo
+            .ls_remote(bare.to_str().expect("bare url"))
+            .expect("ls-remote empty");
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.trim().is_empty());
+
+        repo.set_remote("origin", bare.to_str().expect("bare url"))
+            .expect("set remote");
+        repo.push_set_upstream("origin", "main").expect("push -u");
+        let out = repo
+            .ls_remote(bare.to_str().expect("bare url"))
+            .expect("ls-remote");
+        assert!(out.stdout.contains("refs/heads/main"), "{}", out.stdout);
+
+        repo.remote_remove("origin").expect("remote remove");
+        assert_eq!(repo.remote_url("origin").expect("remote gone"), None);
+        assert!(repo.remote_remove("origin").is_err());
     }
 
     #[test]

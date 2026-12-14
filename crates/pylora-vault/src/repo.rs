@@ -86,6 +86,8 @@ impl VaultRepository {
                 name: name.into(),
                 schema_version: 1,
                 encrypted: false,
+                git_sync_mode: pylora_core::GitSyncMode::default(),
+                git_auto_pull_mins: pylora_core::default_git_auto_pull_mins(),
             },
             keyring: None,
         };
@@ -111,6 +113,8 @@ impl VaultRepository {
             name: name.into(),
             schema_version: 1,
             encrypted: true,
+            git_sync_mode: pylora_core::GitSyncMode::default(),
+            git_auto_pull_mins: pylora_core::default_git_auto_pull_mins(),
         };
         let password_wrap = wrap_vmk_with_password(&vmk, password, manifest.vault_id, params)?;
         let keyring = VaultKeyring {
@@ -375,6 +379,26 @@ impl VaultRepository {
     #[must_use]
     pub fn manifest(&self) -> &VaultManifest {
         &self.manifest
+    }
+
+    /// Persist the current in-memory manifest as canonical `vault.json`.
+    ///
+    /// The manifest is never encrypted (it carries no secrets), so this is
+    /// safe for shared per-vault settings such as the Git sync mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Serialize`] when serialization fails and
+    /// [`VaultError::Io`] when the file cannot be written.
+    pub fn save_manifest(&self) -> Result<(), VaultError> {
+        self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)
+    }
+
+    /// Mutably borrow the manifest so callers can update shared settings
+    /// (e.g. Git sync) and persist them with [`Self::save_manifest`].
+    #[must_use]
+    pub fn manifest_mut(&mut self) -> &mut VaultManifest {
+        &mut self.manifest
     }
 
     /// VMK wrapping material, present only for encrypted vaults.

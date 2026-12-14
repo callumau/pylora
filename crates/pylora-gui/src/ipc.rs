@@ -33,16 +33,16 @@ use pylora_core::{
 use pylora_git::GitRepo;
 use pylora_logging::{LogFolderLayout, SessionLogSummary};
 use pylora_secrets::SecretCatalogItem;
-use pylora_vault::VaultRepository;
+use pylora_vault::{GitAuthConfig, VaultRepository};
 
 use crate::dialogs::{
     ConnectionFormState, IdentityFormState, auth_method_label, identity_auth_label,
 };
 use crate::settings::{FONT_FAMILIES, GitSyncMode, PasswordManagerChoice};
 use crate::state::{
-    AppState, GitHistoryScope, ProtocolFilter, StatusMessage, Tone, log_layout_label,
-    probe_all_providers_blocking, protocol_label, pull_vault_blocking, push_vault_blocking,
-    short_commit, split_endpoint,
+    AppState, GitHistoryScope, GitRemoteTestResult as StateGitRemoteTestResult, ProtocolFilter,
+    StatusMessage, Tone, log_layout_label, probe_all_providers_blocking, protocol_label,
+    pull_vault_blocking, push_vault_blocking, short_commit, split_endpoint,
 };
 use crate::theme::{ThemePalette, ThemePreset};
 use crate::tour::STEPS;
@@ -81,6 +81,17 @@ pub struct VaultDto {
     pub connection_count: usize,
 }
 
+/// This vault's strictly-local Git SSH auth (from `LocalOverlay`, never Git).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitAuthSnapshot {
+    /// `system-default` or `ssh-key`.
+    pub mode: String,
+    pub identity_file: Option<String>,
+    pub personal_identity_id: Option<String>,
+    pub ssh_agent_ref: Option<String>,
+}
+
 /// Header and status-bar summary of the active vault.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +105,12 @@ pub struct ActiveVaultDto {
     pub lock_tone: String,
     pub mode_label: String,
     pub git_remote: String,
+    /// Per-vault Git sync mode from `vault.json`: `instant` or `manual`.
+    pub git_sync_mode: String,
+    /// Per-vault background auto-pull interval (minutes) from `vault.json`.
+    pub git_auto_pull_mins: u32,
+    /// This user's Git SSH auth for the active vault (local overlay only).
+    pub git_auth: GitAuthSnapshot,
     pub working_tree_summary: String,
     /// Whether this vault's passphrase is cached in the OS keychain.
     pub has_keychain_passphrase: bool,
@@ -731,6 +748,9 @@ fn snapshot(state: &AppState) -> AppSnapshot {
             lock_tone: tone_id(state.vault_lock_tone()).to_owned(),
             mode_label: state.vault_mode_label().to_owned(),
             git_remote: state.git_remote_display(),
+            git_sync_mode: state.manifest.git_sync_mode.id().to_owned(),
+            git_auto_pull_mins: state.manifest.git_auto_pull_mins,
+            git_auth: git_auth_snapshot(&state.overlay.git_auth),
             working_tree_summary: working_tree_summary(state),
             has_keychain_passphrase: state.keychain_passphrase,
         },
@@ -1809,9 +1829,9 @@ pub fn git_refresh(state: State<'_, SharedState>) -> Result<AppSnapshot, String>
 /// refresh the catalog and Git status.
 #[tauri::command(async)]
 pub async fn git_pull(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
-    let prepared = {
+    let (prepared, ssh_auth) = {
         let state = lock(&state)?;
-        state.begin_git_sync("pull")
+        (state.begin_git_sync("pull"), state.git_ssh_auth())
     };
     let (repo_root, branch) = match prepared {
         Ok(target) => target,
@@ -1822,10 +1842,11 @@ pub async fn git_pull(state: State<'_, SharedState>) -> Result<AppSnapshot, Stri
         }
     };
     let pull_branch = branch.clone();
-    let result =
-        tauri::async_runtime::spawn_blocking(move || pull_vault_blocking(&repo_root, &pull_branch))
-            .await
-            .map_err(|error| format!("git pull task failed: {error}"))?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        pull_vault_blocking(&repo_root, &pull_branch, ssh_auth)
+    })
+    .await
+    .map_err(|error| format!("git pull task failed: {error}"))?;
     let mut state = lock(&state)?;
     state.finish_git_pull(branch, result);
     Ok(snapshot(&state))
@@ -1834,9 +1855,9 @@ pub async fn git_pull(state: State<'_, SharedState>) -> Result<AppSnapshot, Stri
 /// Push the current branch to `origin` off the IPC thread.
 #[tauri::command(async)]
 pub async fn git_push(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
-    let prepared = {
+    let (prepared, ssh_auth) = {
         let state = lock(&state)?;
-        state.begin_git_sync("push")
+        (state.begin_git_sync("push"), state.git_ssh_auth())
     };
     let (repo_root, branch) = match prepared {
         Ok(target) => target,
@@ -1847,10 +1868,11 @@ pub async fn git_push(state: State<'_, SharedState>) -> Result<AppSnapshot, Stri
         }
     };
     let push_branch = branch.clone();
-    let result =
-        tauri::async_runtime::spawn_blocking(move || push_vault_blocking(&repo_root, &push_branch))
-            .await
-            .map_err(|error| format!("git push task failed: {error}"))?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        push_vault_blocking(&repo_root, &push_branch, ssh_auth)
+    })
+    .await
+    .map_err(|error| format!("git push task failed: {error}"))?;
     let mut state = lock(&state)?;
     state.finish_git_push(branch, result);
     Ok(snapshot(&state))
@@ -1863,7 +1885,7 @@ pub async fn git_push(state: State<'_, SharedState>) -> Result<AppSnapshot, Stri
 /// quietly: there is nothing to sync and no error to raise.
 #[tauri::command(async)]
 pub async fn git_sync_now(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
-    let prepared = {
+    let (prepared, ssh_auth) = {
         let state = lock(&state)?;
         if state.locked {
             return Err("Vault is locked — unlock it before Git sync".to_owned());
@@ -1875,7 +1897,8 @@ pub async fn git_sync_now(state: State<'_, SharedState>) -> Result<AppSnapshot, 
         {
             return Ok(snapshot(&state));
         }
-        state.begin_git_sync("sync")
+        let auth = state.git_ssh_auth();
+        (state.begin_git_sync("sync"), auth)
     };
     let (repo_root, branch) = match prepared {
         Ok(target) => target,
@@ -1888,8 +1911,8 @@ pub async fn git_sync_now(state: State<'_, SharedState>) -> Result<AppSnapshot, 
     let pull_branch = branch.clone();
     let push_branch = branch.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        pull_vault_blocking(&repo_root, &pull_branch)?;
-        push_vault_blocking(&repo_root, &push_branch)
+        pull_vault_blocking(&repo_root, &pull_branch, ssh_auth.clone())?;
+        push_vault_blocking(&repo_root, &push_branch, ssh_auth)
     })
     .await
     .map_err(|error| format!("git sync task failed: {error}"))?;
@@ -1951,6 +1974,109 @@ pub fn git_revert_commit(
 pub fn set_git_remote(state: State<'_, SharedState>, url: String) -> Result<AppSnapshot, String> {
     let mut state = lock(&state)?;
     state.set_git_remote_url(&url)?;
+    Ok(snapshot(&state))
+}
+
+/// Result of testing a candidate Git remote with `git ls-remote`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRemoteTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+impl From<StateGitRemoteTestResult> for GitRemoteTestResult {
+    fn from(result: StateGitRemoteTestResult) -> Self {
+        Self {
+            ok: result.ok,
+            message: result.message,
+        }
+    }
+}
+
+/// Update the active vault's per-vault Git sync settings (`vault.json`,
+/// committed locally). Absent fields keep their current values.
+#[tauri::command]
+pub fn update_vault_git_sync(
+    state: State<'_, SharedState>,
+    git_sync_mode: Option<String>,
+    git_auto_pull_mins: Option<u32>,
+) -> Result<AppSnapshot, String> {
+    let mode = git_sync_mode
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(parse_git_sync_mode)
+        .transpose()?;
+    let mut state = lock(&state)?;
+    state.update_vault_git_sync(mode, git_auto_pull_mins)?;
+    Ok(snapshot(&state))
+}
+
+/// Save the active vault's Git SSH auth into the strictly-local overlay
+/// (never written to Git-tracked files).
+#[tauri::command]
+pub fn set_vault_git_auth(
+    state: State<'_, SharedState>,
+    mode: String,
+    identity_file: Option<String>,
+    personal_identity_id: Option<String>,
+    ssh_agent_ref: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let parsed_id = parse_optional_uuid(personal_identity_id)?;
+    let config = match parse_git_auth_mode(&mode)? {
+        GitAuthConfig::SystemDefault => GitAuthConfig::SystemDefault,
+        GitAuthConfig::SshKey { .. } => GitAuthConfig::SshKey {
+            identity_file: non_empty_string(identity_file),
+            personal_identity_id: parsed_id,
+            ssh_agent_ref: non_empty_string(ssh_agent_ref),
+        },
+    };
+    let mut state = lock(&state)?;
+    state.set_vault_git_auth(config)?;
+    Ok(snapshot(&state))
+}
+
+/// Test a candidate remote URL with `git ls-remote`, using the given auth
+/// overrides or the active vault's saved auth. Credentials are redacted
+/// from the returned message.
+#[tauri::command]
+pub fn test_git_remote(
+    state: State<'_, SharedState>,
+    url: String,
+    identity_file: Option<String>,
+    personal_identity_id: Option<String>,
+) -> Result<GitRemoteTestResult, String> {
+    let parsed_id = parse_optional_uuid(personal_identity_id)?;
+    let state = lock(&state)?;
+    Ok(state
+        .test_git_remote(
+            &url,
+            identity_file
+                .as_deref()
+                .filter(|raw| !raw.trim().is_empty()),
+            parsed_id,
+        )
+        .into())
+}
+
+/// Remove the `origin` remote from the active vault.
+#[tauri::command]
+pub fn remove_git_remote(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.remove_git_remote()?;
+    Ok(snapshot(&state))
+}
+
+/// Point `origin` at `url`; when `push_initial`, push the current branch
+/// with `-u` using the vault's saved SSH auth.
+#[tauri::command]
+pub fn connect_git_remote(
+    state: State<'_, SharedState>,
+    url: String,
+    push_initial: bool,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.connect_git_remote(&url, push_initial)?;
     Ok(snapshot(&state))
 }
 
@@ -2538,6 +2664,52 @@ fn password_manager_id(choice: PasswordManagerChoice) -> &'static str {
     }
 }
 
+fn git_auth_snapshot(config: &GitAuthConfig) -> GitAuthSnapshot {
+    match config {
+        GitAuthConfig::SystemDefault => GitAuthSnapshot {
+            mode: "system-default".to_owned(),
+            identity_file: None,
+            personal_identity_id: None,
+            ssh_agent_ref: None,
+        },
+        GitAuthConfig::SshKey {
+            identity_file,
+            personal_identity_id,
+            ssh_agent_ref,
+        } => GitAuthSnapshot {
+            mode: "ssh-key".to_owned(),
+            identity_file: identity_file.clone(),
+            personal_identity_id: personal_identity_id.map(|id| id.to_string()),
+            ssh_agent_ref: ssh_agent_ref.clone(),
+        },
+    }
+}
+
+fn parse_git_auth_mode(raw: &str) -> Result<GitAuthConfig, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system-default" | "system" | "default" => Ok(GitAuthConfig::SystemDefault),
+        "ssh-key" | "sshkey" | "ssh" => Ok(GitAuthConfig::SshKey {
+            identity_file: None,
+            personal_identity_id: None,
+            ssh_agent_ref: None,
+        }),
+        other => Err(format!("unknown git auth mode '{other}'")),
+    }
+}
+
+fn parse_optional_uuid(raw: Option<String>) -> Result<Option<Uuid>, String> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => Uuid::parse_str(text)
+            .map(Some)
+            .map_err(|error| format!("invalid personal identity id '{text}': {error}")),
+    }
+}
+
+fn non_empty_string(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
 fn parse_git_sync_mode(raw: &str) -> Result<GitSyncMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "instant" => Ok(GitSyncMode::Instant),
@@ -2717,6 +2889,86 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn snapshot_carries_manifest_git_sync_and_local_git_auth() {
+        let (_temp, mut state) = state();
+        state
+            .update_vault_git_sync(Some(GitSyncMode::Manual), Some(9))
+            .expect("update sync");
+        let pid = Uuid::from_u128(0xb17);
+        state
+            .set_vault_git_auth(GitAuthConfig::SshKey {
+                identity_file: Some("/keys/id".to_owned()),
+                personal_identity_id: Some(pid),
+                ssh_agent_ref: Some("ssh-agent://work".to_owned()),
+            })
+            .expect("set auth");
+
+        let snap = snapshot(&state);
+        assert_eq!(snap.active_vault.git_sync_mode, "manual");
+        assert_eq!(snap.active_vault.git_auto_pull_mins, 9);
+        assert_eq!(snap.active_vault.git_auth.mode, "ssh-key");
+        assert_eq!(
+            snap.active_vault.git_auth.identity_file.as_deref(),
+            Some("/keys/id")
+        );
+        assert_eq!(
+            snap.active_vault.git_auth.personal_identity_id.as_deref(),
+            Some(pid.to_string().as_str())
+        );
+        assert_eq!(
+            snap.active_vault.git_auth.ssh_agent_ref.as_deref(),
+            Some("ssh-agent://work")
+        );
+
+        // Serialized snapshot exposes the per-vault fields camelCased.
+        let json = serde_json::to_string(&snap.active_vault).expect("serialize");
+        assert!(json.contains("\"gitSyncMode\":\"manual\""), "{json}");
+        assert!(json.contains("\"gitAutoPullMins\":9"), "{json}");
+        assert!(json.contains("\"gitAuth\""), "{json}");
+
+        // Auth-mode parser accepts both documented modes, rejects junk.
+        assert!(
+            parse_git_auth_mode("system-default")
+                .expect("sys")
+                .is_system_default()
+        );
+        assert!(matches!(
+            parse_git_auth_mode("ssh-key").expect("key"),
+            GitAuthConfig::SshKey { .. }
+        ));
+        assert!(parse_git_auth_mode("bogus").is_err());
+        assert_eq!(
+            parse_optional_uuid(Some("  ".to_owned())).expect("empty"),
+            None
+        );
+        assert!(parse_optional_uuid(Some("not-a-uuid".to_owned())).is_err());
+    }
+
+    #[test]
+    fn locked_vault_rejects_git_sync_and_remote_commands_via_state() {
+        let (_temp, mut state) = state();
+        state.locked = true;
+        assert!(
+            state
+                .update_vault_git_sync(Some(GitSyncMode::Manual), None)
+                .expect_err("locked")
+                .contains("locked")
+        );
+        assert!(
+            state
+                .remove_git_remote()
+                .expect_err("locked")
+                .contains("locked")
+        );
+        assert!(
+            state
+                .connect_git_remote("https://example.com/x.git", false)
+                .expect_err("locked")
+                .contains("locked")
+        );
     }
 
     /// Real vault plus one recorded session that only has `.log` and `.raw`.
