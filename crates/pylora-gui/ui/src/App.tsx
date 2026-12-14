@@ -420,7 +420,7 @@ export default function App() {
         // a modal that would block the edit the user just made. The result is
         // only applied when no newer action followed: a later snapshot is
         // always fresher than a sync that started earlier.
-        if (mutatesVault && next.settings.gitSyncMode === 'instant' && hasGitRemote(next)) {
+        if (mutatesVault && next.activeVault.gitSyncMode === 'instant' && hasGitRemote(next)) {
           void api
             .gitSyncNow()
             .then(synced => {
@@ -442,7 +442,7 @@ export default function App() {
 
   // Periodic background pull: refreshes the catalog when a teammate pushed, and
   // stays silent when the host is offline.
-  const autoPullMins = snapshot?.settings.gitAutoPullMins ?? 0
+  const autoPullMins = snapshot?.activeVault.gitAutoPullMins ?? 0
   const canAutoPull = snapshot !== null && hasGitRemote(snapshot)
   useEffect(() => {
     if (autoPullMins <= 0 || !canAutoPull) return

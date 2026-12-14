@@ -18,6 +18,8 @@ import type {
   ConnectionDto,
   DiscoveredDto,
   FolderDto,
+  GitAuthSnapshot,
+  GitRemoteTestResult,
   GitScopeId,
   GitSyncModeId,
   IdentityDto,
@@ -270,6 +272,9 @@ interface VaultState {
   branch: string
   encrypted: boolean
   locked: boolean
+  gitSyncMode: GitSyncModeId
+  gitAutoPullMins: number
+  gitAuth: GitAuthSnapshot
   /** Whether the vault passphrase is cached in the OS keychain. */
   keychainPassphrase: boolean
   folders: FolderRow[]
@@ -685,6 +690,9 @@ function personalVault(): VaultState {
     branch: 'main',
     encrypted: false,
     locked: false,
+    gitSyncMode: 'instant',
+    gitAutoPullMins: 5,
+    gitAuth: { mode: 'system-default', identityFile: null, personalIdentityId: null, sshAgentRef: null },
     keychainPassphrase: false,
     folders: [
       { id: 'ace00000-0000-0000-0000-000000001001', name: 'Homelab', parentId: null, sortOrder: 0, defaults: {} },
@@ -802,6 +810,9 @@ function acmeVault(): VaultState {
     branch: 'main',
     encrypted: true,
     locked: false,
+    gitSyncMode: 'instant',
+    gitAutoPullMins: 5,
+    gitAuth: { mode: 'system-default', identityFile: null, personalIdentityId: null, sshAgentRef: null },
     keychainPassphrase: true,
     folders: acmeFolders(),
     connections: acmeConnections(),
@@ -1602,6 +1613,9 @@ function snapshot(): AppSnapshot {
       lockTone: vault.encrypted && !vault.locked ? 'success' : 'warning',
       modeLabel: vault.encrypted ? 'PQC · Encrypted Vault' : 'Local · Plaintext Vault',
       gitRemote: vault.git.remote || 'No remote configured',
+      gitSyncMode: vault.gitSyncMode,
+      gitAutoPullMins: vault.gitAutoPullMins,
+      gitAuth: { ...vault.gitAuth },
       workingTreeSummary: workingTreeSummary(vault),
       hasKeychainPassphrase: vault.keychainPassphrase,
     },
@@ -1723,7 +1737,10 @@ function pushCommit(
 // Command dispatch
 // ---------------------------------------------------------------------------
 
-export async function mockInvoke(command: string, rawArgs?: Record<string, unknown>): Promise<AppSnapshot> {
+export async function mockInvoke(
+  command: string,
+  rawArgs?: Record<string, unknown>,
+): Promise<AppSnapshot | GitRemoteTestResult> {
   const args = rawArgs as Args
   let vault = active()
 
@@ -2389,6 +2406,9 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
         branch: 'main',
         encrypted: encrypt,
         locked: false,
+        gitSyncMode: 'instant',
+        gitAutoPullMins: 5,
+        gitAuth: { mode: 'system-default', identityFile: null, personalIdentityId: null, sshAgentRef: null },
         keychainPassphrase: encrypt && remember,
         folders: [],
         connections: [],
@@ -2465,6 +2485,9 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
         branch: 'main',
         encrypted: false,
         locked: false,
+        gitSyncMode: 'instant',
+        gitAutoPullMins: 5,
+        gitAuth: { mode: 'system-default', identityFile: null, personalIdentityId: null, sshAgentRef: null },
         keychainPassphrase: false,
         folders: [],
         connections: [],
@@ -2661,6 +2684,103 @@ export async function mockInvoke(command: string, rawArgs?: Record<string, unkno
       }
       vault.git.remote = url
       setNotice(url ? 'Git remote updated' : 'Git remote cleared', 'success')
+      return snapshot()
+    }
+
+    case 'update_vault_git_sync': {
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before changing Git sync settings', 'error')
+        return snapshot()
+      }
+      const mode = optionalStringArg(args, 'gitSyncMode')
+      if (mode !== null) {
+        if (mode !== 'instant' && mode !== 'manual') {
+          setNotice(`Unknown git sync mode '${mode}'`, 'error')
+          return snapshot()
+        }
+        vault.gitSyncMode = mode
+        db.gitSyncMode = mode
+      }
+      const mins = numberArg(args, 'gitAutoPullMins')
+      if (mins !== null) {
+        vault.gitAutoPullMins = Math.max(0, Math.round(mins))
+        db.gitAutoPullMins = vault.gitAutoPullMins
+      }
+      pushCommit(vault, 'chore(vault): update Git sync settings', ['*'], 'vault.json')
+      setNotice('Per-vault Git sync settings saved', 'success')
+      return snapshot()
+    }
+
+    case 'set_vault_git_auth': {
+      const mode = stringArg(args, 'mode').trim()
+      if (mode === 'system-default') {
+        vault.gitAuth = {
+          mode: 'system-default',
+          identityFile: null,
+          personalIdentityId: null,
+          sshAgentRef: null,
+        }
+      } else if (mode === 'ssh-key') {
+        vault.gitAuth = {
+          mode: 'ssh-key',
+          identityFile: optionalStringArg(args, 'identityFile'),
+          personalIdentityId: optionalStringArg(args, 'personalIdentityId'),
+          sshAgentRef: optionalStringArg(args, 'sshAgentRef'),
+        }
+      } else {
+        setNotice(`Unknown git auth mode '${mode}'`, 'error')
+        return snapshot()
+      }
+      setNotice('Git authentication saved (local overlay only)', 'success')
+      return snapshot()
+    }
+
+    case 'test_git_remote': {
+      await delay(300)
+      const url = stringArg(args, 'url').trim()
+      if (!url) {
+        return { ok: false, message: 'Git remote URL must not be empty' }
+      }
+      if (!/^(https?:\/\/|ssh:\/\/|git@|\/|file:\/\/)/.test(url)) {
+        return {
+          ok: false,
+          message: 'Enter a Git URL (https://…, ssh://…, git@host:repo.git or a local path)',
+        }
+      }
+      const personalIdentityId = optionalStringArg(args, 'personalIdentityId')
+      if (personalIdentityId && !personalIdentities.some(row => row.id === personalIdentityId)) {
+        return { ok: false, message: 'Personal identity not found' }
+      }
+      return { ok: true, message: `Connected to ${url} (empty repository)` }
+    }
+
+    case 'remove_git_remote': {
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before removing the Git remote', 'error')
+        return snapshot()
+      }
+      vault.git.remote = ''
+      setNotice('Git remote removed — vault is local-only now', 'success')
+      return snapshot()
+    }
+
+    case 'connect_git_remote': {
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before connecting a Git remote', 'error')
+        return snapshot()
+      }
+      const url = stringArg(args, 'url').trim()
+      if (!url || !/^(https?:\/\/|ssh:\/\/|git@|\/|file:\/\/)/.test(url)) {
+        setNotice('Enter a Git URL (https://…, ssh://…, git@host:repo.git or a local path)', 'error')
+        return snapshot()
+      }
+      vault.git.remote = url
+      setNotice(
+        boolArg(args, 'pushInitial')
+          ? 'Git remote connected — initial commit pushed'
+          : 'Git remote connected',
+        'success',
+      )
       return snapshot()
     }
 

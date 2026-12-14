@@ -11,6 +11,21 @@ export type ProtocolFilterId = 'all' | 'ssh' | 'rdp' | 'vnc'
 export type ProtocolId = 'ssh' | 'rdp' | 'vnc'
 export type GitScopeId = 'selected-connection' | 'entire-vault'
 export type GitSyncModeId = 'instant' | 'manual'
+export type GitAuthMode = 'system-default' | 'ssh-key'
+
+/** This user's Git SSH auth for the active vault (local overlay only). */
+export interface GitAuthSnapshot {
+  mode: GitAuthMode
+  identityFile: string | null
+  personalIdentityId: string | null
+  sshAgentRef: string | null
+}
+
+/** Reachability probe result for a candidate Git remote URL. */
+export interface GitRemoteTestResult {
+  ok: boolean
+  message: string
+}
 export type LogLayoutId = 'year-month' | 'flat'
 
 export interface VaultDto {
@@ -33,6 +48,12 @@ export interface ActiveVaultDto {
   lockTone: ToneId
   modeLabel: string
   gitRemote: string
+  /** Per-vault Git sync mode from `vault.json`: `instant` or `manual`. */
+  gitSyncMode: GitSyncModeId
+  /** Per-vault background auto-pull interval (minutes); `0` disables it. */
+  gitAutoPullMins: number
+  /** This user's Git SSH auth for the active vault (local overlay only). */
+  gitAuth: GitAuthSnapshot
   workingTreeSummary: string
   /** Whether this vault's passphrase is cached in the OS keychain. */
   hasKeychainPassphrase: boolean

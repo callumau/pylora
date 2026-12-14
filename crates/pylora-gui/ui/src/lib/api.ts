@@ -13,6 +13,9 @@ import type {
   AppSnapshot,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
+  GitAuthMode,
+  GitRemoteTestResult,
+  GitSyncModeId,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
@@ -190,6 +193,41 @@ export const api = {
   gitRevertCommit: (hash: string) => mutation('git_revert_commit', { hash }),
 
   setGitRemote: (url: string) => send('set_git_remote', { url }),
+
+  updateVaultGitSync: (patch: { gitSyncMode?: GitSyncModeId; gitAutoPullMins?: number }) =>
+    send('update_vault_git_sync', {
+      gitSyncMode: patch.gitSyncMode ?? null,
+      gitAutoPullMins: patch.gitAutoPullMins ?? null,
+    }),
+
+  setVaultGitAuth: (auth: {
+    mode: GitAuthMode
+    identityFile?: string | null
+    personalIdentityId?: string | null
+    sshAgentRef?: string | null
+  }) =>
+    send('set_vault_git_auth', {
+      mode: auth.mode,
+      identityFile: auth.identityFile ?? null,
+      personalIdentityId: auth.personalIdentityId ?? null,
+      sshAgentRef: auth.sshAgentRef ?? null,
+    }),
+
+  testGitRemote: (params: {
+    url: string
+    identityFile?: string | null
+    personalIdentityId?: string | null
+  }) =>
+    send<GitRemoteTestResult>('test_git_remote', {
+      url: params.url,
+      identityFile: params.identityFile ?? null,
+      personalIdentityId: params.personalIdentityId ?? null,
+    }),
+
+  removeGitRemote: () => send('remove_git_remote'),
+
+  connectGitRemote: (url: string, pushInitial: boolean) =>
+    send('connect_git_remote', { url, pushInitial }),
 
   // Personal identities live in the owner-only local store, not in the vault,
   // so only shared writes commit and trigger a sync.

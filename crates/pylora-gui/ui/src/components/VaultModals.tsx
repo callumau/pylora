@@ -1,5 +1,6 @@
 import {
   ArrowDownToLine,
+  Check,
   ArrowUpFromLine,
   CircleDot,
   Download,
@@ -22,10 +23,16 @@ import {
 } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
-import type { SessionDto } from '@/lib/types'
+import type {
+  GitAuthMode,
+  GitRemoteTestResult,
+  GitSyncModeId,
+  IdentityDto,
+  SessionDto,
+} from '@/lib/types'
 import { basename, cn, formatBytes, formatDuration, formatIsoTimestamp, formatTimestamp, toneClass } from '@/lib/utils'
 import { useWorkspace, type ConfirmOptions, type VaultModalKind } from '@/lib/workspace'
-import { Badge, Button, Field, FormError, inputClass, Modal, Switch } from '@/components/ui'
+import { Badge, Button, Field, FormError, inputClass, Modal, Select, Switch } from '@/components/ui'
 
 /** Shortest vault password Pylora accepts when a vault is encrypted. */
 const MIN_VAULT_PASSWORD = 10
@@ -127,12 +134,31 @@ function CreateVaultDialog({ onClose }: { onClose: () => void }) {
   const [encrypt, setEncrypt] = useState(true)
   const [password, setPassword] = useState('')
   const [remember, setRemember] = useState(true)
+  const [remoteUrl, setRemoteUrl] = useState('')
+  const [remoteTest, setRemoteTest] = useState<GitRemoteTestResult | null>(null)
+  const [testingRemote, setTestingRemote] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
     return () => setPassword('')
   }, [])
+
+  const testRemote = async () => {
+    const url = remoteUrl.trim()
+    if (!url) return
+    setTestingRemote(true)
+    try {
+      setRemoteTest(await api.testGitRemote({ url }))
+    } catch (cause) {
+      setRemoteTest({
+        ok: false,
+        message: cause instanceof Error ? cause.message : String(cause),
+      })
+    } finally {
+      setTestingRemote(false)
+    }
+  }
 
   const submit = async () => {
     const trimmed = name.trim()
@@ -157,7 +183,17 @@ function CreateVaultDialog({ onClose }: { onClose: () => void }) {
         setError(failure)
         return
       }
-      if (next) onClose()
+      if (!next) return
+      if (remoteUrl.trim()) {
+        const attached = await runCaptured(api.setGitRemote(remoteUrl.trim()))
+        if (attached.error) {
+          setError(
+            `Vault created, but the remote could not be attached: ${attached.error} Connect it later from Vault Settings → Git Sync & Remote.`,
+          )
+          return
+        }
+      }
+      onClose()
     } finally {
       setSubmitting(false)
     }
@@ -204,6 +240,39 @@ function CreateVaultDialog({ onClose }: { onClose: () => void }) {
             autoFocus
           />
         </Field>
+
+        <div className="space-y-2">
+          <Field
+            label="Git remote URL (optional)"
+            htmlFor="vault-create-remote"
+            hint="Create an empty private repo on GitHub/GitLab/Gitea first, then paste its SSH git@github.com:org/repo.git or HTTPS URL here. If set, it is attached as origin when the vault is created — you can connect, test, or change it any time later in Vault Settings → Git Sync & Remote."
+          >
+            <div className="flex items-center gap-2">
+              <input
+                id="vault-create-remote"
+                value={remoteUrl}
+                onChange={event => {
+                  setRemoteTest(null)
+                  setRemoteUrl(event.target.value)
+                }}
+                placeholder="git@github.com:acme-infra/pylora-vault.git"
+                className={cn(inputClass, 'mono text-[12px]')}
+                spellCheck={false}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                className="shrink-0"
+                disabled={testingRemote || submitting || !remoteUrl.trim()}
+                onClick={() => void testRemote()}
+              >
+                {testingRemote ? <Loader2 size={13} className="animate-spin" /> : null}
+                Test
+              </Button>
+            </div>
+          </Field>
+          {remoteTest ? <RemoteTestLine result={remoteTest} /> : null}
+        </div>
 
         <div className="flex items-center justify-between gap-4 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5">
           <div className="min-w-0">
@@ -637,35 +706,381 @@ function EncryptVaultDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
-function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
-  const { snapshot, run, runCaptured, openVaultModal } = useWorkspace()
-  const vault = snapshot.activeVault
-  // The snapshot's remote is redacted (`***@`), so it is never pre-filled into
-  // an editable field: only a freshly typed URL can be saved.
-  const currentRemote = vault.gitRemote === 'No remote configured' ? '' : vault.gitRemote
-  const [remote, setRemote] = useState('')
-  const [error, setError] = useState<string | null>(null)
-  const [submitting, setSubmitting] = useState(false)
+/** Inline ok/error line for a remote reachability probe. */
+function RemoteTestLine({ result }: { result: GitRemoteTestResult }) {
+  return (
+    <p
+      role="status"
+      className={cn(
+        'rounded-md border px-3 py-2 text-[11.5px] leading-relaxed',
+        result.ok
+          ? 'border-[var(--green-border)] bg-[var(--green-tint)] text-[var(--green)]'
+          : 'border-[var(--red-border)] bg-[var(--red-tint)] text-[var(--red)]',
+      )}
+    >
+      {result.ok ? 'Connected — ' : 'Connection failed — '}
+      {result.message}
+    </p>
+  )
+}
 
-  const saveRemote = async () => {
-    const nextRemote = remote.trim()
-    if (!nextRemote) {
-      setError('Enter the Git remote URL before saving')
+/** Step-by-step help for pointing a local-only vault at an empty repo. */
+function GitRemoteSetupGuide() {
+  return (
+    <div className="rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5">
+      <p className="text-[12px] font-medium">Setup guide</p>
+      <ol className="mt-1.5 list-decimal space-y-1 pl-5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+        <li>Create an empty private repo on GitHub, GitLab or Gitea (no README or licence files).</li>
+        <li>
+          Copy the SSH <span className="mono">git@github.com:org/repo.git</span> or HTTPS URL.
+        </li>
+        <li>Choose authentication below.</li>
+        <li>Test connection, then Connect &amp; Push.</li>
+      </ol>
+    </div>
+  )
+}
+
+/** System-default vs SSH-key/personal-identity auth editor (overlay-only). */
+function GitAuthFields({
+  mode,
+  onModeChange,
+  personalIdentityId,
+  onPersonalIdentityChange,
+  identityFile,
+  onIdentityFileChange,
+  sshAgentRef,
+  onSshAgentRefChange,
+  personalIdentities,
+}: {
+  mode: GitAuthMode
+  onModeChange: (mode: GitAuthMode) => void
+  personalIdentityId: string
+  onPersonalIdentityChange: (id: string) => void
+  identityFile: string
+  onIdentityFileChange: (value: string) => void
+  sshAgentRef: string
+  onSshAgentRefChange: (value: string) => void
+  personalIdentities: IdentityDto[]
+}) {
+  const modes: { id: GitAuthMode; label: string; description: string }[] = [
+    {
+      id: 'system-default',
+      label: 'System default',
+      description: 'Uses ~/.ssh/config, your active ssh-agent / 1Password SSH agent, or Git credential helper.',
+    },
+    {
+      id: 'ssh-key',
+      label: 'SSH Key / Personal Identity',
+      description: 'Pins one key or personal identity for this vault only.',
+    },
+  ]
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        {modes.map(option => {
+          const selected = mode === option.id
+          return (
+            <button
+              key={option.id}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onModeChange(option.id)}
+              className={cn(
+                'focus-ring flex items-start gap-2.5 rounded-md border px-3 py-2.5 text-left transition-colors',
+                selected
+                  ? 'border-[var(--accent-border)] bg-[var(--accent-tint)]'
+                  : 'border-[var(--border-color)] bg-[var(--bg-canvas)] hover:border-[var(--accent-border)]',
+              )}
+            >
+              {selected ? (
+                <Check size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+              ) : (
+                <KeyRound size={14} className="mt-0.5 shrink-0 text-[var(--text-muted)]" />
+              )}
+              <span className="min-w-0">
+                <span className="block text-[12px] font-medium">{option.label}</span>
+                <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-muted)]">
+                  {option.description}
+                </span>
+              </span>
+            </button>
+          )
+        })}
+      </div>
+      {mode === 'ssh-key' ? (
+        <div className="space-y-3">
+          <Field
+            label="Personal identity"
+            htmlFor="vault-git-auth-identity"
+            hint="Resolved from your local personal identities; the key itself never enters the vault."
+          >
+            <Select
+              id="vault-git-auth-identity"
+              value={personalIdentityId}
+              onValueChange={onPersonalIdentityChange}
+              options={[
+                { value: '', label: 'None — use the key path / ssh-agent ref below' },
+                ...personalIdentities.map(identity => ({
+                  value: identity.id,
+                  label: `${identity.name} (${identity.authMethodLabel})`,
+                })),
+              ]}
+            />
+          </Field>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="SSH key path" htmlFor="vault-git-auth-key" hint="Optional when a personal identity is selected.">
+              <input
+                id="vault-git-auth-key"
+                value={identityFile}
+                onChange={event => onIdentityFileChange(event.target.value)}
+                placeholder="~/.ssh/id_ed25519"
+                className={cn(inputClass, 'mono text-[12px]')}
+                spellCheck={false}
+              />
+            </Field>
+            <Field label="SSH agent ref (optional)" htmlFor="vault-git-auth-agent">
+              <input
+                id="vault-git-auth-agent"
+                value={sshAgentRef}
+                onChange={event => onSshAgentRefChange(event.target.value)}
+                placeholder="ssh-agent://key-name"
+                className={cn(inputClass, 'mono text-[12px]')}
+                spellCheck={false}
+              />
+            </Field>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+const GIT_SYNC_MODE_OPTIONS: { id: GitSyncModeId; label: string }[] = [
+  { id: 'instant', label: 'Instant' },
+  { id: 'manual', label: 'Manual' },
+]
+
+const GIT_AUTO_PULL_OPTIONS: { mins: number; label: string }[] = [
+  { mins: 0, label: 'Off' },
+  { mins: 1, label: '1m' },
+  { mins: 5, label: '5m' },
+  { mins: 15, label: '15m' },
+  { mins: 60, label: '60m' },
+]
+
+function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
+  const { snapshot, run, runCaptured, openVaultModal, confirm } = useWorkspace()
+  const vault = snapshot.activeVault
+  const hasRemote = vault.gitRemote !== '' && vault.gitRemote !== 'No remote configured'
+  const currentRemote = hasRemote ? vault.gitRemote : ''
+
+  const [error, setError] = useState<string | null>(null)
+  const [showSetup, setShowSetup] = useState(false)
+  const [remoteUrl, setRemoteUrl] = useState('')
+  const [pushInitial, setPushInitial] = useState(true)
+  const [testResult, setTestResult] = useState<GitRemoteTestResult | null>(null)
+  const [testing, setTesting] = useState(false)
+  const [configuredTest, setConfiguredTest] = useState<GitRemoteTestResult | null>(null)
+  const [testingConfigured, setTestingConfigured] = useState(false)
+  const [connecting, setConnecting] = useState(false)
+
+  const [authMode, setAuthMode] = useState<GitAuthMode>(vault.gitAuth.mode)
+  const [personalIdentityId, setPersonalIdentityId] = useState(vault.gitAuth.personalIdentityId ?? '')
+  const [identityFile, setIdentityFile] = useState(vault.gitAuth.identityFile ?? '')
+  const [sshAgentRef, setSshAgentRef] = useState(vault.gitAuth.sshAgentRef ?? '')
+  const [savingAuth, setSavingAuth] = useState(false)
+
+  const [syncMode, setSyncMode] = useState<GitSyncModeId>(vault.gitSyncMode)
+  const [autoPullMins, setAutoPullMins] = useState(vault.gitAutoPullMins)
+
+  const authPayload = (): {
+    mode: GitAuthMode
+    identityFile: string | null
+    personalIdentityId: string | null
+    sshAgentRef: string | null
+  } =>
+    authMode === 'system-default'
+      ? { mode: 'system-default', identityFile: null, personalIdentityId: null, sshAgentRef: null }
+      : {
+          mode: 'ssh-key',
+          identityFile: identityFile.trim() || null,
+          personalIdentityId: personalIdentityId || null,
+          sshAgentRef: sshAgentRef.trim() || null,
+        }
+
+  const authDirty =
+    JSON.stringify(authPayload()) !==
+    JSON.stringify({
+      mode: vault.gitAuth.mode,
+      identityFile: vault.gitAuth.identityFile,
+      personalIdentityId: vault.gitAuth.personalIdentityId,
+      sshAgentRef: vault.gitAuth.sshAgentRef,
+    })
+
+  const probe = async (url: string): Promise<GitRemoteTestResult> => {
+    const auth = authPayload()
+    try {
+      return await api.testGitRemote({
+        url,
+        identityFile: auth.mode === 'ssh-key' ? auth.identityFile : null,
+        personalIdentityId: auth.mode === 'ssh-key' ? auth.personalIdentityId : null,
+      })
+    } catch (cause) {
+      return { ok: false, message: cause instanceof Error ? cause.message : String(cause) }
+    }
+  }
+
+  const testSetupRemote = async () => {
+    const url = remoteUrl.trim()
+    if (!url) {
+      setTestResult({ ok: false, message: 'Enter a remote URL first' })
+      return
+    }
+    setTesting(true)
+    try {
+      setTestResult(await probe(url))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const testConfiguredRemote = async () => {
+    setTestingConfigured(true)
+    try {
+      setConfiguredTest(await probe(currentRemote))
+    } finally {
+      setTestingConfigured(false)
+    }
+  }
+
+  const saveAuth = async () => {
+    setError(null)
+    setSavingAuth(true)
+    try {
+      const result = await runCaptured(api.setVaultGitAuth(authPayload()))
+      if (result.error) setError(result.error)
+    } finally {
+      setSavingAuth(false)
+    }
+  }
+
+  const connectRemote = async () => {
+    const url = remoteUrl.trim()
+    if (!url) {
+      setError('Enter the Git remote URL before connecting')
       return
     }
     setError(null)
-    setSubmitting(true)
+    setConnecting(true)
     try {
-      const { snapshot: next, error: failure } = await runCaptured(api.setGitRemote(nextRemote))
-      if (failure) {
-        setError(failure)
+      if (authDirty) {
+        const saved = await runCaptured(api.setVaultGitAuth(authPayload()))
+        if (saved.error) {
+          setError(saved.error)
+          return
+        }
+      }
+      const connected = await runCaptured(api.connectGitRemote(url, pushInitial))
+      if (connected.error) {
+        setError(connected.error)
         return
       }
-      if (next) onClose()
+      setShowSetup(false)
+      setRemoteUrl('')
+      setTestResult(null)
     } finally {
-      setSubmitting(false)
+      setConnecting(false)
     }
   }
+
+  const saveSyncMode = (mode: GitSyncModeId) => {
+    setSyncMode(mode)
+    void run(api.updateVaultGitSync({ gitSyncMode: mode }))
+  }
+
+  const saveAutoPull = (mins: number) => {
+    setAutoPullMins(mins)
+    void run(api.updateVaultGitSync({ gitAutoPullMins: mins }))
+  }
+
+  const authFields = (
+    <GitAuthFields
+      mode={authMode}
+      onModeChange={setAuthMode}
+      personalIdentityId={personalIdentityId}
+      onPersonalIdentityChange={setPersonalIdentityId}
+      identityFile={identityFile}
+      onIdentityFileChange={setIdentityFile}
+      sshAgentRef={sshAgentRef}
+      onSshAgentRefChange={setSshAgentRef}
+      personalIdentities={snapshot.identities.personalIdentities}
+    />
+  )
+
+  const setupPanel = (
+    <div className="space-y-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-3 py-3">
+      <GitRemoteSetupGuide />
+      <Field
+        label="Remote URL (origin)"
+        htmlFor="vault-git-remote-url"
+        hint="Credentials in the URL are redacted before they reach the UI."
+      >
+        <input
+          id="vault-git-remote-url"
+          value={remoteUrl}
+          onChange={event => {
+            setError(null)
+            setTestResult(null)
+            setRemoteUrl(event.target.value)
+          }}
+          placeholder="git@github.com:acme-infra/pylora-vault.git"
+          className={cn(inputClass, 'mono text-[12px]')}
+          spellCheck={false}
+        />
+      </Field>
+      <div>
+        <p className="text-xs font-medium text-[var(--text-muted)]">Git Authentication</p>
+        <p className="mb-2 mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+          Stored locally in your overlay — never committed to Git.
+        </p>
+        {authFields}
+      </div>
+      <label className="flex cursor-pointer items-center gap-2 text-[12.5px]">
+        <input
+          type="checkbox"
+          checked={pushInitial}
+          onChange={event => setPushInitial(event.target.checked)}
+          className="h-4 w-4 accent-[var(--accent)]"
+        />
+        Push initial commit
+      </label>
+      {testResult ? <RemoteTestLine result={testResult} /> : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={testing || connecting || !remoteUrl.trim()}
+          onClick={() => void testSetupRemote()}
+        >
+          {testing ? <Loader2 size={13} className="animate-spin" /> : null}
+          Test connection
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={connecting || testing || !remoteUrl.trim() || vault.locked}
+          onClick={() => void connectRemote()}
+        >
+          {connecting ? <Loader2 size={13} className="animate-spin" /> : <GitBranch size={13} />}
+          {connecting ? 'Connecting…' : 'Connect Remote'}
+        </Button>
+        {vault.locked ? (
+          <span className="text-[11px] text-[var(--text-muted)]">Unlock the vault to connect a remote.</span>
+        ) : null}
+      </div>
+    </div>
+  )
 
   return (
     <Modal
@@ -678,19 +1093,9 @@ function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
       icon={<ShieldCheck size={16} />}
       size="md"
       footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            Close
-          </Button>
-          <SubmitButton
-            submitting={submitting}
-            label="Save remote"
-            busyLabel="Saving…"
-            icon={<GitBranch size={14} />}
-            disabled={!remote.trim()}
-            onClick={() => void saveRemote()}
-          />
-        </>
+        <Button variant="ghost" onClick={onClose}>
+          Close
+        </Button>
       }
     >
       <div className="space-y-4">
@@ -733,36 +1138,191 @@ function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
           />
         </Field>
 
-        <Field
-          label="Current remote (origin)"
-          htmlFor="vault-remote-current"
-          hint="Credentials in the URL are redacted before they reach the UI."
-        >
-          <input
-            id="vault-remote-current"
-            value={currentRemote || 'No remote configured'}
-            readOnly
-            className={cn(inputClass, 'mono text-[11px] text-[var(--text-muted)]')}
-          />
-        </Field>
+        <section className="space-y-3">
+          <h3 className="flex items-center gap-1.5 text-[13px] font-semibold">
+            <GitBranch size={14} className="text-[var(--accent)]" />
+            Git Sync &amp; Remote
+          </h3>
 
-        <Field
-          label="New Git remote (origin)"
-          htmlFor="vault-remote"
-          hint="Leave empty to keep the current remote; a new URL replaces origin."
-        >
-          <input
-            id="vault-remote"
-            value={remote}
-            onChange={event => {
-              setError(null)
-              setRemote(event.target.value)
-            }}
-            placeholder="git@github.com:acme-infra/pylora-vault.git"
-            className={cn(inputClass, 'mono text-[12px]')}
-            spellCheck={false}
-          />
-        </Field>
+          {hasRemote ? (
+            <div className="space-y-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="mono min-w-0 flex-1 truncate text-[12px]" title={currentRemote}>
+                  {currentRemote}
+                </span>
+                <Badge tone="green">Connected</Badge>
+                <Badge tone={vault.workingTreeSummary === 'Working tree clean' ? 'neutral' : 'amber'}>
+                  {vault.workingTreeSummary}
+                </Badge>
+              </div>
+              {configuredTest ? <RemoteTestLine result={configuredTest} /> : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    void run(api.gitSyncNow())
+                  }}
+                >
+                  <RefreshCcw size={13} />
+                  Sync now
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={testingConfigured}
+                  onClick={() => void testConfiguredRemote()}
+                >
+                  {testingConfigured ? <Loader2 size={13} className="animate-spin" /> : null}
+                  Test
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={showSetup}
+                  onClick={() => setShowSetup(open => !open)}
+                >
+                  Change remote
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-[var(--red)] hover:bg-[var(--red-tint)]"
+                  disabled={vault.locked}
+                  onClick={() =>
+                    confirm({
+                      title: 'Disconnect Git remote?',
+                      description:
+                        'Origin is removed from this vault. The vault stays on this machine and remains fully usable local-only; reconnect any time from Vault Settings.',
+                      confirmLabel: 'Disconnect',
+                      tone: 'danger',
+                      action: async () => {
+                        await run(api.removeGitRemote())
+                      },
+                    })
+                  }
+                >
+                  Disconnect
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-dashed border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-3">
+              <p className="min-w-0 text-[12.5px]">
+                <span className="font-medium">Local-only vault</span>
+                <span className="block text-[11.5px] text-[var(--text-muted)]">
+                  Not connected to a Git remote — nothing syncs until you connect one.
+                </span>
+              </p>
+              <Button
+                variant="primary"
+                size="sm"
+                className="shrink-0"
+                aria-expanded={showSetup}
+                onClick={() => setShowSetup(open => !open)}
+              >
+                <GitBranch size={13} />
+                Connect Git Remote…
+              </Button>
+            </div>
+          )}
+
+          {showSetup ? setupPanel : null}
+
+          {hasRemote && !showSetup ? (
+            <div className="space-y-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-3 py-3">
+              <div>
+                <p className="text-[12.5px] font-medium">Git Authentication</p>
+                <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                  Stored locally in your overlay — never committed to Git.
+                </p>
+              </div>
+              {authFields}
+              <div className="flex items-center justify-end">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!authDirty || savingAuth}
+                  onClick={() => void saveAuth()}
+                >
+                  {savingAuth ? <Loader2 size={13} className="animate-spin" /> : null}
+                  {savingAuth ? 'Saving…' : 'Save authentication'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="space-y-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-3 py-3">
+            <div>
+              <p className="text-[12.5px] font-medium">Per-Vault Sync Settings</p>
+              <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                Saved to <span className="mono">vault.json</span> for this vault only — teammates
+                keep their own choices locally. Every edit is committed locally either way.
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-medium text-[var(--text-muted)]">Sync mode</p>
+              <div className="mt-1.5 grid grid-cols-2 gap-2">
+                {GIT_SYNC_MODE_OPTIONS.map(option => {
+                  const selected = syncMode === option.id
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      disabled={vault.locked}
+                      aria-pressed={selected}
+                      onClick={() => saveSyncMode(option.id)}
+                      className={cn(
+                        'focus-ring flex items-center gap-2 rounded-md border px-3 py-2 text-left text-[12px] font-medium transition-colors disabled:opacity-50',
+                        selected
+                          ? 'border-[var(--accent-border)] bg-[var(--accent-tint)]'
+                          : 'border-[var(--border-color)] bg-[var(--bg-canvas)] hover:border-[var(--accent-border)]',
+                      )}
+                    >
+                      {selected ? (
+                        <Check size={13} className="shrink-0 text-[var(--accent)]" />
+                      ) : (
+                        <GitBranch size={13} className="shrink-0 text-[var(--text-muted)]" />
+                      )}
+                      {option.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                Instant pulls and pushes right after every vault edit; Manual only syncs when you
+                press Sync.
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-medium text-[var(--text-muted)]">Auto-pull interval</p>
+              <div className="mt-1.5 flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-0.5">
+                {GIT_AUTO_PULL_OPTIONS.map(option => (
+                  <button
+                    key={option.mins}
+                    type="button"
+                    disabled={vault.locked}
+                    aria-pressed={autoPullMins === option.mins}
+                    onClick={() => saveAutoPull(option.mins)}
+                    className={cn(
+                      'focus-ring h-8 flex-1 rounded px-2 text-[11.5px] font-medium transition-colors disabled:opacity-50',
+                      autoPullMins === option.mins
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {vault.locked ? (
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Unlock the vault to change sync settings.
+              </p>
+            ) : null}
+          </div>
+        </section>
 
         <div className="flex items-center justify-between gap-4 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5">
           <div className="min-w-0">
