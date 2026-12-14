@@ -401,7 +401,12 @@ impl GitInvocation {
         ]))
     }
 
-    /// `git clone -- <url> <destination>`
+    /// `git -c core.autocrlf=false clone --config core.autocrlf=false -- <url> <destination>`
+    ///
+    /// `core.autocrlf=false` is pinned both for the invocation itself (so the
+    /// initial checkout on Windows stays LF) and via `clone --config` (so it
+    /// is persisted in the new repo's `.git/config`); pinning only after the
+    /// clone would be too late for that first checkout.
     ///
     /// # Errors
     ///
@@ -415,7 +420,11 @@ impl GitInvocation {
             .filter(|path| !path.is_empty())
             .ok_or_else(|| GitError::InvalidArgument(destination.to_string_lossy().into_owned()))?;
         Ok(self.clone().with_args([
+            "-c".to_owned(),
+            "core.autocrlf=false".to_owned(),
             "clone".to_owned(),
+            "--config".to_owned(),
+            "core.autocrlf=false".to_owned(),
             PATHSPEC_SEPARATOR.to_owned(),
             url.to_owned(),
             destination.to_owned(),
@@ -1389,7 +1398,16 @@ mod tests {
             .expect("clone");
         assert_eq!(
             args(&clone),
-            ["clone", "--", "https://example.com/vault.git", "/tmp/vault"]
+            [
+                "-c",
+                "core.autocrlf=false",
+                "clone",
+                "--config",
+                "core.autocrlf=false",
+                "--",
+                "https://example.com/vault.git",
+                "/tmp/vault"
+            ]
         );
         assert_eq!(clone.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
 

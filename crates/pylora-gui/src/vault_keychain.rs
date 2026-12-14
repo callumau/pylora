@@ -31,6 +31,10 @@ pub fn store_vault_passphrase(
     vault_name: &str,
     secret: &SecretString,
 ) -> Result<(), String> {
+    // Only the Linux `secret-tool` label uses the vault name; macOS/Windows
+    // key items by vault ID alone.
+    #[cfg(not(target_os = "linux"))]
+    let _ = vault_name;
     #[cfg(target_os = "linux")]
     {
         store_linux(vault_id, vault_name, secret)
@@ -518,7 +522,7 @@ fn delete_windows(vault_id: Uuid) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use super::*;
 
     /// The account attribute is always the vault's UUID string.

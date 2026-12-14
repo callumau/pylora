@@ -145,8 +145,9 @@ impl GitRepo {
     /// The destination's parent is created with `0700` before cloning and the
     /// clone itself is restricted to `0700` afterwards on Unix, so a vault is
     /// never readable by other local users. Git is pinned to
-    /// `core.autocrlf=false` locally so canonical LF vault JSON survives the
-    /// checkout.
+    /// `core.autocrlf=false` for the clone itself (see
+    /// [`GitInvocation::clone_repo`]) so canonical LF vault JSON survives the
+    /// initial checkout on Windows, and re-pinned locally below.
     ///
     /// # Errors
     ///
