@@ -380,9 +380,14 @@ fn probe_ssh_algorithms_inner(
             .arg("-o")
             .arg("PreferredAuthentications=none")
             .arg("-o")
+            .arg("PubkeyAuthentication=no")
+            .arg("-o")
+            .arg("IdentityAgent=none")
+            .arg("-o")
             .arg(format!("KexAlgorithms={kex}"))
             .arg("-o")
-            .arg(format!("Ciphers={ciphers}"));
+            .arg(format!("Ciphers={ciphers}"))
+            .env_remove("SSH_AUTH_SOCK");
 
         if let Some(host_key) = host_key {
             command
