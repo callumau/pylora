@@ -18,11 +18,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use pylora_core::{CoreError, ValidationError, validate_hostname};
 
 /// SSH port used when the caller does not specify one.
 const DEFAULT_SSH_PORT: u16 = 22;
+
+/// A DH-GEX handshake at or above this duration is retried on the next rung.
+const SLOW_DH_GEX_THRESHOLD: Duration = Duration::from_secs(2);
 
 /// Ordered security tiers, highest assurance first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -190,11 +194,26 @@ pub fn validate_ssh_algorithm_list(field: &'static str, value: &str) -> Result<(
     Ok(())
 }
 
+/// True for `ssh -v` diagnostic lines (`debug1:` … `debug3:`).
+///
+/// These are attacker-influenced: the remote version banner is echoed verbatim
+/// into `debug1: Remote protocol version 2.0, remote software version …`, so it
+/// must never be scanned for handshake outcome or algorithm markers.
+fn is_debug_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    ["debug1:", "debug2:", "debug3:"].iter().any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
 /// Classify a probe's stderr into a handshake outcome.
 ///
 /// Negotiation failures win over authentication markers because a server may
-/// print both in one session. Anything else (refused, timed out, DNS failure)
-/// means the host is unreachable.
+/// print both in one session. `debug*` diagnostic lines are ignored so a
+/// hostile remote banner cannot spoof either marker. Anything else (refused,
+/// timed out, DNS failure) means the host is unreachable.
 #[must_use]
 pub fn classify_ssh_probe_stderr(stderr: &str) -> HandshakeOutcome {
     const MISMATCH_MARKERS: [&str; 10] = [
@@ -218,7 +237,12 @@ pub fn classify_ssh_probe_stderr(stderr: &str) -> HandshakeOutcome {
         "authenticity of host",
     ];
 
-    let haystack = stderr.to_ascii_lowercase();
+    let haystack = stderr
+        .lines()
+        .filter(|line| !is_debug_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
     if MISMATCH_MARKERS
         .iter()
         .any(|marker| haystack.contains(marker))
@@ -232,6 +256,21 @@ pub fn classify_ssh_probe_stderr(stderr: &str) -> HandshakeOutcome {
         return HandshakeOutcome::Negotiated;
     }
     HandshakeOutcome::Unreachable
+}
+
+/// Extract the negotiated KEX algorithm from `ssh -v` stderr
+/// (`debug1: kex: algorithm: <name>`).
+#[must_use]
+pub fn parse_negotiated_kex(stderr: &str) -> Option<&str> {
+    const PREFIX: &str = "debug1: kex: algorithm:";
+    stderr.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let head = trimmed.get(..PREFIX.len())?;
+        if !head.eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        trimmed[PREFIX.len()..].split_whitespace().next()
+    })
 }
 
 /// List the algorithms this local `ssh` client supports for `kind`
@@ -354,6 +393,7 @@ fn probe_ssh_algorithms_inner(
     };
 
     let mut last_stderr = String::new();
+    let mut slow_gex_fallback: Option<(SshProbeResult, Duration, String)> = None;
 
     for profile in probe_profiles(include_legacy) {
         let Some(kex) = local_list(profile.kex_algorithms, kex_supported.as_ref()) else {
@@ -371,6 +411,7 @@ fn probe_ssh_algorithms_inner(
 
         let mut command = Command::new("ssh");
         command
+            .arg("-v")
             .arg("-F")
             .arg("/dev/null")
             .arg("-o")
@@ -407,31 +448,77 @@ fn probe_ssh_algorithms_inner(
             .arg(host)
             .stdin(Stdio::null());
 
-        let output = command.output().map_err(|error| {
-            CoreError::Adapter(format!("failed to run ssh probe for '{host}': {error}"))
-        })?;
+        let started = Instant::now();
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(error) => {
+                if let Some((fallback, _, _)) = slow_gex_fallback {
+                    return Ok(fallback);
+                }
+                return Err(CoreError::Adapter(format!(
+                    "failed to run ssh probe for '{host}': {error}"
+                )));
+            }
+        };
+        let elapsed = started.elapsed();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(line) = stderr.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        if let Some(line) = stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty() && !is_debug_line(line))
+        {
             last_stderr = line.to_owned();
         }
 
         match classify_ssh_probe_stderr(&stderr) {
             HandshakeOutcome::Negotiated => {
-                return Ok(SshProbeResult {
+                let mut result = SshProbeResult {
                     host: host.to_owned(),
                     port,
                     profile: profile.clone(),
                     warnings: profile.warning.iter().map(|w| (*w).to_owned()).collect(),
-                });
+                };
+
+                if let Some((fallback, slow_elapsed, slow_kex)) = slow_gex_fallback.take() {
+                    if elapsed < slow_elapsed / 2 || elapsed < Duration::from_secs(1) {
+                        result.warnings.push(format!(
+                            "Slow DH-GEX ({slow_kex}) took {:.1}s on this device; selected {} ({:.1}s) for faster login.",
+                            slow_elapsed.as_secs_f32(),
+                            profile.tier.as_str(),
+                            elapsed.as_secs_f32()
+                        ));
+                        return Ok(result);
+                    }
+                    return Ok(fallback);
+                }
+
+                if elapsed >= SLOW_DH_GEX_THRESHOLD
+                    && let Some(kex) = parse_negotiated_kex(&stderr)
+                    && kex.contains("group-exchange")
+                {
+                    slow_gex_fallback = Some((result, elapsed, kex.to_owned()));
+                    continue;
+                }
+
+                return Ok(result);
             }
             HandshakeOutcome::Unreachable => {
-                let detail = stderr.lines().next().unwrap_or("").trim();
+                if let Some((fallback, _, _)) = slow_gex_fallback {
+                    return Ok(fallback);
+                }
+                // `-v` puts the `OpenSSH_...` version banner first, so report
+                // the last non-empty non-debug line instead.
                 return Err(CoreError::Adapter(format!(
-                    "host unreachable: {host}:{port}: {detail}"
+                    "host unreachable: {host}:{port}: {}",
+                    last_stderr.trim()
                 )));
             }
             HandshakeOutcome::AlgorithmMismatch => {}
         }
+    }
+
+    if let Some((fallback, _, _)) = slow_gex_fallback {
+        return Ok(fallback);
     }
 
     Err(CoreError::Adapter(if last_stderr.is_empty() {
@@ -628,6 +715,125 @@ mod tests {
             classify_ssh_probe_stderr("ssh: Could not resolve hostname nope.invalid"),
             HandshakeOutcome::Unreachable
         );
+    }
+
+    #[test]
+    fn parses_negotiated_kex_from_verbose_stderr() {
+        let legacy_stderr = "\
+OpenSSH_9.6p1, OpenSSL 3.0.13 30 Jan 2024\n\
+debug1: Reading configuration data /dev/null\n\
+debug1: Connecting to 192.168.1.8 [192.168.1.8] port 22.\n\
+debug1: Connection established.\n\
+debug1: Local version string SSH-2.0-OpenSSH_9.6p1\n\
+debug1: Remote protocol version 2.0, remote software version OpenSSH_7.4\n\
+debug1: Authenticating to 192.168.1.8:22 as 'admin'\n\
+debug1: SSH2_MSG_KEXINIT sent\n\
+debug1: SSH2_MSG_KEXINIT received\n\
+debug1: kex: algorithm: diffie-hellman-group-exchange-sha1\n\
+debug1: kex: host key algorithm: ssh-rsa\n\
+debug1: kex: server->client cipher: aes128-cbc MAC: hmac-sha1 compression: none\n\
+debug1: SSH2_MSG_KEX_DH_GEX_REQUEST(1024<2048<8192) sent\n";
+        assert_eq!(
+            parse_negotiated_kex(legacy_stderr),
+            Some("diffie-hellman-group-exchange-sha1")
+        );
+
+        let pqc_stderr = "\
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026\n\
+debug1: Reading configuration data /dev/null\n\
+debug1: Connecting to 10.0.0.5 [10.0.0.5] port 22.\n\
+debug1: Connection established.\n\
+debug1: Remote protocol version 2.0, remote software version OpenSSH_10.6p2\n\
+debug1: SSH2_MSG_KEXINIT sent\n\
+debug1: SSH2_MSG_KEXINIT received\n\
+debug1: kex: algorithm: mlkem768x25519-sha256\n\
+debug1: kex: host key algorithm: ssh-ed25519\n\
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none\n";
+        assert_eq!(
+            parse_negotiated_kex(pqc_stderr),
+            Some("mlkem768x25519-sha256")
+        );
+
+        // Case-insensitive marker and surrounding whitespace.
+        assert_eq!(
+            parse_negotiated_kex("debug1: KEX: Algorithm:   curve25519-sha256  \n"),
+            Some("curve25519-sha256")
+        );
+
+        assert_eq!(parse_negotiated_kex(""), None);
+        assert_eq!(
+            parse_negotiated_kex(
+                "OpenSSH_9.6p1, OpenSSL 3.0.13\n\
+debug1: Connecting to 192.0.2.1 [192.0.2.1] port 22.\n\
+ssh: connect to host 192.0.2.1 port 22: Connection refused\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_negotiated_kex("debug1: kex: host key algorithm: ssh-ed25519"),
+            None
+        );
+        assert_eq!(parse_negotiated_kex("debug1: kex: algorithm:   "), None);
+    }
+
+    #[test]
+    fn verbose_stderr_for_unreachable_hosts_stays_unreachable() {
+        let refused = "\
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026\n\
+debug1: Reading configuration data /dev/null\n\
+Pseudo-terminal will not be allocated because stdin is not a terminal.\n\
+debug1: no pubkey loaded from /home/user/.ssh/id_ed25519\n\
+debug1: identity file /home/user/.ssh/id_ed25519 type -1\n\
+debug1: Connecting to 127.0.0.1 [127.0.0.1] port 65001.\n\
+debug1: connect to address 127.0.0.1 port 65001: Connection refused\n\
+ssh: connect to host 127.0.0.1 port 65001: Connection refused\n";
+        assert_eq!(
+            classify_ssh_probe_stderr(refused),
+            HandshakeOutcome::Unreachable
+        );
+
+        let timed_out = "\
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026\n\
+debug1: Reading configuration data /dev/null\n\
+debug1: Connecting to 192.0.2.1 [192.0.2.1] port 22.\n\
+debug1: connect to address 192.0.2.1 port 22: Connection timed out\n\
+ssh: connect to host 192.0.2.1 port 22: Connection timed out\n";
+        assert_eq!(
+            classify_ssh_probe_stderr(timed_out),
+            HandshakeOutcome::Unreachable
+        );
+    }
+
+    #[test]
+    fn ignores_spoofed_remote_banner_in_classification() {
+        let spoofed_auth = "\
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026\n\
+debug1: Reading configuration data /dev/null\n\
+debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6 authentication\n\
+debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6 permission denied\n\
+debug1: connect to address 192.0.2.1 port 22: Connection reset by peer\n\
+ssh: connect to host 192.0.2.1 port 22: Connection reset by peer\n";
+        assert_eq!(
+            classify_ssh_probe_stderr(spoofed_auth),
+            HandshakeOutcome::Unreachable
+        );
+    }
+
+    #[test]
+    fn ignores_spoofed_remote_banner_in_negotiated_kex() {
+        let spoofed_with_real = "\
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026\n\
+debug1: Remote protocol version 2.0, remote software version foo kex: algorithm: diffie-hellman-group-exchange-sha1\n\
+debug1: kex: algorithm: curve25519-sha256\n";
+        assert_eq!(
+            parse_negotiated_kex(spoofed_with_real),
+            Some("curve25519-sha256")
+        );
+
+        let spoofed_only = "\
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026\n\
+debug1: Remote protocol version 2.0, remote software version foo kex: algorithm: diffie-hellman-group-exchange-sha1\n";
+        assert_eq!(parse_negotiated_kex(spoofed_only), None);
     }
 
     #[test]
