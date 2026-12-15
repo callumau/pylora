@@ -1210,6 +1210,7 @@ pub async fn list_secret_items(scheme: String) -> Result<Vec<SecretCatalogItemDt
             | "dashlane"
             | "doppler"
             | "infisical"
+            | "keepassxc"
     ) {
         return Err(format!("unknown secret provider '{scheme}'"));
     }
