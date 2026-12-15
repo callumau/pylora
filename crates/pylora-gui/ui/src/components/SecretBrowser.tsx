@@ -26,6 +26,7 @@ const SCHEMES = [
   { id: 'dashlane', label: 'Dashlane' },
   { id: 'doppler', label: 'Doppler' },
   { id: 'infisical', label: 'Infisical' },
+  { id: 'keepassxc', label: 'KeePassXC' },
 ]
 
 const ATTRIBUTES = [
@@ -114,6 +115,8 @@ export default function SecretBrowser({
   const [selected, setSelected] = useState<SecretCatalogItemDto | null>(null)
   const [attribute, setAttribute] = useState<AttributeId>('password')
   const [custom, setCustom] = useState('')
+  const [kdbxPath, setKdbxPath] = useState('')
+  const [kdbxEntry, setKdbxEntry] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
   const loadSeqRef = useRef(0)
 
@@ -130,7 +133,7 @@ export default function SecretBrowser({
 
   const load = useCallback(async (nextScheme: string) => {
     const seq = ++loadSeqRef.current
-    if (!nextScheme) {
+    if (!nextScheme || nextScheme === 'keepassxc') {
       setItems([])
       setError(null)
       setLoading(false)
@@ -168,6 +171,20 @@ export default function SecretBrowser({
   }, [open, scheme])
 
   useEffect(() => {
+    if (!open || scheme !== 'keepassxc') return
+    if (currentRef.startsWith('keepassxc://')) {
+      const [path = '', entry = ''] = currentRef
+        .slice('keepassxc://'.length)
+        .split('#')
+      setKdbxPath(path)
+      setKdbxEntry(entry)
+    } else {
+      setKdbxPath('')
+      setKdbxEntry('')
+    }
+  }, [open, scheme, currentRef])
+
+  useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = 0
     }
@@ -191,9 +208,14 @@ export default function SecretBrowser({
     })
   }, [items, query])
 
-  const reference = selected
-    ? buildReference(selected, scheme, attribute, custom)
-    : null
+  const reference =
+    scheme === 'keepassxc'
+      ? kdbxPath.trim() && kdbxEntry.trim() && !kdbxPath.trim().startsWith('-') && !kdbxEntry.trim().startsWith('-')
+        ? `keepassxc://${kdbxPath.trim()}#${kdbxEntry.trim()}`
+        : null
+      : selected
+        ? buildReference(selected, scheme, attribute, custom)
+        : null
 
   return (
     <>
@@ -274,6 +296,47 @@ export default function SecretBrowser({
             ) : null}
           </div>
 
+          {scheme === 'keepassxc' ? (
+            <div className="space-y-2.5">
+              <div className="space-y-1">
+                <label
+                  htmlFor="secret-browser-kdbx-path"
+                  className="block text-[11.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Database path
+                </label>
+                <input
+                  id="secret-browser-kdbx-path"
+                  value={kdbxPath}
+                  onChange={event => setKdbxPath(event.target.value)}
+                  placeholder="~/vaults/infra.kdbx"
+                  className={cn(inputClass, 'mono text-[12px]')}
+                  spellCheck={false}
+                />
+              </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="secret-browser-kdbx-entry"
+                  className="block text-[11.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Entry path
+                </label>
+                <input
+                  id="secret-browser-kdbx-entry"
+                  value={kdbxEntry}
+                  onChange={event => setKdbxEntry(event.target.value)}
+                  placeholder="Bastions/prod-bastion-1"
+                  className={cn(inputClass, 'mono text-[12px]')}
+                  spellCheck={false}
+                />
+              </div>
+              <p className="text-[10.5px] leading-snug text-[var(--text-muted)]">
+                KeePassXC CLI resolves entries by database file and entry path
+                (keepassxc://&lt;db_path&gt;#&lt;entry&gt;). Neither field may start with '-'.
+              </p>
+            </div>
+          ) : (
+          <>
           <div className="relative">
             <Search
               size={12}
@@ -365,8 +428,10 @@ export default function SecretBrowser({
               </div>
             )}
           </div>
+          </>
+          )}
 
-          {takesAttribute(scheme) ? (
+          {scheme === 'keepassxc' ? null : takesAttribute(scheme) ? (
             <div className="flex flex-wrap items-center gap-1">
               {ATTRIBUTES.map(row => (
                 <button
@@ -389,7 +454,7 @@ export default function SecretBrowser({
               {scheme} references resolve to the whole item — no attribute segment.
             </p>
           )}
-          {takesAttribute(scheme) && attribute === 'custom' ? (
+          {scheme !== 'keepassxc' && takesAttribute(scheme) && attribute === 'custom' ? (
             <input
               value={custom}
               onChange={event => setCustom(event.target.value)}

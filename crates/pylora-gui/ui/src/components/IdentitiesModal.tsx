@@ -478,8 +478,8 @@ export default function IdentitiesModal({
                   htmlFor="identity-secret"
                   hint={
                     authMethod === 'ssh-key'
-                      ? 'Optional — op://, keychain://'
-                      : 'op://, keychain://, ssh-agent://'
+                      ? 'Optional — op://, keepassxc://, keychain://'
+                      : 'op://, keepassxc://, keychain://, ssh-agent://'
                   }
                 >
                   <div className="flex items-center gap-1.5">

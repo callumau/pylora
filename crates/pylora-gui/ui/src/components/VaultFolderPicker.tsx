@@ -53,6 +53,13 @@ export default function VaultFolderPicker({
 }: VaultFolderPickerProps) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const [menuStyle, setMenuStyle] = useState<{
+    top: number
+    left: number
+    width: number
+    maxHeight: number
+  } | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -63,6 +70,36 @@ export default function VaultFolderPicker({
     }
     document.addEventListener('mousedown', onPointerDown)
     return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const updatePosition = () => {
+      const trigger = triggerRef.current
+      if (!trigger) return
+      const rect = trigger.getBoundingClientRect()
+      const gap = 6
+      const viewportPadding = 12
+      const spaceBelow = window.innerHeight - rect.bottom - gap - viewportPadding
+      const spaceAbove = rect.top - gap - viewportPadding
+      let top: number
+      let maxHeight: number
+      if (spaceBelow >= 180 || spaceBelow >= spaceAbove) {
+        top = rect.bottom + gap
+        maxHeight = Math.max(120, Math.min(340, spaceBelow))
+      } else {
+        maxHeight = Math.max(120, Math.min(340, spaceAbove))
+        top = Math.max(viewportPadding, rect.top - gap - maxHeight)
+      }
+      setMenuStyle({ top, left: rect.left, width: rect.width, maxHeight })
+    }
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, { capture: true })
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, { capture: true })
+    }
   }, [open])
 
   const pick = (vaultRoot: string, folderId: string | null) => {
@@ -85,6 +122,7 @@ export default function VaultFolderPicker({
       }}
     >
       <button
+        ref={triggerRef}
         id={id}
         type="button"
         disabled={disabled}
@@ -117,7 +155,8 @@ export default function VaultFolderPicker({
         <div
           role="listbox"
           aria-label="Vault and folder"
-          className="animate-content mt-1.5 max-h-[340px] overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-1.5 shadow-[var(--shadow-panel)]"
+          style={menuStyle ?? undefined}
+          className="animate-content fixed z-[80] overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-1.5 shadow-[var(--shadow-panel)]"
         >
           {vaultTrees.length === 0 ? (
             <p className="px-2.5 py-2 text-[12px] text-[var(--text-muted)]">
