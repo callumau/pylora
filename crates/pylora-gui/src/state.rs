@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
@@ -30,7 +30,7 @@ use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, ReuseOutcome,
     SessionBroker, SshConfigDiscovery, SshProtocolAdapter, TerminalKind, VncProtocolAdapter,
     detect_available_terminals, discover_local_ssh_keys, enable_rdp_stdin_password,
-    launch_in_terminal, spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
+    launch_in_terminal, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
@@ -518,6 +518,107 @@ pub fn protocol_label(protocol: &ProtocolKind) -> &str {
         ProtocolKind::Vnc => "VNC",
         ProtocolKind::Custom(name) => name.as_str(),
     }
+}
+
+/// OS-specific install hint when a protocol client binary is missing.
+#[cfg(target_os = "macos")]
+fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
+    match protocol {
+        ProtocolKind::Rdp => {
+            format!("RDP client '{program}' not found — install with: brew install freerdp")
+        }
+        ProtocolKind::Vnc => format!(
+            "VNC client '{program}' not found — install with: brew install --cask tigervnc-viewer"
+        ),
+        ProtocolKind::Ssh => format!(
+            "SSH client '{program}' not found — install Xcode Command Line Tools (xcode-select --install)"
+        ),
+        ProtocolKind::Custom(_) => format!("client '{program}' not found on PATH"),
+    }
+}
+
+/// OS-specific install hint when a protocol client binary is missing.
+#[cfg(target_os = "linux")]
+fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
+    match protocol {
+        ProtocolKind::Rdp => format!(
+            "RDP client '{program}' not found — install FreeRDP (e.g. freerdp / freerdp3-x11)"
+        ),
+        ProtocolKind::Vnc => {
+            format!("VNC client '{program}' not found — install TigerVNC (vncviewer)")
+        }
+        ProtocolKind::Ssh => format!("SSH client '{program}' not found — install openssh-client"),
+        ProtocolKind::Custom(_) => format!("client '{program}' not found on PATH"),
+    }
+}
+
+/// OS-specific install hint when a protocol client binary is missing.
+#[cfg(target_os = "windows")]
+fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
+    match protocol {
+        ProtocolKind::Rdp => {
+            format!("RDP client '{program}' not found — install FreeRDP (wfreerdp)")
+        }
+        ProtocolKind::Vnc => {
+            format!("VNC client '{program}' not found — install TigerVNC (vncviewer.exe)")
+        }
+        ProtocolKind::Ssh => format!(
+            "SSH client '{program}' not found — enable OpenSSH Client in Windows Optional Features"
+        ),
+        ProtocolKind::Custom(_) => format!("client '{program}' not found on PATH"),
+    }
+}
+
+/// Generic install hint for platforms without a specific package manager.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
+    let _ = protocol;
+    format!("client '{program}' not found on PATH")
+}
+
+/// Whether `program` resolves to an existing file as an absolute/relative path
+/// or through `PATH`.
+fn program_available(program: &str) -> bool {
+    if program.is_empty() {
+        return true;
+    }
+    let path = Path::new(program);
+    if path.is_absolute() || program.contains('/') || program.contains('\\') {
+        return path.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    let found = std::env::split_paths(&path_var)
+        .any(|dir| dir.join(program).is_file() || dir.join(format!("{program}.exe")).is_file());
+    #[cfg(not(target_os = "windows"))]
+    let found = std::env::split_paths(&path_var).any(|dir| dir.join(program).is_file());
+    found
+}
+
+/// Map a failed client spawn into a user-facing install hint when the binary
+/// is missing.
+fn spawn_error(protocol: ProtocolKind, program: &str, error: &std::io::Error) -> CoreError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        CoreError::Adapter(missing_client_hint(protocol, program))
+    } else {
+        CoreError::Adapter(format!("failed to spawn '{program}': {error}"))
+    }
+}
+
+/// Spawn a client launch spec directly, without a shell.
+fn spawn_detached(protocol: ProtocolKind, spec: &LaunchSpec) -> Result<Child, CoreError> {
+    if spec.program.is_empty() {
+        return Err(CoreError::Adapter(
+            "launch spec has no program to spawn".to_owned(),
+        ));
+    }
+    Command::new(&spec.program)
+        .args(&spec.args)
+        .envs(&spec.env)
+        .spawn()
+        .map_err(|error| spawn_error(protocol, &spec.program, &error))
 }
 
 /// Sort sibling folders by manual `sort_order`, then case-insensitively by name.
@@ -6956,8 +7057,8 @@ impl AppState {
             ProtocolKind::Ssh => SshProtocolAdapter
                 .build_launch_spec(conn, &layers)
                 .and_then(|inner| GhosttyAdapter.wrap_command(&inner, Some(&conn.name))),
-            ProtocolKind::Rdp => RdpProtocolAdapter::default().build_launch_spec(conn, &layers),
-            ProtocolKind::Vnc => VncProtocolAdapter::default().build_launch_spec(conn, &layers),
+            ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(conn, &layers),
+            ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(conn, &layers),
             ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
                 "no launcher adapter for custom protocol '{name}'"
             ))),
@@ -7660,6 +7761,12 @@ impl AppState {
         match &conn.protocol {
             ProtocolKind::Ssh => {
                 let mut spec = SshProtocolAdapter.build_launch_spec(conn, &layers)?;
+                if !program_available(&spec.program) {
+                    return Err(CoreError::Adapter(missing_client_hint(
+                        ProtocolKind::Ssh,
+                        &spec.program,
+                    )));
+                }
                 spec = self.wrap_with_session_recording(conn, spec);
                 if let Some(secret) = secret {
                     let pylora_bin = self.pylora_bin.as_deref().ok_or_else(|| {
@@ -7787,23 +7894,43 @@ impl AppState {
                 Ok(format!("{outcome}: {}", conn.name))
             }
             ProtocolKind::Rdp => {
-                let mut spec = RdpProtocolAdapter::default().build_launch_spec(conn, &layers)?;
+                let mut spec = RdpProtocolAdapter::detect().build_launch_spec(conn, &layers)?;
                 if secret.is_some() {
                     enable_rdp_stdin_password(&mut spec);
                 }
                 let command = format_launch_command(&spec);
                 match secret {
-                    Some(secret) => spawn_with_stdin_secret(&spec, &secret)?,
-                    None => spawn_launch_spec(&spec)?,
+                    Some(secret) => {
+                        if !program_available(&spec.program) {
+                            return Err(CoreError::Adapter(missing_client_hint(
+                                ProtocolKind::Rdp,
+                                &spec.program,
+                            )));
+                        }
+                        spawn_with_stdin_secret(&spec, &secret)?;
+                    }
+                    None => {
+                        spawn_detached(ProtocolKind::Rdp, &spec)?;
+                    }
                 };
                 Ok(format!("Launched: {command}"))
             }
             ProtocolKind::Vnc => {
-                let spec = VncProtocolAdapter::default().build_launch_spec(conn, &layers)?;
+                let spec = VncProtocolAdapter::detect().build_launch_spec(conn, &layers)?;
                 let command = format_launch_command(&spec);
                 match secret {
-                    Some(secret) => spawn_vnc_with_secret(&spec, &secret)?,
-                    None => spawn_launch_spec(&spec)?,
+                    Some(secret) => {
+                        if !program_available(&spec.program) {
+                            return Err(CoreError::Adapter(missing_client_hint(
+                                ProtocolKind::Vnc,
+                                &spec.program,
+                            )));
+                        }
+                        spawn_vnc_with_secret(&spec, &secret)?;
+                    }
+                    None => {
+                        spawn_detached(ProtocolKind::Vnc, &spec)?;
+                    }
                 };
                 Ok(format!("Launched: {command}"))
             }
@@ -9946,7 +10073,7 @@ mod tests {
         let rdp = state
             .build_launch_spec(connection(&state, "prod-win-jump"))
             .expect("rdp spec");
-        assert_eq!(rdp.program, "xfreerdp3");
+        assert_eq!(rdp.program, RdpProtocolAdapter::detect().binary());
         assert_eq!(
             rdp.args,
             [
@@ -9961,7 +10088,7 @@ mod tests {
         let vnc = state
             .build_launch_spec(connection(&state, "staging-grafana"))
             .expect("vnc spec");
-        assert_eq!(vnc.program, "vncviewer");
+        assert_eq!(vnc.program, VncProtocolAdapter::detect().binary());
         assert_eq!(
             vnc.args,
             [
@@ -9971,6 +10098,76 @@ mod tests {
                 "grafana.staging.acme.internal:5900"
             ]
             .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn missing_client_spawn_reports_platform_install_hint() {
+        let program = "pylora-does-not-exist";
+        let spec = LaunchSpec {
+            program: program.to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+
+        let error = spawn_detached(ProtocolKind::Vnc, &spec).expect_err("missing client");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "adapter error: {}",
+                missing_client_hint(ProtocolKind::Vnc, program)
+            )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_client_hint_names_the_linux_package() {
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Rdp, "xfreerdp3"),
+            "RDP client 'xfreerdp3' not found — install FreeRDP (e.g. freerdp / freerdp3-x11)"
+        );
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Vnc, "vncviewer"),
+            "VNC client 'vncviewer' not found — install TigerVNC (vncviewer)"
+        );
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Ssh, "ssh"),
+            "SSH client 'ssh' not found — install openssh-client"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_client_hint_names_the_macos_package() {
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Rdp, "xfreerdp3"),
+            "RDP client 'xfreerdp3' not found — install with: brew install freerdp"
+        );
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Vnc, "vncviewer"),
+            "VNC client 'vncviewer' not found — install with: brew install --cask tigervnc-viewer"
+        );
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Ssh, "ssh"),
+            "SSH client 'ssh' not found — install Xcode Command Line Tools (xcode-select --install)"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn missing_client_hint_names_the_windows_package() {
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Rdp, "wfreerdp"),
+            "RDP client 'wfreerdp' not found — install FreeRDP (wfreerdp)"
+        );
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Vnc, "vncviewer.exe"),
+            "VNC client 'vncviewer.exe' not found — install TigerVNC (vncviewer.exe)"
+        );
+        assert_eq!(
+            missing_client_hint(ProtocolKind::Ssh, "ssh"),
+            "SSH client 'ssh' not found — enable OpenSSH Client in Windows Optional Features"
         );
     }
 
