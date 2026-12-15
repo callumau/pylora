@@ -5,6 +5,8 @@
 //! `argv`: the RDP client prompts for them (or reads an OS-credential handoff)
 //! after launch.
 
+use std::path::PathBuf;
+
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, VariableLayers,
     resolve_template, validate_hostname, validate_username,
@@ -15,6 +17,13 @@ pub const DEFAULT_RDP_PORT: u16 = 3389;
 
 /// Default FreeRDP binary name.
 const DEFAULT_BINARY: &str = "xfreerdp3";
+
+#[cfg(target_os = "macos")]
+const DETECT_CANDIDATES: &[&str] = &["sdl-freerdp3", "xfreerdp3", "xfreerdp"];
+#[cfg(target_os = "windows")]
+const DETECT_CANDIDATES: &[&str] = &["wfreerdp.exe", "xfreerdp3.exe", "xfreerdp.exe"];
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const DETECT_CANDIDATES: &[&str] = &["xfreerdp3", "sdl-freerdp3", "xfreerdp"];
 
 /// FreeRDP adapter: validates the resolved target, then builds the client argv.
 #[derive(Debug, Clone)]
@@ -35,6 +44,53 @@ impl RdpProtocolAdapter {
         Self {
             binary: DEFAULT_BINARY.to_owned(),
         }
+    }
+
+    /// Auto-detect an installed FreeRDP client, falling back to `xfreerdp3`.
+    #[must_use]
+    pub fn detect() -> Self {
+        let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let dirs: Vec<PathBuf> = dirs
+            .into_iter()
+            .chain([
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/opt/X11/bin"),
+            ])
+            .collect();
+
+        match Self::detect_in_dirs(DETECT_CANDIDATES, &dirs) {
+            Some(found) => Self::with_binary(found),
+            None => Self::new(),
+        }
+    }
+
+    /// Search `dirs` for the first candidate executable, preferring earlier
+    /// candidate names across all directories.
+    fn detect_in_dirs(candidates: &[&str], dirs: &[PathBuf]) -> Option<String> {
+        for candidate in candidates {
+            for dir in dirs {
+                let path = dir.join(candidate);
+                if !path.is_file() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let executable = path
+                        .metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+                    if !executable {
+                        continue;
+                    }
+                }
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+        None
     }
 
     /// Use a specific RDP client binary (alternate FreeRDP major version, tests).
@@ -97,11 +153,103 @@ impl ProtocolAdapter for RdpProtocolAdapter {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use pylora_core::ValidationError;
     use uuid::Uuid;
 
     use super::*;
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "pylora-rdp-detect-{}-{nanos}-{}",
+                std::process::id(),
+                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create_executable(path: &std::path::Path) {
+        fs::write(path, b"").expect("create executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+        }
+    }
+
+    #[test]
+    fn detect_in_dirs_prefers_earlier_candidate_across_directories() {
+        let first_dir = TempDir::new();
+        let second_dir = TempDir::new();
+        create_executable(&first_dir.0.join("later"));
+        create_executable(&second_dir.0.join("preferred"));
+
+        let found = RdpProtocolAdapter::detect_in_dirs(
+            &["preferred", "later"],
+            &[first_dir.0.clone(), second_dir.0.clone()],
+        );
+
+        assert_eq!(
+            found,
+            Some(
+                second_dir
+                    .0
+                    .join("preferred")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_in_dirs_skips_non_executable_files_on_unix() {
+        let dir = TempDir::new();
+        let path = dir.0.join("not-executable");
+        fs::write(&path, b"").expect("create non-executable");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                .expect("chmod non-executable");
+        }
+
+        assert_eq!(
+            RdpProtocolAdapter::detect_in_dirs(&["not-executable"], std::slice::from_ref(&dir.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_in_dirs_returns_none_when_no_candidate_exists() {
+        let dir = TempDir::new();
+
+        assert_eq!(
+            RdpProtocolAdapter::detect_in_dirs(
+                &["missing-one", "missing-two"],
+                std::slice::from_ref(&dir.0)
+            ),
+            None
+        );
+    }
 
     fn connection(host: &str, username: Option<&str>, port: Option<u16>) -> ConnectionEntry {
         ConnectionEntry {

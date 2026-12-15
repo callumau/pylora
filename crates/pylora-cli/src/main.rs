@@ -1103,8 +1103,8 @@ fn build_launch_spec(
 ) -> Result<LaunchSpec, CoreError> {
     match &connection.protocol {
         ProtocolKind::Ssh => SshProtocolAdapter.build_launch_spec(connection, layers),
-        ProtocolKind::Rdp => RdpProtocolAdapter::default().build_launch_spec(connection, layers),
-        ProtocolKind::Vnc => VncProtocolAdapter::default().build_launch_spec(connection, layers),
+        ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(connection, layers),
+        ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(connection, layers),
         ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
             "no launcher adapter for custom protocol '{name}'"
         ))),
