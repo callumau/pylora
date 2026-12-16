@@ -221,6 +221,7 @@ fn protocol_name(protocol: &ProtocolKind) -> &str {
         ProtocolKind::Ssh => "ssh",
         ProtocolKind::Rdp => "rdp",
         ProtocolKind::Vnc => "vnc",
+        ProtocolKind::Serial => "serial",
         ProtocolKind::Custom(name) => name,
     }
 }
@@ -1105,6 +1106,9 @@ fn build_launch_spec(
         ProtocolKind::Ssh => SshProtocolAdapter.build_launch_spec(connection, layers),
         ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(connection, layers),
         ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(connection, layers),
+        ProtocolKind::Serial => Err(CoreError::Adapter(
+            "serial protocol launch is not wired into the CLI yet".to_owned(),
+        )),
         ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
             "no launcher adapter for custom protocol '{name}'"
         ))),
@@ -1989,6 +1993,12 @@ mod tests {
             identity_id: None,
             tags: Vec::new(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         }
     }

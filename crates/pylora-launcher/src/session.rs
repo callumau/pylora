@@ -29,7 +29,6 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use pylora_core::{CoreError, LaunchSpec};
-#[cfg(unix)]
 use secrecy::zeroize::Zeroizing;
 use uuid::Uuid;
 
@@ -118,8 +117,8 @@ pub type AuthResolver =
 /// A registered-but-not-yet-claimed session: capability token plus the
 /// one-shot handoff file that carries it to `pylora exec`.
 pub struct PendingSession {
-    /// 122-bit random capability token (redacted from `Debug`).
-    pub token: String,
+    /// 122-bit random capability token (zeroized on drop, redacted from `Debug`).
+    pub token: Zeroizing<String>,
     /// `0600` handoff file holding `<socket_path>\n<token>\n`.
     pub handoff_path: PathBuf,
 }
@@ -519,7 +518,7 @@ impl SessionBroker {
         }));
         lock_recover(&self.sessions).insert(token_str.clone(), entry);
         Ok(PendingSession {
-            token: token_str,
+            token: Zeroizing::new(token_str),
             handoff_path,
         })
     }
@@ -1344,10 +1343,10 @@ mod tests {
             0o600
         );
         // The token appears only inside the handoff payload, never in Debug.
-        assert!(!format!("{pending:?}").contains(&pending.token));
-        assert!(!format!("{broker:?}").contains(&pending.token));
+        assert!(!format!("{pending:?}").contains(pending.token.as_str()));
+        assert!(!format!("{broker:?}").contains(pending.token.as_str()));
         let payload = std::fs::read_to_string(&pending.handoff_path).expect("payload");
-        assert!(payload.contains(&pending.token));
+        assert!(payload.contains(pending.token.as_str()));
         assert!(payload.starts_with(broker.socket_path().to_str().expect("socket utf8")));
     }
 
@@ -1401,7 +1400,7 @@ mod tests {
         client.notify_state(SessionState::Waiting);
         assert!(poll_until(|| {
             lock_recover(&broker.sessions)
-                .get(&pending.token)
+                .get(pending.token.as_str())
                 .is_some_and(|entry| lock_recover(entry).state == SessionState::Waiting)
         }));
 
@@ -1454,7 +1453,7 @@ mod tests {
         client.notify_state(SessionState::Waiting);
         assert!(poll_until(|| {
             lock_recover(&broker.sessions)
-                .get(&pending.token)
+                .get(pending.token.as_str())
                 .is_some_and(|entry| lock_recover(entry).state == SessionState::Waiting)
         }));
         assert_eq!(client.request_auth(), AuthReply::None);
@@ -1476,7 +1475,7 @@ mod tests {
         client.notify_state(SessionState::Waiting);
         assert!(poll_until(|| {
             lock_recover(&broker.sessions)
-                .get(&pending.token)
+                .get(pending.token.as_str())
                 .is_some_and(|entry| lock_recover(entry).state == SessionState::Waiting)
         }));
         assert_eq!(
@@ -1516,7 +1515,7 @@ mod tests {
         // Real client claims the session; a second HELLO with the same token
         // (read from the handoff before it was consumed) is rejected.
         let payload = std::fs::read_to_string(&pending.handoff_path).expect("payload");
-        assert!(payload.contains(&pending.token));
+        assert!(payload.contains(pending.token.as_str()));
         let client = SessionClient::connect_from_handoff(&pending.handoff_path).expect("client");
         client.notify_state(SessionState::Running);
 
@@ -1525,7 +1524,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         second
-            .write_all(format!("HELLO {}\n", pending.token).as_bytes())
+            .write_all(format!("HELLO {}\n", pending.token.as_str()).as_bytes())
             .expect("second hello");
         assert_eq!(
             read_bounded_line(&mut second),
@@ -1596,7 +1595,7 @@ mod tests {
             )
             .expect("register");
         assert!(pending.handoff_path.is_file());
-        broker.cancel_pending(&pending.token);
+        broker.cancel_pending(pending.token.as_str());
         assert!(!pending.handoff_path.is_file());
         assert_eq!(broker.reuse_session(&vault_root, id), None);
     }

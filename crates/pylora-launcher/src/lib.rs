@@ -9,6 +9,7 @@
 pub mod autologin;
 mod discovery;
 mod rdp;
+pub mod serial;
 pub mod session;
 pub mod ssh_probe;
 pub mod terminals;
@@ -23,9 +24,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 use pylora_core::{
-    ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, TerminalAdapter,
-    VariableLayers, resolve_template, validate_hostname, validate_identity_file,
-    validate_jump_host, validate_username,
+    ConnectionEntry, CoreError, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind,
+    TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, resolve_template,
+    validate_hostname, validate_identity_file, validate_jump_host, validate_username,
 };
 
 #[cfg(unix)]
@@ -38,7 +39,11 @@ pub use discovery::{
     SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, discover_local_ssh_keys, discover_ssh_keys_in,
     parse_ssh_config,
 };
-pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter};
+pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in};
+pub use serial::{
+    SerialClientKind, SerialDeviceDiscovery, SerialProtocolAdapter, detect_serial_clients,
+    detect_serial_clients_in,
+};
 pub use session::{
     AuthReply, AuthResolver, PendingSession, ReuseOutcome, SESSION_BROKER_FLAG, SessionBroker,
     SessionClient, SessionState, SessionTarget, attach_session_broker_arg,
@@ -120,15 +125,22 @@ fn default_ssh_kex_algorithms() -> &'static str {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SshProtocolAdapter;
 
-impl ProtocolAdapter for SshProtocolAdapter {
-    fn protocol(&self) -> ProtocolKind {
-        ProtocolKind::Ssh
-    }
-
-    fn build_launch_spec(
+impl SshProtocolAdapter {
+    /// Build `ssh` argv with launch-time command trust approvals.
+    ///
+    /// Vault-defined `proxy_command` and `init_script` fields are refused with
+    /// [`CoreError::UntrustedCommandRequired`] unless the exact request digest
+    /// is approved in `context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when templates, host/user validation, or trusted
+    /// command approval fail.
+    pub fn build_launch_spec_with_context(
         &self,
         conn: &ConnectionEntry,
         layers: &VariableLayers,
+        context: &LaunchContext,
     ) -> Result<LaunchSpec, CoreError> {
         let host = resolve_template(&conn.host, layers)?;
         validate_hostname(&host)?;
@@ -171,6 +183,38 @@ impl ProtocolAdapter for SshProtocolAdapter {
             args.push(key);
         }
 
+        if let Some(proxy) = conn.proxy_command.as_deref() {
+            let request = TrustedCommandRequest::from_connection(
+                context.vault_id,
+                conn,
+                TrustedCommandKind::ProxyCommand,
+            )
+            .ok_or_else(|| {
+                CoreError::Adapter("proxy_command is set but could not be canonicalized".to_owned())
+            })?;
+            context.require_command(&request)?;
+            let proxy = resolve_template(proxy, layers)?;
+            validate_proxy_command(&proxy)?;
+            args.push("-o".to_owned());
+            args.push(format!("ProxyCommand={proxy}"));
+        }
+
+        let mut init_script = None;
+        if let Some(script) = conn.init_script.as_deref() {
+            let request = TrustedCommandRequest::from_connection(
+                context.vault_id,
+                conn,
+                TrustedCommandKind::InitScript,
+            )
+            .ok_or_else(|| {
+                CoreError::Adapter("init_script is set but could not be canonicalized".to_owned())
+            })?;
+            context.require_command(&request)?;
+            let script = resolve_template(script, layers)?;
+            validate_init_script(&script)?;
+            init_script = Some(script);
+        }
+
         let username = conn
             .username
             .as_deref()
@@ -185,12 +229,162 @@ impl ProtocolAdapter for SshProtocolAdapter {
             Some(user) => format!("{user}@{host}"),
             None => host,
         });
+        if let Some(script) = init_script {
+            args.push(script);
+        }
 
         Ok(LaunchSpec {
             program: "ssh".to_owned(),
             args,
             env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
         })
+    }
+}
+
+impl ProtocolAdapter for SshProtocolAdapter {
+    fn protocol(&self) -> ProtocolKind {
+        ProtocolKind::Ssh
+    }
+
+    fn build_launch_spec(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+    ) -> Result<LaunchSpec, CoreError> {
+        self.build_launch_spec_with_context(conn, layers, &LaunchContext::default())
+    }
+
+    fn build_launch_spec_with_context(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+        context: &LaunchContext,
+    ) -> Result<LaunchSpec, CoreError> {
+        SshProtocolAdapter::build_launch_spec_with_context(self, conn, layers, context)
+    }
+}
+
+fn validate_proxy_command(command: &str) -> Result<(), CoreError> {
+    if command.trim().is_empty() {
+        return Err(pylora_core::ValidationError::Empty {
+            field: "proxy_command",
+        }
+        .into());
+    }
+    if command.chars().any(char::is_control) {
+        return Err(pylora_core::ValidationError::ControlCharacter {
+            field: "proxy_command",
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_init_script(script: &str) -> Result<(), CoreError> {
+    if script.trim().is_empty() {
+        return Err(pylora_core::ValidationError::Empty {
+            field: "init_script",
+        }
+        .into());
+    }
+    if script.contains('\0') {
+        return Err(pylora_core::ValidationError::ControlCharacter {
+            field: "init_script",
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Custom protocol adapter: executes a vault-defined argv command only after
+/// explicit trust approval. The argv array is never shell-interpolated.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CustomProtocolAdapter;
+
+impl CustomProtocolAdapter {
+    /// Create a custom-protocol adapter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Build the custom argv with launch-time command trust approvals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::UntrustedCommandRequired`] unless the exact command
+    /// payload digest is approved in `context`, and [`CoreError::Adapter`] when
+    /// the connection has no usable `custom_command`.
+    pub fn build_launch_spec_with_context(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+        context: &LaunchContext,
+    ) -> Result<LaunchSpec, CoreError> {
+        let argv = conn.custom_command.as_ref().ok_or_else(|| {
+            CoreError::Adapter("custom connection has no custom_command".to_owned())
+        })?;
+        if argv.is_empty() || argv.first().is_some_and(String::is_empty) {
+            return Err(CoreError::Adapter(
+                "custom_command argv must start with a non-empty program".to_owned(),
+            ));
+        }
+
+        let request = TrustedCommandRequest::from_connection(
+            context.vault_id,
+            conn,
+            TrustedCommandKind::CustomCommand,
+        )
+        .ok_or_else(|| {
+            CoreError::Adapter("custom_command could not be canonicalized".to_owned())
+        })?;
+        context.require_command(&request)?;
+
+        let mut resolved = Vec::with_capacity(argv.len());
+        for arg in argv {
+            let value = resolve_template(arg, layers)?;
+            if value.contains('\0') {
+                return Err(pylora_core::ValidationError::ControlCharacter {
+                    field: "custom_command",
+                }
+                .into());
+            }
+            resolved.push(value);
+        }
+        if resolved.first().is_some_and(String::is_empty) {
+            return Err(CoreError::Adapter(
+                "custom_command program must not be empty".to_owned(),
+            ));
+        }
+        let program = resolved.remove(0);
+        Ok(LaunchSpec {
+            program,
+            args: resolved,
+            env: BTreeMap::new(),
+        })
+    }
+}
+
+impl ProtocolAdapter for CustomProtocolAdapter {
+    fn protocol(&self) -> ProtocolKind {
+        ProtocolKind::Custom("custom".to_owned())
+    }
+
+    fn build_launch_spec(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+    ) -> Result<LaunchSpec, CoreError> {
+        self.build_launch_spec_with_context(conn, layers, &LaunchContext::default())
+    }
+
+    fn build_launch_spec_with_context(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+        context: &LaunchContext,
+    ) -> Result<LaunchSpec, CoreError> {
+        CustomProtocolAdapter::build_launch_spec_with_context(self, conn, layers, context)
     }
 }
 
@@ -384,6 +578,12 @@ mod tests {
             identity_id: None,
             tags: Vec::new(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         }
     }
@@ -862,5 +1062,131 @@ mod tests {
             spawn_launch_spec(&missing),
             Err(CoreError::Adapter(_))
         ));
+    }
+
+    #[test]
+    fn ssh_refuses_unapproved_proxy_command_and_init_script() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.proxy_command = Some("nc %h %p".to_owned());
+        let error = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("unapproved ProxyCommand must be refused");
+        assert!(matches!(
+            error,
+            CoreError::UntrustedCommandRequired {
+                kind: TrustedCommandKind::ProxyCommand,
+                ..
+            }
+        ));
+
+        let mut conn = connection("example.com", Some("alice"));
+        conn.init_script = Some("tmux attach || tmux".to_owned());
+        let error = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("unapproved init_script must be refused");
+        assert!(matches!(
+            error,
+            CoreError::UntrustedCommandRequired {
+                kind: TrustedCommandKind::InitScript,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ssh_emits_approved_proxy_command_and_init_script_only_for_matching_vault() {
+        let vault_id = Uuid::from_u128(0xabc);
+        let mut conn = connection("example.com", Some("alice"));
+        conn.proxy_command = Some("nc %h %p".to_owned());
+        conn.init_script = Some("tmux attach || tmux".to_owned());
+
+        let mut context = LaunchContext::new(vault_id);
+        assert!(context.approve_connection_command(&conn, TrustedCommandKind::ProxyCommand));
+        assert!(context.approve_connection_command(&conn, TrustedCommandKind::InitScript));
+
+        // Approval is bound to the vault id: a different vault still refuses.
+        let wrong_vault = LaunchContext::new(Uuid::from_u128(0xdef))
+            .with_command_trust(context.command_trust.clone());
+        assert!(matches!(
+            SshProtocolAdapter.build_launch_spec_with_context(
+                &conn,
+                &VariableLayers::default(),
+                &wrong_vault
+            ),
+            Err(CoreError::UntrustedCommandRequired { .. })
+        ));
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec_with_context(&conn, &VariableLayers::default(), &context)
+            .expect("approved ssh spec");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ProxyCommand=nc %h %p"]),
+            "{:?}",
+            spec.args
+        );
+        let len = spec.args.len();
+        assert_eq!(spec.args[len - 2], "alice@example.com");
+        assert_eq!(spec.args[len - 1], "tmux attach || tmux");
+    }
+
+    #[test]
+    fn custom_command_requires_explicit_approval() {
+        let vault_id = Uuid::from_u128(0x123);
+        let mut conn = connection("ignored", None);
+        conn.protocol = ProtocolKind::Custom("serial".to_owned());
+        conn.custom_command = Some(vec![
+            "printf".to_owned(),
+            "%s".to_owned(),
+            "hello world; not a shell".to_owned(),
+        ]);
+
+        let error = CustomProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("unapproved custom command must be refused");
+        assert!(matches!(
+            error,
+            CoreError::UntrustedCommandRequired {
+                kind: TrustedCommandKind::CustomCommand,
+                ..
+            }
+        ));
+
+        let mut context = LaunchContext::new(vault_id);
+        assert!(context.approve_connection_command(&conn, TrustedCommandKind::CustomCommand));
+        let spec = CustomProtocolAdapter
+            .build_launch_spec_with_context(&conn, &VariableLayers::default(), &context)
+            .expect("approved custom command");
+        assert_eq!(spec.program, "printf");
+        assert_eq!(
+            spec.args,
+            ["%s", "hello world; not a shell"].map(str::to_owned)
+        );
+
+        // Mutating one argv element changes the digest and revokes approval.
+        conn.custom_command = Some(vec![
+            "printf".to_owned(),
+            "%s".to_owned(),
+            "changed".to_owned(),
+        ]);
+        assert!(matches!(
+            CustomProtocolAdapter.build_launch_spec_with_context(
+                &conn,
+                &VariableLayers::default(),
+                &context
+            ),
+            Err(CoreError::UntrustedCommandRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn custom_command_without_argv_is_rejected() {
+        let mut conn = connection("ignored", None);
+        conn.protocol = ProtocolKind::Custom("x".to_owned());
+        let error = CustomProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("missing custom command");
+        assert!(matches!(error, CoreError::Adapter(_)));
     }
 }

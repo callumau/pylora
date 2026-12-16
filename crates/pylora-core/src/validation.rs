@@ -6,7 +6,7 @@
 
 use thiserror::Error;
 
-use crate::model::FieldValue;
+use crate::model::{FieldValue, SerialConfig};
 
 /// Maximum length of a DNS hostname, per RFC 1035.
 const MAX_HOSTNAME_LEN: usize = 253;
@@ -62,6 +62,16 @@ pub enum ValidationError {
     ReservedKeychainService { prefix: &'static str },
     #[error("identity field '{name}' looks secret; store a secret reference, not plaintext text")]
     PlaintextSecret { name: String },
+    #[error("{field} must not contain path traversal '..'")]
+    PathTraversal { field: &'static str },
+    #[error("{field} must be a Unix '/dev/...' path or Windows COM1..COM256")]
+    InvalidSerialDevice { field: &'static str },
+    #[error("{field} must be between {min} and {max}")]
+    OutOfRange {
+        field: &'static str,
+        min: u32,
+        max: u32,
+    },
 }
 
 /// Validate a hostname before it becomes an argument to a protocol client.
@@ -135,6 +145,112 @@ pub fn validate_identity_file(path: &str) -> Result<(), ValidationError> {
         if SHELL_METACHARACTERS.contains(&character) && !(cfg!(windows) && character == '\\') {
             return Err(ValidationError::ShellMetacharacter { field, character });
         }
+    }
+    Ok(())
+}
+
+/// Maximum serial baud rate accepted by validation.
+const MAX_SERIAL_BAUD_RATE: u32 = 12_000_000;
+
+/// Validate a serial/UART device path before it becomes a client argument.
+///
+/// Accepts Unix `/dev/...` paths and Windows `COM1`..`COM256`. Rejects empty
+/// values, leading `-` (option injection), control characters (including NUL),
+/// whitespace, `..` path traversal, shell metacharacters, and unusual device
+/// syntax.
+///
+/// # Errors
+///
+/// Returns a [`ValidationError`] describing the first unsafe component.
+pub fn validate_serial_device(device: &str) -> Result<(), ValidationError> {
+    let field = "serial_device";
+    if device.is_empty() {
+        return Err(ValidationError::Empty { field });
+    }
+    if device.starts_with('-') {
+        return Err(ValidationError::LeadingDash { field });
+    }
+    if device.contains("..") {
+        return Err(ValidationError::PathTraversal { field });
+    }
+    for character in device.chars() {
+        if character.is_control() {
+            return Err(ValidationError::ControlCharacter { field });
+        }
+        if character.is_whitespace() {
+            return Err(ValidationError::Whitespace { field });
+        }
+        if SHELL_METACHARACTERS.contains(&character) {
+            return Err(ValidationError::ShellMetacharacter { field, character });
+        }
+    }
+
+    if let Some(rest) = device.strip_prefix("/dev/") {
+        if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') {
+            return Err(ValidationError::InvalidSerialDevice { field });
+        }
+        if !rest.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '_' | '-' | '+')
+        }) {
+            return Err(ValidationError::InvalidSerialDevice { field });
+        }
+        if rest.split('/').any(str::is_empty) {
+            return Err(ValidationError::InvalidSerialDevice { field });
+        }
+        return Ok(());
+    }
+
+    if is_windows_com_port(device) {
+        return Ok(());
+    }
+    Err(ValidationError::InvalidSerialDevice { field })
+}
+
+/// Whether `device` is a canonical Windows `COM1`..`COM256` name.
+fn is_windows_com_port(device: &str) -> bool {
+    let upper = device.to_ascii_uppercase();
+    let Some(digits) = upper.strip_prefix("COM") else {
+        return false;
+    };
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    digits
+        .parse::<u32>()
+        .is_ok_and(|port| (1..=256).contains(&port))
+}
+
+/// Validate complete serial/UART settings before building client argv.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] when the device path, baud rate, data bits, or
+/// stop bits are outside their supported values.
+pub fn validate_serial_config(config: &SerialConfig) -> Result<(), ValidationError> {
+    validate_serial_device(&config.device)?;
+    if config.baud_rate == 0 || config.baud_rate > MAX_SERIAL_BAUD_RATE {
+        return Err(ValidationError::OutOfRange {
+            field: "serial_baud_rate",
+            min: 1,
+            max: MAX_SERIAL_BAUD_RATE,
+        });
+    }
+    if !(5..=8).contains(&config.data_bits) {
+        return Err(ValidationError::OutOfRange {
+            field: "serial_data_bits",
+            min: 5,
+            max: 8,
+        });
+    }
+    if !(1..=2).contains(&config.stop_bits) {
+        return Err(ValidationError::OutOfRange {
+            field: "serial_stop_bits",
+            min: 1,
+            max: 2,
+        });
     }
     Ok(())
 }
@@ -523,5 +639,133 @@ mod tests {
                 field: "custom_field"
             })
         );
+    }
+
+    #[test]
+    fn accepts_valid_unix_and_windows_serial_devices() {
+        for device in [
+            "/dev/ttyUSB0",
+            "/dev/ttyACM0",
+            "/dev/ttyAMA0",
+            "/dev/ttyS0",
+            "/dev/cu.usbserial-1234",
+            "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART",
+            "COM1",
+            "COM3",
+            "COM256",
+            "com7",
+        ] {
+            assert_eq!(validate_serial_device(device), Ok(()), "device {device}");
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_or_invalid_serial_devices() {
+        for device in [
+            "",
+            "-/dev/ttyUSB0",
+            "/dev/ttyUSB0\0",
+            "/dev/ttyUSB0\n",
+            "/dev/tty USB0",
+            "/dev/../etc/passwd",
+            "/dev/serial/../../etc/passwd",
+            "/dev/",
+            "/dev//ttyUSB0",
+            "/etc/passwd",
+            "ttyUSB0",
+            "/dev/ttyUSB0;rm -rf /",
+            "/dev/ttyUSB0|sh",
+            "/dev/ttyUSB0$(id)",
+            "/dev/ttyUSB0`id`",
+            "COM0",
+            "COM01",
+            "COM257",
+            "COM3;rm",
+            "COM3\r\n",
+        ] {
+            assert!(
+                validate_serial_device(device).is_err(),
+                "device {device:?} must be rejected"
+            );
+        }
+        assert!(matches!(
+            validate_serial_device("/dev/../etc/passwd"),
+            Err(ValidationError::PathTraversal {
+                field: "serial_device"
+            })
+        ));
+        assert!(matches!(
+            validate_serial_device("/dev/ttyUSB0;rm"),
+            Err(ValidationError::ShellMetacharacter {
+                field: "serial_device",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_serial_device("COM0"),
+            Err(ValidationError::InvalidSerialDevice {
+                field: "serial_device"
+            })
+        ));
+    }
+
+    #[test]
+    fn validates_serial_config_ranges() {
+        use crate::model::{SerialConfig, SerialFlowControl, SerialParity};
+
+        let valid = SerialConfig {
+            device: "/dev/ttyUSB0".to_owned(),
+            ..SerialConfig::default()
+        };
+        assert_eq!(validate_serial_config(&valid), Ok(()));
+
+        for data_bits in [4, 9] {
+            let config = SerialConfig {
+                data_bits,
+                ..valid.clone()
+            };
+            assert!(matches!(
+                validate_serial_config(&config),
+                Err(ValidationError::OutOfRange {
+                    field: "serial_data_bits",
+                    ..
+                })
+            ));
+        }
+        for stop_bits in [0, 3] {
+            let config = SerialConfig {
+                stop_bits,
+                ..valid.clone()
+            };
+            assert!(matches!(
+                validate_serial_config(&config),
+                Err(ValidationError::OutOfRange {
+                    field: "serial_stop_bits",
+                    ..
+                })
+            ));
+        }
+        for baud_rate in [0, 12_000_001] {
+            let config = SerialConfig {
+                baud_rate,
+                ..valid.clone()
+            };
+            assert!(matches!(
+                validate_serial_config(&config),
+                Err(ValidationError::OutOfRange {
+                    field: "serial_baud_rate",
+                    ..
+                })
+            ));
+        }
+        let full = SerialConfig {
+            device: "COM3".to_owned(),
+            baud_rate: 9_216_000,
+            data_bits: 5,
+            parity: SerialParity::Odd,
+            stop_bits: 2,
+            flow_control: SerialFlowControl::Hardware,
+        };
+        assert_eq!(validate_serial_config(&full), Ok(()));
     }
 }

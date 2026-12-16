@@ -1,15 +1,17 @@
-//! FreeRDP (`xfreerdp3`) protocol adapter.
+//! Native RDP protocol adapters: FreeRDP (`xfreerdp3`), Windows `mstsc`, and
+//! Remmina.
 //!
 //! Hostnames, usernames and ports are validated before they become options, and
-//! the client is invoked with an argv array only. Passwords never appear in
-//! `argv`: the RDP client prompts for them (or reads an OS-credential handoff)
-//! after launch.
+//! every client is invoked with an argv array only. Passwords never appear in
+//! `argv`: clients prompt for them (or read an OS-credential handoff) after
+//! launch.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use pylora_core::{
-    ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, VariableLayers,
-    resolve_template, validate_hostname, validate_username,
+    ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, RdpClientKind,
+    ValidationError, VariableLayers, resolve_template, validate_hostname, validate_username,
 };
 
 /// Port used by RDP when the connection does not override it.
@@ -18,12 +20,135 @@ pub const DEFAULT_RDP_PORT: u16 = 3389;
 /// Default FreeRDP binary name.
 const DEFAULT_BINARY: &str = "xfreerdp3";
 
+/// Default `mstsc` binary name.
+const MSTSC_BINARY: &str = "mstsc.exe";
+
+/// Default Remmina binary name.
+const REMMINA_BINARY: &str = "remmina";
+
 #[cfg(target_os = "macos")]
 const DETECT_CANDIDATES: &[&str] = &["sdl-freerdp3", "xfreerdp3", "xfreerdp"];
 #[cfg(target_os = "windows")]
 const DETECT_CANDIDATES: &[&str] = &["wfreerdp.exe", "xfreerdp3.exe", "xfreerdp.exe"];
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const DETECT_CANDIDATES: &[&str] = &["xfreerdp3", "sdl-freerdp3", "xfreerdp"];
+
+const MSTSC_CANDIDATES: &[&str] = &["mstsc.exe", "mstsc"];
+const REMMINA_CANDIDATES: &[&str] = &["remmina"];
+
+/// A resolved concrete RDP client binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectedClient {
+    FreeRdp(String),
+    Mstsc(String),
+    Remmina(String),
+}
+
+/// Search directories for client binaries: `PATH` plus common macOS prefixes.
+fn search_dirs() -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = dirs;
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/X11/bin"),
+        ]);
+        return dirs;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        dirs
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn candidates_for(kind: RdpClientKind) -> &'static [&'static str] {
+    match kind {
+        RdpClientKind::FreeRdp | RdpClientKind::Auto => DETECT_CANDIDATES,
+        RdpClientKind::Mstsc => MSTSC_CANDIDATES,
+        RdpClientKind::Remmina => REMMINA_CANDIDATES,
+        RdpClientKind::WindowsApp => &[],
+    }
+}
+
+/// Detect installed RDP clients in `PATH` (and common macOS prefixes).
+///
+/// Only supported native clients with an executable binary are returned;
+/// `WindowsApp` is not a CLI binary and is never detected here.
+#[must_use]
+pub fn detect_rdp_clients() -> Vec<RdpClientKind> {
+    detect_rdp_clients_in(&search_dirs())
+}
+
+/// Detect installed RDP clients inside explicit search directories.
+#[must_use]
+pub fn detect_rdp_clients_in(dirs: &[PathBuf]) -> Vec<RdpClientKind> {
+    let mut detected = Vec::new();
+    for kind in [
+        RdpClientKind::FreeRdp,
+        RdpClientKind::Mstsc,
+        RdpClientKind::Remmina,
+    ] {
+        if find_client_binary(kind, dirs).is_some() {
+            detected.push(kind);
+        }
+    }
+    detected
+}
+
+/// Find the first executable candidate for `kind` across `dirs`, preferring
+/// earlier candidate names across all directories.
+fn find_client_binary(kind: RdpClientKind, dirs: &[PathBuf]) -> Option<String> {
+    find_first_in_dirs(candidates_for(kind), dirs)
+}
+
+fn find_first_in_dirs(candidates: &[&str], dirs: &[PathBuf]) -> Option<String> {
+    for candidate in candidates {
+        for dir in dirs {
+            let path = dir.join(candidate);
+            if is_executable_file(&path) {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Platform preference order for `RdpClientKind::Auto`.
+fn auto_preference() -> &'static [RdpClientKind] {
+    #[cfg(target_os = "windows")]
+    {
+        &[RdpClientKind::Mstsc, RdpClientKind::FreeRdp]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[RdpClientKind::FreeRdp]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[RdpClientKind::FreeRdp, RdpClientKind::Remmina]
+    }
+}
 
 /// FreeRDP adapter: validates the resolved target, then builds the client argv.
 #[derive(Debug, Clone)]
@@ -49,20 +174,7 @@ impl RdpProtocolAdapter {
     /// Auto-detect an installed FreeRDP client, falling back to `xfreerdp3`.
     #[must_use]
     pub fn detect() -> Self {
-        let dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
-        #[cfg(target_os = "macos")]
-        let dirs: Vec<PathBuf> = dirs
-            .into_iter()
-            .chain([
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/opt/X11/bin"),
-            ])
-            .collect();
-
-        match Self::detect_in_dirs(DETECT_CANDIDATES, &dirs) {
+        match Self::detect_in_dirs(DETECT_CANDIDATES, &search_dirs()) {
             Some(found) => Self::with_binary(found),
             None => Self::new(),
         }
@@ -71,26 +183,7 @@ impl RdpProtocolAdapter {
     /// Search `dirs` for the first candidate executable, preferring earlier
     /// candidate names across all directories.
     fn detect_in_dirs(candidates: &[&str], dirs: &[PathBuf]) -> Option<String> {
-        for candidate in candidates {
-            for dir in dirs {
-                let path = dir.join(candidate);
-                if !path.is_file() {
-                    continue;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let executable = path
-                        .metadata()
-                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
-                    if !executable {
-                        continue;
-                    }
-                }
-                return Some(path.to_string_lossy().into_owned());
-            }
-        }
-        None
+        find_first_in_dirs(candidates, dirs)
     }
 
     /// Use a specific RDP client binary (alternate FreeRDP major version, tests).
@@ -101,10 +194,116 @@ impl RdpProtocolAdapter {
         }
     }
 
-    /// Binary this adapter launches.
+    /// Binary this adapter launches by default (FreeRDP mode).
     #[must_use]
     pub fn binary(&self) -> &str {
         &self.binary
+    }
+
+    /// Resolve `RdpClientKind::Auto` against `dirs` using platform preference.
+    fn resolve_auto_in_dirs(&self, dirs: &[PathBuf]) -> SelectedClient {
+        for &kind in auto_preference() {
+            if let Some(binary) = find_client_binary(kind, dirs) {
+                return match kind {
+                    RdpClientKind::Mstsc => SelectedClient::Mstsc(binary),
+                    RdpClientKind::Remmina => SelectedClient::Remmina(binary),
+                    _ => SelectedClient::FreeRdp(binary),
+                };
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            SelectedClient::Mstsc(MSTSC_BINARY.to_owned())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            SelectedClient::FreeRdp(self.binary.clone())
+        }
+    }
+}
+
+/// Build the FreeRDP argv array.
+fn build_free_rdp_spec(
+    program: String,
+    host: &str,
+    username: Option<&str>,
+    port: u16,
+) -> LaunchSpec {
+    let mut args = vec![format!("/v:{host}:{port}")];
+    if let Some(user) = username {
+        // Username is not a secret; any password is prompted for, never
+        // passed as `/p:`.
+        args.push(format!("/u:{user}"));
+    }
+    // Certificate verification is never downgraded to TOFU on the say-so
+    // of an untrusted shared vault.
+    args.push("/cert:verify".to_owned());
+    args.push("+dynamic-resolution".to_owned());
+
+    LaunchSpec {
+        program,
+        args,
+        env: BTreeMap::new(),
+    }
+}
+
+/// Build the `mstsc.exe` argv array. The port is included only when set.
+fn build_mstsc_spec(
+    program: String,
+    host: &str,
+    explicit_port: Option<u16>,
+    port: u16,
+) -> LaunchSpec {
+    let target = if explicit_port.is_some() {
+        format!("{host}:{port}")
+    } else {
+        host.to_owned()
+    };
+    LaunchSpec {
+        program,
+        args: vec![format!("/v:{target}")],
+        env: BTreeMap::new(),
+    }
+}
+
+/// Percent-encode one URI component so a validated username/host can never
+/// inject URI delimiters into a Remmina connection string.
+fn percent_encode_uri_component(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// Build the Remmina argv array using a connection URI (no secrets in argv).
+fn build_remmina_spec(
+    program: String,
+    host: &str,
+    username: Option<&str>,
+    port: u16,
+) -> LaunchSpec {
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let user_part = username
+        .map(|user| format!("{}@", percent_encode_uri_component(user)))
+        .unwrap_or_default();
+    LaunchSpec {
+        program,
+        args: vec![
+            "-c".to_owned(),
+            format!("rdp://{user_part}{host_part}:{port}"),
+        ],
+        env: BTreeMap::new(),
     }
 }
 
@@ -131,21 +330,31 @@ impl ProtocolAdapter for RdpProtocolAdapter {
         }
 
         let port = conn.port.unwrap_or(DEFAULT_RDP_PORT);
-        let mut args = vec![format!("/v:{host}:{port}")];
-        if let Some(user) = username {
-            // Username is not a secret; any password is prompted for, never
-            // passed as `/p:`.
-            args.push(format!("/u:{user}"));
+        if port == 0 {
+            return Err(ValidationError::InvalidPort { field: "port" }.into());
         }
-        // Certificate verification is never downgraded to TOFU on the say-so
-        // of an untrusted shared vault.
-        args.push("/cert:verify".to_owned());
-        args.push("+dynamic-resolution".to_owned());
 
-        Ok(LaunchSpec {
-            program: self.binary.clone(),
-            args,
-            env: std::collections::BTreeMap::new(),
+        let selected = match conn.rdp_client.unwrap_or(RdpClientKind::FreeRdp) {
+            RdpClientKind::FreeRdp => SelectedClient::FreeRdp(self.binary.clone()),
+            RdpClientKind::Mstsc => SelectedClient::Mstsc(MSTSC_BINARY.to_owned()),
+            RdpClientKind::Remmina => SelectedClient::Remmina(REMMINA_BINARY.to_owned()),
+            RdpClientKind::Auto => self.resolve_auto_in_dirs(&search_dirs()),
+            RdpClientKind::WindowsApp => {
+                return Err(CoreError::Adapter(
+                    "Windows App RDP client is not supported yet; use FreeRDP, mstsc, Remmina, or Auto"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        Ok(match selected {
+            SelectedClient::FreeRdp(program) => {
+                build_free_rdp_spec(program, &host, username.as_deref(), port)
+            }
+            SelectedClient::Mstsc(program) => build_mstsc_spec(program, &host, conn.port, port),
+            SelectedClient::Remmina(program) => {
+                build_remmina_spec(program, &host, username.as_deref(), port)
+            }
         })
     }
 }
@@ -251,6 +460,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detect_rdp_clients_in_finds_remmina_and_freerdp() {
+        let dir = TempDir::new();
+        create_executable(&dir.0.join("remmina"));
+        create_executable(&dir.0.join("xfreerdp3"));
+
+        let detected = detect_rdp_clients_in(std::slice::from_ref(&dir.0));
+        assert!(detected.contains(&RdpClientKind::Remmina));
+        assert!(detected.contains(&RdpClientKind::FreeRdp));
+        assert_eq!(detected[0], RdpClientKind::FreeRdp);
+    }
+
     fn connection(host: &str, username: Option<&str>, port: Option<u16>) -> ConnectionEntry {
         ConnectionEntry {
             id: Uuid::nil(),
@@ -267,6 +488,12 @@ mod tests {
             identity_id: None,
             tags: Vec::new(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         }
     }
@@ -369,6 +596,104 @@ mod tests {
             error,
             CoreError::Validation(ValidationError::LeadingDash { field: "username" })
         ));
+    }
+
+    #[test]
+    fn rejects_zero_port() {
+        let error = RdpProtocolAdapter::default()
+            .build_launch_spec(
+                &connection("example.com", None, Some(0)),
+                &VariableLayers::default(),
+            )
+            .expect_err("zero port must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(ValidationError::InvalidPort { field: "port" })
+        ));
+    }
+
+    #[test]
+    fn builds_mstsc_argv_with_optional_port() {
+        let mut conn = connection("example.com", Some("alice"), Some(3390));
+        conn.rdp_client = Some(RdpClientKind::Mstsc);
+        let spec = RdpProtocolAdapter::default()
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("mstsc spec");
+        assert_eq!(spec.program, "mstsc.exe");
+        assert_eq!(spec.args, ["/v:example.com:3390"]);
+        assert!(!spec.args.iter().any(|arg| arg.contains("alice")));
+        assert!(!spec.args.iter().any(|arg| arg.starts_with("/p:")));
+
+        conn.port = None;
+        let spec = RdpProtocolAdapter::default()
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("mstsc default port spec");
+        assert_eq!(spec.args, ["/v:example.com"]);
+    }
+
+    #[test]
+    fn builds_remmina_connection_uri_without_secrets() {
+        let mut conn = connection("example.com", Some("alice"), Some(3390));
+        conn.rdp_client = Some(RdpClientKind::Remmina);
+        let spec = RdpProtocolAdapter::default()
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("remmina spec");
+        assert_eq!(spec.program, "remmina");
+        assert_eq!(spec.args, ["-c", "rdp://alice@example.com:3390"]);
+        assert!(!spec.args.iter().any(|arg| arg.starts_with("/p:")));
+
+        // URI delimiter characters in a username are percent-encoded.
+        let mut weird = connection("example.com", Some("alice@evil"), Some(3390));
+        weird.rdp_client = Some(RdpClientKind::Remmina);
+        let spec = RdpProtocolAdapter::default()
+            .build_launch_spec(&weird, &VariableLayers::default())
+            .expect("remmina encoded spec");
+        assert_eq!(spec.args, ["-c", "rdp://alice%40evil@example.com:3390"]);
+    }
+
+    #[test]
+    fn windows_app_reports_clear_unsupported_error() {
+        let mut conn = connection("example.com", None, None);
+        conn.rdp_client = Some(RdpClientKind::WindowsApp);
+        let error = RdpProtocolAdapter::default()
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("windows app unsupported");
+        assert!(matches!(error, CoreError::Adapter(_)));
+        assert!(error.to_string().contains("Windows App"));
+    }
+
+    #[test]
+    fn auto_prefers_installed_freerdp_over_remmina() {
+        let dir = TempDir::new();
+        create_executable(&dir.0.join("remmina"));
+        create_executable(&dir.0.join("xfreerdp3"));
+        let selected =
+            RdpProtocolAdapter::default().resolve_auto_in_dirs(std::slice::from_ref(&dir.0));
+        assert!(
+            matches!(selected, SelectedClient::FreeRdp(_)),
+            "{selected:?}"
+        );
+
+        let only_remmina = TempDir::new();
+        create_executable(&only_remmina.0.join("remmina"));
+        let selected = RdpProtocolAdapter::default()
+            .resolve_auto_in_dirs(std::slice::from_ref(&only_remmina.0));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert!(
+            matches!(selected, SelectedClient::Remmina(_)),
+            "{selected:?}"
+        );
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let _ = selected;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn auto_falls_back_to_freerdp_when_no_client_is_installed() {
+        let dir = TempDir::new();
+        let selected =
+            RdpProtocolAdapter::default().resolve_auto_in_dirs(std::slice::from_ref(&dir.0));
+        assert_eq!(selected, SelectedClient::FreeRdp("xfreerdp3".to_owned()));
     }
 
     #[test]

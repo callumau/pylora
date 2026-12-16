@@ -73,6 +73,12 @@ fn modern_ssh_spec() -> LaunchSpec {
         identity_id: None,
         tags: vec!["network".to_owned()],
         logging_enabled: true,
+        serial: None,
+        rdp_client: None,
+        proxy_command: None,
+        init_script: None,
+        custom_command: None,
+        command_signature: None,
         extra: BTreeMap::new(),
     };
     apply_profile_to_extra(&mut conn.extra, profile);

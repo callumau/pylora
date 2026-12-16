@@ -276,12 +276,35 @@ impl TerminalAdapter for TerminalKind {
     }
 }
 
+/// Whether `path` is a regular file the current user may execute.
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Locate `binary` in an explicit list of search directories.
+fn find_in_path_in(binary: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter()
+        .map(|dir| dir.join(binary))
+        .find(|candidate| is_executable_file(candidate))
+}
+
 /// Locate `binary` in `PATH` without spawning anything or adding a crate.
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
+    find_in_path_in(binary, std::env::split_paths(&path))
 }
 
 /// Installed terminals for this OS, most preferred first.
@@ -1223,5 +1246,38 @@ mod tests {
         assert_eq!(TerminalKind::MacOsTerminal.macos_app(), Some("Terminal"));
         assert_eq!(TerminalKind::Konsole.display_name(), "Konsole");
         assert_eq!(TerminalKind::ALL.len(), 9);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_path_rejects_non_executable_files_on_unix() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pylora-terminal-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let non_exec = dir.join("ghostty");
+        fs::write(&non_exec, b"").expect("write non-executable");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        assert!(!is_executable_file(&non_exec));
+        assert_eq!(
+            find_in_path_in("ghostty", [dir.clone()]),
+            None,
+            "non-executable candidate must be skipped"
+        );
+
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).expect("chmod exec");
+        assert!(is_executable_file(&non_exec));
+        assert_eq!(find_in_path_in("ghostty", [dir.clone()]), Some(non_exec));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

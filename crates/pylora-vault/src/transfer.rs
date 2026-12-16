@@ -548,6 +548,12 @@ pub fn import_into_vault(
             identity_id: None,
             tags: connection.tags.clone(),
             logging_enabled: connection.logging_enabled,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
         match repo.save_connection(&entry, key) {
@@ -710,6 +716,7 @@ fn protocol_wire(protocol: &ProtocolKind) -> &str {
         ProtocolKind::Ssh => "ssh",
         ProtocolKind::Rdp => "rdp",
         ProtocolKind::Vnc => "vnc",
+        ProtocolKind::Serial => "serial",
         ProtocolKind::Custom(name) => name,
     }
 }
@@ -719,6 +726,7 @@ fn parse_protocol(raw: &str) -> ProtocolKind {
         "ssh" => ProtocolKind::Ssh,
         "rdp" => ProtocolKind::Rdp,
         "vnc" => ProtocolKind::Vnc,
+        "serial" => ProtocolKind::Serial,
         _ => ProtocolKind::Custom(raw.to_owned()),
     }
 }
@@ -983,6 +991,12 @@ mod tests {
             identity_id: None,
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         }
     }
