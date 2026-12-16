@@ -1,9 +1,10 @@
 //! Best-effort secret redaction for terminal transcripts.
 //!
-//! Every artifact of a session (`.raw`, `.log`, and `.cast`) passes through
-//! [`SecretRedactor`] before it reaches disk, so a password echoed by a CLI, a
-//! token printed by an API client, or a PEM private key `cat`-ed over SSH never
-//! lands in a transcript in plaintext.
+//! By default only `.log` and `.cast` pass through [`SecretRedactor`] before
+//! they reach disk; `.raw` is stored as the lossless PTY byte stream unless the
+//! operator opts in with `redact_raw = true`. For the redacted artifacts, a
+//! password echoed by a CLI, a token printed by an API client, or a PEM private
+//! key `cat`-ed over SSH never lands in a transcript in plaintext.
 //!
 //! Redaction is deliberately pattern based and conservative: it only rewrites
 //! values that follow a well-known secret shape, so ordinary device output such

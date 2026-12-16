@@ -1530,12 +1530,10 @@ pub fn launch_connection(
     runtime_overrides: Option<BTreeMap<String, String>>,
 ) -> Result<AppSnapshot, String> {
     let id = parse_uuid(&id)?;
+    let runtime_overrides = runtime_overrides.unwrap_or_default();
+    crate::state::validate_runtime_overrides(&runtime_overrides)?;
     let mut state = lock(&state)?;
-    state.launch_with_options_and_overrides(
-        id,
-        force_new.unwrap_or(false),
-        runtime_overrides.unwrap_or_default(),
-    );
+    state.launch_with_options_and_overrides(id, force_new.unwrap_or(false), runtime_overrides);
     Ok(snapshot(&state))
 }
 
@@ -2978,13 +2976,14 @@ fn vault_signature_metadata(root: &Path) -> (String, Option<String>, usize) {
         Ok(repository) => {
             let status = match repository.manifest_signature_status() {
                 pylora_vault::ManifestSignatureStatus::Unsigned => "unsigned".to_owned(),
-                pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. } => {
-                    let _ = signer_id;
-                    "verified".to_owned()
+                pylora_vault::ManifestSignatureStatus::Verified { .. } => "verified".to_owned(),
+                pylora_vault::ManifestSignatureStatus::VerifiedUnpinned { .. } => {
+                    "unpinned".to_owned()
                 }
             };
             let signer = match repository.manifest_signature_status() {
-                pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. } => {
+                pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }
+                | pylora_vault::ManifestSignatureStatus::VerifiedUnpinned { signer_id, .. } => {
                     Some(signer_id.clone())
                 }
                 pylora_vault::ManifestSignatureStatus::Unsigned => None,

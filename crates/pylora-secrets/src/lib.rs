@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -171,10 +172,10 @@ fn retry_executable_busy<T>(mut operation: impl FnMut() -> io::Result<T>) -> io:
 /// emitting more than a pipe buffer can never deadlock against a parent that
 /// is only polling `try_wait`. On timeout the child is killed and reaped and a
 /// [`io::ErrorKind::TimedOut`] error with a secret-free message is returned
-/// without joining the reader threads (a grandchild may still hold a pipe
-/// open): provider CLIs that block on an interactive sign-in prompt are
-/// reported rather than hanging the launch (or the GUI provider probe)
-/// forever.
+/// immediately (reader threads report over channels and are bounded by the
+/// same deadline, never joined unconditionally, so a grandchild holding a pipe
+/// open cannot hang the launch or GUI provider probe): provider CLIs that
+/// block on an interactive sign-in prompt are reported rather than hanging.
 pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, io::Error> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -190,53 +191,75 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<O
         let _ = child.wait();
         return Err(io::Error::other("secret provider stderr was not piped"));
     };
-    let stdout_thread = thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buffer = Vec::new();
-        stdout_pipe
+        let result = stdout_pipe
             .take(MAX_OUTPUT_BYTES)
             .read_to_end(&mut buffer)
-            .map(|_| buffer)
+            .map(|_| buffer);
+        let _ = stdout_tx.send(result);
     });
-    let stderr_thread = thread::spawn(move || {
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buffer = Vec::new();
-        stderr_pipe
+        let result = stderr_pipe
             .take(MAX_OUTPUT_BYTES)
             .read_to_end(&mut buffer)
-            .map(|_| buffer)
+            .map(|_| buffer);
+        let _ = stderr_tx.send(result);
     });
 
     let started = Instant::now();
+    let deadline = started.checked_add(timeout).unwrap_or(started);
+    let timeout_error = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "secret provider CLI timed out (check if it is waiting for sign-in)",
+        )
+    };
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
+        let now = Instant::now();
+        if now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            // Do not join the reader threads: a grandchild still holding the
-            // pipe open would block `join()` forever. Dropping the handles
-            // detaches the threads; return the timeout immediately.
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "secret provider CLI timed out (check if it is waiting for sign-in)",
-            ));
+            return Err(timeout_error());
         }
-        let remaining = timeout - elapsed;
-        thread::sleep(remaining.min(Duration::from_millis(15)));
+        thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(15)),
+        );
     };
 
-    let stdout = stdout_thread
-        .join()
-        .map_err(|_| io::Error::other("secret provider stdout reader failed"))??;
-    let stderr = stderr_thread
-        .join()
-        .map_err(|_| io::Error::other("secret provider stderr reader failed"))??;
+    let stdout = receive_reader(stdout_rx, deadline, "stdout", &timeout_error)?;
+    let stderr = receive_reader(stderr_rx, deadline, "stderr", &timeout_error)?;
     Ok(Output {
         status,
         stdout,
         stderr,
     })
+}
+
+/// Collect one reader thread's result before `deadline`, without joining the
+/// thread (which can block forever when a grandchild inherits the pipe).
+fn receive_reader(
+    receiver: mpsc::Receiver<io::Result<Vec<u8>>>,
+    deadline: Instant,
+    stream: &'static str,
+    timeout_error: &impl Fn() -> io::Error,
+) -> Result<Vec<u8>, io::Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(timeout_error()),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
+            "secret provider {stream} reader failed"
+        ))),
+    }
 }
 
 /// Split a provider path into `/`-separated segments, rejecting the shapes a
@@ -359,6 +382,23 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(
             started.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_does_not_hang_on_grandchild_holding_pipes() {
+        let temp = test_support::TempDir::new("grandchild-pipe");
+        let script = test_support::mock_cli(temp.path(), "grandchild", "sleep 5 &\nexit 0\n");
+        let mut cmd = Command::new(script);
+        let started = Instant::now();
+        let error =
+            run_with_timeout(&mut cmd, Duration::from_millis(120)).expect_err("must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
             "timeout took {:?}",
             started.elapsed()
         );

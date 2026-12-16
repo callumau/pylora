@@ -782,7 +782,7 @@ function DetailsTab({
         </KeyValueRow>
         <KeyValueRow label="Secret ref" mono>
           {connection.secretRef ? (
-            <span className="inline-flex max-w-full items-center gap-1.5 text-[var(--amber)]" title="Reference only — the secret value never crosses IPC">
+            <span className="inline-flex max-w-full items-center gap-1.5 text-[var(--amber)]" title="Reference only — The secret value stays out of the app window">
               <ShieldCheck size={11} className="shrink-0" />
               <span className="truncate">{connection.secretRef}</span>
             </span>

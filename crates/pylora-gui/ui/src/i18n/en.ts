@@ -95,9 +95,11 @@ export const en = {
   'vaultSecurity.title': 'Vault Security',
   'vaultSecurity.description': 'Unlock options, team recipients and manifest signature for this vault.',
   'vaultSecurity.signatureTitle': 'Manifest signature',
-  'vaultSecurity.signatureDescription': 'Checks that the vault manifest was signed by a trusted team member.',
+  'vaultSecurity.signatureDescription':
+    'Verifies the manifest signature cryptographically: signatures matching a locally pinned signer are marked verified, while a valid signature from a new signer stays unpinned until you explicitly trust it.',
   'vaultSecurity.unsigned': 'Unsigned',
   'vaultSecurity.verified': 'Verified',
+  'vaultSecurity.unpinned': 'Unpinned',
   'vaultSecurity.invalid': 'Invalid',
   'vaultSecurity.verify': 'Verify signature',
   'vaultSecurity.verifying': 'Verifying…',

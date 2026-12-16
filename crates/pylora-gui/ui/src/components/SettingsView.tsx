@@ -783,9 +783,13 @@ export default function SettingsView({
                           ? 'green'
                           : (signatureStatus?.status ??
                                 activeVaultSummary?.manifestSignatureStatus ??
-                                'unsigned') === 'invalid'
-                            ? 'red'
-                            : 'neutral'
+                                'unsigned') === 'unpinned'
+                            ? 'amber'
+                            : (signatureStatus?.status ??
+                                  activeVaultSummary?.manifestSignatureStatus ??
+                                  'unsigned') === 'invalid'
+                              ? 'red'
+                              : 'neutral'
                       }
                     >
                       {t(

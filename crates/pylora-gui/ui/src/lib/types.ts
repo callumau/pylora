@@ -38,7 +38,7 @@ export interface VaultDto {
   connectionCount: number
   lockedFolderCount?: number
   lockedConnectionCount?: number
-  manifestSignatureStatus?: 'unsigned' | 'verified' | 'invalid'
+  manifestSignatureStatus?: 'unsigned' | 'verified' | 'unpinned' | 'invalid'
   manifestSignerId?: string | null
   recipientCount?: number
 }
@@ -75,7 +75,7 @@ export interface VaultRecipientDto {
 }
 
 export interface ManifestSignatureStatusDto {
-  status: 'unsigned' | 'verified' | 'invalid'
+  status: 'unsigned' | 'verified' | 'unpinned' | 'invalid'
   signerId: string | null
   fingerprint: string | null
   detail: string | null
@@ -123,7 +123,7 @@ export interface ActiveVaultDto {
   hasKeychainPassphrase: boolean
   lockedFolderCount?: number
   lockedConnectionCount?: number
-  manifestSignatureStatus?: 'unsigned' | 'verified' | 'invalid'
+  manifestSignatureStatus?: 'unsigned' | 'verified' | 'unpinned' | 'invalid'
   manifestSignerId?: string | null
   recipientCount?: number
 }

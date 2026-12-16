@@ -7,7 +7,7 @@
 //! launch.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchSpec, ProtocolAdapter, ProtocolKind, RdpClientKind,
@@ -305,6 +305,22 @@ fn build_remmina_spec(
         ],
         env: BTreeMap::new(),
     }
+}
+
+/// Whether `spec` targets a FreeRDP client that understands `--from-stdin`.
+///
+/// Native clients such as Windows `mstsc` and Remmina take their credentials
+/// through their own UI/credential stores and must never receive FreeRDP's
+/// `/from-stdin` flag or a piped stdin password.
+#[must_use]
+pub fn is_freerdp_spec(spec: &LaunchSpec) -> bool {
+    let program = Path::new(&spec.program);
+    let name = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&spec.program)
+        .to_ascii_lowercase();
+    name.contains("freerdp")
 }
 
 impl ProtocolAdapter for RdpProtocolAdapter {
@@ -694,6 +710,39 @@ mod tests {
         let selected =
             RdpProtocolAdapter::default().resolve_auto_in_dirs(std::slice::from_ref(&dir.0));
         assert_eq!(selected, SelectedClient::FreeRdp("xfreerdp3".to_owned()));
+    }
+
+    #[test]
+    fn native_rdp_clients_with_secret_ref_are_not_freerdp_stdin_targets() {
+        for kind in [RdpClientKind::Mstsc, RdpClientKind::Remmina] {
+            let mut conn = connection("example.com", Some("alice"), Some(3389));
+            conn.secret_ref = Some(
+                pylora_core::SecretRef::parse("op://Team/Windows/password")
+                    .expect("secret reference"),
+            );
+            conn.rdp_client = Some(kind);
+            let spec = RdpProtocolAdapter::default()
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .expect("native rdp spec");
+            assert!(
+                !is_freerdp_spec(&spec),
+                "{kind:?} must not be treated as FreeRDP: {spec:?}"
+            );
+            assert!(
+                !spec.args.iter().any(|arg| arg == "/from-stdin"),
+                "{kind:?} must not get FreeRDP's /from-stdin flag"
+            );
+        }
+
+        let mut freerdp = connection("example.com", Some("alice"), Some(3389));
+        freerdp.secret_ref = Some(
+            pylora_core::SecretRef::parse("op://Team/Windows/password").expect("secret reference"),
+        );
+        freerdp.rdp_client = Some(RdpClientKind::FreeRdp);
+        let spec = RdpProtocolAdapter::default()
+            .build_launch_spec(&freerdp, &VariableLayers::default())
+            .expect("freerdp spec");
+        assert!(is_freerdp_spec(&spec));
     }
 
     #[test]

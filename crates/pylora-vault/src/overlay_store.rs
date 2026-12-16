@@ -398,15 +398,24 @@ impl OverlayStore {
 /// Locally pinned facts about one vault root.
 ///
 /// The pin lives only in the per-user registry outside Git: `vault_id` binds
-/// a root directory to the vault it claimed to be, and `encrypted` records
-/// whether that vault was ever seen encrypted, so a later plaintext manifest
-/// at the same root is a downgrade instead of a fresh vault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// a root directory to the vault it claimed to be, `encrypted` records
+/// whether that vault was ever seen encrypted (so a later plaintext manifest
+/// at the same root is a downgrade instead of a fresh vault), and the
+/// recipient/signer fingerprints anchor team keys so an untrusted shared
+/// vault cannot silently swap them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultPin {
     /// Vault ID seen at this root.
     pub vault_id: Uuid,
     /// Whether the vault was encrypted when pinned (never downgrades).
     pub encrypted: bool,
+    /// Locally pinned recipient public-key fingerprints (`recipient_id` ->
+    /// recomputed fingerprint).
+    #[serde(default)]
+    pub pinned_recipients: BTreeMap<String, String>,
+    /// Locally pinned manifest signer public-key fingerprint, when known.
+    #[serde(default)]
+    pub pinned_manifest_signer: Option<String>,
 }
 
 /// On-disk form of [`VaultRegistry`]: canonical root paths as string keys.
@@ -590,6 +599,15 @@ impl VaultRegistry {
                         )));
                     }
                     existing.encrypted = existing.encrypted || disk_pin.encrypted;
+                    for (recipient_id, fingerprint) in disk_pin.pinned_recipients {
+                        existing
+                            .pinned_recipients
+                            .entry(recipient_id)
+                            .or_insert(fingerprint);
+                    }
+                    if existing.pinned_manifest_signer.is_none() {
+                        existing.pinned_manifest_signer = disk_pin.pinned_manifest_signer;
+                    }
                 }
                 None => {
                     self.pins.insert(root, disk_pin);
@@ -604,7 +622,7 @@ impl VaultRegistry {
                 )));
             }
         }
-        match self.pins.get(&canonical).copied() {
+        match self.pins.get(&canonical).cloned() {
             Some(pin) => {
                 if pin.vault_id != vault_id {
                     return Err(VaultError::VaultRegistryConflict(format!(
@@ -617,13 +635,12 @@ impl VaultRegistry {
                     return Err(VaultError::EncryptionDowngrade);
                 }
                 if !pin.encrypted && encrypted {
-                    self.pins.insert(
-                        canonical.clone(),
-                        VaultPin {
-                            vault_id,
-                            encrypted,
-                        },
-                    );
+                    let updated = VaultPin {
+                        vault_id,
+                        encrypted,
+                        ..pin.clone()
+                    };
+                    self.pins.insert(canonical.clone(), updated);
                     if let Err(error) = self.persist() {
                         self.pins.insert(canonical, pin);
                         return Err(error);
@@ -637,6 +654,8 @@ impl VaultRegistry {
                     VaultPin {
                         vault_id,
                         encrypted,
+                        pinned_recipients: BTreeMap::new(),
+                        pinned_manifest_signer: None,
                     },
                 );
                 if let Err(error) = self.persist() {
@@ -646,6 +665,103 @@ impl VaultRegistry {
                 Ok(())
             }
         }
+    }
+
+    /// Record a recipient's recomputed public-key fingerprint for `vault_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultRegistryConflict`] when the root is not
+    /// registered, and propagates canonicalisation/persistence errors.
+    pub fn pin_recipient(
+        &mut self,
+        vault_root: &Path,
+        recipient_id: &str,
+        fingerprint: &str,
+    ) -> Result<(), VaultError> {
+        if recipient_id.is_empty() || fingerprint.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "recipient id and fingerprint must not be empty",
+            ));
+        }
+        let canonical = normalize(vault_root)?;
+        let Some(original) = self.pins.get(&canonical).cloned() else {
+            return Err(VaultError::VaultRegistryConflict(format!(
+                "vault at {} is not registered",
+                canonical.display()
+            )));
+        };
+        let mut updated = original.clone();
+        updated
+            .pinned_recipients
+            .insert(recipient_id.to_owned(), fingerprint.to_owned());
+        self.pins.insert(canonical.clone(), updated);
+        if let Err(error) = self.persist() {
+            self.pins.insert(canonical, original);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Remove a locally pinned recipient fingerprint for `vault_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultRegistryConflict`] when the root is not
+    /// registered, and propagates canonicalisation/persistence errors.
+    pub fn unpin_recipient(
+        &mut self,
+        vault_root: &Path,
+        recipient_id: &str,
+    ) -> Result<(), VaultError> {
+        let canonical = normalize(vault_root)?;
+        let Some(original) = self.pins.get(&canonical).cloned() else {
+            return Err(VaultError::VaultRegistryConflict(format!(
+                "vault at {} is not registered",
+                canonical.display()
+            )));
+        };
+        let mut updated = original.clone();
+        updated.pinned_recipients.remove(recipient_id);
+        self.pins.insert(canonical.clone(), updated);
+        if let Err(error) = self.persist() {
+            self.pins.insert(canonical, original);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Record the manifest signer's public-key fingerprint for `vault_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::VaultRegistryConflict`] when the root is not
+    /// registered, and propagates canonicalisation/persistence errors.
+    pub fn pin_manifest_signer(
+        &mut self,
+        vault_root: &Path,
+        fingerprint: &str,
+    ) -> Result<(), VaultError> {
+        if fingerprint.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "manifest signer fingerprint must not be empty",
+            ));
+        }
+        let canonical = normalize(vault_root)?;
+        let Some(original) = self.pins.get(&canonical).cloned() else {
+            return Err(VaultError::VaultRegistryConflict(format!(
+                "vault at {} is not registered",
+                canonical.display()
+            )));
+        };
+        let mut updated = original.clone();
+        updated.pinned_manifest_signer = Some(fingerprint.to_owned());
+        self.pins.insert(canonical.clone(), updated);
+        if let Err(error) = self.persist() {
+            self.pins.insert(canonical, original);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Atomically persist every pin: private parent directory, a freshly
@@ -666,7 +782,7 @@ impl VaultRegistry {
             pins: self
                 .pins
                 .iter()
-                .map(|(root, pin)| (root.to_string_lossy().into_owned(), *pin))
+                .map(|(root, pin)| (root.to_string_lossy().into_owned(), pin.clone()))
                 .collect(),
         };
         let contents = to_canonical_json(&file)?;
@@ -1244,7 +1360,8 @@ mod tests {
             registry.pin_for(&root_a),
             Some(&VaultPin {
                 vault_id: id,
-                encrypted: true
+                encrypted: true,
+                ..VaultPin::default()
             })
         );
 
@@ -1253,7 +1370,8 @@ mod tests {
             reloaded.pin_for(&root_a),
             Some(&VaultPin {
                 vault_id: id,
-                encrypted: true
+                encrypted: true,
+                ..VaultPin::default()
             })
         );
         assert_eq!(reloaded.pins().len(), 1);
@@ -1300,7 +1418,8 @@ mod tests {
             registry.pin_for(&root_a),
             Some(&VaultPin {
                 vault_id: id,
-                encrypted: true
+                encrypted: true,
+                ..VaultPin::default()
             })
         );
         let reloaded = VaultRegistry::load(&registry_path).expect("reload");
@@ -1354,7 +1473,8 @@ mod tests {
             registry.pin_for(&root_a),
             Some(&VaultPin {
                 vault_id: id,
-                encrypted: true
+                encrypted: true,
+                ..VaultPin::default()
             })
         );
         let reloaded = VaultRegistry::load(&registry_path).expect("reload");

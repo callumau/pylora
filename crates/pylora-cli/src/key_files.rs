@@ -2,152 +2,135 @@
 //!
 //! Vault key material never lives inside a vault working tree. The CLI reads
 //! recipient/signing key files from an explicit path supplied by the operator,
-//! rejects malformed or symlinked inputs, and keeps decoded secret seeds in
-//! zeroizing buffers.
+//! rejects malformed or symlinked inputs, keeps the file contents and decoded
+//! seeds in zeroizing buffers, and delegates secret keypair parsing to
+//! `pylora-vault`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
-use chacha20poly1305::{
-    XChaCha20Poly1305,
-    aead::{Aead, Key, KeyInit, Nonce, Payload},
-};
-use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
-use hkdf::SimpleHkdf;
-use ml_dsa::{
-    Keypair as MlDsaKeypairTrait, MlDsa87, Seed as MlDsaSeed, SignatureEncoding as _,
-    SigningKey as MlDsaSigningKey,
-};
-use ml_kem::{
-    Ciphertext, Decapsulate, KeyExport as _, Seed as MlKemSeed, ml_kem_1024::DecapsulationKey,
-};
-use sha3::{Digest, Sha3_256};
-use x25519_dalek::{PublicKey, StaticSecret};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use pylora_vault::VaultRepository;
 use pylora_vault::crypto::{
-    DOMAIN_VAULT_MANIFEST, HybridKemPublicKey, HybridSignature, HybridSigningPublicKey,
-    VaultMasterKey,
+    DOMAIN_VAULT_MANIFEST, HybridKemKeypair, HybridKemPublicKey, HybridSignature,
+    HybridSigningKeypair, HybridSigningPublicKey, VaultMasterKey, sign_hybrid,
+    unwrap_vmk_for_recipient,
 };
-
-const KEM_CONTEXT_PREFIX: &str = "pylora-vmk-kem-v1";
-const B64_MATERIAL_LABEL: &str = "key material";
 
 /// Secret recipient key material loaded from a local JSON key file.
 ///
 /// Deliberately implements neither `Debug`, `Display`, nor `Serialize`.
 pub(crate) struct RecipientSecretKey {
-    recipient_id: String,
-    ml_kem_seed: Zeroizing<[u8; 64]>,
-    x25519_secret: Zeroizing<[u8; 32]>,
+    inner: HybridKemKeypair,
 }
 
 impl RecipientSecretKey {
     /// Read and validate one recipient key file.
     pub(crate) fn from_file(path: &Path) -> Result<Self, String> {
-        let bytes = read_key_file(path)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?;
-        Self::from_json(&value)
-            .map_err(|error| format!("invalid recipient key '{}': {error}", path.display()))
-    }
-
-    fn from_json(value: &serde_json::Value) -> Result<Self, String> {
-        let recipient_id = find_string_field(value, &["recipient_id", "id", "signer_id"])
-            .ok_or_else(|| "missing recipient_id".to_owned())?
-            .to_owned();
-        if recipient_id.is_empty() {
-            return Err("recipient_id must not be empty".to_owned());
+        let raw = read_key_file(path)?;
+        if let Ok(inner) = HybridKemKeypair::from_secret_key_json(raw.as_str()) {
+            return Ok(Self { inner });
         }
-
-        let ml_kem_value = find_material_field(value, &["ml_kem_1024_seed_b64", "ml_kem_seed_b64"])
-            .or_else(|| {
-                find_matching_field(value, &|key| {
-                    let key = key.to_ascii_lowercase();
-                    (key.contains("ml_kem") || key.contains("mlkem"))
-                        && (key.contains("seed")
-                            || key.contains("secret")
-                            || key.contains("private")
-                            || key.contains("decapsulation")
-                            || key.contains("_sk"))
-                        && !key.contains("public")
-                        && !key.ends_with("_pk")
-                        && !key.ends_with("_ek")
-                })
-            })
-            .ok_or_else(|| "missing ML-KEM-1024 secret seed".to_owned())?;
-        let ml_kem_bytes = decode_material_value(ml_kem_value, 64)?;
-        let mut ml_kem_seed = Zeroizing::new([0u8; 64]);
-        ml_kem_seed.copy_from_slice(&ml_kem_bytes);
-
-        let x25519_value = find_material_field(
-            value,
-            &[
-                "x25519_secret_b64",
-                "x25519_sk_b64",
-                "x25519_static_secret_b64",
-            ],
-        )
-        .or_else(|| {
-            find_matching_field(value, &|key| {
-                let key = key.to_ascii_lowercase();
-                key.contains("x25519")
-                    && (key.contains("secret") || key.contains("private") || key.contains("_sk"))
-                    && !key.contains("public")
-                    && !key.ends_with("_pk")
-            })
-        })
-        .ok_or_else(|| "missing X25519 secret key".to_owned())?;
-        let x25519_bytes = decode_material_value(x25519_value, 32)?;
-        let mut x25519_secret = Zeroizing::new([0u8; 32]);
-        x25519_secret.copy_from_slice(&x25519_bytes);
-
-        Ok(Self {
-            recipient_id,
-            ml_kem_seed,
-            x25519_secret,
-        })
+        let value: Value = serde_json::from_str(raw.as_str())
+            .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?;
+        let canonical = canonical_recipient_json(&value)
+            .map_err(|error| format!("invalid recipient key '{}': {error}", path.display()))?;
+        let inner = HybridKemKeypair::from_secret_key_json(canonical.as_str())
+            .map_err(|error| format!("invalid recipient key '{}': {error}", path.display()))?;
+        Ok(Self { inner })
     }
 
     fn recipient_id(&self) -> &str {
-        &self.recipient_id
+        self.inner.recipient_id()
     }
 
-    /// Public half derived from the secret seeds (used by tests and diagnostics).
+    /// Public half derived from the secret key.
     #[allow(dead_code)]
     pub(crate) fn public_key(&self) -> HybridKemPublicKey {
-        let ml_kem_seed = MlKemSeed::from(*self.ml_kem_seed);
-        let decapsulation_key = DecapsulationKey::from_seed(ml_kem_seed);
-        let encapsulation_key = decapsulation_key.encapsulation_key();
-        let static_secret = StaticSecret::from(*self.x25519_secret);
-        let public = PublicKey::from(&static_secret);
-        HybridKemPublicKey {
-            recipient_id: self.recipient_id.clone(),
-            ml_kem_1024_ek_b64: b64_encode(encapsulation_key.to_bytes().as_ref()),
-            x25519_pk_b64: b64_encode(public.as_bytes()),
-        }
+        self.inner.public_key()
     }
 }
 
+/// Build canonical `HybridKemKeypair` JSON from legacy field names while
+/// keeping intermediate secret material in zeroizing buffers.
+fn canonical_recipient_json(value: &Value) -> Result<Zeroizing<String>, String> {
+    let recipient_id = find_string_field(value, &["recipient_id", "id", "signer_id"])
+        .ok_or_else(|| "missing recipient_id".to_owned())?;
+    if recipient_id.is_empty() {
+        return Err("recipient_id must not be empty".to_owned());
+    }
+
+    let ml_kem_value = find_material_field(value, &["ml_kem_1024_seed_b64", "ml_kem_seed_b64"])
+        .or_else(|| {
+            find_matching_field(value, &|key| {
+                let key = key.to_ascii_lowercase();
+                (key.contains("ml_kem") || key.contains("mlkem"))
+                    && (key.contains("seed")
+                        || key.contains("secret")
+                        || key.contains("private")
+                        || key.contains("decapsulation")
+                        || key.contains("_sk"))
+                    && !key.contains("public")
+                    && !key.ends_with("_pk")
+                    && !key.ends_with("_ek")
+            })
+        })
+        .ok_or_else(|| "missing ML-KEM-1024 secret seed".to_owned())?;
+    let ml_kem_bytes = decode_material_value(ml_kem_value, 64)?;
+
+    let x25519_value = find_material_field(
+        value,
+        &[
+            "x25519_secret_b64",
+            "x25519_sk_b64",
+            "x25519_static_secret_b64",
+        ],
+    )
+    .or_else(|| {
+        find_matching_field(value, &|key| {
+            let key = key.to_ascii_lowercase();
+            key.contains("x25519")
+                && (key.contains("secret") || key.contains("private") || key.contains("_sk"))
+                && !key.contains("public")
+                && !key.ends_with("_pk")
+        })
+    })
+    .ok_or_else(|| "missing X25519 secret key".to_owned())?;
+    let x25519_bytes = decode_material_value(x25519_value, 32)?;
+
+    let ml_kem_b64 = Zeroizing::new(b64_encode(&ml_kem_bytes));
+    let x25519_b64 = Zeroizing::new(b64_encode(&x25519_bytes));
+    let id_json = serde_json::to_string(recipient_id)
+        .map_err(|error| format!("cannot encode recipient_id: {error}"))?;
+    Ok(Zeroizing::new(format!(
+        "{{\"format_version\":1,\"recipient_id\":{id_json},\"ml_kem_1024_seed_b64\":\"{}\",\"x25519_secret_b64\":\"{}\"}}",
+        ml_kem_b64.as_str(),
+        x25519_b64.as_str()
+    )))
+}
+
 /// Secret hybrid signing key material loaded from a local JSON key file.
+///
+/// Deliberately implements neither `Debug`, `Display`, nor `Serialize`.
 pub(crate) struct SigningSecretKey {
-    key_id: String,
-    ml_dsa_seed: Zeroizing<[u8; 32]>,
-    ed25519_seed: Zeroizing<[u8; 32]>,
+    inner: HybridSigningKeypair,
 }
 
 impl SigningSecretKey {
     /// Read and validate one signing key file.
     ///
-    /// Recognised seed fields are used when present. A file with no explicit
-    /// seed fields is treated as an opaque high-entropy key blob whose bytes
-    /// are domain-separated into both signing seeds, so every non-empty key
-    /// file still maps deterministically to one signer identity.
+    /// Keys written by `HybridSigningKeypair::to_secret_key_json` are delegated
+    /// directly to `pylora-vault`. Legacy field names and opaque key blobs are
+    /// normalized into canonical JSON using zeroizing buffers first.
     pub(crate) fn from_file(path: &Path, default_key_id: &str) -> Result<Self, String> {
-        let bytes = read_key_file(path)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
+        let raw = read_key_file(path)?;
+        if let Ok(inner) = HybridSigningKeypair::from_secret_key_json(raw.as_str()) {
+            return Ok(Self { inner });
+        }
+        let value: Value = serde_json::from_str(raw.as_str())
             .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?;
         let key_id = find_string_field(&value, &["key_id", "signer_id", "recipient_id", "id"])
             .filter(|value| !value.is_empty())
@@ -182,7 +165,7 @@ impl SigningSecretKey {
                     path.display()
                 )
             })?,
-            None => derive_seed(&bytes, b"pylora-cli-signing-ml-dsa-87-v1"),
+            None => derive_seed(raw.as_bytes(), b"pylora-cli-signing-ml-dsa-87-v1"),
         };
 
         let ed25519_value = find_material_field(
@@ -209,14 +192,21 @@ impl SigningSecretKey {
                     path.display()
                 )
             })?,
-            None => derive_seed(&bytes, b"pylora-cli-signing-ed25519-v1"),
+            None => derive_seed(raw.as_bytes(), b"pylora-cli-signing-ed25519-v1"),
         };
 
-        Ok(Self {
-            key_id,
-            ml_dsa_seed: Zeroizing::new(ml_dsa_seed),
-            ed25519_seed: Zeroizing::new(ed25519_seed),
-        })
+        let ml_dsa_b64 = Zeroizing::new(b64_encode(&ml_dsa_seed[..]));
+        let ed25519_b64 = Zeroizing::new(b64_encode(&ed25519_seed[..]));
+        let key_id_json = serde_json::to_string(&key_id)
+            .map_err(|error| format!("invalid signing key '{}': {error}", path.display()))?;
+        let canonical = Zeroizing::new(format!(
+            "{{\"format_version\":1,\"key_id\":{key_id_json},\"ml_dsa_87_seed_b64\":\"{}\",\"ed25519_seed_b64\":\"{}\"}}",
+            ml_dsa_b64.as_str(),
+            ed25519_b64.as_str()
+        ));
+        let inner = HybridSigningKeypair::from_secret_key_json(canonical.as_str())
+            .map_err(|error| format!("invalid signing key '{}': {error}", path.display()))?;
+        Ok(Self { inner })
     }
 
     /// Sign the canonical manifest bytes with hybrid ML-DSA-87 + Ed25519.
@@ -224,50 +214,23 @@ impl SigningSecretKey {
         &self,
         manifest_bytes: &[u8],
     ) -> Result<(HybridSigningPublicKey, HybridSignature), String> {
-        let ml_dsa_seed = MlDsaSeed::from(*self.ml_dsa_seed);
-        let ml_dsa_signing_key = MlDsaSigningKey::<MlDsa87>::from_seed(&ml_dsa_seed);
-        let ed25519_signing_key = Ed25519SigningKey::from_bytes(&self.ed25519_seed);
-
-        let digest = domain_digest(DOMAIN_VAULT_MANIFEST, manifest_bytes);
-        let ml_dsa_signature = ml_dsa_signing_key
-            .try_sign(&digest)
-            .map_err(|_| "ML-DSA-87 signing failed".to_owned())?;
-        let ed25519_signature = ed25519_signing_key.sign(&digest);
-
-        let ml_dsa_vk = ml_dsa_signing_key.verifying_key();
-        let ed25519_vk = ed25519_signing_key.verifying_key();
-        let public_key = HybridSigningPublicKey {
-            key_id: self.key_id.clone(),
-            ml_dsa_87_vk_b64: b64_encode(ml_dsa_vk.encode().as_ref()),
-            ed25519_vk_b64: b64_encode(&ed25519_vk.to_bytes()),
-        };
-        let signature = HybridSignature {
-            key_id: self.key_id.clone(),
-            domain: DOMAIN_VAULT_MANIFEST.to_owned(),
-            ml_dsa_87_sig_b64: b64_encode(&ml_dsa_signature.to_vec()),
-            ed25519_sig_b64: b64_encode(&ed25519_signature.to_bytes()),
-        };
-        Ok((public_key, signature))
+        let signature = sign_hybrid(&self.inner, DOMAIN_VAULT_MANIFEST, manifest_bytes)
+            .map_err(|error| format!("ML-DSA-87 / Ed25519 signing failed: {error}"))?;
+        Ok((self.inner.verifying_key(), signature))
     }
 }
 
-fn domain_digest(domain: &str, message: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha3_256::new();
-    hasher.update(domain.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(message);
-    hasher.finalize().into()
-}
+fn derive_seed(bytes: &[u8], label: &[u8]) -> Zeroizing<[u8; 32]> {
+    use sha3::{Digest, Sha3_256};
 
-fn derive_seed(bytes: &[u8], label: &[u8]) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(label);
     hasher.update(b"\0");
     hasher.update(bytes);
-    hasher.finalize().into()
+    Zeroizing::new(hasher.finalize().into())
 }
 
-fn read_key_file(path: &Path) -> Result<Vec<u8>, String> {
+fn read_key_file(path: &Path) -> Result<Zeroizing<String>, String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("cannot read key file '{}': {error}", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -279,8 +242,9 @@ fn read_key_file(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    std::fs::read(path)
-        .map_err(|error| format!("cannot read key file '{}': {error}", path.display()))
+    let contents = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read key file '{}': {error}", path.display()))?;
+    Ok(Zeroizing::new(contents))
 }
 
 /// Read a public KEM recipient key JSON file and fill in `recipient_id` when
@@ -289,8 +253,8 @@ pub(crate) fn parse_recipient_public_key(
     path: &Path,
     recipient_id: &str,
 ) -> Result<HybridKemPublicKey, String> {
-    let bytes = read_key_file(path)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
+    let raw = read_key_file(path)?;
+    let value: Value = serde_json::from_str(raw.as_str())
         .map_err(|error| format!("invalid public key file '{}': {error}", path.display()))?;
     let file_recipient_id = find_string_field(&value, &["recipient_id", "id"])
         .filter(|value| !value.is_empty())
@@ -335,7 +299,7 @@ pub(crate) fn unlock_with_recipient_key(
     let keyring = repository
         .keyring()
         .ok_or_else(|| "vault keyring is missing".to_owned())?;
-    let mut last_error = None;
+    let mut last_error: Option<String> = None;
     for wrapped in keyring
         .recipient_wraps
         .iter()
@@ -364,102 +328,19 @@ fn decrypt_wrapped_vmk(
     wrapped: &pylora_vault::crypto::HybridWrappedVmk,
     key: &RecipientSecretKey,
 ) -> Result<VaultMasterKey, String> {
-    let ml_kem_ct_bytes = decode_b64(&wrapped.ml_kem_ct_b64)
-        .map_err(|error| format!("malformed recipient wrap ciphertext: {error}"))?;
-    let ml_kem_ct = Ciphertext::<ml_kem::MlKem1024>::try_from(ml_kem_ct_bytes.as_slice())
-        .map_err(|_| "malformed ML-KEM-1024 ciphertext".to_owned())?;
-    let ephemeral_pk = PublicKey::from(
-        decode_b64_array::<32>(&wrapped.x25519_ephemeral_pk_b64)
-            .map_err(|error| format!("malformed recipient wrap ephemeral key: {error}"))?,
-    );
-    let nonce_bytes = decode_b64_array::<24>(&wrapped.nonce_b64)
-        .map_err(|error| format!("malformed recipient wrap nonce: {error}"))?;
-    let ciphertext = decode_b64(&wrapped.ciphertext_b64)
-        .map_err(|error| format!("malformed recipient wrap payload: {error}"))?;
-
-    let ml_kem_seed = MlKemSeed::from(*key.ml_kem_seed);
-    let decapsulation_key = DecapsulationKey::from_seed(ml_kem_seed);
-    let ml_kem_shared = Zeroizing::new(decapsulation_key.decapsulate(&ml_kem_ct));
-    let static_secret = StaticSecret::from(*key.x25519_secret);
-    let x25519_shared = static_secret.diffie_hellman(&ephemeral_pk);
-    let recipient_x25519_pk = PublicKey::from(&static_secret);
-
-    if ml_kem_shared.len() != 32 {
-        return Err("invalid ML-KEM-1024 shared secret length".to_owned());
-    }
-    if !x25519_shared.was_contributory() || x25519_shared.as_bytes().iter().all(|byte| *byte == 0) {
-        return Err("non-contributory X25519 shared secret".to_owned());
-    }
-
-    let mut ikm = Zeroizing::new([0u8; 64]);
-    ikm[..32].copy_from_slice(&ml_kem_shared);
-    ikm[32..].copy_from_slice(x25519_shared.as_bytes());
-
-    let vault_id = repository.manifest().vault_id;
-    let context = kem_context(vault_id, &wrapped.recipient_id);
-    let mut salt_hasher = Sha3_256::new();
-    salt_hasher.update(&ml_kem_ct_bytes);
-    salt_hasher.update(ephemeral_pk.as_bytes());
-    salt_hasher.update(recipient_x25519_pk.as_bytes());
-    let salt = salt_hasher.finalize();
-
-    let mut wrapping_key = Zeroizing::new([0u8; 32]);
-    SimpleHkdf::<Sha3_256>::new(Some(&salt), &*ikm)
-        .expand(context.as_bytes(), &mut *wrapping_key)
-        .map_err(|_| "recipient key derivation failed".to_owned())?;
-
-    let key = Key::<XChaCha20Poly1305>::from(*wrapping_key);
-    let nonce = Nonce::<XChaCha20Poly1305>::from(nonce_bytes);
-    let cipher = XChaCha20Poly1305::new(&key);
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: &ciphertext,
-                    aad: context.as_bytes(),
-                },
-            )
-            .map_err(|_| "recipient key authentication failed".to_owned())?,
-    );
-    let vmk_bytes: [u8; 32] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| "unwrapped vault master key must be 32 bytes".to_owned())?;
-    Ok(VaultMasterKey::from_bytes(vmk_bytes))
-}
-
-fn kem_context(vault_id: uuid::Uuid, recipient_id: &str) -> String {
-    format!("{KEM_CONTEXT_PREFIX}\0{vault_id}\0{recipient_id}")
+    unwrap_vmk_for_recipient(wrapped, &key.inner, repository.manifest().vault_id)
+        .map_err(|error| format!("recipient key authentication failed: {error}"))
 }
 
 fn b64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn decode_b64(raw: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
-        .map_err(|error| error.to_string())
-}
-
-fn decode_b64_array<const N: usize>(raw: &str) -> Result<[u8; N], String> {
-    let bytes = decode_b64(raw)?;
-    bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| format!("expected {N} bytes, found {}", bytes.len()))
-}
-
-fn decode_material_value(
-    value: &serde_json::Value,
-    expected_len: usize,
-) -> Result<Vec<u8>, String> {
+fn decode_material_value(value: &Value, expected_len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let bytes = match value {
-        serde_json::Value::String(raw) => decode_key_material(raw, expected_len)?,
-        serde_json::Value::Array(items) => {
-            let mut decoded = Vec::with_capacity(items.len());
+        Value::String(raw) => decode_key_material(raw, expected_len)?,
+        Value::Array(items) => {
+            let mut decoded = Zeroizing::new(Vec::with_capacity(items.len()));
             for item in items {
                 let number = item
                     .as_u64()
@@ -491,48 +372,49 @@ fn decode_material_value(
     Ok(bytes)
 }
 
-fn decode_fixed<const N: usize>(value: &serde_json::Value) -> Result<[u8; N], String> {
+fn decode_fixed<const N: usize>(value: &Value) -> Result<Zeroizing<[u8; N]>, String> {
     let bytes = decode_material_value(value, N)?;
-    bytes
+    let array: [u8; N] = bytes
         .as_slice()
         .try_into()
-        .map_err(|_| format!("expected {N} bytes"))
+        .map_err(|_| format!("expected {N} bytes"))?;
+    Ok(Zeroizing::new(array))
 }
 
-fn decode_key_material(raw: &str, expected_len: usize) -> Result<Vec<u8>, String> {
+fn decode_key_material(raw: &str, expected_len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!("{B64_MATERIAL_LABEL} is empty"));
+        return Err("key material is empty".to_owned());
     }
-    let cleaned: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let cleaned: Zeroizing<String> =
+        Zeroizing::new(trimmed.chars().filter(|ch| !ch.is_whitespace()).collect());
     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes())
         && bytes.len() == expected_len
     {
-        return Ok(bytes);
+        return Ok(Zeroizing::new(bytes));
     }
     if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned.as_bytes())
         && bytes.len() == expected_len
     {
-        return Ok(bytes);
+        return Ok(Zeroizing::new(bytes));
     }
-    if cleaned.len() == expected_len * 2
-        && cleaned.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && let Ok(bytes) = decode_hex(&cleaned)
-        && bytes.len() == expected_len
-    {
-        return Ok(bytes);
+    if cleaned.len() == expected_len * 2 && cleaned.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let bytes = decode_hex(&cleaned)?;
+        if bytes.len() == expected_len {
+            return Ok(bytes);
+        }
     }
     Err(format!(
         "must encode exactly {expected_len} bytes as base64 or hex"
     ))
 }
 
-fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+fn decode_hex(hex: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let bytes = hex.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         return Err("odd-length hex string".to_owned());
     }
-    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    let mut decoded = Zeroizing::new(Vec::with_capacity(bytes.len() / 2));
     for pair in bytes.as_chunks::<2>().0 {
         let high = hex_value(pair[0])?;
         let low = hex_value(pair[1])?;
@@ -550,39 +432,33 @@ fn hex_value(byte: u8) -> Result<u8, String> {
     }
 }
 
-fn material_string(value: &serde_json::Value) -> Result<String, String> {
+fn material_string(value: &Value) -> Result<String, String> {
     match value {
-        serde_json::Value::String(raw) => Ok(raw.clone()),
+        Value::String(raw) => Ok(raw.clone()),
         _ => Err("public key material must be a base64 string".to_owned()),
     }
 }
 
-fn find_string_field<'a>(value: &'a serde_json::Value, names: &[&str]) -> Option<&'a str> {
+fn find_string_field<'a>(value: &'a Value, names: &[&str]) -> Option<&'a str> {
     let names: BTreeMap<String, ()> = names.iter().map(|name| ((*name).to_owned(), ())).collect();
-    find_field_value(value, &|key| names.contains_key(key)).and_then(serde_json::Value::as_str)
+    find_field_value(value, &|key| names.contains_key(key)).and_then(Value::as_str)
 }
 
-fn find_material_field<'a>(
-    value: &'a serde_json::Value,
-    names: &[&str],
-) -> Option<&'a serde_json::Value> {
+fn find_material_field<'a>(value: &'a Value, names: &[&str]) -> Option<&'a Value> {
     let names: BTreeMap<String, ()> = names.iter().map(|name| ((*name).to_owned(), ())).collect();
     find_field_value(value, &|key| names.contains_key(key))
 }
 
 fn find_matching_field<'a>(
-    value: &'a serde_json::Value,
+    value: &'a Value,
     predicate: &impl Fn(&str) -> bool,
-) -> Option<&'a serde_json::Value> {
+) -> Option<&'a Value> {
     find_field_value(value, predicate)
 }
 
-fn find_field_value<'a>(
-    value: &'a serde_json::Value,
-    predicate: &dyn Fn(&str) -> bool,
-) -> Option<&'a serde_json::Value> {
+fn find_field_value<'a>(value: &'a Value, predicate: &dyn Fn(&str) -> bool) -> Option<&'a Value> {
     match value {
-        serde_json::Value::Object(map) => {
+        Value::Object(map) => {
             for (key, candidate) in map {
                 if predicate(key) && !candidate.is_null() {
                     return Some(candidate);
@@ -595,14 +471,12 @@ fn find_field_value<'a>(
             }
             None
         }
-        serde_json::Value::Array(items) => items
+        Value::Array(items) => items
             .iter()
             .find_map(|item| find_field_value(item, predicate)),
         _ => None,
     }
 }
-
-// Keep the VaultError import meaningful for signature compatibility checks.
 
 #[cfg(test)]
 mod tests {
@@ -711,8 +585,8 @@ mod tests {
             &key_path,
             serde_json::json!({
                 "key_id": "alice",
-                "ml_dsa_87_seed_b64": b64_encode(&ml_dsa_seed),
-                "ed25519_seed_b64": b64_encode(&ed25519_seed),
+                "ml_dsa_87_seed_b64": b64_encode(&ml_dsa_seed[..]),
+                "ed25519_seed_b64": b64_encode(&ed25519_seed[..]),
             })
             .to_string(),
         )
@@ -736,7 +610,7 @@ mod tests {
         let reopened = VaultRepository::open(&root).expect("open signed vault");
         assert!(matches!(
             reopened.manifest_signature_status(),
-            ManifestSignatureStatus::Verified { signer_id, .. } if signer_id == "alice"
+            ManifestSignatureStatus::VerifiedUnpinned { signer_id, .. } if signer_id == "alice"
         ));
     }
 

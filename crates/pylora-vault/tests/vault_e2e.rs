@@ -346,7 +346,8 @@ fn encrypted_vault_overlay_resolution_and_manifest_signature_round_trip()
     let signed_open = VaultRepository::open(&vault_root)?;
     assert!(matches!(
         signed_open.manifest_signature_status(),
-        ManifestSignatureStatus::Verified { signer_id, .. } if signer_id == "alice@example.com"
+        ManifestSignatureStatus::VerifiedUnpinned { signer_id, .. }
+            if signer_id == "alice@example.com"
     ));
 
     Ok(())

@@ -16,6 +16,7 @@ pub use model::{
     GitSyncMode, IdentityAuthMethod, IdentityEntry, ProtocolKind, RdpClientKind, SecretRef,
     SerialConfig, SerialFlowControl, SerialParity, TrustedCommandKind, TrustedCommandRequest,
     VaultManifest, canonical_command_digest, canonical_command_payload, default_git_auto_pull_mins,
+    resolved_command_payload,
 };
 pub use overlay::{OverlayError, VariableLayers, resolve_template};
 pub use traits::{

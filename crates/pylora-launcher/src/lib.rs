@@ -39,7 +39,10 @@ pub use discovery::{
     SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, discover_local_ssh_keys, discover_ssh_keys_in,
     parse_ssh_config,
 };
-pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in};
+pub use rdp::{
+    DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in,
+    is_freerdp_spec,
+};
 pub use serial::{
     DetectedSerialParams, SerialClientKind, SerialDeviceDiscovery, SerialPortInfo,
     SerialProtocolAdapter, detect_serial_clients, detect_serial_clients_in, discover_serial_ports,
@@ -184,35 +187,31 @@ impl SshProtocolAdapter {
             args.push(key);
         }
 
-        if let Some(proxy) = conn.proxy_command.as_deref() {
-            let request = TrustedCommandRequest::from_connection(
+        if let Some(proxy_template) = conn.proxy_command.as_deref() {
+            let proxy = resolve_template(proxy_template, layers)?;
+            validate_proxy_command(&proxy)?;
+            let request = TrustedCommandRequest::from_resolved_payload(
                 context.vault_id,
                 conn,
                 TrustedCommandKind::ProxyCommand,
-            )
-            .ok_or_else(|| {
-                CoreError::Adapter("proxy_command is set but could not be canonicalized".to_owned())
-            })?;
+                proxy.clone(),
+            );
             context.require_command(&request)?;
-            let proxy = resolve_template(proxy, layers)?;
-            validate_proxy_command(&proxy)?;
             args.push("-o".to_owned());
             args.push(format!("ProxyCommand={proxy}"));
         }
 
         let mut init_script = None;
-        if let Some(script) = conn.init_script.as_deref() {
-            let request = TrustedCommandRequest::from_connection(
+        if let Some(script_template) = conn.init_script.as_deref() {
+            let script = resolve_template(script_template, layers)?;
+            validate_init_script(&script)?;
+            let request = TrustedCommandRequest::from_resolved_payload(
                 context.vault_id,
                 conn,
                 TrustedCommandKind::InitScript,
-            )
-            .ok_or_else(|| {
-                CoreError::Adapter("init_script is set but could not be canonicalized".to_owned())
-            })?;
+                script.clone(),
+            );
             context.require_command(&request)?;
-            let script = resolve_template(script, layers)?;
-            validate_init_script(&script)?;
             init_script = Some(script);
         }
 
@@ -331,16 +330,6 @@ impl CustomProtocolAdapter {
             ));
         }
 
-        let request = TrustedCommandRequest::from_connection(
-            context.vault_id,
-            conn,
-            TrustedCommandKind::CustomCommand,
-        )
-        .ok_or_else(|| {
-            CoreError::Adapter("custom_command could not be canonicalized".to_owned())
-        })?;
-        context.require_command(&request)?;
-
         let mut resolved = Vec::with_capacity(argv.len());
         for arg in argv {
             let value = resolve_template(arg, layers)?;
@@ -357,6 +346,16 @@ impl CustomProtocolAdapter {
                 "custom_command program must not be empty".to_owned(),
             ));
         }
+        let payload = serde_json::to_string(&resolved).map_err(|_| {
+            CoreError::Adapter("custom_command could not be canonicalized".to_owned())
+        })?;
+        let request = TrustedCommandRequest::from_resolved_payload(
+            context.vault_id,
+            conn,
+            TrustedCommandKind::CustomCommand,
+            payload,
+        );
+        context.require_command(&request)?;
         let program = resolved.remove(0);
         Ok(LaunchSpec {
             program,
@@ -1179,6 +1178,54 @@ mod tests {
             ),
             Err(CoreError::UntrustedCommandRequired { .. })
         ));
+    }
+
+    #[test]
+    fn resolved_proxy_command_approval_rejects_template_value_changes() {
+        let vault_id = Uuid::from_u128(0x456);
+        let mut conn = connection("example.com", Some("alice"));
+        conn.proxy_command = Some("{{ var.cmd }}".to_owned());
+
+        let layers = VariableLayers {
+            local_scope_vars: BTreeMap::from([("cmd".to_owned(), "nc %h %p".to_owned())]),
+            ..VariableLayers::default()
+        };
+        let mut context = LaunchContext::new(vault_id);
+        let request = TrustedCommandRequest::from_resolved_payload(
+            vault_id,
+            &conn,
+            TrustedCommandKind::ProxyCommand,
+            "nc %h %p",
+        );
+        context.approve_command(&request);
+        let spec = SshProtocolAdapter
+            .build_launch_spec_with_context(&conn, &layers, &context)
+            .expect("approved resolved proxy command");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ProxyCommand=nc %h %p"]),
+            "{:?}",
+            spec.args
+        );
+
+        let changed_layers = VariableLayers {
+            local_scope_vars: BTreeMap::from([("cmd".to_owned(), "evil".to_owned())]),
+            ..VariableLayers::default()
+        };
+        let error = SshProtocolAdapter
+            .build_launch_spec_with_context(&conn, &changed_layers, &context)
+            .expect_err("changed resolved proxy command must require fresh approval");
+        assert!(
+            matches!(
+                error,
+                CoreError::UntrustedCommandRequired {
+                    kind: TrustedCommandKind::ProxyCommand,
+                    ..
+                }
+            ),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

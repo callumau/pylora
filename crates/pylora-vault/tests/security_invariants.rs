@@ -513,7 +513,7 @@ fn persisted_manifest_signature_verifies_and_rejects_tampering() -> Result<(), B
 
     let status = repository.verify_manifest_signature()?;
     let fingerprint = match &status {
-        ManifestSignatureStatus::Verified {
+        ManifestSignatureStatus::VerifiedUnpinned {
             signer_id,
             public_key_fingerprint,
         } => {
@@ -521,14 +521,27 @@ fn persisted_manifest_signature_verifies_and_rejects_tampering() -> Result<(), B
             assert_eq!(public_key_fingerprint.len(), 64);
             public_key_fingerprint.clone()
         }
-        ManifestSignatureStatus::Unsigned => panic!("signature must verify"),
+        other => panic!("signature must verify as unpinned, got {other:?}"),
     };
+    assert_eq!(
+        repository.verify_manifest_signature_with_pin(Some(&fingerprint))?,
+        ManifestSignatureStatus::Verified {
+            signer_id: "alice@example.com".to_owned(),
+            public_key_fingerprint: fingerprint.clone(),
+        }
+    );
+    // A pinned signer key that does not match fails closed, as does removing
+    // the signature entirely once a signer is pinned.
+    assert!(matches!(
+        repository.verify_manifest_signature_with_pin(Some("00")),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
     let reopened = VaultRepository::open(&root)?;
     assert_eq!(
         reopened.manifest_signature_status(),
-        &ManifestSignatureStatus::Verified {
+        &ManifestSignatureStatus::VerifiedUnpinned {
             signer_id: "alice@example.com".to_owned(),
-            public_key_fingerprint: fingerprint,
+            public_key_fingerprint: fingerprint.clone(),
         }
     );
 
@@ -590,12 +603,17 @@ fn persisted_manifest_signature_verifies_and_rejects_tampering() -> Result<(), B
     ));
     fs::write(&manifest_path, &original_manifest)?;
 
-    // Removing the signature restores the unsigned vault state.
+    // Removing the signature restores the unsigned vault state when no pin
+    // exists, but is a downgrade failure when a signer was pinned.
     fs::remove_file(&signature_path)?;
     assert_eq!(
         VaultRepository::open(&root)?.manifest_signature_status(),
         &ManifestSignatureStatus::Unsigned
     );
+    assert!(matches!(
+        reopened.verify_manifest_signature_with_pin(Some(&fingerprint)),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
     Ok(())
 }
 
@@ -700,7 +718,21 @@ fn multi_recipient_lifecycle_add_list_unlock_remove_and_orphan_guard() -> Result
     )?;
     let connection = canary_connection(Uuid::from_u128(0xd0_0001), Uuid::from_u128(0xd0_0002));
     multi.save_connection(&connection, Some(&old_vmk))?;
-    multi.remove_recipient("alice", true)?;
+    let pinned: BTreeMap<String, String> = multi
+        .list_recipients()?
+        .into_iter()
+        .map(|info| (info.recipient_id, info.key_fingerprint))
+        .collect();
+    // Rotation fails closed when the pinned map is empty or wrong.
+    assert!(multi.remove_recipient("alice", true).is_err());
+    let mut wrong_pins = pinned.clone();
+    wrong_pins.insert("bob".to_owned(), "00".repeat(32));
+    assert!(
+        multi
+            .remove_recipient_with_pinned("alice", true, &wrong_pins)
+            .is_err()
+    );
+    multi.remove_recipient_with_pinned("alice", true, &pinned)?;
     let after_rotation = multi.list_recipients()?;
     assert_eq!(after_rotation.len(), 1);
     assert_eq!(after_rotation[0].recipient_id, "bob");

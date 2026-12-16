@@ -28,9 +28,10 @@ use crate::crypto::wrapped_recipient_fingerprint;
 use crate::crypto::{
     Argon2Params, DOMAIN_VAULT_MANIFEST, EncryptedFileEnvelope, HybridKemKeypair,
     HybridKemPublicKey, HybridSigningKeypair, HybridWrappedVmk, MANIFEST_SIGNATURE_FORMAT_VERSION,
-    PasswordWrappedVmk, VaultMasterKey, compute_vmk_verifier, open_file, seal_file, sign_hybrid,
-    unix_timestamp_seconds, unwrap_vmk_for_recipient, unwrap_vmk_with_password, verify_hybrid,
-    verifying_key_fingerprint, wrap_vmk_for_recipient, wrap_vmk_with_password,
+    PasswordWrappedVmk, VaultMasterKey, compute_vmk_verifier, open_file, recipient_key_fingerprint,
+    seal_file, sign_hybrid, unix_timestamp_seconds, unwrap_vmk_for_recipient,
+    unwrap_vmk_with_password, verify_hybrid, verifying_key_fingerprint, wrap_vmk_for_recipient,
+    wrap_vmk_with_password,
 };
 use crate::{VaultError, to_canonical_json};
 
@@ -77,8 +78,17 @@ pub struct RecipientInfo {
 pub enum ManifestSignatureStatus {
     /// No `vault.manifest.sig` envelope is present.
     Unsigned,
-    /// The hybrid ML-DSA-87 + Ed25519 signature verified against `vault.json`.
+    /// The hybrid ML-DSA-87 + Ed25519 signature verified against `vault.json`
+    /// and matches the locally pinned signer fingerprint.
     Verified {
+        /// Signer ID recorded in the verified envelope.
+        signer_id: String,
+        /// Fingerprint of the signer's hybrid public key.
+        public_key_fingerprint: String,
+    },
+    /// The hybrid ML-DSA-87 + Ed25519 signature verified against `vault.json`,
+    /// but no local pin was available to authenticate the signer identity.
+    VerifiedUnpinned {
         /// Signer ID recorded in the verified envelope.
         signer_id: String,
         /// Fingerprint of the signer's hybrid public key.
@@ -602,7 +612,67 @@ impl VaultRepository {
     /// [`VaultError::Io`] when the file cannot be written.
     pub fn save_manifest(&self) -> Result<(), VaultError> {
         validate_schema_version(self.manifest.schema_version)?;
+        if self.root.join(MANIFEST_SIGNATURE_FILE).exists() {
+            return Err(VaultError::ManifestSignedResignRequired);
+        }
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)
+    }
+
+    /// Persist the current manifest and re-sign it with `keypair`.
+    ///
+    /// The old signature/manifest are restored if the second write fails, so a
+    /// signed vault never ends up with only one half updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Serialize`]/[`VaultError::Io`] on write failure
+    /// and [`VaultError`] when signing fails.
+    pub fn save_manifest_and_resign(
+        &self,
+        signer_id: &str,
+        keypair: &HybridSigningKeypair,
+    ) -> Result<ManifestSignatureFile, VaultError> {
+        validate_schema_version(self.manifest.schema_version)?;
+        if signer_id.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "signer id must not be empty",
+            ));
+        }
+        if signer_id != keypair.key_id() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "signer id does not match signing key id",
+            ));
+        }
+        let manifest_contents = to_canonical_json(&self.manifest)?;
+        let signature = sign_hybrid(keypair, DOMAIN_VAULT_MANIFEST, manifest_contents.as_bytes())?;
+        let envelope = ManifestSignatureFile {
+            format_version: MANIFEST_SIGNATURE_FORMAT_VERSION,
+            vault_id: self.manifest.vault_id,
+            signer_id: signer_id.to_owned(),
+            public_key: keypair.verifying_key(),
+            signature,
+            signed_at: unix_timestamp_seconds(),
+        };
+        let signature_contents = to_canonical_json(&envelope)?;
+        let manifest_path = self.root.join(MANIFEST_FILE);
+        let old_manifest = match fs::read(&manifest_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(io_error(&manifest_path, error)),
+        };
+        self.write_contents(MANIFEST_FILE, &manifest_contents)?;
+        if let Err(error) = self.write_contents(MANIFEST_SIGNATURE_FILE, &signature_contents) {
+            match old_manifest {
+                Some(bytes) => {
+                    let _ = write_private_file(&manifest_path, &bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&manifest_path);
+                }
+            }
+            return Err(error);
+        }
+        Ok(envelope)
     }
 
     /// Status recorded when this handle opened the vault.
@@ -693,6 +763,16 @@ impl VaultRepository {
         keypair: &HybridSigningKeypair,
     ) -> Result<ManifestSignatureFile, VaultError> {
         reject_if_symlink(&self.root)?;
+        if signer_id.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "signer id must not be empty",
+            ));
+        }
+        if signer_id != keypair.key_id() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "signer id does not match signing key id",
+            ));
+        }
         let manifest_path = self.root.join(MANIFEST_FILE);
         reject_if_symlink(&manifest_path)?;
         let manifest_bytes =
@@ -722,12 +802,35 @@ impl VaultRepository {
     /// Returns [`VaultError::InvalidManifestSignature`] when a signature file
     /// exists but does not verify, and [`VaultError`] on path/symlink errors.
     pub fn verify_manifest_signature(&self) -> Result<ManifestSignatureStatus, VaultError> {
+        self.verify_manifest_signature_with_pin(None)
+    }
+
+    /// Verify the persisted `vault.manifest.sig` envelope against an optional
+    /// locally pinned signer fingerprint.
+    ///
+    /// Fails closed with [`VaultError::InvalidManifestSignature`] when a pin is
+    /// supplied and the signature is missing (downgrade), malformed, or its
+    /// public key fingerprint does not match the pinned value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidManifestSignature`] on verification, pin,
+    /// or downgrade failures, and [`VaultError`] on path/symlink errors.
+    pub fn verify_manifest_signature_with_pin(
+        &self,
+        pinned_fingerprint: Option<&str>,
+    ) -> Result<ManifestSignatureStatus, VaultError> {
         reject_if_symlink(&self.root)?;
         let signature_path = self.root.join(MANIFEST_SIGNATURE_FILE);
         reject_if_symlink(&signature_path)?;
         let contents = match fs::read_to_string(&signature_path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                if pinned_fingerprint.is_some() {
+                    return Err(VaultError::InvalidManifestSignature(
+                        "manifest signature was removed (downgrade detected)".to_owned(),
+                    ));
+                }
                 return Ok(ManifestSignatureStatus::Unsigned);
             }
             Err(error) => {
@@ -755,6 +858,11 @@ impl VaultRepository {
                 "signature signer_id must not be empty".to_owned(),
             ));
         }
+        if envelope.signer_id != envelope.public_key.key_id {
+            return Err(VaultError::InvalidManifestSignature(
+                "signature signer_id does not match public key key_id".to_owned(),
+            ));
+        }
         let manifest_path = self.root.join(MANIFEST_FILE);
         reject_if_symlink(&manifest_path)?;
         let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
@@ -773,10 +881,22 @@ impl VaultRepository {
             verifying_key_fingerprint(&envelope.public_key).map_err(|error| {
                 VaultError::InvalidManifestSignature(format!("invalid signing public key: {error}"))
             })?;
-        Ok(ManifestSignatureStatus::Verified {
-            signer_id: envelope.signer_id,
-            public_key_fingerprint,
-        })
+        if let Some(expected) = pinned_fingerprint {
+            if public_key_fingerprint != expected {
+                return Err(VaultError::InvalidManifestSignature(
+                    "manifest signer key does not match pinned signer".to_owned(),
+                ));
+            }
+            Ok(ManifestSignatureStatus::Verified {
+                signer_id: envelope.signer_id,
+                public_key_fingerprint,
+            })
+        } else {
+            Ok(ManifestSignatureStatus::VerifiedUnpinned {
+                signer_id: envelope.signer_id,
+                public_key_fingerprint,
+            })
+        }
     }
 
     /// Accept a cached 32-byte VMK handle, verify it belongs to this vault,
@@ -862,11 +982,7 @@ impl VaultRepository {
                 .clone()
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| wrapped.recipient_id.clone());
-            let key_fingerprint = if wrapped.key_fingerprint.is_empty() {
-                wrapped_recipient_fingerprint(wrapped)
-            } else {
-                wrapped.key_fingerprint.clone()
-            };
+            let key_fingerprint = verified_recipient_fingerprint(wrapped)?;
             infos.push(RecipientInfo {
                 recipient_id: wrapped.recipient_id.clone(),
                 label,
@@ -944,6 +1060,28 @@ impl VaultRepository {
         recipient_id: &str,
         rotate_vmk: bool,
     ) -> Result<(), VaultError> {
+        self.remove_recipient_with_pinned(
+            recipient_id,
+            rotate_vmk,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Remove a team recipient while verifying every remaining recipient used
+    /// for VMK rotation against the locally pinned fingerprint map.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::remove_recipient`] checks and fails closed with
+    /// [`VaultError::InvalidKeyMaterial`] when a remaining recipient has no
+    /// local pin, its stored fingerprint disagrees with its public key, or
+    /// its recomputed fingerprint does not match the pinned value.
+    pub fn remove_recipient_with_pinned(
+        &mut self,
+        recipient_id: &str,
+        rotate_vmk: bool,
+        pinned_recipients: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), VaultError> {
         if !self.manifest.encrypted {
             return Err(VaultError::NotEncrypted);
         }
@@ -972,13 +1110,7 @@ impl VaultRepository {
         let vault_id = self.manifest.vault_id;
         let mut new_wraps = Vec::with_capacity(remaining.len());
         for wrapped in &remaining {
-            let public_key =
-                wrapped
-                    .recipient_public_key
-                    .as_ref()
-                    .ok_or(VaultError::InvalidKeyMaterial(
-                        "recipient wrap lacks stored public key for VMK rotation",
-                    ))?;
+            let public_key = pinned_rotation_public_key(wrapped, pinned_recipients)?;
             let mut rewrapped = wrap_vmk_for_recipient(&new_vmk, public_key, vault_id)?;
             rewrapped.label = wrapped.label.clone();
             new_wraps.push(rewrapped);
@@ -1004,6 +1136,26 @@ impl VaultRepository {
         recipient_id: &str,
         password: &SecretString,
     ) -> Result<VaultMasterKey, VaultError> {
+        self.remove_recipient_with_password_and_pinned(
+            recipient_id,
+            password,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Remove a team recipient and rotate the VMK while verifying every
+    /// remaining recipient's public key against its locally pinned fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::remove_recipient_with_password`] checks and fails
+    /// closed on any missing or mismatched local recipient pin.
+    pub fn remove_recipient_with_password_and_pinned(
+        &mut self,
+        recipient_id: &str,
+        password: &SecretString,
+        pinned_recipients: &std::collections::BTreeMap<String, String>,
+    ) -> Result<VaultMasterKey, VaultError> {
         if !self.manifest.encrypted {
             return Err(VaultError::NotEncrypted);
         }
@@ -1027,13 +1179,7 @@ impl VaultRepository {
         let vault_id = self.manifest.vault_id;
         let mut new_wraps = Vec::with_capacity(remaining.len());
         for wrapped in &remaining {
-            let public_key =
-                wrapped
-                    .recipient_public_key
-                    .as_ref()
-                    .ok_or(VaultError::InvalidKeyMaterial(
-                        "recipient wrap lacks stored public key for VMK rotation",
-                    ))?;
+            let public_key = pinned_rotation_public_key(wrapped, pinned_recipients)?;
             let mut rewrapped = wrap_vmk_for_recipient(&new_vmk, public_key, vault_id)?;
             rewrapped.label = wrapped.label.clone();
             new_wraps.push(rewrapped);
@@ -1544,6 +1690,57 @@ impl VaultRepository {
 
 const PLAINTEXT_EXT: &str = "json";
 const ENCRYPTED_EXT: &str = "enc";
+
+/// Recompute a recipient wrap's public-key fingerprint and reject a stored
+/// fingerprint that disagrees with the recomputed value.
+fn verified_recipient_fingerprint(wrapped: &HybridWrappedVmk) -> Result<String, VaultError> {
+    if let Some(public_key) = &wrapped.recipient_public_key {
+        if public_key.recipient_id != wrapped.recipient_id {
+            return Err(VaultError::InvalidKeyMaterial(
+                "recipient public key id does not match wrap recipient_id",
+            ));
+        }
+        let recomputed = recipient_key_fingerprint(public_key)?;
+        if !wrapped.key_fingerprint.is_empty() && wrapped.key_fingerprint != recomputed {
+            return Err(VaultError::InvalidKeyMaterial(
+                "stored recipient fingerprint does not match public key",
+            ));
+        }
+        Ok(recomputed)
+    } else if wrapped.key_fingerprint.is_empty() {
+        Ok(wrapped_recipient_fingerprint(wrapped))
+    } else {
+        Ok(wrapped.key_fingerprint.clone())
+    }
+}
+
+/// Verify a remaining recipient's public key against the recomputed and
+/// locally pinned fingerprint before re-wrapping the rotated VMK.
+fn pinned_rotation_public_key<'a>(
+    wrapped: &'a HybridWrappedVmk,
+    pinned_recipients: &std::collections::BTreeMap<String, String>,
+) -> Result<&'a HybridKemPublicKey, VaultError> {
+    let public_key =
+        wrapped
+            .recipient_public_key
+            .as_ref()
+            .ok_or(VaultError::InvalidKeyMaterial(
+                "recipient wrap lacks stored public key for VMK rotation",
+            ))?;
+    let recomputed = verified_recipient_fingerprint(wrapped)?;
+    let pinned =
+        pinned_recipients
+            .get(&wrapped.recipient_id)
+            .ok_or(VaultError::InvalidKeyMaterial(
+                "recipient is not locally pinned for VMK rotation",
+            ))?;
+    if pinned != &recomputed {
+        return Err(VaultError::InvalidKeyMaterial(
+            "recipient public key fingerprint does not match locally pinned fingerprint",
+        ));
+    }
+    Ok(public_key)
+}
 
 fn validate_schema_version(found: u32) -> Result<(), VaultError> {
     if found == 0 || found > SUPPORTED_SCHEMA_VERSION {
@@ -2776,6 +2973,50 @@ mod tests {
         assert_eq!(catalog.folders, vec![fol]);
         assert_eq!(catalog.connections, vec![conn]);
         assert_eq!(catalog.identities, vec![ident]);
+    }
+
+    #[test]
+    fn save_manifest_refuses_to_brick_signed_vault_and_resign_succeeds() {
+        let temp = TempDir::new("save-signed-manifest");
+        let root = temp.path().join("vault");
+        let repository = VaultRepository::init_plaintext(&root, "Team").expect("init");
+        repository.save_manifest().expect("unsigned save works");
+
+        let signing = HybridSigningKeypair::generate("alice@team").expect("signer");
+        repository
+            .sign_manifest("alice@team", &signing)
+            .expect("sign manifest");
+
+        let mut reopened = VaultRepository::open(&root).expect("open signed");
+        assert!(matches!(
+            reopened.manifest_signature_status(),
+            ManifestSignatureStatus::VerifiedUnpinned { .. }
+        ));
+        reopened.manifest_mut().name = "Renamed Team".to_owned();
+        assert!(matches!(
+            reopened.save_manifest(),
+            Err(VaultError::ManifestSignedResignRequired)
+        ));
+        // The old manifest and signature still verify after the refused save.
+        let still_valid = VaultRepository::open(&root).expect("still valid");
+        assert_eq!(still_valid.manifest().name, "Team");
+
+        let envelope = reopened
+            .save_manifest_and_resign("alice@team", &signing)
+            .expect("resign");
+        assert_eq!(envelope.signer_id, "alice@team");
+        let fingerprint = verifying_key_fingerprint(&envelope.public_key).expect("fingerprint");
+        let reopened = VaultRepository::open(&root).expect("open resigned");
+        assert_eq!(reopened.manifest().name, "Renamed Team");
+        assert_eq!(
+            reopened
+                .verify_manifest_signature_with_pin(Some(&fingerprint))
+                .expect("pinned verify"),
+            ManifestSignatureStatus::Verified {
+                signer_id: "alice@team".to_owned(),
+                public_key_fingerprint: fingerprint,
+            }
+        );
     }
 
     #[test]

@@ -85,7 +85,7 @@ Pylora is a local-first, Git-driven remote connection manager and session launch
 - reached by: P2, P3, P5
 - input: raw PTY stdout/stderr bytes from remote sessions, known secrets registered for scrubbing, log paths.
 - invariants:
-  - I9 Session logs (`.raw`, `.log`, `.cast`) are passed through `SecretRedactor` before writing to disk and stored outside Git vaults with restricted permissions. Enforced: `crates/pylora-logging/src/redact.rs` `SecretRedactor`, `crates/pylora-logging/src/store.rs`.
+  - I9 Session logs are stored outside Git vaults with restricted permissions. `.raw` is lossless by default (opt-in `redact_raw = true` to redact it); `.log` and `.cast` pass through `SecretRedactor` by default before writing to disk. Enforced: `crates/pylora-logging/src/redact.rs` `SecretRedactor`, `crates/pylora-logging/src/store.rs`.
 - sinks: PTY spawning, log file creation/writing, VT100 parsing and rendering.
 
 ### S7 Desktop GUI Backend (Tauri IPC) & Frontend (React/TS)

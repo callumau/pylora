@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
+use crate::overlay::{OverlayError, VariableLayers, resolve_template};
 use crate::validation::ValidationError;
 
 /// Transport protocol of a connection.
@@ -182,7 +183,8 @@ impl TrustedCommandRequest {
         }
     }
 
-    /// Build a request for one trusted-command field on `connection`.
+    /// Build a request for one trusted-command field on `connection` using
+    /// its raw (possibly templated) payload.
     #[must_use]
     pub fn from_connection(
         vault_id: Uuid,
@@ -193,6 +195,19 @@ impl TrustedCommandRequest {
         let mut request = Self::new(vault_id, connection.id, command_kind, payload);
         request.command_signature = connection.command_signature.clone();
         Some(request)
+    }
+
+    /// Build a request bound to an already-resolved command payload.
+    #[must_use]
+    pub fn from_resolved_payload(
+        vault_id: Uuid,
+        connection: &ConnectionEntry,
+        command_kind: TrustedCommandKind,
+        payload: impl Into<String>,
+    ) -> Self {
+        let mut request = Self::new(vault_id, connection.id, command_kind, payload);
+        request.command_signature = connection.command_signature.clone();
+        request
     }
 
     /// Canonical SHA3-256 digest bound into approvals.
@@ -229,6 +244,48 @@ pub fn canonical_command_payload(
             .custom_command
             .as_ref()
             .and_then(|argv| serde_json::to_string(argv).ok()),
+    }
+}
+
+/// Resolve a trusted-command field's templates through `layers` into the
+/// canonical payload used for trust approval.
+///
+/// Custom commands are resolved element-wise and encoded as canonical JSON argv
+/// arrays so argument boundaries remain unambiguous. Returns `None` when the
+/// connection does not define `command_kind`.
+///
+/// # Errors
+///
+/// Returns [`OverlayError`] when a referenced template variable is unbound or
+/// malformed.
+pub fn resolved_command_payload(
+    connection: &ConnectionEntry,
+    command_kind: TrustedCommandKind,
+    layers: &VariableLayers,
+) -> Result<Option<String>, OverlayError> {
+    match command_kind {
+        TrustedCommandKind::ProxyCommand => connection
+            .proxy_command
+            .as_deref()
+            .map(|template| resolve_template(template, layers))
+            .transpose(),
+        TrustedCommandKind::InitScript => connection
+            .init_script
+            .as_deref()
+            .map(|template| resolve_template(template, layers))
+            .transpose(),
+        TrustedCommandKind::CustomCommand => {
+            let Some(argv) = connection.custom_command.as_ref() else {
+                return Ok(None);
+            };
+            let mut resolved = Vec::with_capacity(argv.len());
+            for arg in argv {
+                resolved.push(resolve_template(arg, layers)?);
+            }
+            serde_json::to_string(&resolved)
+                .map(Some)
+                .map_err(|_| OverlayError::MalformedTemplate)
+        }
     }
 }
 

@@ -20,13 +20,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pylora_core::{
     AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, LaunchContext, LaunchSpec,
     ProtocolAdapter, ProtocolKind, RdpClientKind, SecretProvider, SecretRef, TrustedCommandKind,
-    VariableLayers, resolve_template,
+    TrustedCommandRequest, VariableLayers, resolve_template, resolved_command_payload,
 };
 use pylora_launcher::{
     ASKPASS_HANDOFF_FLAG, AuthReply, CustomProtocolAdapter, RdpProtocolAdapter,
     SESSION_BROKER_FLAG, SerialProtocolAdapter, SessionClient, SessionState, SshConfigDiscovery,
     SshProtocolAdapter, VncProtocolAdapter, discover_serial_ports, enable_rdp_stdin_password,
-    spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
+    is_freerdp_spec, spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 #[cfg(unix)]
 use pylora_launcher::{AskpassExpectation, attach_ssh_askpass_with_expectation};
@@ -40,7 +40,7 @@ use pylora_secrets::{
     InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
     PassProvider, ProtonPassProvider, ProviderStatus, SshAgentProvider,
 };
-use pylora_vault::crypto::VaultMasterKey;
+use pylora_vault::crypto::{VaultMasterKey, recipient_key_fingerprint, verifying_key_fingerprint};
 use pylora_vault::{
     ImportReport, LocalOverlay, ManifestSignatureFile, ManifestSignatureStatus, OverlayStore,
     VaultCatalog, VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
@@ -967,7 +967,7 @@ fn prepare_launch(args: &ConnectArgs) -> Result<PreparedLaunch, String> {
     }
 
     let vault_id = repository.manifest().vault_id;
-    let context = launch_context(vault_id, &connection, args.approve_command);
+    let context = launch_context(vault_id, &connection, &layers, args.approve_command)?;
     let spec =
         build_launch_spec(&connection, &layers, &context).map_err(|error| error.to_string())?;
     let spec = if args.record {
@@ -1009,7 +1009,12 @@ fn apply_connect_overrides(
     Ok(())
 }
 
-fn launch_context(vault_id: Uuid, connection: &ConnectionEntry, approve: bool) -> LaunchContext {
+fn launch_context(
+    vault_id: Uuid,
+    connection: &ConnectionEntry,
+    layers: &VariableLayers,
+    approve: bool,
+) -> Result<LaunchContext, String> {
     let mut context = LaunchContext::new(vault_id);
     if approve {
         for kind in [
@@ -1017,10 +1022,17 @@ fn launch_context(vault_id: Uuid, connection: &ConnectionEntry, approve: bool) -
             TrustedCommandKind::InitScript,
             TrustedCommandKind::CustomCommand,
         ] {
-            context.approve_connection_command(connection, kind);
+            let Some(payload) = resolved_command_payload(connection, kind, layers)
+                .map_err(|error| format!("cannot resolve {kind} template: {error}"))?
+            else {
+                continue;
+            };
+            let request =
+                TrustedCommandRequest::from_resolved_payload(vault_id, connection, kind, payload);
+            context.approve_command(&request);
         }
     }
-    context
+    Ok(context)
 }
 
 fn vault_has_git_remote(root: &Path) -> bool {
@@ -1147,7 +1159,8 @@ fn launch_prepared(args: &ConnectArgs, prepared: PreparedLaunch) -> Result<ExitC
             result
         }
         ProtocolKind::Rdp => {
-            if let Some(secret) = secret {
+            let supports_stdin_secret = is_freerdp_spec(&spec);
+            if let Some(secret) = secret.filter(|_| supports_stdin_secret) {
                 enable_rdp_stdin_password(&mut spec);
                 let mut child = spawn_with_stdin_secret(&spec, &secret)
                     .map_err(|error| format!("failed to launch: {error}"))?;
@@ -1954,7 +1967,15 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
         }
         VaultCommand::Verify { path } => {
             let repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
-            match repository.manifest_signature_status() {
+            let registry = registry_for_vault(path, repository.manifest())?;
+            let pinned = registry
+                .as_ref()
+                .and_then(|registry| registry.pin_for(path))
+                .and_then(|pin| pin.pinned_manifest_signer.clone());
+            match repository
+                .verify_manifest_signature_with_pin(pinned.as_deref())
+                .map_err(|error| error.to_string())?
+            {
                 ManifestSignatureStatus::Unsigned => {
                     println!("Manifest signature: unsigned");
                 }
@@ -1964,6 +1985,14 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
                 } => {
                     println!(
                         "Manifest signature: verified (signer '{signer_id}', key fingerprint {public_key_fingerprint})"
+                    );
+                }
+                ManifestSignatureStatus::VerifiedUnpinned {
+                    signer_id,
+                    public_key_fingerprint,
+                } => {
+                    println!(
+                        "Manifest signature: unpinned (signer '{signer_id}', key fingerprint {public_key_fingerprint})"
                     );
                 }
             }
@@ -1997,6 +2026,13 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
             let signature_path = path.join("vault.manifest.sig");
             write_private_output(&signature_path, contents.as_bytes())
                 .map_err(|error| format!("cannot write '{}': {error}", signature_path.display()))?;
+            if let Some(mut registry) = registry_for_vault(path, repository.manifest())? {
+                let fingerprint = verifying_key_fingerprint(&envelope.public_key)
+                    .map_err(|error| format!("cannot fingerprint signer key: {error}"))?;
+                registry
+                    .pin_manifest_signer(path, &fingerprint)
+                    .map_err(|error| format!("cannot pin manifest signer: {error}"))?;
+            }
             println!(
                 "Signed vault manifest for '{}' (signer '{signer_id}')",
                 repository.manifest().name
@@ -2031,10 +2067,18 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
         } => {
             let public_key = key_files::parse_recipient_public_key(public_key, recipient_id)?;
             let mut repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            let registry = registry_for_vault(path, repository.manifest())?;
             let _unlocked = unlock_repository(&mut repository, unlock)?;
             repository
                 .add_recipient(recipient_id, &public_key)
                 .map_err(|error| error.to_string())?;
+            if let Some(mut registry) = registry {
+                let fingerprint = recipient_key_fingerprint(&public_key)
+                    .map_err(|error| format!("cannot fingerprint recipient key: {error}"))?;
+                registry
+                    .pin_recipient(path, recipient_id, &fingerprint)
+                    .map_err(|error| format!("cannot pin recipient key: {error}"))?;
+            }
             println!("Added recipient '{recipient_id}'");
             Ok(())
         }
@@ -2045,7 +2089,13 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
             unlock,
         } => {
             let mut repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            let mut registry = registry_for_vault(path, repository.manifest())?;
             let unlocked = unlock_repository(&mut repository, unlock)?;
+            let pinned_recipients = registry
+                .as_ref()
+                .and_then(|registry| registry.pin_for(path))
+                .map(|pin| pin.pinned_recipients.clone())
+                .unwrap_or_default();
             let has_password_wrap = repository
                 .keyring()
                 .and_then(|keyring| keyring.password_wrap.as_ref())
@@ -2056,12 +2106,25 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
                         .to_owned()
                 })?;
                 repository
-                    .remove_recipient_with_password(recipient_id, password)
+                    .remove_recipient_with_password_and_pinned(
+                        recipient_id,
+                        password,
+                        &pinned_recipients,
+                    )
                     .map_err(|error| error.to_string())?;
             } else {
                 repository
-                    .remove_recipient(recipient_id, *rotate)
+                    .remove_recipient_with_pinned(recipient_id, *rotate, &pinned_recipients)
                     .map_err(|error| error.to_string())?;
+            }
+            if let Some(registry) = registry.as_mut()
+                && registry
+                    .pin_for(path)
+                    .is_some_and(|pin| pin.pinned_recipients.contains_key(recipient_id))
+            {
+                registry
+                    .unpin_recipient(path, recipient_id)
+                    .map_err(|error| format!("cannot unpin removed recipient: {error}"))?;
             }
             if *rotate {
                 println!("Removed recipient '{recipient_id}' and rotated the vault key");
@@ -2173,7 +2236,56 @@ fn verify_vault_registry_at(
                 "vault registry verification failed for '{}': {error}",
                 vault_root.display()
             )
-        })
+        })?;
+    if let Some(expected) = registry
+        .pin_for(vault_root)
+        .and_then(|pin| pin.pinned_manifest_signer.as_deref())
+    {
+        let repository = VaultRepository::open(vault_root).map_err(|error| {
+            format!(
+                "cannot open vault '{}' for manifest signature verification: {error}",
+                vault_root.display()
+            )
+        })?;
+        repository
+            .verify_manifest_signature_with_pin(Some(expected))
+            .map_err(|error| {
+                format!(
+                    "manifest signature verification failed for '{}': {error}",
+                    vault_root.display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Load and register the per-user vault registry for one vault.
+fn registry_for_vault(
+    root: &Path,
+    manifest: &pylora_core::VaultManifest,
+) -> Result<Option<VaultRegistry>, String> {
+    let Some(path) = default_vault_registry_path() else {
+        return Ok(None);
+    };
+    let mut registry = match VaultRegistry::load(&path) {
+        Ok(registry) => registry,
+        Err(error) if path.symlink_metadata().is_ok() => {
+            return Err(format!(
+                "cannot load vault registry '{}': {error}",
+                path.display()
+            ));
+        }
+        Err(_) => VaultRegistry::new(&path),
+    };
+    registry
+        .verify_or_register(root, manifest.vault_id, manifest.encrypted)
+        .map_err(|error| {
+            format!(
+                "vault registry verification failed for '{}': {error}",
+                root.display()
+            )
+        })?;
+    Ok(Some(registry))
 }
 
 /// Platform default location of `vault-registry.json`, mirroring

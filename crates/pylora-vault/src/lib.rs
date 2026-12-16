@@ -83,6 +83,10 @@ pub enum VaultError {
     UnsupportedSchemaVersion { found: u32, supported: u32 },
     #[error("invalid vault manifest signature: {0}")]
     InvalidManifestSignature(String),
+    #[error(
+        "vault manifest is signed; update it with save_manifest_and_resign so the signature stays valid"
+    )]
+    ManifestSignedResignRequired,
     #[error("vault recipient not found: {0}")]
     RecipientNotFound(String),
     #[error("refusing to remove the last unlock mechanism from the vault")]

@@ -17,7 +17,7 @@ use pylora_core::{
     FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchContext,
     LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider, SecretRef, SerialConfig,
     TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, VaultManifest,
-    resolve_template, validate_serial_config,
+    resolve_template, resolved_command_payload, validate_serial_config,
 };
 use pylora_git::{CommitSummary, GitError, GitRepo, GitSshAuth, StatusEntry};
 #[cfg(not(unix))]
@@ -31,7 +31,8 @@ use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, ReuseOutcome,
     SerialProtocolAdapter, SessionBroker, SshConfigDiscovery, SshProtocolAdapter, TerminalKind,
     VncProtocolAdapter, detect_available_terminals, discover_local_ssh_keys,
-    enable_rdp_stdin_password, launch_in_terminal, spawn_vnc_with_secret, spawn_with_stdin_secret,
+    enable_rdp_stdin_password, is_freerdp_spec, launch_in_terminal, spawn_vnc_with_secret,
+    spawn_with_stdin_secret,
 };
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
@@ -42,7 +43,9 @@ use pylora_secrets::{
     InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
     PassProvider, ProtonPassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
-use pylora_vault::crypto::{Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey};
+use pylora_vault::crypto::{
+    Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey, recipient_key_fingerprint,
+};
 use pylora_vault::{
     GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, ManifestSignatureStatus,
     OverlayStore, PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError,
@@ -833,6 +836,7 @@ impl ApprovedCommands {
         &mut self,
         vault_id: Uuid,
         connection: &ConnectionEntry,
+        layers: &VariableLayers,
     ) -> Result<bool, String> {
         let mut next = self.policy.clone();
         let mut changed = false;
@@ -841,10 +845,13 @@ impl ApprovedCommands {
             TrustedCommandKind::InitScript,
             TrustedCommandKind::CustomCommand,
         ] {
-            let Some(request) = TrustedCommandRequest::from_connection(vault_id, connection, kind)
+            let Some(payload) = resolved_command_payload(connection, kind, layers)
+                .map_err(|error| format!("cannot resolve {kind} template: {error}"))?
             else {
                 continue;
             };
+            let request =
+                TrustedCommandRequest::from_resolved_payload(vault_id, connection, kind, payload);
             if !next.is_approved(&request) {
                 next.approve(&request);
                 changed = true;
@@ -1203,10 +1210,18 @@ impl AppState {
                 .and_then(Path::parent)
                 .map(|dir| dir.join("approved-commands.json")),
         );
+        let pinned_manifest_signer = vault_registry
+            .as_ref()
+            .and_then(|registry| registry.pin_for(vault_root))
+            .and_then(|pin| pin.pinned_manifest_signer.clone());
+        let manifest_signature = repository
+            .verify_manifest_signature_with_pin(pinned_manifest_signer.as_deref())
+            .map_err(|error| format!("cannot verify vault manifest signature: {error}"))?;
         let manifest_signature_status =
-            manifest_signature_status_id(repository.manifest_signature_status()).to_owned();
-        let manifest_signer_id = match repository.manifest_signature_status() {
-            ManifestSignatureStatus::Verified { signer_id, .. } => Some(signer_id.clone()),
+            manifest_signature_status_id(&manifest_signature).to_owned();
+        let manifest_signer_id = match manifest_signature {
+            ManifestSignatureStatus::Verified { signer_id, .. }
+            | ManifestSignatureStatus::VerifiedUnpinned { signer_id, .. } => Some(signer_id),
             ManifestSignatureStatus::Unsigned => None,
         };
         let recipient_count = repository
@@ -6872,6 +6887,14 @@ impl AppState {
             repository.manifest().vault_id,
             repository.manifest().encrypted,
         )?;
+        let pinned_manifest_signer = self
+            .vault_registry
+            .as_ref()
+            .and_then(|registry| registry.pin_for(&self.vault_root))
+            .and_then(|pin| pin.pinned_manifest_signer.clone());
+        let signature_status = repository
+            .verify_manifest_signature_with_pin(pinned_manifest_signer.as_deref())
+            .map_err(|error| format!("cannot verify vault manifest signature: {error}"))?;
         let catalog = repository
             .load_all(self.unlocked_key.as_ref().map(UnlockedKey::key))
             .map_err(|error| format!("cannot reload vault: {error}"))?;
@@ -6880,6 +6903,12 @@ impl AppState {
         self.identities = catalog.identities;
         self.manifest = catalog.manifest.clone();
         self.vault_encrypted = repository.manifest().encrypted;
+        self.manifest_signature_status = manifest_signature_status_id(&signature_status).to_owned();
+        self.manifest_signer_id = match signature_status {
+            ManifestSignatureStatus::Verified { signer_id, .. }
+            | ManifestSignatureStatus::VerifiedUnpinned { signer_id, .. } => Some(signer_id),
+            ManifestSignatureStatus::Unsigned => None,
+        };
         Ok(())
     }
 
@@ -7793,6 +7822,11 @@ impl AppState {
             return;
         }
 
+        if let Err(error) = validate_runtime_overrides(&runtime_overrides) {
+            self.status = StatusMessage::error(format!("Launch failed: {error}"));
+            return;
+        }
+
         let Some(existing) = self
             .connections
             .iter()
@@ -8401,11 +8435,12 @@ impl AppState {
             }
             ProtocolKind::Rdp => {
                 let mut spec = RdpProtocolAdapter::detect().build_launch_spec(conn, &layers)?;
-                if secret.is_some() {
+                let supports_stdin_secret = is_freerdp_spec(&spec);
+                if secret.is_some() && supports_stdin_secret {
                     enable_rdp_stdin_password(&mut spec);
                 }
                 let command = format_launch_command(&spec);
-                match secret {
+                match secret.filter(|_| supports_stdin_secret) {
                     Some(secret) => {
                         if !program_available(&spec.program) {
                             return Err(CoreError::Adapter(missing_client_hint(
@@ -9447,9 +9482,10 @@ impl AppState {
             self.status = StatusMessage::error(&message);
             return Err(message);
         };
-        if let Err(error) = self
-            .approved_commands
-            .approve_connection(self.active_vault.id, &connection)
+        let layers = self.variable_layers(&connection);
+        if let Err(error) =
+            self.approved_commands
+                .approve_connection(self.active_vault.id, &connection, &layers)
         {
             self.status = StatusMessage::error(format!("Approve failed: {error}"));
             return Err(error);
@@ -9777,10 +9813,19 @@ impl AppState {
         if recipient_id.is_empty() {
             return Err("Recipient ID must not be empty".to_owned());
         }
+        self.verify_vault_registry(self.active_vault.id, self.vault_encrypted)?;
+        let fingerprint = recipient_key_fingerprint(public_key)
+            .map_err(|error| format!("Invalid recipient public key: {error}"))?;
         let mut repository = self.unlocked_repository()?;
         repository
             .add_recipient(recipient_id, public_key)
             .map_err(map_recipient_error)?;
+        if let Some(registry) = self.vault_registry.as_mut()
+            && let Err(error) = registry.pin_recipient(&self.vault_root, recipient_id, &fingerprint)
+        {
+            let _ = repository.remove_recipient(recipient_id, false);
+            return Err(format!("Cannot pin recipient key: {error}"));
+        }
         self.commit_vault_changes(&format!("vault: add recipient {recipient_id}"))?;
         self.recipient_count = keyring_recipient_count(&repository);
         self.refresh_git();
@@ -9812,23 +9857,33 @@ impl AppState {
         if recipient_id.is_empty() {
             return Err("Recipient ID must not be empty".to_owned());
         }
+        let pinned_recipients = self
+            .vault_registry
+            .as_ref()
+            .and_then(|registry| registry.pin_for(&self.vault_root))
+            .map(|pin| pin.pinned_recipients.clone())
+            .unwrap_or_default();
         let mut repository = self.unlocked_repository()?;
         let rotated_key = if rotate_vmk {
             if let Some(password) = passphrase {
                 Some(
                     repository
-                        .remove_recipient_with_password(recipient_id, &password)
+                        .remove_recipient_with_password_and_pinned(
+                            recipient_id,
+                            &password,
+                            &pinned_recipients,
+                        )
                         .map_err(map_recipient_error)?,
                 )
             } else {
                 repository
-                    .remove_recipient(recipient_id, true)
+                    .remove_recipient_with_pinned(recipient_id, true, &pinned_recipients)
                     .map_err(map_recipient_error)?;
                 Some(repository.vmk_clone().map_err(map_recipient_error)?)
             }
         } else {
             repository
-                .remove_recipient(recipient_id, false)
+                .remove_recipient_with_pinned(recipient_id, false, &pinned_recipients)
                 .map_err(map_recipient_error)?;
             None
         };
@@ -9843,6 +9898,15 @@ impl AppState {
         self.commit_vault_changes(&message)?;
         if rotate_vmk {
             self.reload_catalog()?;
+        }
+        if let Some(registry) = self.vault_registry.as_mut()
+            && registry
+                .pin_for(&self.vault_root)
+                .is_some_and(|pin| pin.pinned_recipients.contains_key(recipient_id))
+        {
+            registry
+                .unpin_recipient(&self.vault_root, recipient_id)
+                .map_err(|error| format!("Cannot unpin removed recipient: {error}"))?;
         }
         self.recipient_count = keyring_recipient_count(&repository);
         self.refresh_git();
@@ -9862,8 +9926,15 @@ impl AppState {
     /// a reason other than an invalid signature; an invalid signature is
     /// reported as [`SignatureCheck::status`] `"invalid"`.
     pub fn verify_vault_signature(&mut self) -> Result<SignatureCheck, String> {
+        let pinned_manifest_signer = self
+            .vault_registry
+            .as_ref()
+            .and_then(|registry| registry.pin_for(&self.vault_root))
+            .and_then(|pin| pin.pinned_manifest_signer.clone());
         match VaultRepository::open(&self.vault_root) {
-            Ok(repository) => match repository.verify_manifest_signature() {
+            Ok(repository) => match repository
+                .verify_manifest_signature_with_pin(pinned_manifest_signer.as_deref())
+            {
                 Ok(ManifestSignatureStatus::Unsigned) => {
                     self.manifest_signature_status = "unsigned".to_owned();
                     self.manifest_signer_id = None;
@@ -9881,8 +9952,32 @@ impl AppState {
                     self.manifest_signature_status = "verified".to_owned();
                     self.manifest_signer_id = Some(signer_id.clone());
                     Ok(SignatureCheck {
-                        detail: Some(format!("Vault manifest signed by {signer_id}")),
+                        detail: Some(format!(
+                            "Vault manifest signed by pinned signer {signer_id}"
+                        )),
                         status: "verified".to_owned(),
+                        signer_id: Some(signer_id),
+                        fingerprint: Some(public_key_fingerprint),
+                    })
+                }
+                Ok(ManifestSignatureStatus::VerifiedUnpinned {
+                    signer_id,
+                    public_key_fingerprint,
+                }) => {
+                    if let Some(registry) = self.vault_registry.as_mut() {
+                        registry
+                            .pin_manifest_signer(&self.vault_root, &public_key_fingerprint)
+                            .map_err(|error| {
+                                format!("Cannot pin the manifest signer locally: {error}")
+                            })?;
+                    }
+                    self.manifest_signature_status = "unpinned".to_owned();
+                    self.manifest_signer_id = Some(signer_id.clone());
+                    Ok(SignatureCheck {
+                        detail: Some(format!(
+                            "Vault manifest is validly signed by {signer_id}; the signer was not pinned locally and is now pinned"
+                        )),
+                        status: "unpinned".to_owned(),
                         signer_id: Some(signer_id),
                         fingerprint: Some(public_key_fingerprint),
                     })
@@ -10332,7 +10427,42 @@ fn manifest_signature_status_id(status: &ManifestSignatureStatus) -> &'static st
     match status {
         ManifestSignatureStatus::Unsigned => "unsigned",
         ManifestSignatureStatus::Verified { .. } => "verified",
+        ManifestSignatureStatus::VerifiedUnpinned { .. } => "unpinned",
     }
+}
+
+/// Validate one-off runtime variable overrides at the IPC/launch boundary.
+pub(crate) fn validate_runtime_overrides(
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    const MAX_OVERRIDES: usize = 64;
+    const MAX_NAME_LEN: usize = 64;
+    const MAX_VALUE_LEN: usize = 4096;
+    if overrides.len() > MAX_OVERRIDES {
+        return Err(format!(
+            "too many runtime variable overrides (max {MAX_OVERRIDES})"
+        ));
+    }
+    for (key, value) in overrides {
+        if key.is_empty() || key.len() > MAX_NAME_LEN {
+            return Err("runtime variable names must be 1-64 characters".to_owned());
+        }
+        if !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        {
+            return Err(format!("invalid runtime variable name '{key}'"));
+        }
+        if value.len() > MAX_VALUE_LEN {
+            return Err(format!(
+                "runtime variable '{key}' value exceeds {MAX_VALUE_LEN} bytes"
+            ));
+        }
+        if value.contains('\0') {
+            return Err(format!("runtime variable '{key}' contains a NUL byte"));
+        }
+    }
+    Ok(())
 }
 
 /// Canonical vault-root string used in approval tuples.
@@ -17330,6 +17460,50 @@ mod tests {
     }
 
     #[test]
+    fn resolved_template_command_approval_rejects_runtime_override_changes() {
+        let temp = TempDir::new("approve-templated-command");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.proxy_command = Some("{{ var.cmd }}".to_owned());
+        state
+            .persist_connection(&conn, "vault: add templated proxy command")
+            .expect("persist command");
+        state
+            .overlay
+            .vault_vars
+            .insert("cmd".to_owned(), "nc %h %p".to_owned());
+        let stored = connection(&state, "prod-bastion-1").clone();
+
+        state
+            .approve_connection_command(stored.id)
+            .expect("approve resolved command");
+        assert!(
+            state.build_launch_spec(&stored).is_ok(),
+            "{}",
+            state.status.text
+        );
+
+        // A one-off runtime override that changes the resolved proxy command
+        // no longer matches the approved digest.
+        state
+            .launch_runtime_overrides
+            .insert("cmd".to_owned(), "evil".to_owned());
+        let error = state
+            .build_launch_spec(&stored)
+            .expect_err("changed resolved command must require fresh approval");
+        assert!(matches!(
+            error,
+            CoreError::UntrustedCommandRequired {
+                kind: TrustedCommandKind::ProxyCommand,
+                ..
+            }
+        ));
+        state.launch_runtime_overrides.clear();
+    }
+
+    #[test]
     fn serial_connection_saves_with_its_config_and_validates_device() {
         let temp = TempDir::new("serial-save");
         let vault_root = temp.join("vault");
@@ -17410,10 +17584,16 @@ mod tests {
             .expect("open repo")
             .sign_manifest("alice@team", &signing)
             .expect("sign manifest");
+        // First explicit verification observes an unpinned signer and pins it;
+        // the next verification matches the local pin.
+        let unpinned = state.verify_vault_signature().expect("unpinned");
+        assert_eq!(unpinned.status, "unpinned");
+        assert_eq!(unpinned.signer_id.as_deref(), Some("alice@team"));
+        let fingerprint = unpinned.fingerprint.clone().expect("fingerprint");
         let verified = state.verify_vault_signature().expect("verified");
         assert_eq!(verified.status, "verified");
         assert_eq!(verified.signer_id.as_deref(), Some("alice@team"));
-        assert!(verified.fingerprint.is_some());
+        assert_eq!(verified.fingerprint.as_deref(), Some(fingerprint.as_str()));
         assert_eq!(state.manifest_signature_status, "verified");
 
         // Tampering vault.json invalidates the signature.

@@ -12,6 +12,8 @@ const DEFAULT_WIDTH: usize = 80;
 const DEFAULT_HEIGHT: usize = 24;
 /// Maximum CSI parameter bytes retained before the sequence is abandoned.
 const MAX_CSI_PARAMS: usize = 128;
+/// Maximum numeric CSI count accepted before clamping (avoids overflow/DoS).
+const MAX_CSI_COUNT: usize = 65_535;
 /// Maximum characters retained in one clean line before it is flushed.
 const MAX_LINE_CHARS: usize = 256 * 1024;
 /// Maximum OSC payload bytes consumed before the sequence is abandoned.
@@ -71,7 +73,7 @@ impl Row {
     }
 
     fn set_char(&mut self, col: usize, character: char, width: usize) {
-        let needed = col + width.max(1);
+        let needed = col.saturating_add(width.max(1));
         self.ensure_len(needed);
         if col > 0 && self.cells.get(col) == Some(&CONTINUATION) {
             // Overwriting the right half of a wide glyph blanks its left half.
@@ -165,7 +167,7 @@ impl Row {
         if col >= self.cells.len() {
             return;
         }
-        let end = (col + count).min(self.cells.len());
+        let end = col.saturating_add(count).min(self.cells.len());
         self.cells.drain(col..end);
         for (column, _) in &mut self.combining {
             if *column >= col && *column < end {
@@ -579,11 +581,15 @@ impl VtCleaner {
         } else {
             self.screen.height - 1
         };
-        self.screen.cursor_row = (self.screen.cursor_row + count).min(bottom);
+        self.screen.cursor_row = self.screen.cursor_row.saturating_add(count).min(bottom);
     }
 
     fn cursor_forward(&mut self, count: usize) {
-        self.screen.cursor_col = (self.screen.cursor_col + count).min(self.screen.width);
+        self.screen.cursor_col = self
+            .screen
+            .cursor_col
+            .saturating_add(count)
+            .min(self.screen.width);
     }
 
     fn cursor_backward(&mut self, count: usize) {
@@ -596,7 +602,7 @@ impl VtCleaner {
         let row = &mut self.screen.rows[self.screen.cursor_row];
         match mode {
             0 => row.clear_range(col, width),
-            1 => row.clear_range(0, (col + 1).min(width)),
+            1 => row.clear_range(0, col.saturating_add(1).min(width)),
             2 => {
                 row.clear_all();
                 self.screen.cursor_col = 0;
@@ -621,7 +627,7 @@ impl VtCleaner {
                 for row in 0..row_index {
                     self.clear_screen_row(row);
                 }
-                self.screen.rows[row_index].clear_range(0, (col + 1).min(width));
+                self.screen.rows[row_index].clear_range(0, col.saturating_add(1).min(width));
             }
             2 | 3 => {
                 for row in 0..height {
@@ -977,6 +983,7 @@ fn count_param(values: &[Option<usize>], index: usize) -> usize {
         .and_then(|value| *value)
         .filter(|value| *value > 0)
         .unwrap_or(1)
+        .min(MAX_CSI_COUNT)
 }
 
 fn mode_param(values: &[Option<usize>], index: usize) -> usize {
@@ -1168,6 +1175,20 @@ mod tests {
         assert_eq!(clean.len(), 1);
         assert!(clean[0].ends_with("hello"), "{clean:?}");
         assert!(!clean[0].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn huge_csi_counts_are_clamped_without_overflow() {
+        let (_, clean) = render(&[b"abc\x1b[1D\x1b[18446744073709551615P\n"]);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0], "ab");
+
+        let (_, clean) = render(&[b"x\x1b[18446744073709551615Bafter\n"]);
+        assert!(clean.iter().any(|line| line.contains("after")), "{clean:?}");
+
+        let (_, clean) = render(&[b"x\x1b[18446744073709551615Cafter\n"]);
+        assert_eq!(clean.len(), 1);
+        assert!(clean[0].contains("after"), "{clean:?}");
     }
 
     #[test]
