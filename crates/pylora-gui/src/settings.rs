@@ -38,6 +38,10 @@ fn default_auto_lock_mins() -> u32 {
     15
 }
 
+fn default_locale() -> String {
+    "en".to_owned()
+}
+
 /// How a vault is kept in sync with its Git remote.
 ///
 /// The type now lives in `pylora-core` ([`pylora_core::GitSyncMode`]) and
@@ -197,6 +201,9 @@ pub struct AppSettings {
     /// Clamped to `0..=1440` when patched over IPC.
     #[serde(default = "default_auto_lock_mins")]
     pub auto_lock_mins: u32,
+    /// UI language code (defaults to `en`).
+    #[serde(default = "default_locale")]
+    pub locale: String,
 }
 
 impl Default for AppSettings {
@@ -210,6 +217,7 @@ impl Default for AppSettings {
             git_sync_mode: GitSyncMode::default(),
             git_auto_pull_mins: default_git_auto_pull_mins(),
             auto_lock_mins: default_auto_lock_mins(),
+            locale: default_locale(),
         }
     }
 }
@@ -265,19 +273,59 @@ impl AppSettings {
     /// Returns a message when the directory or file cannot be written or the
     /// settings cannot be serialized.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
+        reject_symlink_target(path)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            if parent.is_symlink() {
+                return Err(format!(
+                    "refusing to write settings through a symlink: {}",
+                    path.display()
+                ));
+            }
             create_private_dir(parent)?;
         }
         let contents = to_canonical_json(self)
             .map_err(|error| format!("cannot serialize settings: {error}"))?;
-        let mut file =
-            open_private(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        drop(file);
-        restrict_file(path)
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("settings.json");
+        let temp_path = parent.join(format!(
+            ".{file_name}.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_result = (|| -> Result<(), String> {
+            let mut file = open_private_new(&temp_path)
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            file.write_all(contents.as_bytes())
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            file.sync_all()
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            }
+            replace_file(&temp_path, path)?;
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        write_result
     }
 }
 
@@ -300,9 +348,21 @@ fn create_private_dir(path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+fn reject_symlink_target(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "refusing to write settings through a symlink: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -312,17 +372,17 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-#[cfg(unix)]
-fn restrict_file(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("{}: {error}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn restrict_file(_path: &Path) -> Result<(), String> {
-    Ok(())
+fn replace_file(temp: &Path, destination: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        match std::fs::remove_file(destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", destination.display())),
+        }
+    }
+    std::fs::rename(temp, destination)
+        .map_err(|error| format!("{}: {error}", destination.display()))
 }
 
 #[cfg(test)]
@@ -381,6 +441,7 @@ mod tests {
             git_sync_mode: GitSyncMode::Manual,
             git_auto_pull_mins: 15,
             auto_lock_mins: 30,
+            locale: "fr".to_owned(),
             appearance: AppearanceSettings {
                 theme: ThemePreset::Nord,
                 font_family: Some("JetBrains Mono".to_owned()),
@@ -410,6 +471,37 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn settings_save_rejects_symlinks_and_replaces_atomically() {
+        let temp = TempDir::new("symlink-settings");
+        let real = temp.join("real-settings.json");
+        let link = temp.join("settings.json");
+        let settings = AppSettings::default();
+        settings.save_to_path(&real).expect("seed settings");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink settings");
+
+        let error = settings
+            .save_to_path(&link)
+            .expect_err("symlink target must be rejected");
+        assert!(error.contains("symlink"), "{error}");
+
+        std::fs::remove_file(&link).expect("remove symlink");
+        let updated = AppSettings {
+            locale: "fr".to_owned(),
+            ..AppSettings::default()
+        };
+        updated.save_to_path(&link).expect("save through real path");
+        assert_eq!(AppSettings::load_from_path(&link).expect("load"), updated);
+        // No temporary sibling file is left behind after the rename.
+        let leftovers = std::fs::read_dir(&temp.path)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
     #[test]
     fn existing_settings_without_the_tour_flag_still_load() {
         let temp = TempDir::new("legacy");
@@ -429,6 +521,7 @@ mod tests {
         assert_eq!(settings.git_sync_mode, GitSyncMode::Instant);
         assert_eq!(settings.git_auto_pull_mins, 5);
         assert_eq!(settings.auto_lock_mins, 15);
+        assert_eq!(settings.locale, "en");
     }
 
     #[test]

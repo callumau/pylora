@@ -28,12 +28,13 @@ use zeroize::Zeroizing;
 
 use pylora_core::{
     AuthMethod, ConnectionEntry, CoreError, FieldValue, FolderEntry, IdentityAuthMethod,
-    IdentityEntry, ProtocolKind, SecretRef,
+    IdentityEntry, ProtocolKind, RdpClientKind, SecretRef, SerialConfig, SerialFlowControl,
+    SerialParity, validate_serial_config,
 };
 use pylora_git::GitRepo;
-use pylora_logging::{LogFolderLayout, SessionLogSummary};
+use pylora_logging::{LogFolderLayout, SessionLogSummary, utc_datetime};
 use pylora_secrets::SecretCatalogItem;
-use pylora_vault::{GitAuthConfig, VaultRepository};
+use pylora_vault::{GitAuthConfig, RecipientInfo, VaultRepository};
 
 use crate::dialogs::{
     ConnectionFormState, IdentityFormState, auth_method_label, identity_auth_label,
@@ -79,6 +80,14 @@ pub struct VaultDto {
     pub active: bool,
     pub expanded: bool,
     pub connection_count: usize,
+    /// Folder count retained from the filenames while the vault is locked.
+    pub locked_folder_count: usize,
+    /// Connection count retained from the filenames while the vault is locked.
+    pub locked_connection_count: usize,
+    /// `unsigned`, `verified` or `invalid`.
+    pub manifest_signature_status: String,
+    pub manifest_signer_id: Option<String>,
+    pub recipient_count: usize,
 }
 
 /// This vault's strictly-local Git SSH auth (from `LocalOverlay`, never Git).
@@ -187,6 +196,84 @@ pub struct ConnectionDto {
     pub local_override_identity_id: Option<String>,
     pub ssh_cipher_tier: Option<String>,
     pub launch_preview: String,
+    pub serial_config: Option<SerialConfigDto>,
+    pub rdp_client: Option<String>,
+    pub proxy_command: Option<String>,
+    pub init_script: Option<String>,
+}
+
+/// Serial/UART configuration sent to and rendered by the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialConfigDto {
+    #[serde(default)]
+    pub device: String,
+    #[serde(default = "default_serial_baud_rate")]
+    pub baud_rate: u32,
+    #[serde(default = "default_serial_data_bits")]
+    pub data_bits: u8,
+    #[serde(default = "default_serial_parity")]
+    pub parity: String,
+    #[serde(default = "default_serial_stop_bits")]
+    pub stop_bits: u8,
+    #[serde(default = "default_serial_flow_control")]
+    pub flow_control: String,
+}
+
+fn default_serial_baud_rate() -> u32 {
+    115_200
+}
+
+fn default_serial_data_bits() -> u8 {
+    8
+}
+
+fn default_serial_parity() -> String {
+    "none".to_owned()
+}
+
+fn default_serial_stop_bits() -> u8 {
+    1
+}
+
+fn default_serial_flow_control() -> String {
+    "none".to_owned()
+}
+
+/// One detected serial/UART port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialPortDto {
+    pub device: String,
+    pub label: String,
+    pub is_active: bool,
+    pub is_usb: bool,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub detected_baud_rate: Option<u32>,
+    pub detected_data_bits: Option<u8>,
+    pub detected_parity: Option<String>,
+    pub detected_stop_bits: Option<u8>,
+}
+
+/// One enrolled team recipient of the active encrypted vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultRecipientDto {
+    pub recipient_id: String,
+    pub public_key_fingerprint: String,
+    pub created_at: Option<String>,
+}
+
+/// Result of checking the persisted vault manifest signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestSignatureStatusDto {
+    /// `unsigned`, `verified` or `invalid`.
+    pub status: String,
+    pub signer_id: Option<String>,
+    pub fingerprint: Option<String>,
+    pub detail: Option<String>,
 }
 
 /// One host discovered outside the vault (`~/.ssh/config`).
@@ -424,6 +511,8 @@ pub struct SettingsDto {
     pub git_auto_pull_mins: u32,
     /// Idle minutes before the vault locks itself; `0` disables auto-lock.
     pub auto_lock_mins: u32,
+    /// UI language code; defaults to `en`.
+    pub locale: String,
 }
 
 /// Ambient status-bar line.
@@ -515,6 +604,14 @@ pub struct SaveConnectionInput {
     pub identity_file: Option<String>,
     #[serde(default)]
     pub logging_enabled: bool,
+    #[serde(default)]
+    pub serial_config: Option<SerialConfigDto>,
+    #[serde(default)]
+    pub rdp_client: Option<String>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
+    #[serde(default)]
+    pub init_script: Option<String>,
 }
 
 /// Full identity payload sent by the Identities modal.
@@ -561,6 +658,7 @@ pub struct SettingsPatchInput {
     pub git_sync_mode: Option<String>,
     pub git_auto_pull_mins: Option<u32>,
     pub auto_lock_mins: Option<u32>,
+    pub locale: Option<String>,
 }
 
 /// One SSH connection queued by a bulk cipher probe.
@@ -724,18 +822,57 @@ fn snapshot(state: &AppState) -> AppSnapshot {
         vaults: state
             .vaults
             .iter()
-            .map(|vault| VaultDto {
-                name: vault.name.clone(),
-                root: vault.root.display().to_string(),
-                branch: vault.branch.clone(),
-                encrypted: vault.encrypted,
-                active: vault.active,
-                expanded: state.vault_expanded(&vault.root),
-                connection_count: if vault.active {
-                    state.connections.len()
+            .map(|vault| {
+                let row_active = vault.root == state.vault_root;
+                let (manifest_signature_status, manifest_signer_id, recipient_count) = if row_active
+                {
+                    (
+                        state.manifest_signature_status.clone(),
+                        state.manifest_signer_id.clone(),
+                        state.recipient_count,
+                    )
                 } else {
-                    0
-                },
+                    vault_signature_metadata(&vault.root)
+                };
+                let (inactive_folders, inactive_connections) = if !row_active && vault.encrypted {
+                    vault_structure_counts(&vault.root)
+                } else {
+                    (0, 0)
+                };
+                VaultDto {
+                    name: vault.name.clone(),
+                    root: vault.root.display().to_string(),
+                    branch: vault.branch.clone(),
+                    encrypted: vault.encrypted,
+                    active: vault.active,
+                    expanded: state.vault_expanded(&vault.root),
+                    connection_count: if vault.active {
+                        state.connections.len()
+                    } else {
+                        0
+                    },
+                    locked_folder_count: if row_active {
+                        if state.locked {
+                            state.locked_folder_count
+                        } else {
+                            0
+                        }
+                    } else {
+                        inactive_folders
+                    },
+                    locked_connection_count: if row_active {
+                        if state.locked {
+                            state.locked_connection_count
+                        } else {
+                            0
+                        }
+                    } else {
+                        inactive_connections
+                    },
+                    manifest_signature_status,
+                    manifest_signer_id,
+                    recipient_count,
+                }
             })
             .collect(),
         active_vault: ActiveVaultDto {
@@ -900,6 +1037,10 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             .and_then(|value| value.as_str())
             .map(str::to_owned),
         launch_preview: state.launch_command_preview(connection),
+        serial_config: connection.serial.as_ref().map(serial_config_dto),
+        rdp_client: connection.rdp_client.map(rdp_client_id).map(str::to_owned),
+        proxy_command: mask_when_locked(locked, connection.proxy_command.as_deref()),
+        init_script: mask_when_locked(locked, connection.init_script.as_deref()),
     }
 }
 
@@ -1161,6 +1302,7 @@ fn settings_dto(state: &AppState) -> SettingsDto {
         git_sync_mode: state.settings.git_sync_mode.id().to_owned(),
         git_auto_pull_mins: state.settings.git_auto_pull_mins,
         auto_lock_mins: state.settings.auto_lock_mins,
+        locale: state.settings.locale.clone(),
     }
 }
 
@@ -1173,6 +1315,17 @@ fn settings_dto(state: &AppState) -> SettingsDto {
 pub fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
     let state = lock(&state)?;
     Ok(snapshot(&state))
+}
+
+/// List local serial/UART ports, including inactive interfaces on request.
+#[tauri::command]
+pub fn list_serial_ports(include_inactive: Option<bool>) -> Result<Vec<SerialPortDto>, String> {
+    Ok(
+        pylora_launcher::discover_serial_ports(include_inactive.unwrap_or(false))
+            .into_iter()
+            .map(serial_port_dto)
+            .collect(),
+    )
 }
 
 /// Probe every secret backend off the UI thread.
@@ -1374,10 +1527,15 @@ pub fn launch_connection(
     state: State<'_, SharedState>,
     id: String,
     force_new: Option<bool>,
+    runtime_overrides: Option<BTreeMap<String, String>>,
 ) -> Result<AppSnapshot, String> {
     let id = parse_uuid(&id)?;
     let mut state = lock(&state)?;
-    state.launch_with_options(id, force_new.unwrap_or(false));
+    state.launch_with_options_and_overrides(
+        id,
+        force_new.unwrap_or(false),
+        runtime_overrides.unwrap_or_default(),
+    );
     Ok(snapshot(&state))
 }
 
@@ -1391,6 +1549,61 @@ pub fn launch_discovered(
 ) -> Result<AppSnapshot, String> {
     let mut state = lock(&state)?;
     state.launch_discovered(index);
+    Ok(snapshot(&state))
+}
+
+/// Launch an ad-hoc serial/UART port in the configured terminal, wrapped in
+/// session logging by default.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn launch_serial_port(
+    state: State<'_, SharedState>,
+    device: String,
+    baud_rate: u32,
+    data_bits: u8,
+    parity: String,
+    stop_bits: u8,
+    flow_control: String,
+    record_session: Option<bool>,
+) -> Result<AppSnapshot, String> {
+    let config = serial_config_from_dto(&SerialConfigDto {
+        device,
+        baud_rate,
+        data_bits,
+        parity,
+        stop_bits,
+        flow_control,
+    })?;
+    let mut state = lock(&state)?;
+    state.launch_serial_port(config, record_session.unwrap_or(true))?;
+    Ok(snapshot(&state))
+}
+
+/// Save a serial port configuration as a `Serial` vault connection.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_serial_port_to_vault(
+    state: State<'_, SharedState>,
+    name: String,
+    folder_id: Option<String>,
+    device: String,
+    baud_rate: u32,
+    data_bits: u8,
+    parity: String,
+    stop_bits: u8,
+    flow_control: String,
+) -> Result<AppSnapshot, String> {
+    let folder_id = folder_id.as_deref().map(parse_uuid).transpose()?;
+    let config = serial_config_from_dto(&SerialConfigDto {
+        device,
+        baud_rate,
+        data_bits,
+        parity,
+        stop_bits,
+        flow_control,
+    })?;
+    let mut state = lock(&state)?;
+    state.save_serial_port_to_vault(&name, folder_id, config)?;
     Ok(snapshot(&state))
 }
 
@@ -1568,6 +1781,67 @@ pub fn delete_connection(state: State<'_, SharedState>, id: String) -> Result<Ap
     Ok(snapshot(&state))
 }
 
+/// Delete multiple connections in one vault commit.
+#[tauri::command]
+pub fn bulk_delete_connections(
+    state: State<'_, SharedState>,
+    connection_ids: Vec<String>,
+) -> Result<AppSnapshot, String> {
+    let ids = connection_ids
+        .iter()
+        .map(|id| parse_uuid(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut state = lock(&state)?;
+    state.bulk_delete_connections(&ids)?;
+    Ok(snapshot(&state))
+}
+
+/// Move multiple connections into one folder (`None` = vault root).
+#[tauri::command]
+pub fn bulk_move_connections(
+    state: State<'_, SharedState>,
+    connection_ids: Vec<String>,
+    folder_id: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let ids = connection_ids
+        .iter()
+        .map(|id| parse_uuid(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let folder_id = folder_id.as_deref().map(parse_uuid).transpose()?;
+    let mut state = lock(&state)?;
+    state.bulk_move_connections(&ids, folder_id)?;
+    Ok(snapshot(&state))
+}
+
+/// Add and/or remove tags on multiple connections.
+#[tauri::command]
+pub fn bulk_tag_connections(
+    state: State<'_, SharedState>,
+    connection_ids: Vec<String>,
+    add_tags: Vec<String>,
+    remove_tags: Vec<String>,
+) -> Result<AppSnapshot, String> {
+    let ids = connection_ids
+        .iter()
+        .map(|id| parse_uuid(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut state = lock(&state)?;
+    state.bulk_tag_connections(&ids, &add_tags, &remove_tags)?;
+    Ok(snapshot(&state))
+}
+
+/// Approve the vault-defined commands on one connection locally.
+#[tauri::command]
+pub fn approve_connection_command(
+    state: State<'_, SharedState>,
+    connection_id: String,
+) -> Result<AppSnapshot, String> {
+    let connection_id = parse_uuid(&connection_id)?;
+    let mut state = lock(&state)?;
+    state.approve_connection_command(connection_id)?;
+    Ok(snapshot(&state))
+}
+
 /// Create one folder and commit it.
 #[tauri::command]
 pub fn create_folder(
@@ -1653,11 +1927,8 @@ pub async fn create_vault(
     let remember = remember_in_keychain.unwrap_or(true);
     let mut state = lock(&state)?;
     state.create_vault_with_password(&name, encrypt, secret)?;
-    if remember
-        && state.vault_encrypted
-        && let Some(password) = password.as_ref()
-    {
-        remember_passphrase(&mut state, &SecretString::from(password.as_str()));
+    if remember && state.vault_encrypted {
+        remember_vmk(&mut state);
     }
     Ok(snapshot(&state))
 }
@@ -1702,12 +1973,12 @@ pub async fn unlock_vault(
     let mut state = lock(&state)?;
     state.unlock_with_password(SecretString::from(password.as_str()))?;
     if remember {
-        remember_passphrase(&mut state, &SecretString::from(password.as_str()));
+        remember_vmk(&mut state);
     }
     Ok(snapshot(&state))
 }
 
-/// Unlock the active vault with the passphrase saved in the OS keychain.
+/// Unlock the active vault with the master-key handle saved in the OS keychain.
 ///
 /// The keychain lookup runs off the IPC thread (it shells out to the
 /// platform credential store); the state lock is only held to read the
@@ -1723,28 +1994,123 @@ pub async fn unlock_vault_from_keychain(
         }
         state.active_vault.id
     };
-    let secret = tauri::async_runtime::spawn_blocking(move || {
-        crate::vault_keychain::load_vault_passphrase(vault_id)
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        crate::vault_keychain::load_vault_vmk(vault_id)
     })
     .await
-    .map_err(|error| format!("keychain lookup task failed: {error}"))?;
-    let Some(secret) = secret else {
-        return Err("No saved passphrase found in OS Keychain for this vault".to_owned());
+    .map_err(|error| format!("keychain lookup task failed: {error}"))??;
+    let Some(vmk) = loaded else {
+        return Err(
+            "No saved key found in the system keychain for this vault — unlock with your password once to save one"
+                .to_owned(),
+        );
     };
     let mut state = lock(&state)?;
     // The vault may have been switched while the keychain lookup ran: the
-    // saved passphrase is only valid for the vault it was fetched for.
+    // saved key is only valid for the vault it was fetched for.
     if state.active_vault.id != vault_id {
-        return Err("Vault changed while loading the saved passphrase".to_owned());
+        return Err("Vault changed while loading the saved key".to_owned());
     }
     if !state.locked {
         return Ok(snapshot(&state));
     }
-    state.unlock_with_password(secret)?;
+    state.unlock_with_vmk(vmk)?;
+    state.keychain_passphrase = true;
     Ok(snapshot(&state))
 }
 
-/// Lock the active vault, dropping the VMK and every decrypted entity.
+/// Unlock the active encrypted vault using a team recipient key file.
+///
+/// The key JSON is consumed once; nothing is persisted or logged.
+#[tauri::command(async)]
+pub fn unlock_vault_with_recipient(
+    state: State<'_, SharedState>,
+    secret_key_json: String,
+) -> Result<AppSnapshot, String> {
+    let borrowed = Zeroizing::new(secret_key_json);
+    let trimmed = borrowed.trim();
+    if trimmed.is_empty() {
+        return Err("Paste or choose a recipient key file to unlock".to_owned());
+    }
+    // Validate the outer JSON object shape without copying key material into
+    // a non-zeroizing intermediate value.
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("Invalid key file JSON: expected a JSON object".to_owned());
+    }
+    let state = lock(&state)?;
+    if !state.vault_encrypted {
+        return Err("This vault is not encrypted — nothing to unlock".to_owned());
+    }
+    if !state.locked {
+        return Ok(snapshot(&state));
+    }
+    Err(
+        "Unlocking with a recipient key file is not available in this build — unlock with your vault password instead"
+            .to_owned(),
+    )
+}
+
+/// List enrolled team recipients of the active encrypted vault.
+#[tauri::command]
+pub fn list_vault_recipients(
+    state: State<'_, SharedState>,
+) -> Result<Vec<VaultRecipientDto>, String> {
+    let state = lock(&state)?;
+    Ok(state
+        .list_vault_recipients()?
+        .into_iter()
+        .map(vault_recipient_dto)
+        .collect())
+}
+
+/// Enrol a team recipient by its public key JSON.
+#[tauri::command]
+pub fn add_vault_recipient(
+    state: State<'_, SharedState>,
+    recipient_id: String,
+    public_key_json: String,
+) -> Result<AppSnapshot, String> {
+    let public_key: pylora_vault::crypto::HybridKemPublicKey =
+        serde_json::from_str(public_key_json.trim())
+            .map_err(|error| format!("Invalid recipient public key JSON: {error}"))?;
+    let mut state = lock(&state)?;
+    state.add_vault_recipient(&recipient_id, &public_key)?;
+    Ok(snapshot(&state))
+}
+
+/// Remove a team recipient, optionally rotating the vault key.
+#[tauri::command]
+pub fn remove_vault_recipient(
+    state: State<'_, SharedState>,
+    recipient_id: String,
+    rotate_vmk: Option<bool>,
+    passphrase: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let passphrase = passphrase
+        .map(Zeroizing::new)
+        .filter(|value| !value.is_empty())
+        .map(|value| SecretString::from(value.as_str()));
+    let mut state = lock(&state)?;
+    state.remove_vault_recipient(&recipient_id, rotate_vmk.unwrap_or(false), passphrase)?;
+    Ok(snapshot(&state))
+}
+
+/// Verify the persisted manifest signature of the active vault.
+#[tauri::command]
+pub fn verify_vault_signature(
+    state: State<'_, SharedState>,
+) -> Result<ManifestSignatureStatusDto, String> {
+    let mut state = lock(&state)?;
+    let check = state.verify_vault_signature()?;
+    Ok(ManifestSignatureStatusDto {
+        status: check.status,
+        signer_id: check.signer_id,
+        fingerprint: check.fingerprint,
+        detail: check.detail,
+    })
+}
+
+/// Lock the active vault, dropping the VMK/// Lock the active vault, dropping the VMK and every decrypted entity.
 #[tauri::command]
 pub fn lock_vault(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
     let mut state = lock(&state)?;
@@ -1766,30 +2132,28 @@ pub async fn encrypt_vault(
     let mut state = lock(&state)?;
     state.encrypt_with_password(SecretString::from(password.as_str()))?;
     if remember {
-        remember_passphrase(&mut state, &SecretString::from(password.as_str()));
+        remember_vmk(&mut state);
     }
     Ok(snapshot(&state))
 }
 
-/// Delete the active vault's passphrase from the OS keychain.
+/// Delete the active vault's saved key handle from the OS keychain.
 #[tauri::command]
 pub fn forget_vault_passphrase(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
     let mut state = lock(&state)?;
     let vault_id = state.active_vault.id;
     let vault_name = state.active_vault.name.clone();
-    match vault_keychain::delete_vault_passphrase(vault_id) {
+    match vault_keychain::delete_vault_vmk(vault_id) {
         Ok(()) => {
             state.keychain_passphrase = false;
             state.status = StatusMessage {
-                text: format!(
-                    "Removed the saved passphrase for '{vault_name}' from the OS keychain"
-                ),
+                text: format!("Removed the saved key for '{vault_name}' from the system keychain"),
                 tone: Tone::Success,
             };
         }
         Err(error) => {
             state.status = StatusMessage {
-                text: format!("Cannot remove the saved passphrase: {error}"),
+                text: format!("Cannot remove the saved key: {error}"),
                 tone: Tone::Error,
             };
         }
@@ -1797,18 +2161,29 @@ pub fn forget_vault_passphrase(state: State<'_, SharedState>) -> Result<AppSnaps
     Ok(snapshot(&state))
 }
 
-/// Cache the active vault's passphrase without failing the vault operation.
+/// Cache the active vault's master-key handle without failing the operation.
 ///
 /// An absent CLI or a locked keychain only produces a warning: the unlock or
-/// encrypt already succeeded and must stay successful.
-fn remember_passphrase(state: &mut AppState, password: &SecretString) {
+/// encrypt already succeeded and must stay successful. The vault password is
+/// never written to the keychain.
+fn remember_vmk(state: &mut AppState) {
     let vault_id = state.active_vault.id;
     let vault_name = state.active_vault.name.clone();
-    match vault_keychain::store_vault_passphrase(vault_id, &vault_name, password) {
+    let exported = match state.export_vmk_bytes_for_keychain() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            state.status = StatusMessage {
+                text: format!("The system keychain was not updated: {error}"),
+                tone: Tone::Warning,
+            };
+            return;
+        }
+    };
+    match vault_keychain::store_vault_vmk(vault_id, &vault_name, &exported) {
         Ok(()) => state.keychain_passphrase = true,
         Err(error) => {
             state.status = StatusMessage {
-                text: format!("The OS keychain was not updated: {error}"),
+                text: format!("The system keychain was not updated: {error}"),
                 tone: Tone::Warning,
             };
         }
@@ -2369,6 +2744,15 @@ fn connection_from_input(
         Some(raw) if !raw.is_empty() => Some(parse_auth_method(raw)?),
         _ => None,
     };
+    let serial_config = input
+        .serial_config
+        .as_ref()
+        .map(serial_config_from_dto)
+        .transpose()?;
+    let rdp_client = match input.rdp_client.as_deref() {
+        Some(raw) => Some(parse_optional_rdp_client(raw)?),
+        None => None,
+    };
 
     let mut form = match existing.as_ref() {
         Some(connection) => ConnectionFormState::new_edit(connection),
@@ -2376,6 +2760,12 @@ fn connection_from_input(
     };
     form.name = input.name;
     form.host = input.host;
+    if form.host.trim().is_empty()
+        && protocol == ProtocolKind::Serial
+        && let Some(serial) = &serial_config
+    {
+        form.host = serial.device.clone();
+    }
     form.protocol = protocol.clone();
     form.port = input.port.map_or_else(
         || ConnectionFormState::default_port(&protocol).to_owned(),
@@ -2390,7 +2780,23 @@ fn connection_from_input(
     form.logging_enabled = input.logging_enabled;
     form.auth_method = auth_method;
     form.identity_id = input.identity_id.as_deref().map(parse_uuid).transpose()?;
-    form.to_connection(existing.as_ref())
+    let mut connection = form.to_connection(existing.as_ref())?;
+    if let Some(serial) = serial_config {
+        connection.serial = Some(serial);
+    }
+    if protocol == ProtocolKind::Serial && connection.serial.is_none() {
+        return Err("Serial connections require serial settings".to_owned());
+    }
+    if let Some(rdp_client) = rdp_client {
+        connection.rdp_client = rdp_client;
+    }
+    if let Some(proxy_command) = input.proxy_command {
+        connection.proxy_command = non_empty(&proxy_command);
+    }
+    if let Some(init_script) = input.init_script {
+        connection.init_script = non_empty(&init_script);
+    }
+    Ok(connection)
 }
 
 /// Validate an IPC identity payload through the shared form rules.
@@ -2488,6 +2894,16 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
             persist_settings_patch(state, message);
         }
     }
+    if let Some(locale) = patch.locale {
+        let locale = locale.trim();
+        if locale.is_empty() {
+            return Err("Language cannot be empty".to_owned());
+        }
+        if state.settings.locale != locale {
+            state.settings.locale = locale.to_owned();
+            persist_settings_patch(state, format!("Language: {locale}"));
+        }
+    }
     if let Some(layout) = patch.log_layout {
         state.set_log_layout(parse_log_layout(&layout)?);
     }
@@ -2548,6 +2964,153 @@ fn persist_settings_patch(state: &mut AppState, message: String) {
     };
 }
 
+/// Structure-only folder/connection counts from a locked or inactive encrypted vault.
+fn vault_structure_counts(root: &Path) -> (usize, usize) {
+    VaultRepository::open(root)
+        .ok()
+        .and_then(|repository| repository.list_entity_ids().ok())
+        .map_or((0, 0), |(folders, connections)| {
+            (folders.len(), connections.len())
+        })
+}
+
+/// Signature/recipient metadata for one vault row in the navigator.
+fn vault_signature_metadata(root: &Path) -> (String, Option<String>, usize) {
+    match VaultRepository::open(root) {
+        Ok(repository) => {
+            let status = match repository.manifest_signature_status() {
+                pylora_vault::ManifestSignatureStatus::Unsigned => "unsigned".to_owned(),
+                pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. } => {
+                    let _ = signer_id;
+                    "verified".to_owned()
+                }
+            };
+            let signer = match repository.manifest_signature_status() {
+                pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. } => {
+                    Some(signer_id.clone())
+                }
+                pylora_vault::ManifestSignatureStatus::Unsigned => None,
+            };
+            let recipients = repository
+                .keyring()
+                .map(|keyring| {
+                    keyring
+                        .recipient_wraps
+                        .iter()
+                        .map(|wrapped| wrapped.recipient_id.as_str())
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                })
+                .unwrap_or(0);
+            (status, signer, recipients)
+        }
+        Err(pylora_vault::VaultError::InvalidManifestSignature(_)) => {
+            ("invalid".to_owned(), None, 0)
+        }
+        Err(_) => ("unsigned".to_owned(), None, 0),
+    }
+}
+
+fn parse_serial_parity(raw: &str) -> Result<SerialParity, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(SerialParity::None),
+        "odd" => Ok(SerialParity::Odd),
+        "even" => Ok(SerialParity::Even),
+        other => Err(format!("unknown serial parity '{other}'")),
+    }
+}
+
+fn parse_serial_flow_control(raw: &str) -> Result<SerialFlowControl, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(SerialFlowControl::None),
+        "hardware" => Ok(SerialFlowControl::Hardware),
+        "software" => Ok(SerialFlowControl::Software),
+        other => Err(format!("unknown serial flow control '{other}'")),
+    }
+}
+
+fn serial_config_from_dto(dto: &SerialConfigDto) -> Result<SerialConfig, String> {
+    let config = SerialConfig {
+        device: dto.device.trim().to_owned(),
+        baud_rate: dto.baud_rate,
+        data_bits: dto.data_bits,
+        parity: parse_serial_parity(&dto.parity)?,
+        stop_bits: dto.stop_bits,
+        flow_control: parse_serial_flow_control(&dto.flow_control)?,
+    };
+    validate_serial_config(&config)
+        .map_err(|error| format!("Invalid serial configuration: {error}"))?;
+    Ok(config)
+}
+
+fn serial_config_dto(config: &SerialConfig) -> SerialConfigDto {
+    SerialConfigDto {
+        device: config.device.clone(),
+        baud_rate: config.baud_rate,
+        data_bits: config.data_bits,
+        parity: config.parity.as_str().to_owned(),
+        stop_bits: config.stop_bits,
+        flow_control: config.flow_control.as_str().to_owned(),
+    }
+}
+
+fn rdp_client_id(kind: RdpClientKind) -> &'static str {
+    match kind {
+        RdpClientKind::Auto => "auto",
+        RdpClientKind::FreeRdp => "freerdp",
+        RdpClientKind::Mstsc => "mstsc",
+        RdpClientKind::Remmina => "remmina",
+        RdpClientKind::WindowsApp => "windows-app",
+    }
+}
+
+fn parse_optional_rdp_client(raw: &str) -> Result<Option<RdpClientKind>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "auto" => Ok(Some(RdpClientKind::Auto)),
+        "freerdp" | "free-rdp" => Ok(Some(RdpClientKind::FreeRdp)),
+        "mstsc" => Ok(Some(RdpClientKind::Mstsc)),
+        "remmina" => Ok(Some(RdpClientKind::Remmina)),
+        "windows-app" | "windowsapp" | "windows app" => Ok(Some(RdpClientKind::WindowsApp)),
+        other => Err(format!("unknown RDP client '{other}'")),
+    }
+}
+
+fn serial_port_dto(info: pylora_launcher::SerialPortInfo) -> SerialPortDto {
+    SerialPortDto {
+        device: info.device,
+        label: info.label,
+        is_active: info.is_active,
+        is_usb: info.is_usb,
+        manufacturer: info.manufacturer,
+        product: info.product,
+        detected_baud_rate: info.detected_baud_rate,
+        detected_data_bits: info.detected_data_bits,
+        detected_parity: info
+            .detected_parity
+            .map(|parity| parity.as_str().to_owned()),
+        detected_stop_bits: info.detected_stop_bits,
+    }
+}
+
+fn iso8601_utc(unix_secs: u64) -> Option<String> {
+    if unix_secs == 0 {
+        return None;
+    }
+    let (year, month, day, hour, minute, second) = utc_datetime(unix_secs);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+fn vault_recipient_dto(info: RecipientInfo) -> VaultRecipientDto {
+    VaultRecipientDto {
+        recipient_id: info.recipient_id,
+        public_key_fingerprint: info.key_fingerprint,
+        created_at: iso8601_utc(info.created_at),
+    }
+}
+
 const UNKNOWN: &str = "—";
 
 fn tone_id(tone: Tone) -> &'static str {
@@ -2583,6 +3146,7 @@ fn parse_protocol(raw: &str) -> Result<ProtocolKind, String> {
         "ssh" => Ok(ProtocolKind::Ssh),
         "rdp" => Ok(ProtocolKind::Rdp),
         "vnc" => Ok(ProtocolKind::Vnc),
+        "serial" => Ok(ProtocolKind::Serial),
         other => Err(format!("unknown protocol '{other}'")),
     }
 }
@@ -3455,5 +4019,209 @@ mod tests {
         let persisted =
             std::fs::read_to_string(temp.join("settings.json")).expect("persisted settings");
         assert!(persisted.contains("\"auto_lock_mins\": 0"), "{persisted}");
+    }
+
+    #[test]
+    fn snapshot_exposes_serial_rdp_command_locale_and_locked_vault_fields() {
+        let (temp, mut state) = state();
+        state.settings_path = Some(temp.join("settings.json"));
+
+        // RDP client and vault-defined command fields round-trip through save.
+        let rdp_input: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "win-rdp",
+                "protocol": "rdp",
+                "host": "win.example.com",
+                "port": 3389,
+                "loggingEnabled": false,
+                "rdpClient": "mstsc",
+                "proxyCommand": "ssh -W %h:%p bastion",
+                "initScript": "tmux attach"
+            }"#,
+        )
+        .expect("decode rdp input");
+        let rdp = connection_from_input(&state, rdp_input).expect("rdp connection");
+        assert_eq!(rdp.rdp_client, Some(RdpClientKind::Mstsc));
+        assert_eq!(rdp.proxy_command.as_deref(), Some("ssh -W %h:%p bastion"));
+        assert_eq!(rdp.init_script.as_deref(), Some("tmux attach"));
+        state.save_connection_entry(&rdp).expect("save rdp");
+
+        let serial_input: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "usb-console",
+                "protocol": "serial",
+                "host": "",
+                "port": 0,
+                "loggingEnabled": true,
+                "serialConfig": {
+                    "device": "/dev/ttyUSB0",
+                    "baudRate": 115200,
+                    "dataBits": 8,
+                    "parity": "even",
+                    "stopBits": 1,
+                    "flowControl": "hardware"
+                }
+            }"#,
+        )
+        .expect("decode serial input");
+        let serial = connection_from_input(&state, serial_input).expect("serial connection");
+        assert_eq!(serial.protocol, ProtocolKind::Serial);
+        assert_eq!(serial.host, "/dev/ttyUSB0");
+        let config = serial.serial.as_ref().expect("serial config");
+        assert_eq!(config.parity, SerialParity::Even);
+        assert_eq!(config.flow_control, SerialFlowControl::Hardware);
+        state.save_connection_entry(&serial).expect("save serial");
+
+        let bad_serial: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "bad-usb",
+                "protocol": "serial",
+                "host": "/dev/ttyUSB0",
+                "loggingEnabled": true,
+                "serialConfig": {
+                    "device": "/dev/ttyUSB0",
+                    "parity": "quartz"
+                }
+            }"#,
+        )
+        .expect("decode bad serial");
+        assert!(connection_from_input(&state, bad_serial).is_err());
+
+        apply_settings_patch(
+            &mut state,
+            SettingsPatchInput {
+                locale: Some("de".to_owned()),
+                ..SettingsPatchInput::default()
+            },
+        )
+        .expect("patch locale");
+        assert_eq!(settings_dto(&state).locale, "de");
+        let saved_settings =
+            std::fs::read_to_string(temp.join("settings.json")).expect("settings persisted");
+        assert!(
+            saved_settings.contains("\"locale\": \"de\""),
+            "{saved_settings}"
+        );
+        assert!(
+            apply_settings_patch(
+                &mut state,
+                SettingsPatchInput {
+                    locale: Some("  ".to_owned()),
+                    ..SettingsPatchInput::default()
+                }
+            )
+            .is_err()
+        );
+
+        let snap = snapshot(&state);
+        let rdp_dto = snap
+            .connections
+            .iter()
+            .find(|dto| dto.name == "win-rdp")
+            .expect("rdp dto");
+        assert_eq!(rdp_dto.rdp_client.as_deref(), Some("mstsc"));
+        assert_eq!(
+            rdp_dto.proxy_command.as_deref(),
+            Some("ssh -W %h:%p bastion")
+        );
+        assert_eq!(rdp_dto.init_script.as_deref(), Some("tmux attach"));
+        let serial_dto = snap
+            .connections
+            .iter()
+            .find(|dto| dto.name == "usb-console")
+            .expect("serial dto");
+        let serial_json = serde_json::to_string(serial_dto).expect("serialize serial dto");
+        assert!(serial_json.contains("\"serialConfig\":{"), "{serial_json}");
+        assert!(serial_json.contains("\"baudRate\":115200"), "{serial_json}");
+        assert!(
+            serial_json.contains("\"flowControl\":\"hardware\""),
+            "{serial_json}"
+        );
+        assert_eq!(snap.settings.locale, "de");
+
+        // Locked encrypted vault rows carry structure counts and signature state.
+        state.locked_folder_count = 2;
+        state.locked_connection_count = 3;
+        state.locked = true;
+        state.manifest_signature_status = "verified".to_owned();
+        state.manifest_signer_id = Some("alice@team".to_owned());
+        state.recipient_count = 2;
+        let locked_snap = snapshot(&state);
+        let row = locked_snap
+            .vaults
+            .iter()
+            .find(|vault| vault.active)
+            .expect("active vault row");
+        assert_eq!(row.locked_folder_count, 2);
+        assert_eq!(row.locked_connection_count, 3);
+        assert_eq!(row.manifest_signature_status, "verified");
+        assert_eq!(row.manifest_signer_id.as_deref(), Some("alice@team"));
+        assert_eq!(row.recipient_count, 2);
+        let row_json = serde_json::to_string(row).expect("serialize vault row");
+        assert!(row_json.contains("\"lockedFolderCount\":2"), "{row_json}");
+        assert!(
+            row_json.contains("\"lockedConnectionCount\":3"),
+            "{row_json}"
+        );
+        assert!(
+            row_json.contains("\"manifestSignatureStatus\":\"verified\""),
+            "{row_json}"
+        );
+
+        // Masked command fields never leak while locked.
+        let masked = snapshot(&state);
+        let masked_rdp = masked
+            .connections
+            .iter()
+            .find(|dto| dto.name == "win-rdp")
+            .expect("masked rdp dto");
+        assert_eq!(masked_rdp.proxy_command.as_deref(), Some("[locked]"));
+        assert_eq!(masked_rdp.init_script.as_deref(), Some("[locked]"));
+    }
+
+    #[test]
+    fn recipient_and_serial_port_dtos_use_camel_case_wire_names() {
+        let recipient = vault_recipient_dto(pylora_vault::RecipientInfo {
+            recipient_id: "alice".to_owned(),
+            label: "Alice".to_owned(),
+            key_fingerprint: "abc123".to_owned(),
+            created_at: 1_700_000_000,
+        });
+        assert_eq!(
+            recipient.created_at.as_deref(),
+            Some("2023-11-14T22:13:20Z")
+        );
+        let json = serde_json::to_string(&recipient).expect("serialize recipient");
+        assert!(json.contains("\"recipientId\":\"alice\""), "{json}");
+        assert!(
+            json.contains("\"publicKeyFingerprint\":\"abc123\""),
+            "{json}"
+        );
+
+        let port = serial_port_dto(pylora_launcher::SerialPortInfo {
+            device: "/dev/ttyUSB0".to_owned(),
+            label: "USB UART".to_owned(),
+            is_active: true,
+            is_usb: true,
+            manufacturer: Some("FTDI".to_owned()),
+            product: Some("FT232R".to_owned()),
+            detected_baud_rate: Some(115_200),
+            detected_data_bits: Some(8),
+            detected_parity: Some(SerialParity::Even),
+            detected_stop_bits: Some(1),
+        });
+        let json = serde_json::to_string(&port).expect("serialize port");
+        assert!(json.contains("\"isActive\":true"), "{json}");
+        assert!(json.contains("\"detectedBaudRate\":115200"), "{json}");
+        assert!(json.contains("\"detectedParity\":\"even\""), "{json}");
+
+        let signature = ManifestSignatureStatusDto {
+            status: "unsigned".to_owned(),
+            signer_id: None,
+            fingerprint: None,
+            detail: None,
+        };
+        let json = serde_json::to_string(&signature).expect("serialize signature");
+        assert!(json.contains("\"signerId\":null"), "{json}");
     }
 }

@@ -31,11 +31,13 @@ pub const AMBER: u32 = 0x00d2_9922;
 pub const RED: u32 = 0x00f8_5149;
 
 /// Quick-pick background colours offered in the Appearance settings.
+#[allow(dead_code)]
 pub const BACKGROUND_SWATCHES: [&str; 6] = [
     "#0d1117", "#1e1e2e", "#282a36", "#2e3440", "#f5f5f5", "#fdf6e3",
 ];
 
 /// Quick-pick text colours offered in the Appearance settings.
+#[allow(dead_code)]
 pub const TEXT_SWATCHES: [&str; 6] = [
     "#e6edf3", "#cdd6f4", "#d8dee9", "#f8f8f2", "#1f2328", "#4c4f69",
 ];
@@ -315,70 +317,82 @@ thread_local! {
 }
 
 /// Install the palette the current frame paints with.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_active_palette(palette: ThemePalette) {
     ACTIVE.with(|active| active.set(palette));
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn active() -> ThemePalette {
     ACTIVE.with(Cell::get)
 }
 
 /// Active window background.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn canvas() -> u32 {
     active().canvas
 }
 
 /// Active chrome-panel background.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn panel() -> u32 {
     active().panel
 }
 
 /// Active raised-surface background.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn surface() -> u32 {
     active().surface
 }
 
 /// Active separator / outline colour.
 #[must_use]
+#[allow(dead_code)]
 pub fn border() -> u32 {
     active().border
 }
 
 /// Active primary text colour.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn text() -> u32 {
     active().text
 }
 
 /// Active secondary text colour.
 #[must_use]
+#[allow(dead_code)]
 pub fn muted() -> u32 {
     active().muted
 }
 
 /// Active accent colour.
 #[must_use]
+#[allow(dead_code)]
 pub fn accent() -> u32 {
     active().accent
 }
 
 /// Active success colour.
 #[must_use]
+#[allow(dead_code)]
 pub fn green() -> u32 {
     active().green
 }
 
 /// Active warning colour.
 #[must_use]
+#[allow(dead_code)]
 pub fn amber() -> u32 {
     active().amber
 }
 
 /// Active error colour.
 #[must_use]
+#[allow(dead_code)]
 pub fn red() -> u32 {
     active().red
 }

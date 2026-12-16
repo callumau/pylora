@@ -30,19 +30,23 @@ use crate::text_input::{
 /// remove a vault entity or rewrite Git history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
+    #[cfg_attr(not(test), allow(dead_code))]
     DeleteConnection {
         id: Uuid,
         name: String,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
     DeleteFolder {
         id: Uuid,
         name: String,
         affected_connections: usize,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
     DeleteVaultIdentity {
         id: Uuid,
         name: String,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
     DeletePersonalIdentity {
         id: Uuid,
         name: String,
@@ -56,6 +60,7 @@ pub enum ConfirmAction {
 impl ConfirmAction {
     /// Modal heading.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn title(&self) -> &'static str {
         match self {
             Self::DeleteConnection { .. } => "Delete Connection",
@@ -69,6 +74,7 @@ impl ConfirmAction {
 
     /// Body copy that spells out exactly what will happen.
     #[must_use]
+    #[allow(dead_code)]
     pub fn message(&self) -> String {
         match self {
             Self::DeleteConnection { name, .. } => format!(
@@ -110,6 +116,7 @@ impl ConfirmAction {
 
     /// Label of the confirming button.
     #[must_use]
+    #[allow(dead_code)]
     pub fn confirm_label(&self) -> &'static str {
         match self {
             Self::DeleteConnection { .. } => "Delete Connection",
@@ -137,18 +144,21 @@ impl ConfirmDialogState {
 
     /// Modal heading.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn title(&self) -> &'static str {
         self.action.title()
     }
 
     /// Body copy that spells out exactly what will happen.
     #[must_use]
+    #[allow(dead_code)]
     pub fn message(&self) -> String {
         self.action.message()
     }
 
     /// Label of the confirming button.
     #[must_use]
+    #[allow(dead_code)]
     pub fn confirm_label(&self) -> &'static str {
         self.action.confirm_label()
     }
@@ -158,24 +168,39 @@ impl ConfirmDialogState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormField {
     Name,
+    #[cfg_attr(not(test), allow(dead_code))]
     Protocol,
+    #[cfg_attr(not(test), allow(dead_code))]
     Host,
+    #[cfg_attr(not(test), allow(dead_code))]
     Port,
+    #[cfg_attr(not(test), allow(dead_code))]
     Username,
+    #[cfg_attr(not(test), allow(dead_code))]
     AuthMethod,
+    #[cfg_attr(not(test), allow(dead_code))]
     Identity,
+    #[cfg_attr(not(test), allow(dead_code))]
     Folder,
+    #[cfg_attr(not(test), allow(dead_code))]
     SecretRef,
+    #[cfg_attr(not(test), allow(dead_code))]
     JumpHost,
+    #[cfg_attr(not(test), allow(dead_code))]
     IdentityFile,
+    #[cfg_attr(not(test), allow(dead_code))]
     Tags,
+    #[cfg_attr(not(test), allow(dead_code))]
     Logging,
+    #[cfg_attr(not(test), allow(dead_code))]
     Save,
+    #[cfg_attr(not(test), allow(dead_code))]
     Cancel,
 }
 
 impl FormField {
     /// Every field, in `Tab` order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Self; 15] = [
         Self::Name,
         Self::Protocol,
@@ -196,6 +221,7 @@ impl FormField {
 
     /// Row label shown in the modal.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -218,6 +244,7 @@ impl FormField {
 
     /// Stable index used for GPUI element ids.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn index(self) -> usize {
         Self::ALL
             .iter()
@@ -227,6 +254,7 @@ impl FormField {
 
     /// True for rows edited as single-line text.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_text_field(self) -> bool {
         matches!(
             self,
@@ -281,6 +309,7 @@ pub const SECRET_SCHEMES: [&str; 12] = [
 
 /// Human label of a secret-reference scheme pill.
 #[must_use]
+#[allow(dead_code)]
 pub fn secret_scheme_label(scheme: &str) -> &'static str {
     match scheme {
         "op" => "1Password",
@@ -304,12 +333,14 @@ pub fn secret_scheme_label(scheme: &str) -> &'static str {
 pub enum SecretPickerInput {
     VaultOrGroup,
     ItemName,
+    #[cfg_attr(not(test), allow(dead_code))]
     CustomAttribute,
 }
 
 impl SecretPickerInput {
     /// Stable index used for GPUI element ids.
     #[must_use]
+    #[allow(dead_code)]
     pub fn index(self) -> usize {
         match self {
             Self::VaultOrGroup => 0,
@@ -323,14 +354,19 @@ impl SecretPickerInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretAttributeKind {
     Password,
+    #[cfg_attr(not(test), allow(dead_code))]
     Username,
+    #[cfg_attr(not(test), allow(dead_code))]
     Notes,
+    #[cfg_attr(not(test), allow(dead_code))]
     PrivateKey,
+    #[cfg_attr(not(test), allow(dead_code))]
     Custom,
 }
 
 impl SecretAttributeKind {
     /// Every attribute pill, left to right.
+    #[allow(dead_code)]
     pub const ALL: [Self; 5] = [
         Self::Password,
         Self::Username,
@@ -341,6 +377,7 @@ impl SecretAttributeKind {
 
     /// Pill label shown in the picker.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Password => "password",
@@ -353,6 +390,7 @@ impl SecretAttributeKind {
 
     /// Stable index used for GPUI element ids.
     #[must_use]
+    #[allow(dead_code)]
     pub fn index(self) -> usize {
         Self::ALL
             .iter()
@@ -361,6 +399,7 @@ impl SecretAttributeKind {
     }
 
     /// Split a URI attribute segment back into a pill and its custom text.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_uri_segment(segment: &str) -> (Self, String) {
         match segment {
             "password" | "" => (Self::Password, String::new()),
@@ -377,6 +416,7 @@ impl SecretAttributeKind {
     /// `notesPlain` / `private key`, while Bitwarden uses `notes` /
     /// `private_key`.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn as_segment(&self, scheme: &str, custom: &str) -> Option<String> {
         let segment = match (scheme, self) {
             ("bw", Self::Password) | ("op", Self::Password) => "password".to_owned(),
@@ -410,6 +450,7 @@ impl SecretPickerItem {
     /// Live provider catalogs are mapped by the GUI state layer; this keeps
     /// stored references available even when no provider CLI answers.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_reference(reference: &SecretRef) -> Option<Self> {
         let scheme = reference.scheme().to_owned();
         let path = reference.path();
@@ -518,22 +559,34 @@ impl SecretPickerItem {
 #[derive(Debug, Clone)]
 pub struct SecretPickerState {
     /// True while the picker panel is expanded inside the connection modal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub open: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub provider_scheme: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub vault_or_group: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub item_name: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub attribute_kind: SecretAttributeKind,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub custom_attribute: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub active_input: SecretPickerInput,
     /// Byte cursor inside the active picker input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cursor: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub items: Vec<SecretPickerItem>,
     /// Non-fatal explanation of an empty or incomplete item list, e.g. a
     /// locked or missing provider CLI. Manual entry always stays available.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub status_note: Option<String>,
     /// True while the live provider catalog loads on a background thread.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub loading: bool,
     /// Monotonic id of the in-flight live load; stale results are discarded.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub load_generation: u64,
 }
 
@@ -568,6 +621,7 @@ impl SecretPickerState {
 
     /// Scheme seeded from the user's preferred password manager.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn scheme_for(choice: PasswordManagerChoice) -> &'static str {
         match choice {
             PasswordManagerChoice::Auto | PasswordManagerChoice::OnePassword => "op",
@@ -586,6 +640,7 @@ impl SecretPickerState {
     /// Picker prefilled from an existing reference, keeping `provider_scheme`
     /// when the field is blank or cannot be parsed.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_secret_ref(provider_scheme: &str, raw: &str) -> Self {
         let mut picker = Self::new(provider_scheme);
         if let Ok(reference) = SecretRef::parse(raw) {
@@ -595,6 +650,7 @@ impl SecretPickerState {
         picker
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn fill_from_path(&mut self, path: &str) {
         match self.provider_scheme.as_str() {
             "op" => {
@@ -685,12 +741,14 @@ impl SecretPickerState {
         self.cursor = self.active_len();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn set_attribute(&mut self, attribute: &str) {
         let (kind, custom) = SecretAttributeKind::from_uri_segment(attribute);
         self.attribute_kind = kind;
         self.custom_attribute = custom;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn default_input(&self) -> SecretPickerInput {
         if self.vault_visible() {
             SecretPickerInput::VaultOrGroup
@@ -701,6 +759,7 @@ impl SecretPickerState {
 
     /// Whether this scheme groups items under a vault/service/database.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn vault_visible(&self) -> bool {
         matches!(
             self.provider_scheme.as_str(),
@@ -710,6 +769,7 @@ impl SecretPickerState {
 
     /// Whether this scheme addresses a field inside the item.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn attribute_visible(&self) -> bool {
         matches!(
             self.provider_scheme.as_str(),
@@ -719,6 +779,7 @@ impl SecretPickerState {
 
     /// Label of the vault/service/database input for the current scheme.
     #[must_use]
+    #[allow(dead_code)]
     pub fn vault_label(&self) -> &'static str {
         match self.provider_scheme.as_str() {
             "keychain" => "Service",
@@ -731,6 +792,7 @@ impl SecretPickerState {
 
     /// Placeholder of the vault/service/database input.
     #[must_use]
+    #[allow(dead_code)]
     pub fn vault_placeholder(&self) -> &'static str {
         match self.provider_scheme.as_str() {
             "keychain" => "pylora",
@@ -743,6 +805,7 @@ impl SecretPickerState {
 
     /// Label of the item/entry input for the current scheme.
     #[must_use]
+    #[allow(dead_code)]
     pub fn item_label(&self) -> &'static str {
         match self.provider_scheme.as_str() {
             "keychain" => "Account",
@@ -758,6 +821,7 @@ impl SecretPickerState {
 
     /// Placeholder of the item/entry input.
     #[must_use]
+    #[allow(dead_code)]
     pub fn item_placeholder(&self) -> &'static str {
         match self.provider_scheme.as_str() {
             "op" | "bw" => "prod-bastion-1",
@@ -773,6 +837,7 @@ impl SecretPickerState {
     }
 
     /// Switch provider pill, keeping typed values that still apply.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_scheme(&mut self, scheme: &str) {
         self.provider_scheme = normalize_scheme(scheme);
         self.status_note = None;
@@ -785,6 +850,7 @@ impl SecretPickerState {
     }
 
     /// Step focus through the visible picker inputs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cycle_input(&mut self, forward: bool) {
         let inputs = self.visible_inputs();
         let current = inputs
@@ -800,6 +866,7 @@ impl SecretPickerState {
         self.cursor = self.active_len();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn visible_inputs(&self) -> Vec<SecretPickerInput> {
         let mut inputs = Vec::new();
         if self.vault_visible() {
@@ -813,17 +880,20 @@ impl SecretPickerState {
     }
 
     /// Focus one picker input (click or programmatic focus).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_input(&mut self, input: SecretPickerInput) {
         self.active_input = input;
         self.cursor = self.active_len();
     }
 
     /// Byte length of the focused picker input.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active_len(&self) -> usize {
         self.buffer().len()
     }
 
     /// Insert typed characters into the focused picker input at the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_str(&mut self, text: &str) {
         let text = text
             .chars()
@@ -838,6 +908,7 @@ impl SecretPickerState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         let mut cursor = self.cursor;
         backspace_at(self.buffer_mut(), &mut cursor);
@@ -845,6 +916,7 @@ impl SecretPickerState {
     }
 
     /// Delete the character after the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         let mut cursor = self.cursor;
         delete_at(self.buffer_mut(), &mut cursor);
@@ -852,6 +924,7 @@ impl SecretPickerState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         let mut cursor = self.cursor;
         delete_word_back(self.buffer_mut(), &mut cursor);
@@ -859,6 +932,7 @@ impl SecretPickerState {
     }
 
     /// Move the cursor one character left inside the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let mut cursor = self.cursor;
         move_left(self.buffer(), &mut cursor);
@@ -866,6 +940,7 @@ impl SecretPickerState {
     }
 
     /// Move the cursor one character right inside the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let mut cursor = self.cursor;
         move_right(self.buffer(), &mut cursor);
@@ -873,21 +948,25 @@ impl SecretPickerState {
     }
 
     /// Move the cursor to the start of the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.active_len();
     }
 
     /// Clear the focused picker input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_active(&mut self) {
         self.buffer_mut().clear();
         self.cursor = 0;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn buffer(&self) -> &String {
         match self.active_input {
             SecretPickerInput::VaultOrGroup => &self.vault_or_group,
@@ -896,6 +975,7 @@ impl SecretPickerState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn buffer_mut(&mut self) -> &mut String {
         match self.active_input {
             SecretPickerInput::VaultOrGroup => &mut self.vault_or_group,
@@ -905,6 +985,7 @@ impl SecretPickerState {
     }
 
     /// Fill the vault and item fields from one discovered item.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_item(&mut self, item: &SecretPickerItem) {
         self.provider_scheme = normalize_scheme(&item.scheme);
         // Assign unconditionally: switching from a vaulted provider to `bw` /
@@ -917,6 +998,7 @@ impl SecretPickerState {
 
     /// Items of the active scheme matching the typed item name / filter.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn filtered_items(&self) -> Vec<&SecretPickerItem> {
         let query = self.item_name.trim().to_lowercase();
         self.items
@@ -935,6 +1017,7 @@ impl SecretPickerState {
     /// Returns `None` while the selection is incomplete, and only ever returns
     /// a URI that [`SecretRef::parse`] accepts.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_uri(&self) -> Option<String> {
         let item = secret_segment(&self.item_name);
         if item.is_empty() {
@@ -1016,6 +1099,7 @@ fn normalize_scheme(scheme: &str) -> String {
 
 /// Trim a URI segment and drop whitespace the URI grammar forbids, keeping the
 /// internal ASCII spaces real password-manager item names contain.
+#[cfg_attr(not(test), allow(dead_code))]
 fn secret_segment(text: &str) -> String {
     text.trim()
         .chars()
@@ -1027,6 +1111,7 @@ fn secret_segment(text: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct ConnectionFormState {
     /// Connection being edited, or `None` when adding a new one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub editing_id: Option<Uuid>,
     pub name: String,
     pub host: String,
@@ -1048,12 +1133,16 @@ pub struct ConnectionFormState {
     pub tags: String,
     pub logging_enabled: bool,
     /// Row that receives typed characters.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub active_field: FormField,
     /// Byte cursor inside the active text row (always on a char boundary).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cursor: usize,
     /// Inline secret-reference picker, closed by default.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub secret_picker: SecretPickerState,
     /// Validation or persistence failure shown inside the modal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub error: Option<String>,
 }
 
@@ -1064,6 +1153,7 @@ impl ConnectionFormState {
         match protocol {
             ProtocolKind::Rdp => "3389",
             ProtocolKind::Vnc => "5900",
+            ProtocolKind::Serial => "0",
             _ => "22",
         }
     }
@@ -1127,12 +1217,14 @@ impl ConnectionFormState {
 
     /// True when the modal updates an existing connection.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_edit(&self) -> bool {
         self.editing_id.is_some()
     }
 
     /// Modal heading.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn title(&self) -> &'static str {
         if self.is_edit() {
             "Edit Connection"
@@ -1143,6 +1235,7 @@ impl ConnectionFormState {
 
     /// Choose the protocol, following its default port while the port still
     /// holds the previous protocol's default.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_protocol(&mut self, protocol: ProtocolKind) {
         let previous_default = Self::default_port(&self.protocol);
         if self.port.trim().is_empty() || self.port.trim() == previous_default {
@@ -1152,6 +1245,7 @@ impl ConnectionFormState {
     }
 
     /// Step through SSH → RDP → VNC (or back).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cycle_protocol(&mut self, forward: bool) {
         let next = match (&self.protocol, forward) {
             (ProtocolKind::Ssh, true) => ProtocolKind::Rdp,
@@ -1167,6 +1261,7 @@ impl ConnectionFormState {
     }
 
     /// Step through Root and every vault folder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cycle_folder(&mut self, forward: bool, folders: &[Uuid]) {
         let current = self
             .folder_id
@@ -1181,6 +1276,7 @@ impl ConnectionFormState {
     }
 
     /// Move focus to the next field, wrapping at the end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_next(&mut self) {
         let index = self.active_field.index();
         self.active_field = FormField::ALL[(index + 1) % FormField::ALL.len()];
@@ -1188,6 +1284,7 @@ impl ConnectionFormState {
     }
 
     /// Move focus to the previous field, wrapping at the start.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_prev(&mut self) {
         let index = self.active_field.index();
         self.active_field =
@@ -1196,17 +1293,20 @@ impl ConnectionFormState {
     }
 
     /// Focus one row and put the cursor at the end of its text.
+    #[allow(dead_code)]
     pub fn focus_field(&mut self, field: FormField) {
         self.active_field = field;
         self.cursor = self.active_field_len();
     }
 
     /// Byte length of the active text row (`0` for pill and action rows).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active_field_len(&self) -> usize {
         self.field_text(self.active_field).map_or(0, String::len)
     }
 
     /// Append typed characters to the focused text field.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_str(&mut self, text: &str) {
         let text = text
             .chars()
@@ -1225,6 +1325,7 @@ impl ConnectionFormState {
     }
 
     /// Insert pasted text into the focused text field without line breaks.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn paste(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -1237,6 +1338,7 @@ impl ConnectionFormState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1248,6 +1350,7 @@ impl ConnectionFormState {
     }
 
     /// Delete the character after the cursor (`Delete`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1259,6 +1362,7 @@ impl ConnectionFormState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1270,6 +1374,7 @@ impl ConnectionFormState {
     }
 
     /// Move the cursor one character left inside the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1280,6 +1385,7 @@ impl ConnectionFormState {
     }
 
     /// Move the cursor one character right inside the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1290,16 +1396,19 @@ impl ConnectionFormState {
     }
 
     /// Move the cursor to the start of the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.active_field_len();
     }
 
     /// Clear the focused text field.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_active_field(&mut self) {
         let field = self.active_field;
         if let Some(buffer) = self.field_text_mut(field) {
@@ -1312,12 +1421,14 @@ impl ConnectionFormState {
     /// Raw typed text of a text row; `None` for protocol, folder and action
     /// rows, which render their own controls.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn raw_text(&self, field: FormField) -> Option<&str> {
         self.field_text(field).map(String::as_str)
     }
 
     /// Hint rendered in dim text while a text row is still empty.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn placeholder(field: FormField) -> &'static str {
         match field {
             FormField::Name => "e.g. prod-bastion-1",
@@ -1334,6 +1445,7 @@ impl ConnectionFormState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn field_text(&self, field: FormField) -> Option<&String> {
         match field {
             FormField::Name => Some(&self.name),
@@ -1350,6 +1462,7 @@ impl ConnectionFormState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn field_text_mut(&mut self, field: FormField) -> Option<&mut String> {
         match field {
             FormField::Name => Some(&mut self.name),
@@ -1367,6 +1480,7 @@ impl ConnectionFormState {
     }
 
     /// Choose the auth method; leaving shared identity clears the binding.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_auth_method(&mut self, method: Option<AuthMethod>) {
         self.auth_method = method;
         if method != Some(AuthMethod::SharedIdentity) {
@@ -1375,12 +1489,14 @@ impl ConnectionFormState {
     }
 
     /// Bind one shared identity, which implies the shared-identity method.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_identity(&mut self, identity_id: Uuid) {
         self.identity_id = Some(identity_id);
         self.auth_method = Some(AuthMethod::SharedIdentity);
     }
 
     /// Step through the auth methods (and back to "Default").
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cycle_auth_method(&mut self, forward: bool) {
         let order = [
             None,
@@ -1402,6 +1518,7 @@ impl ConnectionFormState {
     }
 
     /// Step through the shared identities bound to the form.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cycle_identity(&mut self, forward: bool, identities: &[Uuid]) {
         let current = self
             .identity_id
@@ -1419,6 +1536,7 @@ impl ConnectionFormState {
     }
 
     /// Left/right arrows on non-text rows: cycle protocol, folder, or logging.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn adjust(&mut self, forward: bool, folders: &[Uuid]) {
         match self.active_field {
             FormField::Protocol => self.cycle_protocol(forward),
@@ -1431,6 +1549,7 @@ impl ConnectionFormState {
 
     /// Render value of one row.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn value_label(&self, field: FormField, folders: &[FolderEntry]) -> String {
         match field {
             FormField::Name => self.name.clone(),
@@ -1515,7 +1634,10 @@ impl ConnectionFormState {
             return Err("Pick a shared identity or choose another auth method".to_owned());
         }
         let jump_host = self.jump_host.trim();
+        // Vault templates (`{{ var.bastion }}`) are resolved at launch time,
+        // matching host/username handling; only literal hops are checked here.
         if !jump_host.is_empty()
+            && !jump_host.contains("{{")
             && let Err(error) = validate_jump_host(jump_host)
         {
             return Err(format!("Invalid jump host: {error}"));
@@ -1528,6 +1650,7 @@ impl ConnectionFormState {
         }
         let port = self.port.trim();
         match port.parse::<u16>() {
+            Ok(0) if self.protocol == ProtocolKind::Serial => Ok(()),
             Ok(0) => Err("Port must be between 1 and 65535".to_owned()),
             Ok(_) => Ok(()),
             Err(_) => Err(format!("Port '{port}' is not a valid TCP port")),
@@ -1606,6 +1729,7 @@ fn field_value(raw: &str) -> Result<Option<FieldValue>, String> {
 }
 
 /// Render one identity field back into editable text.
+#[cfg_attr(not(test), allow(dead_code))]
 fn field_value_text(value: &FieldValue) -> String {
     match value {
         FieldValue::Text(text) => text.clone(),
@@ -1617,17 +1741,25 @@ fn field_value_text(value: &FieldValue) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityFormField {
     Name,
+    #[cfg_attr(not(test), allow(dead_code))]
     AuthMethod,
+    #[cfg_attr(not(test), allow(dead_code))]
     Share,
+    #[cfg_attr(not(test), allow(dead_code))]
     Username,
+    #[cfg_attr(not(test), allow(dead_code))]
     SecretRef,
+    #[cfg_attr(not(test), allow(dead_code))]
     IdentityFile,
+    #[cfg_attr(not(test), allow(dead_code))]
     Save,
+    #[cfg_attr(not(test), allow(dead_code))]
     Cancel,
 }
 
 impl IdentityFormField {
     /// Every field, in `Tab` order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Self; 8] = [
         Self::Name,
         Self::AuthMethod,
@@ -1640,6 +1772,7 @@ impl IdentityFormField {
     ];
 
     /// Inline editor rows for a local identity override.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const OVERRIDE: [Self; 5] = [
         Self::Username,
         Self::SecretRef,
@@ -1649,6 +1782,7 @@ impl IdentityFormField {
     ];
 
     /// Editor rows for a personal identity (no Git-share switch).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const PERSONAL: [Self; 5] = [
         Self::Name,
         Self::AuthMethod,
@@ -1659,6 +1793,7 @@ impl IdentityFormField {
 
     /// Row label shown in the editor.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -1674,6 +1809,7 @@ impl IdentityFormField {
 
     /// Stable index used for GPUI element ids.
     #[must_use]
+    #[allow(dead_code)]
     pub fn index(self) -> usize {
         Self::ALL
             .iter()
@@ -1683,6 +1819,7 @@ impl IdentityFormField {
 
     /// True for rows edited as single-line text.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_text_field(self) -> bool {
         matches!(
             self,
@@ -1692,6 +1829,7 @@ impl IdentityFormField {
 
     /// Placeholder shown while a text row is still empty.
     #[must_use]
+    #[allow(dead_code)]
     pub fn placeholder(self) -> &'static str {
         match self {
             Self::Name => "e.g. team-admin",
@@ -1717,10 +1855,13 @@ pub struct IdentityFormState {
     pub identity_file: String,
     /// Extra vault-managed fields carried over untouched by the editor.
     pub custom_fields: BTreeMap<String, FieldValue>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub active_field: IdentityFormField,
     /// Byte cursor inside the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cursor: usize,
     /// Validation or persistence failure shown inside the editor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub error: Option<String>,
 }
 
@@ -1745,6 +1886,7 @@ impl IdentityFormState {
 
     /// Editor prefilled from an identity's resolved bindings.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_edit(
         identity: &IdentityEntry,
         username: Option<&FieldValue>,
@@ -1769,12 +1911,14 @@ impl IdentityFormState {
 
     /// True when the editor updates an existing identity.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_edit(&self) -> bool {
         self.editing_id.is_some()
     }
 
     /// Editor heading.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn title(&self) -> &'static str {
         if self.is_edit() {
             "Edit Identity"
@@ -1784,11 +1928,13 @@ impl IdentityFormState {
     }
 
     /// Move focus to the next row, wrapping at the end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_next(&mut self) {
         self.focus_next_in(&IdentityFormField::ALL);
     }
 
     /// Move focus to the next row in `rows`, wrapping at the end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_next_in(&mut self, rows: &[IdentityFormField]) {
         if rows.is_empty() {
             return;
@@ -1802,11 +1948,13 @@ impl IdentityFormState {
     }
 
     /// Move focus to the previous row, wrapping at the start.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_prev(&mut self) {
         self.focus_prev_in(&IdentityFormField::ALL);
     }
 
     /// Move focus to the previous row in `rows`, wrapping at the start.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_prev_in(&mut self, rows: &[IdentityFormField]) {
         if rows.is_empty() {
             return;
@@ -1820,17 +1968,20 @@ impl IdentityFormState {
     }
 
     /// Focus one row and put the cursor at the end of its text.
+    #[allow(dead_code)]
     pub fn focus_field(&mut self, field: IdentityFormField) {
         self.active_field = field;
         self.cursor = self.active_len();
     }
 
     /// Byte length of the active text row (`0` for pill and action rows).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active_len(&self) -> usize {
         self.field_text(self.active_field).map_or(0, String::len)
     }
 
     /// Insert typed characters into the focused text row at the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_str(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -1849,6 +2000,7 @@ impl IdentityFormState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1860,6 +2012,7 @@ impl IdentityFormState {
     }
 
     /// Delete the character after the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1871,6 +2024,7 @@ impl IdentityFormState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1882,6 +2036,7 @@ impl IdentityFormState {
     }
 
     /// Move the cursor one character left inside the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1892,6 +2047,7 @@ impl IdentityFormState {
     }
 
     /// Move the cursor one character right inside the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -1902,16 +2058,19 @@ impl IdentityFormState {
     }
 
     /// Move the cursor to the start of the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.active_len();
     }
 
     /// Clear the focused text row (`Ctrl+U`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_active_field(&mut self) {
         let field = self.active_field;
         if let Some(buffer) = self.field_text_mut(field) {
@@ -1923,11 +2082,13 @@ impl IdentityFormState {
 
     /// Raw typed text of a text row; `None` for pill and action rows.
     #[must_use]
+    #[allow(dead_code)]
     pub fn raw_text(&self, field: IdentityFormField) -> Option<&str> {
         self.field_text(field).map(String::as_str)
     }
 
     /// Left/right arrows: pill rows cycle their value.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn adjust(&mut self, forward: bool) {
         match self.active_field {
             IdentityFormField::AuthMethod => {
@@ -1945,6 +2106,7 @@ impl IdentityFormState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn field_text(&self, field: IdentityFormField) -> Option<&String> {
         match field {
             IdentityFormField::Name => Some(&self.name),
@@ -1958,6 +2120,7 @@ impl IdentityFormState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn field_text_mut(&mut self, field: IdentityFormField) -> Option<&mut String> {
         match field {
             IdentityFormField::Name => Some(&mut self.name),
@@ -2010,6 +2173,7 @@ impl IdentityFormState {
 
 /// The personal bindings one local identity override can set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct IdentityBindings {
     pub username: Option<FieldValue>,
     pub secret_ref: Option<SecretRef>,
@@ -2022,20 +2186,28 @@ pub struct IdentityOverrideState {
     /// Identity these private bindings belong to.
     pub identity_id: Uuid,
     /// Identity name, shown as the editor heading.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub name: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub username: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub secret_ref: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub identity_file: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub active_field: IdentityFormField,
     /// Byte cursor inside the active text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cursor: usize,
     /// Validation or persistence failure shown inside the editor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub error: Option<String>,
 }
 
 impl IdentityOverrideState {
     /// Editor prefilled from this user's already-resolved bindings.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         identity_id: Uuid,
         name: String,
@@ -2056,6 +2228,7 @@ impl IdentityOverrideState {
     }
 
     /// Move focus to the next override row, wrapping at the end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_next(&mut self) {
         let rows = IdentityFormField::OVERRIDE;
         let index = rows
@@ -2067,6 +2240,7 @@ impl IdentityOverrideState {
     }
 
     /// Move focus to the previous override row, wrapping at the start.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_prev(&mut self) {
         let rows = IdentityFormField::OVERRIDE;
         let index = rows
@@ -2078,17 +2252,20 @@ impl IdentityOverrideState {
     }
 
     /// Focus one row and put the cursor at the end of its text.
+    #[allow(dead_code)]
     pub fn focus_field(&mut self, field: IdentityFormField) {
         self.active_field = field;
         self.cursor = self.active_len();
     }
 
     /// Byte length of the active text row (`0` for the action rows).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active_len(&self) -> usize {
         self.raw_text(self.active_field).map_or(0, str::len)
     }
 
     /// Insert typed characters into the focused row at the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_str(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -2107,6 +2284,7 @@ impl IdentityOverrideState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -2118,6 +2296,7 @@ impl IdentityOverrideState {
     }
 
     /// Delete the character after the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -2129,6 +2308,7 @@ impl IdentityOverrideState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -2140,6 +2320,7 @@ impl IdentityOverrideState {
     }
 
     /// Move the cursor one character left inside the active row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -2150,6 +2331,7 @@ impl IdentityOverrideState {
     }
 
     /// Move the cursor one character right inside the active row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let field = self.active_field;
         let mut cursor = self.cursor;
@@ -2160,16 +2342,19 @@ impl IdentityOverrideState {
     }
 
     /// Move the cursor to the start of the active row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the active row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.active_len();
     }
 
     /// Clear the focused row (`Ctrl+U`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_active_field(&mut self) {
         let field = self.active_field;
         if let Some(buffer) = self.field_text_mut(field) {
@@ -2181,6 +2366,7 @@ impl IdentityOverrideState {
 
     /// Raw typed text of a row; `None` for the action rows.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn raw_text(&self, field: IdentityFormField) -> Option<&str> {
         match field {
             IdentityFormField::Username => Some(&self.username),
@@ -2196,6 +2382,7 @@ impl IdentityOverrideState {
     ///
     /// Returns a user-facing message for an unparsable secret reference or an
     /// unsafe identity-file path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn to_bindings(&self) -> Result<IdentityBindings, String> {
         let identity_file = field_value(&self.identity_file)?;
         if let Some(FieldValue::Text(path)) = &identity_file
@@ -2217,6 +2404,7 @@ impl IdentityOverrideState {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn field_text_mut(&mut self, field: IdentityFormField) -> Option<&mut String> {
         match field {
             IdentityFormField::Username => Some(&mut self.username),
@@ -2269,18 +2457,21 @@ impl VaultEncryptionState {
 
     /// True while one input owns typing.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
 
     /// True while one input still has to be typed into.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(&self, field: EncryptionField) -> bool {
         self.buffer(field).is_empty()
     }
 
     /// Masked rendering of one input (`••••`), or its hint while empty.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn masked(&self, field: EncryptionField) -> String {
         let buffer = self.buffer(field);
         if buffer.is_empty() {
@@ -2314,6 +2505,7 @@ impl VaultEncryptionState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         let Some(field) = self.active else {
             return;
@@ -2325,6 +2517,7 @@ impl VaultEncryptionState {
     }
 
     /// Delete the character after the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         let Some(field) = self.active else {
             return;
@@ -2336,6 +2529,7 @@ impl VaultEncryptionState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         let Some(field) = self.active else {
             return;
@@ -2347,6 +2541,7 @@ impl VaultEncryptionState {
     }
 
     /// Move the cursor one character left inside the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let Some(field) = self.active else {
             return;
@@ -2357,6 +2552,7 @@ impl VaultEncryptionState {
     }
 
     /// Move the cursor one character right inside the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let Some(field) = self.active else {
             return;
@@ -2367,11 +2563,13 @@ impl VaultEncryptionState {
     }
 
     /// Move the cursor to the start of the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the focused input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         if let Some(field) = self.active {
             self.cursor = self.buffer(field).len();
@@ -2449,14 +2647,19 @@ impl std::fmt::Debug for VaultEncryptionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultCreateField {
     Name,
+    #[cfg_attr(not(test), allow(dead_code))]
     Encrypt,
+    #[cfg_attr(not(test), allow(dead_code))]
     Password,
+    #[cfg_attr(not(test), allow(dead_code))]
     Confirm,
+    #[cfg_attr(not(test), allow(dead_code))]
     RemoteUrl,
 }
 
 impl VaultCreateField {
     /// Every field, in `Tab` order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Self; 5] = [
         Self::Name,
         Self::Encrypt,
@@ -2467,6 +2670,7 @@ impl VaultCreateField {
 
     /// Row label shown in the modal.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -2479,6 +2683,7 @@ impl VaultCreateField {
 
     /// Stable index used for GPUI element ids.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn index(self) -> usize {
         Self::ALL
             .iter()
@@ -2488,6 +2693,7 @@ impl VaultCreateField {
 
     /// Placeholder shown while a text row is still empty.
     #[must_use]
+    #[allow(dead_code)]
     pub fn placeholder(self) -> &'static str {
         match self {
             Self::Name => "e.g. Team Infra",
@@ -2538,6 +2744,7 @@ impl VaultCreateState {
     }
 
     /// Focus one row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus(&mut self, field: VaultCreateField) {
         self.active_field = field;
         self.cursor = self.active_len();
@@ -2545,6 +2752,7 @@ impl VaultCreateState {
     }
 
     /// Move focus to the next row, wrapping at the end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_next(&mut self) {
         let index = self
             .active_field
@@ -2556,18 +2764,21 @@ impl VaultCreateState {
     }
 
     /// Byte length of the active text row (`0` while the switch is focused).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active_len(&self) -> usize {
         self.buffer(self.active_field).map_or(0, String::len)
     }
 
     /// True while the row has no typed text (text rows only).
     #[must_use]
+    #[allow(dead_code)]
     pub fn is_empty(&self, field: VaultCreateField) -> bool {
         self.buffer(field).is_none_or(String::is_empty)
     }
 
     /// Masked rendering of one password input, or its hint while empty.
     #[must_use]
+    #[allow(dead_code)]
     pub fn masked(&self, field: VaultCreateField) -> String {
         let buffer = self.buffer(field).map(String::as_str).unwrap_or_default();
         if buffer.is_empty() {
@@ -2577,6 +2788,7 @@ impl VaultCreateState {
     }
 
     /// Insert typed characters into the focused text row at the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_str(&mut self, text: &str) {
         let Some(field) = self.text_field() else {
             return;
@@ -2597,6 +2809,7 @@ impl VaultCreateState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         let Some(field) = self.text_field() else {
             return;
@@ -2610,6 +2823,7 @@ impl VaultCreateState {
     }
 
     /// Delete the character after the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         let Some(field) = self.text_field() else {
             return;
@@ -2623,6 +2837,7 @@ impl VaultCreateState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         let Some(field) = self.text_field() else {
             return;
@@ -2636,6 +2851,7 @@ impl VaultCreateState {
     }
 
     /// Move the cursor one character left inside the focused text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let Some(field) = self.text_field() else {
             return;
@@ -2648,6 +2864,7 @@ impl VaultCreateState {
     }
 
     /// Move the cursor one character right inside the focused text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let Some(field) = self.text_field() else {
             return;
@@ -2660,16 +2877,19 @@ impl VaultCreateState {
     }
 
     /// Move the cursor to the start of the focused text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the focused text row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.active_len();
     }
 
     /// Clear the focused text row (`Ctrl+U`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_active_field(&mut self) {
         let Some(field) = self.text_field() else {
             return;
@@ -2720,6 +2940,7 @@ impl VaultCreateState {
         self.error = None;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn text_field(&self) -> Option<VaultCreateField> {
         match self.active_field {
             VaultCreateField::Encrypt => None,
@@ -2727,6 +2948,7 @@ impl VaultCreateState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn buffer(&self, field: VaultCreateField) -> Option<&String> {
         match field {
             VaultCreateField::Name => Some(&self.name),
@@ -2737,6 +2959,7 @@ impl VaultCreateState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn buffer_mut(&mut self, field: VaultCreateField) -> Option<&mut String> {
         match field {
             VaultCreateField::Name => Some(&mut self.name),
@@ -2774,15 +2997,18 @@ impl Default for VaultCreateState {
 pub enum VaultCloneField {
     #[default]
     Url,
+    #[cfg_attr(not(test), allow(dead_code))]
     Name,
 }
 
 impl VaultCloneField {
     /// Every field, in `Tab` order.
+    #[allow(dead_code)]
     pub const ALL: [Self; 2] = [Self::Url, Self::Name];
 
     /// Row label shown in the modal.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Url => "Repository URL",
@@ -2792,6 +3018,7 @@ impl VaultCloneField {
 
     /// Placeholder shown while the row is empty.
     #[must_use]
+    #[allow(dead_code)]
     pub fn placeholder(self) -> &'static str {
         match self {
             Self::Url => "e.g. git@github.com:org/team-vault.git",
@@ -2829,6 +3056,7 @@ impl std::fmt::Debug for VaultCloneState {
 
 impl VaultCloneState {
     /// Focus one row.
+    #[allow(dead_code)]
     pub fn focus(&mut self, field: VaultCloneField) {
         self.active_field = field;
         self.cursor = self.text(field).len();
@@ -2836,6 +3064,7 @@ impl VaultCloneState {
     }
 
     /// Move focus to the next row, wrapping at the end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_next(&mut self) {
         self.active_field = match self.active_field {
             VaultCloneField::Url => VaultCloneField::Name,
@@ -2846,6 +3075,7 @@ impl VaultCloneState {
     }
 
     /// Insert typed characters into the focused row at the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_str(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -2865,6 +3095,7 @@ impl VaultCloneState {
     }
 
     /// Delete the character before the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         if self.cloning {
             return;
@@ -2879,6 +3110,7 @@ impl VaultCloneState {
     }
 
     /// Delete the character after the cursor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn delete(&mut self) {
         if self.cloning {
             return;
@@ -2893,6 +3125,7 @@ impl VaultCloneState {
     }
 
     /// Delete the word before the cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn delete_word_back(&mut self) {
         if self.cloning {
             return;
@@ -2907,6 +3140,7 @@ impl VaultCloneState {
     }
 
     /// Move the cursor one character left inside the focused row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_left(&mut self) {
         let mut cursor = self.cursor;
         move_left(self.text(self.active_field), &mut cursor);
@@ -2914,6 +3148,7 @@ impl VaultCloneState {
     }
 
     /// Move the cursor one character right inside the focused row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_right(&mut self) {
         let mut cursor = self.cursor;
         move_right(self.text(self.active_field), &mut cursor);
@@ -2921,16 +3156,19 @@ impl VaultCloneState {
     }
 
     /// Move the cursor to the start of the focused row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_home(&mut self) {
         move_home(&mut self.cursor);
     }
 
     /// Move the cursor to the end of the focused row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_cursor_end(&mut self) {
         self.cursor = self.text(self.active_field).len();
     }
 
     /// Clear the focused row (`Ctrl+U`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_active_field(&mut self) {
         if self.cloning {
             return;
@@ -2945,6 +3183,7 @@ impl VaultCloneState {
 
     /// Raw text of one row.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn text(&self, field: VaultCloneField) -> &str {
         match field {
             VaultCloneField::Url => &self.url,
@@ -2983,11 +3222,13 @@ impl UnlockDialogState {
     }
 
     /// Delete the last typed character.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         self.password.pop();
     }
 
     /// Clear the typed password buffer (Ctrl+U).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&mut self) {
         Zeroize::zeroize(&mut *self.password);
         self.error = None;
@@ -3001,6 +3242,7 @@ impl UnlockDialogState {
 
     /// Masked rendering of the typed password (`••••`).
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn masked(&self) -> String {
         "•".repeat(self.password.chars().count())
     }
@@ -3051,6 +3293,7 @@ fn non_empty(text: &str) -> Option<String> {
 }
 
 /// Typed text, or a placeholder hint that names the expected shape.
+#[cfg_attr(not(test), allow(dead_code))]
 fn hint_or(text: &str, hint: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -3061,6 +3304,7 @@ fn hint_or(text: &str, hint: &str) -> String {
 }
 
 /// Optional text field rendering: em dash placeholder when empty.
+#[cfg_attr(not(test), allow(dead_code))]
 fn optional(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -3319,6 +3563,17 @@ mod tests {
             blank.value_label(FormField::IdentityFile, &[]),
             "~/.ssh/id_ed25519 (optional)"
         );
+    }
+
+    #[test]
+    fn templated_jump_host_is_accepted_while_literal_targets_are_validated() {
+        let mut form = filled_form();
+        form.jump_host = "{{ var.bastion }}".to_owned();
+        let connection = form.to_connection(None).expect("templated jump host");
+        assert_eq!(connection.jump_host.as_deref(), Some("{{ var.bastion }}"));
+
+        form.jump_host = "ops@bastion.example.com:{{ var.port }}".to_owned();
+        assert!(form.to_connection(None).is_ok());
     }
 
     #[test]

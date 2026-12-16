@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pylora_core::{
-    AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
-    FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchSpec, ProtocolAdapter,
-    ProtocolKind, SecretProvider, SecretRef, TerminalAdapter, VariableLayers, VaultManifest,
-    resolve_template,
+    AuthMethod, CommandTrustPolicy, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice,
+    FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchContext,
+    LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider, SecretRef, SerialConfig,
+    TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, VaultManifest,
+    resolve_template, validate_serial_config,
 };
 use pylora_git::{CommitSummary, GitError, GitRepo, GitSshAuth, StatusEntry};
 #[cfg(not(unix))]
@@ -28,9 +29,9 @@ use pylora_launcher::{
 };
 use pylora_launcher::{
     DEFAULT_RDP_PORT, DEFAULT_VNC_PORT, GhosttyAdapter, RdpProtocolAdapter, ReuseOutcome,
-    SessionBroker, SshConfigDiscovery, SshProtocolAdapter, TerminalKind, VncProtocolAdapter,
-    detect_available_terminals, discover_local_ssh_keys, enable_rdp_stdin_password,
-    launch_in_terminal, spawn_vnc_with_secret, spawn_with_stdin_secret,
+    SerialProtocolAdapter, SessionBroker, SshConfigDiscovery, SshProtocolAdapter, TerminalKind,
+    VncProtocolAdapter, detect_available_terminals, discover_local_ssh_keys,
+    enable_rdp_stdin_password, launch_in_terminal, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 use pylora_logging::{
     DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, SessionLogStore, SessionLogSummary,
@@ -41,12 +42,12 @@ use pylora_secrets::{
     InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
     PassProvider, ProtonPassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
-use pylora_vault::crypto::{Argon2Params, VaultMasterKey};
+use pylora_vault::crypto::{Argon2Params, HybridKemPublicKey, VaultMasterKey};
 use pylora_vault::{
-    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, OverlayStore,
-    PersonalIdentityStore, ResolvedIdentity, VaultError, VaultRegistry, VaultRepository,
-    export_to_csv, export_to_json, import_into_vault, parse_import_csv, parse_import_json,
-    resolve_identity, resolve_identity_with_personal,
+    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, ManifestSignatureStatus,
+    OverlayStore, PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError,
+    VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
+    parse_import_csv, parse_import_json, resolve_identity, resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -237,10 +238,12 @@ pub enum ProtocolFilter {
 
 impl ProtocolFilter {
     /// Every filter pill, left to right.
+    #[allow(dead_code)]
     pub const ALL: [Self; 4] = [Self::All, Self::Ssh, Self::Rdp, Self::Vnc];
 
     /// Pill label.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -252,6 +255,7 @@ impl ProtocolFilter {
 
     /// The next filter pill, wrapping back to `All`.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn next(self) -> Self {
         match self {
             Self::All => Self::Ssh,
@@ -293,30 +297,38 @@ impl PaneLayout {
     /// Default inspector width (`340px`).
     pub const DEFAULT_INSPECTOR_WIDTH: f32 = 340.0;
     /// Narrowest navigator width that keeps the folder tree readable.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const MIN_SIDEBAR_WIDTH: f32 = 220.0;
     /// Widest navigator width that keeps the center table usable.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
     /// Narrowest inspector width that keeps `field_row` labels readable.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const MIN_INSPECTOR_WIDTH: f32 = 260.0;
     /// Widest inspector width that keeps the center table usable.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const MAX_INSPECTOR_WIDTH: f32 = 560.0;
 
     /// Clamp and store the navigator width.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_sidebar_width(&mut self, width: f32) {
         self.sidebar_width = width.clamp(Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH);
     }
 
     /// Clamp and store the inspector width.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_inspector_width(&mut self, width: f32) {
         self.inspector_width = width.clamp(Self::MIN_INSPECTOR_WIDTH, Self::MAX_INSPECTOR_WIDTH);
     }
 
     /// Restore the navigator to its default width.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_sidebar_width(&mut self) {
         self.sidebar_width = Self::DEFAULT_SIDEBAR_WIDTH;
     }
 
     /// Restore the inspector to its default width.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_inspector_width(&mut self) {
         self.inspector_width = Self::DEFAULT_INSPECTOR_WIDTH;
     }
@@ -327,17 +339,22 @@ impl PaneLayout {
 pub enum InspectorTab {
     #[default]
     Details,
+    #[allow(dead_code)]
     LocalOverlay,
+    #[allow(dead_code)]
     Git,
+    #[allow(dead_code)]
     Logs,
 }
 
 impl InspectorTab {
     /// Every inspector tab, left to right.
+    #[allow(dead_code)]
     pub const ALL: [Self; 4] = [Self::Details, Self::LocalOverlay, Self::Git, Self::Logs];
 
     /// Tab label.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Details => "Details",
@@ -361,6 +378,7 @@ pub enum GitHistoryScope {
 impl GitHistoryScope {
     /// Scope label used by the inspector's toggle pills.
     #[must_use]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::SelectedConnection => "Selected Connection",
@@ -376,19 +394,24 @@ pub enum SettingsSection {
     #[default]
     Terminal,
     /// Vendor-agnostic password-manager backend.
+    #[cfg_attr(not(test), allow(dead_code))]
     PasswordManager,
     /// PTY session logging.
+    #[cfg_attr(not(test), allow(dead_code))]
     Logging,
     /// Vault Git repository and sync actions.
     GitVault,
     /// Theme, font and colours (deliberately near the bottom).
+    #[cfg_attr(not(test), allow(dead_code))]
     Appearance,
     /// Version, licence and the welcome tour.
+    #[cfg_attr(not(test), allow(dead_code))]
     About,
 }
 
 impl SettingsSection {
     /// Every section, top to bottom in the rail.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Self; 6] = [
         Self::Terminal,
         Self::PasswordManager,
@@ -400,6 +423,7 @@ impl SettingsSection {
 
     /// Section heading.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::Terminal => "Terminal & Launch",
@@ -413,6 +437,7 @@ impl SettingsSection {
 
     /// One-line caption under the section heading.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Terminal => "Where SSH sessions open",
@@ -432,15 +457,18 @@ pub enum IdentitiesTab {
     #[default]
     Personal,
     /// Identities scoped to the active vault.
+    #[cfg_attr(not(test), allow(dead_code))]
     Vault,
 }
 
 impl IdentitiesTab {
     /// Every tab, left to right.
+    #[allow(dead_code)]
     pub const ALL: [Self; 2] = [Self::Personal, Self::Vault];
 
     /// Tab label, naming the active vault on the vault tab.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self, vault_name: &str) -> String {
         match self {
             Self::Personal => "Personal Identities (All Vaults)".to_owned(),
@@ -496,16 +524,22 @@ pub struct RecordedBulkProbe {
 /// Floating right-click menu anchored at the pointer's window coordinates.
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub x: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub target: ContextMenuTarget,
 }
 
 /// Vault, folder or connection the floating context menu acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuTarget {
+    #[cfg_attr(not(test), allow(dead_code))]
     Vault(PathBuf),
+    #[cfg_attr(not(test), allow(dead_code))]
     Folder(Uuid),
+    #[cfg_attr(not(test), allow(dead_code))]
     Connection(Uuid),
 }
 
@@ -714,15 +748,21 @@ impl ApprovedSecretHosts {
     }
 
     fn approve(&mut self, vault_root: &str, secret_ref: &str, host: &str) -> Result<(), String> {
-        self.entries.insert((
+        let mut entries = self.entries.clone();
+        entries.insert((
             vault_root.to_owned(),
             secret_ref.to_owned(),
             host.to_owned(),
         ));
-        self.persist()
+        // Persist the candidate set first; the in-memory allow-list only
+        // changes once the durable write succeeded, so a failed persist can
+        // never mint an approval that vanishes on the next start.
+        self.persist_entries(&entries)?;
+        self.entries = entries;
+        Ok(())
     }
 
-    fn persist(&self) -> Result<(), String> {
+    fn persist_entries(&self, entries: &BTreeSet<(String, String, String)>) -> Result<(), String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
@@ -738,8 +778,7 @@ impl ApprovedSecretHosts {
         {
             create_private_dir(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
-        let entries = self
-            .entries
+        let entries = entries
             .iter()
             .map(|(vault_root, secret_ref, host)| ApprovedSecretHostEntry {
                 vault_root: vault_root.clone(),
@@ -753,7 +792,99 @@ impl ApprovedSecretHosts {
     }
 }
 
-/// Everything the GPUI view needs, produced headlessly.
+/// Locally approved vault-defined command digests (proxy command, init script,
+/// custom command). Persisted owner-only beside the vault registry, outside
+/// every Git working tree, so a shared vault can never execute a command the
+/// operator has not explicitly approved on this machine.
+#[derive(Debug, Clone, Default)]
+struct ApprovedCommands {
+    path: Option<PathBuf>,
+    policy: CommandTrustPolicy,
+}
+
+impl ApprovedCommands {
+    fn load(path: Option<PathBuf>) -> Self {
+        let mut approved = Self {
+            path,
+            policy: CommandTrustPolicy::new(),
+        };
+        let Some(path) = approved.path.as_deref() else {
+            return approved;
+        };
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return approved;
+        }
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return approved;
+        };
+        if let Ok(digests) = serde_json::from_str::<Vec<String>>(&contents) {
+            for digest in digests {
+                approved.policy.approve_digest(digest);
+            }
+        }
+        approved
+    }
+
+    fn policy(&self) -> CommandTrustPolicy {
+        self.policy.clone()
+    }
+
+    fn approve_connection(
+        &mut self,
+        vault_id: Uuid,
+        connection: &ConnectionEntry,
+    ) -> Result<bool, String> {
+        let mut next = self.policy.clone();
+        let mut changed = false;
+        for kind in [
+            TrustedCommandKind::ProxyCommand,
+            TrustedCommandKind::InitScript,
+            TrustedCommandKind::CustomCommand,
+        ] {
+            let Some(request) = TrustedCommandRequest::from_connection(vault_id, connection, kind)
+            else {
+                continue;
+            };
+            if !next.is_approved(&request) {
+                next.approve(&request);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_policy(&next)?;
+            self.policy = next;
+        }
+        Ok(changed)
+    }
+
+    fn persist_policy(&self, policy: &CommandTrustPolicy) -> Result<(), String> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return Err(format!(
+                "refusing to write approved commands through a symlink: {}",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_private_dir(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let digests = policy
+            .approved_digests()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let contents = serde_json::to_string_pretty(&digests)
+            .map_err(|error| format!("cannot serialize approved commands: {error}"))?;
+        write_private_file(path, &format!("{contents}\n"))
+    }
+}
+
+/// Everything the desktop shell needs, produced headlessly.
 #[derive(Debug, Clone)]
 pub struct AppState {
     /// Active vault's `vault.json` manifest (source of truth for the
@@ -798,19 +929,32 @@ pub struct AppState {
     /// True while the virtual `Discovered (SSH)` folder is selected.
     pub show_discovered_folder: bool,
     /// Whether the navigator's vaults section is unfolded.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub vaults_expanded: bool,
     /// Whether the navigator's tag chips are unfolded.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub tags_expanded: bool,
     pub selected: Option<Uuid>,
     pub selected_discovered: Option<String>,
     pub inspector_tab: InspectorTab,
     /// Resizable navigator and inspector widths.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub panes: PaneLayout,
     pub locked: bool,
     /// Whether the vault on disk is encrypted at rest.
     pub vault_encrypted: bool,
-    /// Whether this vault's passphrase is cached in the OS keychain.
+    /// Whether this vault's key handle is cached in the OS keychain.
     pub keychain_passphrase: bool,
+    /// Folder count retained from the filenames while an encrypted vault is locked.
+    pub locked_folder_count: usize,
+    /// Connection count retained from the filenames while an encrypted vault is locked.
+    pub locked_connection_count: usize,
+    /// Active manifest signature status (`unsigned`, `verified` or `invalid`).
+    pub manifest_signature_status: String,
+    /// Verified manifest signer id, when signed.
+    pub manifest_signer_id: Option<String>,
+    /// Number of enrolled team recipients in the active vault keyring.
+    pub recipient_count: usize,
     /// Inline shared-identity editor inside the Identities modal, if open.
     pub identity_form: Option<IdentityFormState>,
     /// Inline personal-identity editor inside the Identities modal, if open.
@@ -820,6 +964,7 @@ pub struct AppState {
     /// Whether the workspace Identities modal is open.
     pub show_identities_modal: bool,
     /// Tab highlighted in the Identities modal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub identities_tab: IdentitiesTab,
     /// Open `+ New Vault` modal, if any.
     pub vault_create: Option<VaultCreateState>,
@@ -851,6 +996,10 @@ pub struct AppState {
     pub vault_registry: Option<VaultRegistry>,
     /// Locally approved `(vault_root, secret_ref, host)` launch approvals.
     approved_secret_hosts: ApprovedSecretHosts,
+    /// Locally approved trusted-command digests for vault-defined commands.
+    approved_commands: ApprovedCommands,
+    /// One-off runtime variable overrides active only for the current launch.
+    launch_runtime_overrides: BTreeMap<String, String>,
     pub onepassword: ProviderStatus,
     pub ssh_agent: ProviderStatus,
     pub keychain_status: ProviderStatus,
@@ -939,6 +1088,8 @@ impl AppState {
     /// first launch, and read the local overlay from `overlay_store`.
     #[must_use]
     pub fn load_from_paths(vault_root: PathBuf, overlay_store: OverlayStore) -> Self {
+        #[cfg(test)]
+        pylora_launcher::disable_host_focus_for_tests();
         match Self::open_or_initialize(&vault_root, &overlay_store) {
             Ok(state) => {
                 // Startup also honours a passphrase the user saved in the OS
@@ -1046,8 +1197,39 @@ impl AppState {
                 .and_then(Path::parent)
                 .map(|dir| dir.join("approved-secret-hosts.json")),
         );
+        let approved_commands = ApprovedCommands::load(
+            registry_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("approved-commands.json")),
+        );
+        let manifest_signature_status =
+            manifest_signature_status_id(repository.manifest_signature_status()).to_owned();
+        let manifest_signer_id = match repository.manifest_signature_status() {
+            ManifestSignatureStatus::Verified { signer_id, .. } => Some(signer_id.clone()),
+            ManifestSignatureStatus::Unsigned => None,
+        };
+        let recipient_count = repository
+            .keyring()
+            .map(|keyring| {
+                keyring
+                    .recipient_wraps
+                    .iter()
+                    .map(|wrapped| wrapped.recipient_id.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            })
+            .unwrap_or(0);
 
-        let (folders, connections, identities, locked, note) = match repository.load_all(None) {
+        let (
+            folders,
+            connections,
+            identities,
+            locked,
+            locked_folder_count,
+            locked_connection_count,
+            note,
+        ) = match repository.load_all(None) {
             Ok(catalog) => {
                 let note = format!(
                     "Ready — {} connections in {}",
@@ -1059,6 +1241,8 @@ impl AppState {
                     catalog.connections,
                     catalog.identities,
                     false,
+                    0,
+                    0,
                     note,
                 )
             }
@@ -1066,15 +1250,17 @@ impl AppState {
                 let (folder_ids, connection_ids) = repository
                     .list_entity_ids()
                     .map_err(|error| format!("cannot list locked vault entities: {error}"))?;
+                let folders = folder_ids.len();
+                let connections = connection_ids.len();
                 (
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     true,
+                    folders,
+                    connections,
                     format!(
-                        "Vault locked — {} folders and {} connections visible as structure only",
-                        folder_ids.len(),
-                        connection_ids.len()
+                        "Vault locked — {folders} folders and {connections} connections visible as structure only"
                     ),
                 )
             }
@@ -1147,6 +1333,11 @@ impl AppState {
             locked,
             vault_encrypted,
             keychain_passphrase: false,
+            locked_folder_count,
+            locked_connection_count,
+            manifest_signature_status,
+            manifest_signer_id,
+            recipient_count,
             identity_form: None,
             personal_identity_form: None,
             identity_override: None,
@@ -1170,6 +1361,8 @@ impl AppState {
             bulk_probe_results: HashMap::new(),
             vault_registry,
             approved_secret_hosts,
+            approved_commands,
+            launch_runtime_overrides: BTreeMap::new(),
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             keychain_status: ProviderStatus::Unavailable("not probed".to_owned()),
@@ -1234,6 +1427,8 @@ impl AppState {
 
     /// Seed the demo catalog with an explicit discovery result.
     fn build(discovered: Vec<DiscoveredDevice>, discovery_error: Option<String>) -> Self {
+        #[cfg(test)]
+        pylora_launcher::disable_host_focus_for_tests();
         let (folders, connections, overlay) = seed_vault();
         let active_vault = VaultSummary {
             id: overlay.vault_id,
@@ -1300,6 +1495,11 @@ impl AppState {
             locked: false,
             vault_encrypted: false,
             keychain_passphrase: false,
+            locked_folder_count: 0,
+            locked_connection_count: 0,
+            manifest_signature_status: "unsigned".to_owned(),
+            manifest_signer_id: None,
+            recipient_count: 0,
             identity_form: None,
             personal_identity_form: None,
             identity_override: None,
@@ -1321,6 +1521,8 @@ impl AppState {
             bulk_probe_results: HashMap::new(),
             vault_registry: None,
             approved_secret_hosts: ApprovedSecretHosts::default(),
+            approved_commands: ApprovedCommands::default(),
+            launch_runtime_overrides: BTreeMap::new(),
             onepassword: ProviderStatus::Unavailable("not probed".to_owned()),
             ssh_agent: ProviderStatus::Unavailable("not probed".to_owned()),
             keychain_status: ProviderStatus::Unavailable("not probed".to_owned()),
@@ -1578,27 +1780,38 @@ impl AppState {
         }
     }
 
-    /// Refresh this vault's keychain flag and unlock it from a saved passphrase.
+    /// Refresh this vault's keychain flag and unlock it from a saved key handle.
     ///
     /// Runs only in real builds: unit tests must stay deterministic about a
     /// locked vault never opening on its own.
     #[cfg(not(test))]
     fn unlock_from_keychain_if_saved(&mut self) {
         let vault_id = self.active_vault.id;
-        self.keychain_passphrase = crate::vault_keychain::has_stored_vault_passphrase(vault_id);
-        if self.vault_encrypted
-            && self.locked
-            && let Some(password) = crate::vault_keychain::load_vault_passphrase(vault_id)
-            && self.unlock_with_password(password).is_ok()
-        {
-            self.status = StatusMessage::success(format!(
-                "Vault '{}' unlocked from the OS keychain",
-                self.active_vault.name
-            ));
+        self.keychain_passphrase = crate::vault_keychain::has_stored_vault_vmk(vault_id);
+        if !self.vault_encrypted || !self.locked {
+            return;
+        }
+        match crate::vault_keychain::load_vault_vmk(vault_id) {
+            Ok(Some(vmk)) => {
+                if self.unlock_with_vmk(vmk).is_ok() {
+                    self.status = StatusMessage::success(format!(
+                        "Vault '{}' unlocked from the OS keychain",
+                        self.active_vault.name
+                    ));
+                }
+            }
+            Ok(None) => {
+                self.keychain_passphrase = false;
+            }
+            Err(error) => {
+                self.keychain_passphrase = false;
+                self.status = StatusMessage::warning(error);
+            }
         }
     }
 
     /// Open the `+ New Vault` modal (encrypted by default).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_vault_create(&mut self) {
         self.show_settings = false;
         self.show_identities_modal = false;
@@ -1614,6 +1827,7 @@ impl AppState {
     }
 
     /// Close the `+ New Vault` modal and zeroize its password buffers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_vault_create(&mut self) {
         if let Some(mut form) = self.vault_create.take() {
             form.reset();
@@ -1622,6 +1836,7 @@ impl AppState {
     }
 
     /// Focus one row of the `+ New Vault` modal.
+    #[allow(dead_code)]
     pub fn focus_vault_create_field(&mut self, field: VaultCreateField) {
         if let Some(form) = self.vault_create.as_mut() {
             form.focus(field);
@@ -1629,6 +1844,7 @@ impl AppState {
     }
 
     /// Flip the `Encrypt at rest` switch (on by default).
+    #[allow(dead_code)]
     pub fn toggle_vault_create_encryption(&mut self) {
         if let Some(form) = self.vault_create.as_mut() {
             form.active_field = VaultCreateField::Encrypt;
@@ -1638,6 +1854,7 @@ impl AppState {
     }
 
     /// Validate the new-vault form, create it, commit it, and switch to it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create_vault(&mut self) {
         let Some(mut form) = self.vault_create.take() else {
             return;
@@ -1749,6 +1966,7 @@ impl AppState {
     }
 
     /// Open the `+ Clone Git Vault` modal.
+    #[allow(dead_code)]
     pub fn open_vault_clone(&mut self) {
         self.show_settings = false;
         self.show_identities_modal = false;
@@ -1763,6 +1981,7 @@ impl AppState {
     }
 
     /// Close the clone modal without touching the filesystem.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_vault_clone(&mut self) {
         if self.vault_clone.as_ref().is_some_and(|form| form.cloning) {
             self.status = StatusMessage::warning("The clone is still running");
@@ -1773,6 +1992,7 @@ impl AppState {
     }
 
     /// Focus one row of the `+ Clone Git Vault` modal.
+    #[allow(dead_code)]
     pub fn focus_vault_clone_field(&mut self, field: VaultCloneField) {
         if let Some(form) = self.vault_clone.as_mut() {
             form.focus(field);
@@ -2078,21 +2298,25 @@ impl AppState {
     }
 
     /// Clamp and store the navigator pane width.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_sidebar_width(&mut self, width: f32) {
         self.panes.set_sidebar_width(width);
     }
 
     /// Clamp and store the inspector pane width.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_inspector_width(&mut self, width: f32) {
         self.panes.set_inspector_width(width);
     }
 
     /// Restore the navigator to its default width (splitter double-click).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_sidebar_width(&mut self) {
         self.panes.reset_sidebar_width();
     }
 
     /// Restore the inspector to its default width (splitter double-click).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_inspector_width(&mut self) {
         self.panes.reset_inspector_width();
     }
@@ -2111,6 +2335,7 @@ impl AppState {
     }
 
     /// Run one command-palette quick action.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn run_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::ToggleSettings => self.toggle_settings(),
@@ -2157,17 +2382,20 @@ impl AppState {
     }
 
     /// Open the floating context menu at the pointer, replacing any open one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_context_menu(&mut self, x: f32, y: f32, target: ContextMenuTarget) {
         self.context_menu = Some(ContextMenuState { x, y, target });
     }
 
     /// Close the floating context menu, if it is open.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_context_menu(&mut self) {
         self.context_menu = None;
     }
 
     /// True while the floating context menu acts on `target`.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn context_menu_target_is(&self, target: &ContextMenuTarget) -> bool {
         self.context_menu
             .as_ref()
@@ -2175,6 +2403,7 @@ impl AppState {
     }
 
     /// Record which icon action the pointer is hovering (or clear it).
+    #[allow(dead_code)]
     pub fn set_hovered_hint(&mut self, hint: Option<String>) {
         self.hovered_hint = hint;
     }
@@ -2182,6 +2411,7 @@ impl AppState {
     /// Switch to the vault at `root` first, so every menu action targets it.
     ///
     /// Returns `true` when that vault is active afterwards.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn activate_vault_for_action(&mut self, root: PathBuf) -> bool {
         self.context_menu = None;
         if root != self.vault_root {
@@ -2193,6 +2423,7 @@ impl AppState {
     }
 
     /// `⚙` / context menu: switch to the vault and open Settings → Vault & Git.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_vault_settings(&mut self, root: PathBuf) {
         if self.activate_vault_for_action(root) {
             self.open_settings_section(SettingsSection::GitVault);
@@ -2203,6 +2434,7 @@ impl AppState {
     ///
     /// The personal (default) vault opens on the Personal tab, every team
     /// vault on the Vault tab; both tabs stay one click away.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_vault_identities(&mut self, root: PathBuf) {
         if self.activate_vault_for_action(root) {
             self.open_identities_modal();
@@ -2216,6 +2448,7 @@ impl AppState {
     }
 
     /// Context menu: switch to the vault and open the Vault Git History modal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_vault_git_history(&mut self, root: PathBuf) {
         if self.activate_vault_for_action(root) {
             self.open_vault_git_modal();
@@ -2223,6 +2456,7 @@ impl AppState {
     }
 
     /// Open the dedicated Vault Git History modal on the newest commit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_vault_git_modal(&mut self) {
         self.context_menu = None;
         self.refresh_git();
@@ -2232,6 +2466,7 @@ impl AppState {
     }
 
     /// Close the Vault Git History modal, dropping its loaded patch.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_vault_git_modal(&mut self) {
         self.show_vault_git_modal = false;
         self.vault_git_selected_hash = None;
@@ -2242,6 +2477,7 @@ impl AppState {
     ///
     /// The patch is read straight from `git show --no-color`, so ciphertext
     /// hunks of encrypted entities arrive as a placeholder and never as noise.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_vault_git_commit(&mut self, hash: Option<String>) {
         self.vault_git_diff_lines.clear();
         self.vault_git_selected_hash = hash.clone();
@@ -2258,6 +2494,7 @@ impl AppState {
     }
 
     /// Context menu: switch to the vault and start a top-level folder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_vault_new_folder(&mut self, root: PathBuf) {
         if self.activate_vault_for_action(root) {
             self.open_new_folder();
@@ -2307,16 +2544,19 @@ impl AppState {
     }
 
     /// Fold the tag chips open or shut (collapsed by default).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_tags_section(&mut self) {
         self.tags_expanded = !self.tags_expanded;
     }
 
     /// Fold the vault list open or shut (unfolded by default).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_vaults_section(&mut self) {
         self.vaults_expanded = !self.vaults_expanded;
     }
 
     /// Show or hide the Settings popup.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_settings(&mut self) {
         if self.show_settings {
             self.close_settings();
@@ -2342,6 +2582,7 @@ impl AppState {
     }
 
     /// Switch the visible Settings section without closing the popup.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
         self.git_remote_input = None;
@@ -2353,6 +2594,7 @@ impl AppState {
     /// Any inline editor is dismissed as well, so its key handling can never
     /// leak past the closed popup — and the vault-password buffers are wiped
     /// instead of lingering in the heap behind a closed card.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_settings(&mut self) {
         self.show_settings = false;
         self.filename_template_editor = None;
@@ -2455,6 +2697,7 @@ impl AppState {
     }
 
     /// Start editing the session filename template in the Settings card.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start_editing_filename_template(&mut self) {
         self.filename_template_editor = Some(self.settings.logging.filename_template.clone());
         self.status =
@@ -2462,6 +2705,7 @@ impl AppState {
     }
 
     /// Route one keystroke to the filename-template input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn filename_template_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "enter" => return self.save_filename_template(),
@@ -2506,6 +2750,7 @@ impl AppState {
     }
 
     /// Restore the default session filename template and persist it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_filename_template(&mut self) {
         self.filename_template_editor = None;
         self.settings.logging.filename_template = DEFAULT_FILENAME_TEMPLATE.to_owned();
@@ -2597,6 +2842,7 @@ impl AppState {
     }
 
     /// Restore every appearance preference to its default and persist it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset_appearance(&mut self) {
         self.settings.appearance = AppearanceSettings::default();
         self.persist_appearance("Appearance reset to defaults".to_owned());
@@ -2703,15 +2949,18 @@ impl AppState {
     }
 
     /// Move the table selection one row down (`j` / `Down`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_next(&mut self) {
         self.step_selection(true);
     }
 
     /// Move the table selection one row up (`k` / `Up`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_prev(&mut self) {
         self.step_selection(false);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn step_selection(&mut self, forward: bool) {
         if self.show_discovered_folder {
             if self.discovered.is_empty() {
@@ -2770,6 +3019,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn selected_discovered_index(&self) -> Option<usize> {
         self.selected_discovered
             .as_deref()
@@ -2796,6 +3046,7 @@ impl AppState {
     }
 
     /// Focus the navigator search bar from a click or `Ctrl+F`.
+    #[allow(dead_code)]
     pub fn focus_search(&mut self) {
         self.search_focused = true;
         self.search_cursor = self.search_query.len();
@@ -2805,6 +3056,7 @@ impl AppState {
     }
 
     /// Clear the live search query and restore the full visible catalog.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_search(&mut self) {
         self.search_query.clear();
         self.search_cursor = 0;
@@ -2812,6 +3064,7 @@ impl AppState {
     }
 
     /// Apply one keystroke while the search bar is focused.
+    #[allow(dead_code)]
     pub fn search_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "escape" => {
@@ -2852,6 +3105,7 @@ impl AppState {
     }
 
     /// Delete the word before the search cursor (`Ctrl+Backspace`).
+    #[allow(dead_code)]
     pub fn search_delete_word_back(&mut self) {
         delete_word_back(&mut self.search_query, &mut self.search_cursor);
         self.sync_selection();
@@ -3295,6 +3549,7 @@ impl AppState {
     }
 
     /// Ask for confirmation before deleting one connection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_delete_connection(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -3315,6 +3570,7 @@ impl AppState {
     }
 
     /// Ask for confirmation before deleting the selected connection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_delete_selected_connection(&mut self) {
         let Some(connection) = self.selected_connection().cloned() else {
             self.status = StatusMessage::error("Delete failed: no vault connection selected");
@@ -3363,15 +3619,18 @@ impl AppState {
     }
 
     /// Open the inline `+ Folder` editor for a new top-level folder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_new_folder(&mut self) {
         self.open_folder_editor(None);
     }
 
     /// Open the inline `+` editor for a subfolder of `parent`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_new_subfolder(&mut self, parent: Uuid) {
         self.open_folder_editor(Some(parent));
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn open_folder_editor(&mut self, parent_id: Option<Uuid>) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -3399,6 +3658,7 @@ impl AppState {
     }
 
     /// Apply one keystroke while the inline `+ Folder` editor is open.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_folder_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "enter" => {
@@ -3427,6 +3687,7 @@ impl AppState {
     }
 
     /// Close the inline folder editor without writing anything.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_new_folder(&mut self) {
         self.new_folder_input = None;
         self.new_folder_parent_id = None;
@@ -3434,6 +3695,7 @@ impl AppState {
     }
 
     /// Validate the inline folder name, persist it, commit it and reload.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_new_folder(&mut self) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -3773,6 +4035,7 @@ impl AppState {
     ///
     /// Subfolders and direct connections are reparented, never deleted, so the
     /// confirmation states how many connections move up one level.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_delete_folder(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -3893,6 +4156,7 @@ impl AppState {
     }
 
     /// Switch inspector tab.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_inspector_tab(&mut self, tab: InspectorTab) {
         self.inspector_tab = tab;
     }
@@ -3912,6 +4176,7 @@ impl AppState {
     }
 
     /// Dismiss the confirmation modal without touching the vault or Git.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_confirm_dialog(&mut self) {
         if self.confirm_dialog.take().is_some() {
             self.status = StatusMessage::idle("Cancelled — nothing was changed");
@@ -3920,6 +4185,7 @@ impl AppState {
 
     /// True while a modal dialog owns the keyboard.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dialog_open(&self) -> bool {
         self.confirm_dialog.is_some()
             || self.connection_form.is_some()
@@ -3934,6 +4200,7 @@ impl AppState {
     /// The caret timer only blinks while this holds, so an idle workspace
     /// costs no repaints.
     #[must_use]
+    #[allow(dead_code)]
     pub fn text_input_active(&self) -> bool {
         self.dialog_open()
             || self.search_focused
@@ -3943,6 +4210,7 @@ impl AppState {
     }
 
     /// Open the add-connection modal, pre-scoped to the selected folder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_add_connection(&mut self) {
         if self.locked {
             self.open_unlock_dialog();
@@ -3960,6 +4228,7 @@ impl AppState {
     }
 
     /// Open the edit modal for the selected connection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_edit_connection(&mut self) {
         if self.locked {
             self.open_unlock_dialog();
@@ -3984,6 +4253,7 @@ impl AppState {
     }
 
     /// Close the add/edit modal without writing anything.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_connection_form(&mut self) {
         self.connection_form = None;
         self.key_picker_open = false;
@@ -3991,6 +4261,7 @@ impl AppState {
     }
 
     /// Focus one form field (click or programmatic focus).
+    #[allow(dead_code)]
     pub fn focus_form_field(&mut self, field: FormField) {
         if let Some(form) = self.connection_form.as_mut() {
             form.focus_field(field);
@@ -3998,6 +4269,7 @@ impl AppState {
     }
 
     /// Choose the form protocol, which follows its default port.
+    #[allow(dead_code)]
     pub fn set_form_protocol(&mut self, protocol: ProtocolKind) {
         if let Some(form) = self.connection_form.as_mut() {
             form.active_field = FormField::Protocol;
@@ -4007,6 +4279,7 @@ impl AppState {
     }
 
     /// Choose the form folder (`None` = Root).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_form_folder(&mut self, folder_id: Option<Uuid>) {
         if let Some(form) = self.connection_form.as_mut() {
             form.active_field = FormField::Folder;
@@ -4015,6 +4288,7 @@ impl AppState {
     }
 
     /// Invert the form's session-logging switch.
+    #[allow(dead_code)]
     pub fn toggle_form_logging(&mut self) {
         if let Some(form) = self.connection_form.as_mut() {
             form.active_field = FormField::Logging;
@@ -4024,6 +4298,7 @@ impl AppState {
 
     /// Toggle the inline secret picker, prefilling it from the current
     /// reference whenever it opens.
+    #[allow(dead_code)]
     pub fn toggle_secret_picker(&mut self) {
         if self
             .connection_form
@@ -4040,6 +4315,7 @@ impl AppState {
     ///
     /// Opening lists the references already stored in this vault; `Refresh`
     /// also queries the provider's live catalog.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_secret_picker(&mut self) {
         let Some(secret_ref) = self
             .connection_form
@@ -4059,6 +4335,7 @@ impl AppState {
     }
 
     /// Close the inline secret picker without touching the reference.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_secret_picker(&mut self) {
         if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.open = false;
@@ -4070,6 +4347,7 @@ impl AppState {
     /// The live catalog is never listed here: callers follow this with
     /// [`Self::begin_secret_picker_load`] and drive the actual listing on a
     /// background thread so the modal never freezes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_secret_picker_scheme(&mut self, scheme: &str) {
         if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.set_scheme(scheme);
@@ -4077,6 +4355,7 @@ impl AppState {
     }
 
     /// Focus one input of the secret picker.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_secret_picker_input(&mut self, input: SecretPickerInput) {
         if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.focus_input(input);
@@ -4084,6 +4363,7 @@ impl AppState {
     }
 
     /// Choose the attribute pill written into the reference URI.
+    #[allow(dead_code)]
     pub fn set_secret_picker_attribute(&mut self, kind: SecretAttributeKind) {
         if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.attribute_kind = kind;
@@ -4096,6 +4376,7 @@ impl AppState {
     }
 
     /// Fill the picker fields from one discovered item.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_secret_picker_item(&mut self, item: &SecretPickerItem) {
         if let Some(form) = self.connection_form.as_mut() {
             form.secret_picker.apply_item(item);
@@ -4111,6 +4392,7 @@ impl AppState {
     /// [`Self::finish_secret_picker_load`]. Schemes without a listing CLI
     /// finish synchronously and return `None`.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn begin_secret_picker_load(&mut self) -> Option<(String, u64)> {
         let scheme = {
             let form = self.connection_form.as_ref()?;
@@ -4138,6 +4420,7 @@ impl AppState {
 
     /// Apply a background catalog result, discarding results whose picker was
     /// closed, switched provider, or superseded by a newer load.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn finish_secret_picker_load(
         &mut self,
         scheme: &str,
@@ -4193,6 +4476,7 @@ impl AppState {
 
     /// Merge the provider's live catalog ahead of this vault's stored
     /// references, collapsing duplicates and sorting by reference.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn merge_secret_picker_items(
         &self,
         scheme: &str,
@@ -4209,6 +4493,7 @@ impl AppState {
     }
 
     /// References in this vault stored with `scheme`, offered as picker items.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn vault_secret_picker_items(&self, scheme: &str) -> Vec<SecretPickerItem> {
         self.connections
             .iter()
@@ -4219,6 +4504,7 @@ impl AppState {
     }
 
     /// Write the picker's live URI into the secret-ref field and close it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_secret_picker(&mut self) {
         let Some(form) = self.connection_form.as_mut() else {
             return;
@@ -4235,6 +4521,7 @@ impl AppState {
     }
 
     /// Toggle the inline SSH identity-file list, scanning `~/.ssh` on open.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_key_picker(&mut self) {
         if self.key_picker_open {
             self.key_picker_open = false;
@@ -4250,6 +4537,7 @@ impl AppState {
     }
 
     /// Fill the identity-file field from the key picker and close it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pick_identity_file(&mut self, key: &str) {
         if let Some(form) = self.connection_form.as_mut() {
             form.identity_file = key.to_owned();
@@ -4261,6 +4549,7 @@ impl AppState {
     }
 
     /// Insert clipboard text into the focused dialog input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dialog_paste(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -4291,6 +4580,7 @@ impl AppState {
     }
 
     /// Clear the focused dialog input (`Ctrl+U` / `Ctrl+Backspace`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dialog_clear_active_field(&mut self) {
         if let Some(form) = self.connection_form.as_mut() {
             if form.secret_picker.open {
@@ -4314,6 +4604,7 @@ impl AppState {
     }
 
     /// Delete the word before the cursor of the focused dialog input.
+    #[allow(dead_code)]
     pub fn dialog_delete_word_back(&mut self) {
         if self
             .connection_form
@@ -4343,6 +4634,7 @@ impl AppState {
     }
 
     /// Delete the word before the cursor of the focused Settings editor.
+    #[allow(dead_code)]
     pub fn settings_editor_delete_word_back(&mut self) {
         if let Some(form) = self.identity_form.as_mut() {
             form.delete_word_back();
@@ -4360,6 +4652,7 @@ impl AppState {
     }
 
     /// Delete the word before the cursor of the filename-template input.
+    #[allow(dead_code)]
     pub fn filename_template_delete_word_back(&mut self) {
         if let Some(buffer) = self.filename_template_editor.as_mut() {
             let mut cursor = buffer.len();
@@ -4369,6 +4662,7 @@ impl AppState {
 
     /// Validate the open form, write it through the vault repository, commit
     /// it to Git, then select the saved connection and close the modal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_connection_form(&mut self) {
         let Some(form) = self.connection_form.clone() else {
             return;
@@ -4408,6 +4702,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn form_error(&mut self, error: String) {
         if let Some(form) = self.connection_form.as_mut() {
             form.error = Some(error.clone());
@@ -4416,6 +4711,7 @@ impl AppState {
     }
 
     /// Choose the connection form's auth method; shared identity keeps a binding.
+    #[allow(dead_code)]
     pub fn set_form_auth_method(&mut self, method: Option<AuthMethod>) {
         if let Some(form) = self.connection_form.as_mut() {
             form.active_field = FormField::AuthMethod;
@@ -4425,6 +4721,7 @@ impl AppState {
     }
 
     /// Bind one shared identity to the connection being edited.
+    #[allow(dead_code)]
     pub fn set_form_identity(&mut self, identity_id: Uuid) {
         if let Some(form) = self.connection_form.as_mut() {
             form.active_field = FormField::Identity;
@@ -4434,6 +4731,7 @@ impl AppState {
     }
 
     /// Left/right arrows on a non-text form row.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn form_adjust(&mut self, forward: bool) {
         let identity_ids = self
             .identities
@@ -4469,11 +4767,13 @@ impl AppState {
 
     /// True when this user holds private bindings for `id` in the overlay.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_identity_override(&self, id: Uuid) -> bool {
         self.overlay.identity_overrides.contains_key(&id)
     }
 
     /// Open the workspace Identities modal (sidebar and connection modal).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_identities_modal(&mut self) {
         self.connection_form = None;
         self.key_picker_open = false;
@@ -4489,6 +4789,7 @@ impl AppState {
     }
 
     /// Close the Identities modal and clear every open inline editor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_identities_modal(&mut self) {
         self.show_identities_modal = false;
         self.identity_form = None;
@@ -4498,6 +4799,7 @@ impl AppState {
     }
 
     /// Switch the Identities modal tab, dismissing any open editor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_identities_tab(&mut self, tab: IdentitiesTab) {
         self.identities_tab = tab;
         self.identity_form = None;
@@ -4534,6 +4836,7 @@ impl AppState {
     }
 
     /// Open the inline editor for a new personal identity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_personal_identity_form_add(&mut self) {
         self.identity_form = None;
         self.personal_identity_form = Some(IdentityFormState::new_add());
@@ -4543,6 +4846,7 @@ impl AppState {
     }
 
     /// Open the inline editor for an existing personal identity.
+    #[allow(dead_code)]
     pub fn open_personal_identity_form_edit(&mut self, id: Uuid) {
         let Some(identity) = self.personal_identity(id).cloned() else {
             self.status = StatusMessage::error("Edit failed: personal identity not found");
@@ -4563,12 +4867,14 @@ impl AppState {
     }
 
     /// Close the personal-identity editor without writing anything.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_personal_identity_form(&mut self) {
         self.personal_identity_form = None;
         self.status = StatusMessage::idle("Personal identity edit cancelled");
     }
 
     /// Focus one row of the personal-identity editor.
+    #[allow(dead_code)]
     pub fn focus_personal_identity_field(&mut self, field: IdentityFormField) {
         if let Some(form) = self.personal_identity_form.as_mut() {
             form.focus_field(field);
@@ -4576,6 +4882,7 @@ impl AppState {
     }
 
     /// Choose a personal-identity editor auth-method pill.
+    #[allow(dead_code)]
     pub fn set_personal_identity_form_auth_method(
         &mut self,
         method: pylora_core::IdentityAuthMethod,
@@ -4588,6 +4895,7 @@ impl AppState {
     }
 
     /// Validate the personal-identity editor and write it to the 0600 store.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_personal_identity_form(&mut self) {
         let Some(form) = self.personal_identity_form.clone() else {
             return;
@@ -4630,6 +4938,7 @@ impl AppState {
     }
 
     /// Ask for confirmation before deleting one personal identity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_delete_personal_identity(&mut self, id: Uuid) {
         let Some(name) = self
             .personal_identity(id)
@@ -4687,6 +4996,7 @@ impl AppState {
     ///
     /// Only [`LocalOverlay`] is written: the vault file, Git index and shared
     /// repository never see the personal identity id or its bindings.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn link_vault_identity_to_personal(&mut self, vault_id: Uuid, personal_id: Option<Uuid>) {
         let Some(identity) = self.identity(vault_id).cloned() else {
             self.status = StatusMessage::error("Link failed: vault identity not found");
@@ -4751,6 +5061,7 @@ impl AppState {
     }
 
     /// Open the inline editor for a new shared identity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_identity_form_add(&mut self) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -4764,6 +5075,7 @@ impl AppState {
     }
 
     /// Open the inline editor for an existing identity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_identity_form_edit(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -4793,12 +5105,14 @@ impl AppState {
     }
 
     /// Close the identity editor without writing anything.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_identity_form(&mut self) {
         self.identity_form = None;
         self.status = StatusMessage::idle("Identity edit cancelled");
     }
 
     /// Choose an identity editor auth-method pill.
+    #[allow(dead_code)]
     pub fn set_identity_form_auth_method(&mut self, method: pylora_core::IdentityAuthMethod) {
         if let Some(form) = self.identity_form.as_mut() {
             form.active_field = IdentityFormField::AuthMethod;
@@ -4808,6 +5122,7 @@ impl AppState {
     }
 
     /// Flip the editor's `Enable Share` switch.
+    #[allow(dead_code)]
     pub fn toggle_identity_form_share(&mut self) {
         if let Some(form) = self.identity_form.as_mut() {
             form.active_field = IdentityFormField::Share;
@@ -4817,6 +5132,7 @@ impl AppState {
     }
 
     /// Focus one row of the identity editor.
+    #[allow(dead_code)]
     pub fn focus_identity_field(&mut self, field: IdentityFormField) {
         if let Some(form) = self.identity_form.as_mut() {
             form.focus_field(field);
@@ -4824,6 +5140,7 @@ impl AppState {
     }
 
     /// Focus one row of the local-override editor.
+    #[allow(dead_code)]
     pub fn focus_identity_override_field(&mut self, field: IdentityFormField) {
         if let Some(editor) = self.identity_override.as_mut() {
             editor.focus_field(field);
@@ -4831,6 +5148,7 @@ impl AppState {
     }
 
     /// Validate the identity editor, write it, and commit it to Git.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_identity_form(&mut self) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -4870,6 +5188,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn identity_form_error(&mut self, error: String) {
         if let Some(form) = self.identity_form.as_mut() {
             form.error = Some(error.clone());
@@ -4878,6 +5197,7 @@ impl AppState {
     }
 
     /// Ask for confirmation before deleting one shared vault identity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_delete_identity(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -4952,6 +5272,7 @@ impl AppState {
     }
 
     /// Open the inline editor for this user's private identity bindings.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_identity_override(&mut self, id: Uuid) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -4977,12 +5298,14 @@ impl AppState {
     }
 
     /// Close the local-override editor without writing anything.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_identity_override(&mut self) {
         self.identity_override = None;
         self.status = StatusMessage::idle("Local identity override cancelled");
     }
 
     /// Write the local-override editor into this user's overlay file.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_identity_override(&mut self) {
         if self.locked {
             self.status = StatusMessage::error("Unlock the vault first");
@@ -5042,6 +5365,7 @@ impl AppState {
     }
 
     /// Drop this user's private bindings for one identity.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_identity_override(&mut self, id: Uuid) {
         let name = self.identity_name(id).unwrap_or("identity").to_owned();
         if self.overlay.identity_overrides.remove(&id).is_none() {
@@ -5068,6 +5392,7 @@ impl AppState {
     }
 
     /// Paste clipboard text into the open inline Settings editor.
+    #[allow(dead_code)]
     pub fn settings_editor_paste(&mut self, text: &str) {
         let cleaned = text
             .chars()
@@ -5090,6 +5415,7 @@ impl AppState {
     }
 
     /// Clear the focused inline Settings editor row (`Ctrl+U`).
+    #[allow(dead_code)]
     pub fn settings_editor_clear(&mut self) {
         if let Some(form) = self.identity_form.as_mut() {
             form.clear_active_field();
@@ -5105,6 +5431,7 @@ impl AppState {
     }
 
     /// Route one keystroke to an inline editor inside the Settings popup.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn settings_editor_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         if self.identity_form.is_some() {
             self.identity_form_key(key, typed, shift);
@@ -5121,6 +5448,7 @@ impl AppState {
 
     /// True while an inline Settings editor owns typing.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn settings_editor_active(&self) -> bool {
         self.identity_form.is_some()
             || self.identity_override.is_some()
@@ -5130,6 +5458,7 @@ impl AppState {
     }
 
     /// Start typing a source/destination path for the Import/Export card.
+    #[allow(dead_code)]
     pub fn focus_transfer_input(&mut self) {
         self.transfer_input_active = true;
         self.status = StatusMessage::idle(
@@ -5138,6 +5467,7 @@ impl AppState {
     }
 
     /// Start editing the active vault's `origin` URL.
+    #[allow(dead_code)]
     pub fn start_editing_git_remote(&mut self) {
         let current = self.git_remote_url.clone().unwrap_or_default();
         // Never put credentials from the current URL back into an editable
@@ -5153,12 +5483,14 @@ impl AppState {
     }
 
     /// Keep the remote input focused when its row is clicked.
+    #[allow(dead_code)]
     pub fn focus_git_remote(&mut self) {
         if self.git_remote_input.is_none() {
             self.start_editing_git_remote();
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn transfer_input_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "escape" => {
@@ -5181,6 +5513,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn git_remote_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "enter" => {
@@ -5209,6 +5542,7 @@ impl AppState {
     }
 
     /// Point `origin` at the typed URL (never echoed with credentials).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_git_remote(&mut self) {
         let Some(input) = self.git_remote_input.clone() else {
             return;
@@ -5241,6 +5575,7 @@ impl AppState {
     }
 
     /// Close the Git remote editor without writing anything.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_git_remote(&mut self) {
         self.git_remote_input = None;
         self.status = StatusMessage::idle("Git remote edit cancelled");
@@ -5254,6 +5589,7 @@ impl AppState {
             .map_or_else(|| "No remote configured".to_owned(), redact_url_credentials)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn identity_form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         match key {
             "escape" => {
@@ -5302,6 +5638,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn identity_override_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         match key {
             "escape" => {
@@ -5417,10 +5754,12 @@ impl AppState {
     }
 
     /// Focus one masked input of the vault-encryption card.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn focus_encryption_field(&mut self, field: EncryptionField) {
         self.encryption.focus(field);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn encryption_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "escape" => {
@@ -5479,12 +5818,14 @@ impl AppState {
             let mut repository = self.repository()?;
             repository
                 .enable_password_encryption(&password)
-                .map_err(|error| format!("cannot seal the vault: {error}"))?;
+                .map_err(|error| format!("cannot encrypt the vault: {error}"))?;
             let key = repository
                 .unlock_with_password(&password)
-                .map_err(|error| format!("cannot unwrap the new vault key: {error}"))?;
+                .map_err(|error| format!("cannot open the encrypted vault: {error}"))?;
             self.unlocked_key = Some(UnlockedKey::new(key));
             self.vault_encrypted = true;
+            self.locked_folder_count = 0;
+            self.locked_connection_count = 0;
             // Pin the encryption upgrade locally before committing it.
             self.verify_vault_registry(self.active_vault.id, true)?;
             let git = self.git_repo()?;
@@ -5508,9 +5849,7 @@ impl AppState {
         match sealed {
             Ok(()) => {
                 self.encryption.reset();
-                self.status = StatusMessage::success(
-                    "Vault encrypted — every entity is sealed with XChaCha20-Poly1305 and committed",
-                );
+                self.status = StatusMessage::success("Vault encrypted and committed");
             }
             Err(error) => {
                 self.encryption.error = Some(error.clone());
@@ -5520,6 +5859,7 @@ impl AppState {
     }
 
     /// Open the vault-password modal while the vault is locked.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_unlock_dialog(&mut self) {
         if !self.locked {
             self.status = StatusMessage::idle("Vault is already unlocked");
@@ -5532,6 +5872,7 @@ impl AppState {
     }
 
     /// Close the unlock modal, leaving the vault locked.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_unlock_dialog(&mut self) {
         self.unlock_dialog = None;
         self.status = StatusMessage::idle("Unlock cancelled — the vault stays locked");
@@ -5566,35 +5907,97 @@ impl AppState {
             Ok(key) => key,
             Err(VaultError::MissingKeyring) => {
                 self.unlock_error(
-                    "this vault has no password wrap block — unlock it with a recipient key"
-                        .to_owned(),
+                    "This vault can't be unlocked with a password — use a recipient key".to_owned(),
                 );
                 return;
             }
-            Err(error) => {
-                self.unlock_error(format!("wrong password or tampered keyring ({error})"));
+            Err(_) => {
+                self.unlock_error("wrong password or the vault could not be unlocked".to_owned());
                 return;
             }
         };
 
+        if let Err(error) = self.apply_unlocked_vmk(key) {
+            self.unlock_error(format!("cannot read the vault: {error}"));
+        }
+    }
+
+    /// Finish an unlock once the vault key is verified: reload the catalog,
+    /// overlay, Git state and sessions, and clear the lock flag only on success.
+    fn apply_unlocked_vmk(&mut self, key: VaultMasterKey) -> Result<(), String> {
         self.unlocked_key = Some(UnlockedKey::new(key));
         match self.reload_catalog().and_then(|()| self.reload_overlay()) {
             Ok(()) => {
                 self.locked = false;
+                self.locked_folder_count = 0;
+                self.locked_connection_count = 0;
                 self.unlock_dialog = None;
                 self.refresh_git();
                 self.sync_selection();
                 self.load_sessions();
-                self.status = StatusMessage::success(format!(
-                    "Vault unlocked — {} connection(s) decrypted with ML-KEM-1024 + XChaCha20",
-                    self.connections.len()
-                ));
+                self.status = StatusMessage::success("Vault unlocked.");
+                Ok(())
             }
             Err(error) => {
                 self.unlocked_key = None;
-                self.unlock_error(format!("cannot read the vault: {error}"));
+                Err(error)
             }
         }
+    }
+
+    /// Unlock an encrypted vault with a cached master-key handle.
+    ///
+    /// Used by OS-keychain unlock and team-key flows; the handle is verified
+    /// against the vault's keyring before any state is marked unlocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is not locked, the key does
+    /// not belong to this vault, or the decrypted catalog cannot be loaded.
+    pub fn unlock_with_vmk(&mut self, vmk: VaultMasterKey) -> Result<(), String> {
+        if !self.locked {
+            return Err("Vault is already unlocked".to_owned());
+        }
+        let mut repository = VaultRepository::open(&self.vault_root)
+            .map_err(|error| format!("cannot open the vault: {error}"))?;
+        repository
+            .unlock_with_vmk(vmk)
+            .map_err(|error| match error {
+                VaultError::AuthenticationFailed => {
+                    "Saved key does not unlock this vault — unlock with your password".to_owned()
+                }
+                other => format!("cannot unlock the vault: {other}"),
+            })?;
+        let key = repository
+            .vmk_clone()
+            .map_err(|error| format!("cannot open the vault: {error}"))?;
+        self.apply_unlocked_vmk(key)
+    }
+
+    /// Export the active vault's 32-byte master-key handle for keychain caching.
+    ///
+    /// The repository verifies the handle against the keyring before exporting,
+    /// and the returned bytes are wrapped in [`Zeroizing`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is not encrypted or locked,
+    /// or the handle cannot be verified.
+    pub fn export_vmk_bytes_for_keychain(&self) -> Result<Zeroizing<[u8; 32]>, String> {
+        if !self.vault_encrypted {
+            return Err("This vault is not encrypted".to_owned());
+        }
+        let key = self
+            .unlocked_key
+            .as_ref()
+            .ok_or_else(|| "Vault is locked — unlock it first".to_owned())?;
+        let mut repository = self.repository()?;
+        repository
+            .unlock_with_vmk(VaultMasterKey::from_bytes(*key.key().as_bytes()))
+            .map_err(|error| format!("cannot verify the vault key: {error}"))?;
+        repository
+            .export_vmk_bytes_for_keychain()
+            .map_err(|error| format!("cannot export the vault key: {error}"))
     }
 
     fn unlock_error(&mut self, error: String) {
@@ -5605,6 +6008,7 @@ impl AppState {
     }
 
     /// Route one keystroke to the open modal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dialog_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         if self.confirm_dialog.is_some() {
             match key {
@@ -5631,6 +6035,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn vault_create_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "escape" => {
@@ -5666,6 +6071,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn vault_clone_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "escape" => {
@@ -5698,6 +6104,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn identities_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         if key == "escape"
             && self.personal_identity_form.is_none()
@@ -5716,6 +6123,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn personal_identity_form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         match key {
             "escape" => {
@@ -5755,6 +6163,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn form_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         match key {
             "escape" => {
@@ -5821,6 +6230,7 @@ impl AppState {
     }
 
     /// Route one keystroke to the open secret picker.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn secret_picker_key(&mut self, key: &str, typed: Option<&str>, shift: bool) {
         match key {
             "escape" => {
@@ -5852,6 +6262,7 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn unlock_key(&mut self, key: &str, typed: Option<&str>) {
         match key {
             "escape" => {
@@ -5891,6 +6302,10 @@ impl AppState {
             return;
         }
 
+        if !self.locked {
+            self.locked_folder_count = self.folders.len();
+            self.locked_connection_count = self.connections.len();
+        }
         self.locked = true;
         // Drop the VMK (zeroizing on drop) and every decrypted copy with it;
         // `submit_unlock` reloads the catalog from disk after the wipe.
@@ -5936,15 +6351,14 @@ impl AppState {
         self.search_focused = false;
         self.key_picker_open = false;
         self.local_ssh_keys.clear();
-        self.status = StatusMessage::idle(
-            "Vault locked — VMK dropped and the decrypted catalog wiped from memory",
-        );
+        self.status = StatusMessage::idle("Vault locked.");
     }
 
     /// Lock an encrypted vault, or open the unlock prompt when already locked.
     ///
     /// Unlocking never happens here: only [`Self::submit_unlock`] may restore a
     /// VMK, so no code path can flip the lock flag without a real key.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_lock(&mut self) {
         if self.locked {
             self.open_unlock_dialog();
@@ -5959,7 +6373,7 @@ impl AppState {
         if self.locked {
             "Locked · Unlock"
         } else if self.vault_encrypted {
-            "Unlocked · XChaCha20"
+            "Unlocked · Encrypted"
         } else {
             "Plaintext · Encrypt"
         }
@@ -6157,6 +6571,7 @@ impl AppState {
 
     /// Selected discovered device, if any.
     #[must_use]
+    #[allow(dead_code)]
     pub fn selected_discovered_device(&self) -> Option<&DiscoveredDevice> {
         self.selected_discovered
             .as_deref()
@@ -6574,6 +6989,7 @@ impl AppState {
     }
 
     /// `git fetch` + `git pull --ff-only` from `origin`, then reload the vault.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn git_pull(&mut self) {
         match self.begin_git_sync("pull") {
             Ok((repo_root, branch)) => {
@@ -6585,6 +7001,7 @@ impl AppState {
     }
 
     /// `git push` the current branch to `origin`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn git_push(&mut self) {
         match self.begin_git_sync("push") {
             Ok((repo_root, branch)) => {
@@ -6660,6 +7077,7 @@ impl AppState {
     /// Only [`VAULT_TRACKED_PATHS`] are ever staged, so a stray file in the
     /// working tree (for example a hand-written `.env`) can never end up in a
     /// vault commit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn git_commit_all(&mut self) {
         let result = (|| -> Result<Option<usize>, String> {
             let git = self.git_repo()?;
@@ -6808,6 +7226,7 @@ impl AppState {
     }
 
     /// Default owner-only destination for a zero-secret export.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn default_export_path(&self, csv: bool) -> PathBuf {
         let extension = if csv { "csv" } else { "json" };
         let name = format!(
@@ -6826,6 +7245,7 @@ impl AppState {
     }
 
     /// Record the outcome of an import/export in its card and the status bar.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn report_transfer(&mut self, message: StatusMessage) {
         self.transfer_feedback = Some(message.clone());
         self.status = message;
@@ -6838,6 +7258,7 @@ impl AppState {
     /// deliberately never serialize secrets or secret references, and Pylora
     /// only ever stages its own tracked vault paths, so an export can never be
     /// committed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn export_vault(&mut self, csv: bool) {
         if self.locked {
             self.report_transfer(StatusMessage::error(
@@ -6885,6 +7306,7 @@ impl AppState {
     /// validate every row with the same injection guards used before launch,
     /// and `import_into_vault` validates the whole bundle before writing, so a
     /// rejected row never leaves a partial import behind.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn import_vault(&mut self, csv: bool) {
         if self.locked {
             self.report_transfer(StatusMessage::error(
@@ -7064,15 +7486,16 @@ impl AppState {
     /// when the connection's protocol has no adapter.
     pub fn build_launch_spec(&self, conn: &ConnectionEntry) -> Result<LaunchSpec, CoreError> {
         let layers = self.variable_layers(conn);
+        let context = self.launch_context();
         match &conn.protocol {
             ProtocolKind::Ssh => SshProtocolAdapter
-                .build_launch_spec(conn, &layers)
+                .build_launch_spec_with_context(conn, &layers, &context)
                 .and_then(|inner| GhosttyAdapter.wrap_command(&inner, Some(&conn.name))),
             ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(conn, &layers),
             ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(conn, &layers),
-            ProtocolKind::Serial => Err(CoreError::Adapter(
-                "serial protocol launch is not wired into the GUI yet".to_owned(),
-            )),
+            ProtocolKind::Serial => SerialProtocolAdapter::detect()
+                .build_launch_spec(conn, &layers)
+                .and_then(|inner| GhosttyAdapter.wrap_command(&inner, Some(&conn.name))),
             ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
                 "no launcher adapter for custom protocol '{name}'"
             ))),
@@ -7306,6 +7729,7 @@ impl AppState {
     /// failed login stays on screen for copying. Connections with logging
     /// enabled run inside `pylora record` first.
     /// Anything holding a resolved secret is dropped before this returns.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn launch(&mut self, connection_id: Uuid) {
         self.launch_with_options(connection_id, false);
     }
@@ -7316,7 +7740,19 @@ impl AppState {
     /// focused (or told to reconnect in place when waiting) instead of
     /// spawning a duplicate terminal. `force_new` (Shift+Click / "Open New
     /// Session") always opens a fresh session.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn launch_with_options(&mut self, connection_id: Uuid, force_new: bool) {
+        self.launch_with_options_and_overrides(connection_id, force_new, BTreeMap::new());
+    }
+
+    /// Launch a connection with one-off runtime variable overrides applied to
+    /// the highest-precedence [`VariableLayers`] scope.
+    pub fn launch_with_options_and_overrides(
+        &mut self,
+        connection_id: Uuid,
+        force_new: bool,
+        runtime_overrides: BTreeMap<String, String>,
+    ) {
         if self.locked {
             self.status = StatusMessage::error(
                 "Launch blocked: vault is locked — unlock it before launching a connection",
@@ -7358,9 +7794,12 @@ impl AppState {
             }
         }
 
-        let (conn, secret) = match self.prepare_connection_auth(connection_id) {
+        self.launch_runtime_overrides = runtime_overrides;
+        let prepared = self.prepare_connection_auth(connection_id);
+        let (conn, secret) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                self.launch_runtime_overrides.clear();
                 self.status = if error.starts_with("Shared vault secret") {
                     StatusMessage::error(error)
                 } else {
@@ -7370,7 +7809,9 @@ impl AppState {
             }
         };
 
-        self.status = match self.launch_with_autologin(&conn, secret) {
+        let outcome = self.launch_with_autologin(&conn, secret);
+        self.launch_runtime_overrides.clear();
+        self.status = match outcome {
             Ok(message) => StatusMessage::success(message),
             Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
         };
@@ -7381,6 +7822,7 @@ impl AppState {
     /// The approval is persisted owner-only beside the vault registry,
     /// outside Git, keyed by the canonical vault root so another vault (or
     /// another host) can never inherit it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn approve_secret_for_host(&mut self, secret_ref: &str, host: &str) {
         if self.locked {
             self.status = StatusMessage::error(
@@ -7477,8 +7919,23 @@ impl AppState {
                     .to_owned(),
             );
         }
-        self.approve_secret_for_host(&pending_ref, &pending_host);
-        Ok(())
+        let vault_root = canonical_vault_root_str(&self.vault_root);
+        match self
+            .approved_secret_hosts
+            .approve(&vault_root, &pending_ref, &pending_host)
+        {
+            Ok(()) => {
+                self.status = StatusMessage::success(format!(
+                    "Approved secret '{pending_ref}' for host '{pending_host}'"
+                ));
+                Ok(())
+            }
+            Err(error) => {
+                self.status =
+                    StatusMessage::error(format!("Cannot approve secret for host: {error}"));
+                Err(error)
+            }
+        }
     }
 
     /// Resolve the auto-login secret a connection's reference names.
@@ -7774,7 +8231,9 @@ impl AppState {
         let layers = self.variable_layers(conn);
         match &conn.protocol {
             ProtocolKind::Ssh => {
-                let mut spec = SshProtocolAdapter.build_launch_spec(conn, &layers)?;
+                let context = self.launch_context();
+                let mut spec =
+                    SshProtocolAdapter.build_launch_spec_with_context(conn, &layers, &context)?;
                 if !program_available(&spec.program) {
                     return Err(CoreError::Adapter(missing_client_hint(
                         ProtocolKind::Ssh,
@@ -7948,9 +8407,13 @@ impl AppState {
                 };
                 Ok(format!("Launched: {command}"))
             }
-            ProtocolKind::Serial => Err(CoreError::Adapter(
-                "serial protocol launch is not wired into the GUI yet".to_owned(),
-            )),
+            ProtocolKind::Serial => {
+                let mut spec = SerialProtocolAdapter::detect().build_launch_spec(conn, &layers)?;
+                spec = self.wrap_with_session_recording(conn, spec);
+                let outcome =
+                    launch_in_terminal(&spec, Some(&conn.name), self.preferred_terminal())?;
+                Ok(format!("{outcome}: {}", conn.name))
+            }
             ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
                 "no launcher adapter for custom protocol '{name}'"
             ))),
@@ -8023,6 +8486,7 @@ impl AppState {
     }
 
     /// `Enter` in the table: launch the selected vault connection or discovered host.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn launch_selected(&mut self) {
         if self.show_discovered_folder {
             match self.selected_discovered_index() {
@@ -8152,8 +8616,12 @@ impl AppState {
             &self.folder_chain(conn),
             &conn.tags,
             conn.id,
-            BTreeMap::new(),
+            self.launch_runtime_overrides.clone(),
         )
+    }
+
+    fn launch_context(&self) -> LaunchContext {
+        LaunchContext::new(self.active_vault.id).with_command_trust(self.approved_commands.policy())
     }
 
     fn shared_defaults(&self, conn: &ConnectionEntry) -> BTreeMap<String, String> {
@@ -8585,6 +9053,7 @@ impl AppState {
     ///
     /// Returns a user-facing message when the vault is locked, the connection
     /// or personal identity is unknown, or the overlay cannot be written.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_local_override(
         &mut self,
         connection_id: Uuid,
@@ -8750,6 +9219,7 @@ impl AppState {
     ///
     /// Returns a user-facing message when the vault is locked, the connection
     /// is unknown, or the overlay cannot be written.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_local_override(&mut self, connection_id: Uuid) -> Result<(), String> {
         if self.locked {
             return Err("Unlock the vault first".to_owned());
@@ -8791,6 +9261,706 @@ impl AppState {
             connection.name
         ));
         Ok(())
+    }
+
+    /// Save a serial port configuration as a `Serial` connection in the active vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, the name or
+    /// folder is invalid, the serial settings fail validation, or persistence
+    /// fails.
+    pub fn save_serial_port_to_vault(
+        &mut self,
+        name: &str,
+        folder_id: Option<Uuid>,
+        config: SerialConfig,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".to_owned());
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            let message = "Connection name cannot be empty".to_owned();
+            self.status = StatusMessage::error(format!("Save failed: {message}"));
+            return Err(message);
+        }
+        if let Some(folder_id) = folder_id
+            && !self.folders.iter().any(|folder| folder.id == folder_id)
+        {
+            let message = "folder not found".to_owned();
+            self.status = StatusMessage::error(format!("Save failed: {message}"));
+            return Err(message);
+        }
+        validate_serial_config(&config)
+            .map_err(|error| format!("Invalid serial configuration: {error}"))?;
+        let connection = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            folder_id,
+            protocol: ProtocolKind::Serial,
+            host: config.device.clone(),
+            port: Some(0),
+            username: None,
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            auth_method: None,
+            identity_id: None,
+            tags: vec!["serial".to_owned()],
+            logging_enabled: true,
+            serial: Some(config),
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
+            extra: BTreeMap::new(),
+        };
+        let message = format!("vault: add serial connection {name}");
+        if let Err(error) = self.persist_connection(&connection, &message) {
+            self.status = StatusMessage::error(format!("Save failed: {error}"));
+            return Err(error);
+        }
+        self.connection_form = None;
+        self.key_picker_open = false;
+        self.selected = Some(connection.id);
+        self.selected_discovered = None;
+        self.show_discovered_folder = false;
+        self.inspector_tab = InspectorTab::Details;
+        self.refresh_selected_connection_git();
+        self.status =
+            StatusMessage::success(format!("Saved serial connection '{}'", connection.name));
+        Ok(())
+    }
+
+    /// Build the launch spec for an ad-hoc serial port configuration, wrapped
+    /// in `pylora record` session logging when `record_session` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the serial configuration or client lookup
+    /// fails.
+    pub fn serial_launch_spec(
+        &self,
+        config: &SerialConfig,
+        record_session: bool,
+    ) -> Result<LaunchSpec, CoreError> {
+        validate_serial_config(config)?;
+        let connection = serial_connection(config, "serial", record_session);
+        let layers = VariableLayers {
+            runtime_overrides: self.launch_runtime_overrides.clone(),
+            ..VariableLayers::default()
+        };
+        let spec = SerialProtocolAdapter::detect().build_launch_spec(&connection, &layers)?;
+        if record_session {
+            Ok(self.wrap_with_session_recording(&connection, spec))
+        } else {
+            Ok(spec)
+        }
+    }
+
+    /// Launch an ad-hoc serial port configuration in the configured terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when validation, client lookup, or the
+    /// terminal handoff fails.
+    pub fn launch_serial_port(
+        &mut self,
+        config: SerialConfig,
+        record_session: bool,
+    ) -> Result<(), String> {
+        let spec = self
+            .serial_launch_spec(&config, record_session)
+            .map_err(|error| error.to_string())?;
+        let label = format!("Serial {}", config.device);
+        match launch_in_terminal(&spec, Some(&label), self.preferred_terminal()) {
+            Ok(outcome) => {
+                self.status = StatusMessage::success(format!(
+                    "{outcome}: {} at {} baud",
+                    config.device, config.baud_rate
+                ));
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.status = StatusMessage::error(format!("Launch failed: {message}"));
+                Err(message)
+            }
+        }
+    }
+
+    /// Approve every vault-defined command on one connection (proxy command,
+    /// init script, custom command) and persist the approval digests locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, the connection
+    /// is unknown, or the approval cannot be persisted.
+    pub fn approve_connection_command(&mut self, connection_id: Uuid) -> Result<(), String> {
+        if self.locked {
+            let message = "Vault is locked — unlock it before approving a command".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let Some(connection) = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+        else {
+            let message = "Approve failed: connection not found".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        };
+        if let Err(error) = self
+            .approved_commands
+            .approve_connection(self.active_vault.id, &connection)
+        {
+            self.status = StatusMessage::error(format!("Approve failed: {error}"));
+            return Err(error);
+        }
+        self.status = StatusMessage::success(format!("Approved command for '{}'", connection.name));
+        Ok(())
+    }
+
+    /// Delete multiple connections in one vault commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, no ids are
+    /// given, none match a connection, or the delete/commit fails.
+    pub fn bulk_delete_connections(&mut self, connection_ids: &[Uuid]) -> Result<usize, String> {
+        if self.locked {
+            let message = "Unlock the vault first".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let requested: BTreeSet<Uuid> = connection_ids.iter().copied().collect();
+        if requested.is_empty() {
+            let message = "Select at least one connection to delete".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let targets: Vec<ConnectionEntry> = self
+            .connections
+            .iter()
+            .filter(|conn| requested.contains(&conn.id))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            let message = "Delete failed: selected connections not found".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let result = (|| -> Result<(), String> {
+            let repository = self.repository()?;
+            let mut paths = Vec::new();
+            let mut overlay_changed = false;
+            for connection in &targets {
+                if let Some(path) = repository
+                    .delete_connection(connection.id)
+                    .map_err(|error| format!("cannot delete connection: {error}"))?
+                {
+                    paths.push(path);
+                }
+                overlay_changed |= self
+                    .overlay
+                    .connection_overrides
+                    .remove(&connection.id)
+                    .is_some();
+            }
+            if overlay_changed && self.overlay_store.is_some() {
+                self.persist_overlay()?;
+            }
+            if !paths.is_empty() {
+                let git = self.git_repo()?;
+                let refs = paths.iter().map(String::as_str).collect::<Vec<_>>();
+                let message = format!("vault: remove {} connection(s)", targets.len());
+                commit_vault(&git, &refs, &message)?;
+            }
+            self.reload_catalog()?;
+            self.refresh_git();
+            if self.selected.is_some_and(|id| requested.contains(&id)) {
+                self.selected = None;
+            }
+            self.sync_selection();
+            self.refresh_selected_connection_git();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.status = StatusMessage::success(format!(
+                    "Deleted {} connection{}",
+                    targets.len(),
+                    if targets.len() == 1 { "" } else { "s" }
+                ));
+                Ok(targets.len())
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Delete failed: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Move multiple connections into one folder (`None` = vault root) in one
+    /// vault commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, no ids are
+    /// given, the folder or connections are unknown, or persistence fails.
+    pub fn bulk_move_connections(
+        &mut self,
+        connection_ids: &[Uuid],
+        folder_id: Option<Uuid>,
+    ) -> Result<usize, String> {
+        if self.locked {
+            let message = "Unlock the vault first".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let requested: BTreeSet<Uuid> = connection_ids.iter().copied().collect();
+        if requested.is_empty() {
+            let message = "Select at least one connection to move".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        if let Some(folder_id) = folder_id
+            && !self.folders.iter().any(|folder| folder.id == folder_id)
+        {
+            let message = "Move failed: folder not found".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let targets: Vec<ConnectionEntry> = self
+            .connections
+            .iter()
+            .filter(|conn| requested.contains(&conn.id))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            let message = "Move failed: selected connections not found".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let folder_label = folder_id
+            .and_then(|id| self.folder_name(id))
+            .map_or_else(|| "the vault root".to_owned(), |name| format!("'{name}'"));
+        let result = (|| -> Result<usize, String> {
+            let repository = self.repository()?;
+            let vmk = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let mut paths = Vec::new();
+            let mut moved = 0;
+            for connection in &targets {
+                let mut updated = connection.clone();
+                updated.folder_id = folder_id;
+                let path = repository
+                    .save_connection(&updated, vmk)
+                    .map_err(|error| format!("cannot write connection: {error}"))?;
+                paths.push(path);
+                moved += 1;
+            }
+            if !paths.is_empty() {
+                let git = self.git_repo()?;
+                let refs = paths.iter().map(String::as_str).collect::<Vec<_>>();
+                let message = format!("vault: move {moved} connection(s)");
+                commit_vault(&git, &refs, &message)?;
+            }
+            self.reload_catalog()?;
+            self.refresh_git();
+            self.refresh_selected_connection_git();
+            Ok(moved)
+        })();
+        match result {
+            Ok(moved) => {
+                self.status = StatusMessage::success(format!(
+                    "Moved {moved} connection{} to {folder_label}",
+                    if moved == 1 { "" } else { "s" }
+                ));
+                Ok(moved)
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Move failed: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Add and/or remove tags on multiple connections in one vault commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, no ids or tag
+    /// changes are given, no connections match, or persistence fails.
+    pub fn bulk_tag_connections(
+        &mut self,
+        connection_ids: &[Uuid],
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<usize, String> {
+        if self.locked {
+            let message = "Unlock the vault first".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let requested: BTreeSet<Uuid> = connection_ids.iter().copied().collect();
+        if requested.is_empty() {
+            let message = "Select at least one connection to tag".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let clean_tags = |raw: &[String]| -> Vec<String> {
+            let mut seen = BTreeSet::new();
+            let mut cleaned = Vec::new();
+            for tag in raw {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    continue;
+                }
+                let key = tag.to_ascii_lowercase();
+                if seen.insert(key) {
+                    cleaned.push(tag.to_owned());
+                }
+            }
+            cleaned
+        };
+        let add_tags = clean_tags(add_tags);
+        let remove_tags = clean_tags(remove_tags);
+        if add_tags.is_empty() && remove_tags.is_empty() {
+            let message = "Enter at least one tag to add or remove".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let targets: Vec<ConnectionEntry> = self
+            .connections
+            .iter()
+            .filter(|conn| requested.contains(&conn.id))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            let message = "Tag update failed: selected connections not found".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let remove_set: BTreeSet<String> = remove_tags
+            .iter()
+            .map(|tag| tag.to_ascii_lowercase())
+            .collect();
+        let result = (|| -> Result<usize, String> {
+            let repository = self.repository()?;
+            let vmk = self.unlocked_key.as_ref().map(UnlockedKey::key);
+            let mut paths = Vec::new();
+            let mut updated_count = 0;
+            for connection in &targets {
+                let mut tags = connection
+                    .tags
+                    .iter()
+                    .filter(|tag| !remove_set.contains(&tag.to_ascii_lowercase()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for tag in &add_tags {
+                    if !tags
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(tag))
+                    {
+                        tags.push(tag.clone());
+                    }
+                }
+                if tags == connection.tags {
+                    updated_count += 1;
+                    continue;
+                }
+                let mut updated = connection.clone();
+                updated.tags = tags;
+                let path = repository
+                    .save_connection(&updated, vmk)
+                    .map_err(|error| format!("cannot write connection: {error}"))?;
+                paths.push(path);
+                updated_count += 1;
+            }
+            if !paths.is_empty() {
+                let git = self.git_repo()?;
+                let refs = paths.iter().map(String::as_str).collect::<Vec<_>>();
+                let message = format!("vault: update tags on {updated_count} connection(s)");
+                commit_vault(&git, &refs, &message)?;
+            }
+            self.reload_catalog()?;
+            self.refresh_git();
+            Ok(updated_count)
+        })();
+        match result {
+            Ok(count) => {
+                self.status = StatusMessage::success(format!(
+                    "Updated tags on {count} connection{}",
+                    if count == 1 { "" } else { "s" }
+                ));
+                Ok(count)
+            }
+            Err(error) => {
+                self.status = StatusMessage::error(format!("Tag update failed: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// List enrolled team recipients of the active encrypted vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked, not encrypted,
+    /// or the keyring cannot be read.
+    pub fn list_vault_recipients(&self) -> Result<Vec<RecipientInfo>, String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it first".to_owned());
+        }
+        if !self.vault_encrypted {
+            return Err("This vault is not encrypted".to_owned());
+        }
+        let repository = self.unlocked_repository()?;
+        repository.list_recipients().map_err(map_recipient_error)
+    }
+
+    /// Enrol a team recipient in the active encrypted vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked or unencrypted,
+    /// the recipient id/key is invalid, or persistence fails.
+    pub fn add_vault_recipient(
+        &mut self,
+        recipient_id: &str,
+        public_key: &HybridKemPublicKey,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it first".to_owned());
+        }
+        if !self.vault_encrypted {
+            return Err("This vault is not encrypted".to_owned());
+        }
+        let recipient_id = recipient_id.trim();
+        if recipient_id.is_empty() {
+            return Err("Recipient ID must not be empty".to_owned());
+        }
+        let mut repository = self.unlocked_repository()?;
+        repository
+            .add_recipient(recipient_id, public_key)
+            .map_err(map_recipient_error)?;
+        self.commit_vault_changes(&format!("vault: add recipient {recipient_id}"))?;
+        self.recipient_count = keyring_recipient_count(&repository);
+        self.refresh_git();
+        self.status = StatusMessage::success(format!("Added recipient '{recipient_id}'"));
+        Ok(())
+    }
+
+    /// Remove a team recipient from the active encrypted vault, optionally
+    /// rotating the vault key under `passphrase` (or in recipient-only mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is locked or unencrypted,
+    /// the recipient is unknown, rotation needs a password, or persistence
+    /// fails.
+    pub fn remove_vault_recipient(
+        &mut self,
+        recipient_id: &str,
+        rotate_vmk: bool,
+        passphrase: Option<SecretString>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it first".to_owned());
+        }
+        if !self.vault_encrypted {
+            return Err("This vault is not encrypted".to_owned());
+        }
+        let recipient_id = recipient_id.trim();
+        if recipient_id.is_empty() {
+            return Err("Recipient ID must not be empty".to_owned());
+        }
+        let mut repository = self.unlocked_repository()?;
+        let rotated_key = if rotate_vmk {
+            if let Some(password) = passphrase {
+                Some(
+                    repository
+                        .remove_recipient_with_password(recipient_id, &password)
+                        .map_err(map_recipient_error)?,
+                )
+            } else {
+                repository
+                    .remove_recipient(recipient_id, true)
+                    .map_err(map_recipient_error)?;
+                Some(repository.vmk_clone().map_err(map_recipient_error)?)
+            }
+        } else {
+            repository
+                .remove_recipient(recipient_id, false)
+                .map_err(map_recipient_error)?;
+            None
+        };
+        if let Some(key) = rotated_key {
+            self.unlocked_key = Some(UnlockedKey::new(key));
+        }
+        let message = if rotate_vmk {
+            format!("vault: remove recipient {recipient_id} and rotate vault key")
+        } else {
+            format!("vault: remove recipient {recipient_id}")
+        };
+        self.commit_vault_changes(&message)?;
+        if rotate_vmk {
+            self.reload_catalog()?;
+        }
+        self.recipient_count = keyring_recipient_count(&repository);
+        self.refresh_git();
+        self.status = StatusMessage::success(if rotate_vmk {
+            format!("Removed recipient '{recipient_id}' and rotated the vault key")
+        } else {
+            format!("Removed recipient '{recipient_id}'")
+        });
+        Ok(())
+    }
+
+    /// Verify the persisted manifest signature and record the result on state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message only when the vault cannot be opened for
+    /// a reason other than an invalid signature; an invalid signature is
+    /// reported as [`SignatureCheck::status`] `"invalid"`.
+    pub fn verify_vault_signature(&mut self) -> Result<SignatureCheck, String> {
+        match VaultRepository::open(&self.vault_root) {
+            Ok(repository) => match repository.verify_manifest_signature() {
+                Ok(ManifestSignatureStatus::Unsigned) => {
+                    self.manifest_signature_status = "unsigned".to_owned();
+                    self.manifest_signer_id = None;
+                    Ok(SignatureCheck {
+                        status: "unsigned".to_owned(),
+                        signer_id: None,
+                        fingerprint: None,
+                        detail: None,
+                    })
+                }
+                Ok(ManifestSignatureStatus::Verified {
+                    signer_id,
+                    public_key_fingerprint,
+                }) => {
+                    self.manifest_signature_status = "verified".to_owned();
+                    self.manifest_signer_id = Some(signer_id.clone());
+                    Ok(SignatureCheck {
+                        detail: Some(format!("Vault manifest signed by {signer_id}")),
+                        status: "verified".to_owned(),
+                        signer_id: Some(signer_id),
+                        fingerprint: Some(public_key_fingerprint),
+                    })
+                }
+                Err(VaultError::InvalidManifestSignature(detail)) => {
+                    self.manifest_signature_status = "invalid".to_owned();
+                    self.manifest_signer_id = None;
+                    Ok(SignatureCheck {
+                        status: "invalid".to_owned(),
+                        signer_id: None,
+                        fingerprint: None,
+                        detail: Some(detail),
+                    })
+                }
+                Err(error) => Err(format!("Cannot verify the vault signature: {error}")),
+            },
+            Err(VaultError::InvalidManifestSignature(detail)) => {
+                self.manifest_signature_status = "invalid".to_owned();
+                self.manifest_signer_id = None;
+                Ok(SignatureCheck {
+                    status: "invalid".to_owned(),
+                    signer_id: None,
+                    fingerprint: None,
+                    detail: Some(detail),
+                })
+            }
+            Err(error) => Err(format!("Cannot open the vault: {error}")),
+        }
+    }
+
+    /// Open the active vault handle and verify this session's unlocked key
+    /// against its keyring, so recipient operations have a live unlock.
+    fn unlocked_repository(&self) -> Result<VaultRepository, String> {
+        let Some(key) = self.unlocked_key.as_ref() else {
+            return Err("Vault is locked — unlock it first".to_owned());
+        };
+        let mut repository = self.repository()?;
+        if self.vault_encrypted {
+            repository
+                .unlock_with_vmk(VaultMasterKey::from_bytes(*key.key().as_bytes()))
+                .map_err(map_recipient_error)?;
+        }
+        Ok(repository)
+    }
+}
+
+/// Manifest signature check returned to the renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureCheck {
+    pub status: String,
+    pub signer_id: Option<String>,
+    pub fingerprint: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Build a synthetic Serial connection for ad-hoc launches.
+fn serial_connection(config: &SerialConfig, name: &str, record_session: bool) -> ConnectionEntry {
+    ConnectionEntry {
+        id: Uuid::new_v4(),
+        name: name.to_owned(),
+        folder_id: None,
+        protocol: ProtocolKind::Serial,
+        host: config.device.clone(),
+        port: Some(0),
+        username: None,
+        secret_ref: None,
+        jump_host: None,
+        identity_file: None,
+        auth_method: None,
+        identity_id: None,
+        tags: Vec::new(),
+        logging_enabled: record_session,
+        serial: Some(config.clone()),
+        rdp_client: None,
+        proxy_command: None,
+        init_script: None,
+        custom_command: None,
+        command_signature: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Number of distinct recipients in an updated keyring.
+fn keyring_recipient_count(repository: &VaultRepository) -> usize {
+    repository
+        .keyring()
+        .map(|keyring| {
+            keyring
+                .recipient_wraps
+                .iter()
+                .map(|wrapped| wrapped.recipient_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        })
+        .unwrap_or(0)
+}
+
+/// Map vault recipient errors onto plain user-facing messages.
+fn map_recipient_error(error: VaultError) -> String {
+    match error {
+        VaultError::RecipientNotFound(id) => format!("Recipient '{id}' was not found"),
+        VaultError::LastUnlockMechanism => {
+            "Cannot remove the last way to unlock this vault".to_owned()
+        }
+        VaultError::RotationRequiresPassword => {
+            "Enter the vault password to rotate the vault key".to_owned()
+        }
+        VaultError::InvalidKeyMaterial(message) => format!("Invalid recipient key: {message}"),
+        VaultError::VaultLocked => "Vault is locked — unlock it first".to_owned(),
+        VaultError::NotEncrypted => "This vault is not encrypted".to_owned(),
+        other => format!("Cannot update vault recipients: {other}"),
     }
 }
 
@@ -9124,6 +10294,14 @@ fn vault_registry_path(
         .map(|registry| registry.path().to_path_buf())
 }
 
+/// Wire identifier of a manifest signature status.
+fn manifest_signature_status_id(status: &ManifestSignatureStatus) -> &'static str {
+    match status {
+        ManifestSignatureStatus::Unsigned => "unsigned",
+        ManifestSignatureStatus::Verified { .. } => "verified",
+    }
+}
+
 /// Canonical vault-root string used in approval tuples.
 fn canonical_vault_root_str(vault_root: &Path) -> String {
     std::fs::canonicalize(vault_root)
@@ -9227,6 +10405,7 @@ pub(crate) fn short_commit(hash: &str) -> String {
 }
 
 /// Vault name reduced to a safe file stem for default export paths.
+#[cfg_attr(not(test), allow(dead_code))]
 fn export_file_stem(name: &str) -> String {
     let stem = name
         .chars()
@@ -9655,6 +10834,7 @@ fn provider_tone(status: &ProviderStatus) -> Tone {
 }
 
 /// Whether `scheme` has a CLI that can list a live catalog.
+#[cfg_attr(not(test), allow(dead_code))]
 fn has_live_secret_catalog(scheme: &str) -> bool {
     matches!(
         scheme,
@@ -9703,6 +10883,7 @@ pub fn fetch_live_secret_items_blocking(scheme: &str) -> Result<Vec<SecretCatalo
 }
 
 /// Map one live catalog entry onto a picker item, rendered as a URI.
+#[cfg_attr(not(test), allow(dead_code))]
 fn picker_item_from_catalog(item: SecretCatalogItem) -> SecretPickerItem {
     // Catalog bases normally omit the scheme; tolerate entries that carry
     // it so the finished reference never doubles the `scheme://` prefix.
@@ -9722,6 +10903,7 @@ fn picker_item_from_catalog(item: SecretCatalogItem) -> SecretPickerItem {
 
 /// Dedupe key collapsing a live catalog entry with a stored reference to the
 /// same item; `bw` references may carry a trailing `/attribute` segment.
+#[cfg_attr(not(test), allow(dead_code))]
 fn picker_item_key(item: &SecretPickerItem) -> (String, Option<String>, String) {
     let name = if item.scheme == "bw" {
         item.name
@@ -10275,7 +11457,7 @@ mod tests {
 
         state.toggle_lock();
 
-        assert!(!state.locked, "a plaintext vault has no VMK to drop");
+        assert!(!state.locked, "a plaintext vault has no key to drop");
         assert!(state.show_settings);
         assert_eq!(state.settings_section, SettingsSection::GitVault);
         assert_eq!(state.status.tone, Tone::Warning);
@@ -10306,7 +11488,7 @@ mod tests {
         }];
         let bastion = connection(&state, "prod-bastion-1").clone();
         assert!(!state.locked);
-        assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
+        assert_eq!(state.vault_lock_label(), "Unlocked · Encrypted");
         assert_eq!(state.vault_lock_tone(), Tone::Success);
         assert_eq!(state.vault_mode_label(), "Encrypted Vault");
         assert_eq!(state.display_host(&bastion), "bastion1.acme.internal");
@@ -11356,7 +12538,10 @@ mod tests {
         state.open_tour();
         assert!(state.tour.open);
         assert_eq!(state.tour.step, 0);
-        assert_eq!(state.tour.current_step().title, "Git-Backed PQC Vaults");
+        assert_eq!(
+            state.tour.current_step().title,
+            "Git-Backed Encrypted Vaults"
+        );
 
         state.tour_next();
         assert_eq!(state.tour.step, 1);
@@ -12255,7 +13440,7 @@ mod tests {
         assert!(!state.locked);
         assert!(!state.dialog_open());
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
-        assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
+        assert_eq!(state.vault_lock_label(), "Unlocked · Encrypted");
         assert_eq!(state.connections.len(), 1);
         assert_eq!(state.connections[0].name, "team-gateway");
         assert_eq!(state.selected, Some(state.connections[0].id));
@@ -13082,7 +14267,7 @@ mod tests {
         assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
         assert!(state.vault_encrypted);
         assert!(state.unlocked_key.is_some());
-        assert_eq!(state.vault_lock_label(), "Unlocked · XChaCha20");
+        assert_eq!(state.vault_lock_label(), "Unlocked · Encrypted");
         assert!(vault_root.join("vault.key.json").is_file());
         let sealed = state.connections.first().cloned().expect("connection");
         assert!(
@@ -13873,7 +15058,7 @@ mod tests {
         state.switch_vault(other_root.clone());
 
         assert_eq!(state.vault_root, other_root);
-        assert!(state.unlocked_key.is_none(), "the old VMK must be dropped");
+        assert!(state.unlocked_key.is_none(), "the old key must be dropped");
         assert!(!state.locked);
         assert!(!state.vault_encrypted);
         assert!(state.connection_form.is_none());
@@ -15985,5 +17170,252 @@ mod tests {
             state.selected_discovered.is_none(),
             "a selection the fresh scan no longer returns must be cleared"
         );
+    }
+
+    #[test]
+    fn locked_vault_retains_structure_counts_until_unlocked() {
+        let temp = TempDir::new("locked-counts");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        assert!(state.locked);
+        assert_eq!(state.locked_folder_count, 0);
+        assert_eq!(state.locked_connection_count, 1);
+
+        state
+            .unlock_with_password(SecretString::from(password.expose_secret()))
+            .expect("unlock");
+        assert!(!state.locked);
+        assert_eq!(state.locked_folder_count, 0);
+        assert_eq!(state.locked_connection_count, 0);
+
+        state
+            .create_folder_entry("rack-a", None)
+            .expect("create folder");
+        state.lock_vault();
+        assert!(state.locked);
+        assert_eq!(state.locked_folder_count, 1);
+        assert_eq!(state.locked_connection_count, 1);
+    }
+
+    #[test]
+    fn bulk_connection_actions_commit_once_and_clean_overrides() {
+        let temp = TempDir::new("bulk-actions");
+        let vault_root = temp.join("vault");
+        let mut state =
+            AppState::load_from_paths(vault_root.clone(), OverlayStore::new(temp.join("overlays")));
+        let bastion = connection(&state, "prod-bastion-1").clone();
+        let database = connection(&state, "prod-db-primary").clone();
+        let lab = folder_id(&state, "Lab");
+        let ids = vec![bastion.id, database.id];
+
+        assert_eq!(
+            state.bulk_move_connections(&ids, Some(lab)).expect("move"),
+            2
+        );
+        assert_eq!(
+            state
+                .connections
+                .iter()
+                .filter(|conn| ids.contains(&conn.id))
+                .map(|conn| conn.folder_id)
+                .collect::<Vec<_>>(),
+            vec![Some(lab), Some(lab)]
+        );
+        assert_eq!(state.git_history[0].subject, "vault: move 2 connection(s)");
+
+        assert_eq!(
+            state
+                .bulk_tag_connections(&ids, &["bulk".to_owned()], &["prod".to_owned()])
+                .expect("tag"),
+            2
+        );
+        for conn in state
+            .connections
+            .iter()
+            .filter(|conn| ids.contains(&conn.id))
+        {
+            assert!(!conn.tags.iter().any(|tag| tag == "prod"));
+            assert!(conn.tags.iter().any(|tag| tag == "bulk"));
+        }
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: update tags on 2 connection(s)"
+        );
+
+        assert_eq!(state.bulk_delete_connections(&ids).expect("bulk delete"), 2);
+        assert!(
+            !state.connections.iter().any(|conn| ids.contains(&conn.id)),
+            "targets removed"
+        );
+        assert!(
+            !state
+                .overlay
+                .connection_overrides
+                .contains_key(&database.id),
+            "local override for a deleted connection is dropped"
+        );
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: remove 2 connection(s)"
+        );
+        assert!(state.bulk_delete_connections(&[]).is_err());
+    }
+
+    #[test]
+    fn approving_connection_command_unlocks_ssh_and_persists_local_approval() {
+        let temp = TempDir::new("approve-command");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.proxy_command = Some("nc %h %p".to_owned());
+        conn.init_script = Some("tmux attach || tmux".to_owned());
+        state
+            .persist_connection(&conn, "vault: add trusted commands")
+            .expect("persist commands");
+        let stored = connection(&state, "prod-bastion-1").clone();
+        assert!(matches!(
+            state.build_launch_spec(&stored),
+            Err(CoreError::UntrustedCommandRequired { .. })
+        ));
+
+        state
+            .approve_connection_command(stored.id)
+            .expect("approve command");
+        assert!(
+            state.build_launch_spec(&stored).is_ok(),
+            "{}",
+            state.status.text
+        );
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        let stored = connection(&reloaded, "prod-bastion-1").clone();
+        assert!(
+            reloaded.build_launch_spec(&stored).is_ok(),
+            "approval persists locally across restarts"
+        );
+    }
+
+    #[test]
+    fn serial_connection_saves_with_its_config_and_validates_device() {
+        let temp = TempDir::new("serial-save");
+        let vault_root = temp.join("vault");
+        let mut state =
+            AppState::load_from_paths(vault_root.clone(), OverlayStore::new(temp.join("overlays")));
+        let lab = folder_id(&state, "Lab");
+        let config = SerialConfig {
+            device: "/dev/ttyUSB0".to_owned(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            parity: pylora_core::SerialParity::None,
+            stop_bits: 1,
+            flow_control: pylora_core::SerialFlowControl::None,
+        };
+        state
+            .save_serial_port_to_vault("usb-console", Some(lab), config.clone())
+            .expect("save serial connection");
+        let saved = connection(&state, "usb-console");
+        assert_eq!(saved.protocol, ProtocolKind::Serial);
+        assert_eq!(saved.host, "/dev/ttyUSB0");
+        assert_eq!(saved.port, Some(0));
+        assert_eq!(saved.folder_id, Some(lab));
+        assert_eq!(saved.serial.as_ref(), Some(&config));
+        assert!(saved.logging_enabled);
+        assert_eq!(
+            state.git_history[0].subject,
+            "vault: add serial connection usb-console"
+        );
+
+        let invalid = SerialConfig {
+            device: "-oBad".to_owned(),
+            ..config
+        };
+        assert!(
+            state
+                .save_serial_port_to_vault("bad", None, invalid)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn recipient_lifecycle_and_manifest_signature_verification() {
+        let temp = TempDir::new("recipients");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        state
+            .unlock_with_password(SecretString::from(password.expose_secret()))
+            .expect("unlock");
+
+        let alice = pylora_vault::crypto::HybridKemKeypair::generate("alice").expect("keypair");
+        state
+            .add_vault_recipient("alice", &alice.public_key())
+            .expect("add recipient");
+        let listed = state.list_vault_recipients().expect("list recipients");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].recipient_id, "alice");
+        assert_eq!(state.recipient_count, 1);
+        assert!(
+            state
+                .add_vault_recipient("bob", &alice.public_key())
+                .is_err(),
+            "mismatched recipient ID is rejected"
+        );
+        state
+            .remove_vault_recipient("alice", false, None)
+            .expect("remove recipient");
+        assert!(state.list_vault_recipients().expect("list").is_empty());
+        assert_eq!(state.recipient_count, 0);
+
+        // Unsigned first, then sign the manifest and check verification.
+        assert_eq!(
+            state.verify_vault_signature().expect("unsigned").status,
+            "unsigned"
+        );
+        let signing =
+            pylora_vault::crypto::HybridSigningKeypair::generate("alice@team").expect("signer");
+        VaultRepository::open(&vault_root)
+            .expect("open repo")
+            .sign_manifest("alice@team", &signing)
+            .expect("sign manifest");
+        let verified = state.verify_vault_signature().expect("verified");
+        assert_eq!(verified.status, "verified");
+        assert_eq!(verified.signer_id.as_deref(), Some("alice@team"));
+        assert!(verified.fingerprint.is_some());
+        assert_eq!(state.manifest_signature_status, "verified");
+
+        // Tampering vault.json invalidates the signature.
+        let manifest_path = vault_root.join("vault.json");
+        let mut bytes = std::fs::read(&manifest_path).expect("read manifest");
+        bytes.extend_from_slice(b" ");
+        std::fs::write(&manifest_path, bytes).expect("tamper manifest");
+        let invalid = state.verify_vault_signature().expect("invalid status");
+        assert_eq!(invalid.status, "invalid");
+        assert_eq!(state.manifest_signature_status, "invalid");
+    }
+
+    #[test]
+    fn launch_runtime_overrides_have_highest_precedence_and_are_cleared() {
+        let temp = TempDir::new("runtime-overrides");
+        let vault_root = temp.join("vault");
+        let mut state =
+            AppState::load_from_paths(vault_root, OverlayStore::new(temp.join("overlays")));
+        let id = connection(&state, "prod-bastion-1").id;
+        for conn in &mut state.connections {
+            if conn.id == id {
+                conn.host = "{{ target }}".to_owned();
+                conn.secret_ref = None;
+            }
+        }
+        state.launch_with_options_and_overrides(
+            id,
+            true,
+            BTreeMap::from([("target".to_owned(), "bad host".to_owned())]),
+        );
+        assert!(
+            state.status.text.contains("whitespace"),
+            "runtime override resolved into validation: {}",
+            state.status.text
+        );
+        assert!(state.launch_runtime_overrides.is_empty());
     }
 }

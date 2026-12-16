@@ -12,25 +12,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
-// The UI-agnostic modules below keep the helpers the removed GPUI view used to
-// call: forms, the command palette, theme accessors and the folder-tree state
-// are still part of the tested application logic, so only the "never called"
-// half of their API is silenced here.
-#[allow(dead_code)]
 mod dialogs;
 mod ipc;
-#[allow(dead_code)]
 mod palette;
 mod settings;
-#[allow(dead_code)]
 mod state;
-#[allow(dead_code)]
 mod text_input;
-#[allow(dead_code)]
 mod theme;
-#[allow(dead_code)]
 mod tour;
-#[allow(dead_code)]
 mod vault_keychain;
 
 use std::sync::{Arc, Mutex};
@@ -86,8 +75,11 @@ fn main() {
             ipc::clear_filters,
             ipc::select_connection,
             ipc::select_discovered,
+            ipc::list_serial_ports,
             ipc::launch_connection,
             ipc::launch_discovered,
+            ipc::launch_serial_port,
+            ipc::save_serial_port_to_vault,
             ipc::import_discovered,
             ipc::probe_ssh_ciphers,
             ipc::prepare_bulk_ssh_probe,
@@ -95,6 +87,10 @@ fn main() {
             ipc::apply_bulk_ssh_probes,
             ipc::save_connection,
             ipc::delete_connection,
+            ipc::bulk_delete_connections,
+            ipc::bulk_move_connections,
+            ipc::bulk_tag_connections,
+            ipc::approve_connection_command,
             ipc::create_folder,
             ipc::move_folder,
             ipc::reorder_folder,
@@ -104,6 +100,11 @@ fn main() {
             ipc::clone_vault,
             ipc::unlock_vault,
             ipc::unlock_vault_from_keychain,
+            ipc::unlock_vault_with_recipient,
+            ipc::list_vault_recipients,
+            ipc::add_vault_recipient,
+            ipc::remove_vault_recipient,
+            ipc::verify_vault_signature,
             ipc::lock_vault,
             ipc::encrypt_vault,
             ipc::forget_vault_passphrase,

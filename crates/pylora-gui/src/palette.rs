@@ -11,6 +11,7 @@ use crate::state::protocol_label;
 
 /// Quick actions offered by the palette alongside vault connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum PaletteAction {
     ToggleSettings,
     RefreshSessions,
@@ -24,6 +25,7 @@ pub enum PaletteAction {
 
 impl PaletteAction {
     /// Every built-in action, in palette order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Self; 8] = [
         Self::ToggleSettings,
         Self::RefreshSessions,
@@ -37,6 +39,7 @@ impl PaletteAction {
 
     /// Result-row label.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::ToggleSettings => "Toggle Settings",
@@ -53,6 +56,7 @@ impl PaletteAction {
 
 /// One palette result: a vault connection or a built-in quick action.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum PaletteItem {
     /// Select and launch a vault connection.
     Connection {
@@ -68,6 +72,7 @@ pub enum PaletteItem {
 impl PaletteItem {
     /// Primary row text.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(&self) -> &str {
         match self {
             Self::Connection { label, .. } => label,
@@ -77,6 +82,7 @@ impl PaletteItem {
 
     /// Secondary row text.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn detail(&self) -> &str {
         match self {
             Self::Connection { detail, .. } => detail,
@@ -86,6 +92,7 @@ impl PaletteItem {
 
     /// Right-hand badge (`SSH`, `RDP`, `VNC`, … or `Action`).
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn badge(&self) -> &str {
         match self {
             Self::Connection { badge, .. } => badge,
@@ -96,6 +103,7 @@ impl PaletteItem {
 
 /// Open/query/selection state of the command palette.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct CommandPaletteState {
     /// Whether the modal overlay is shown.
     pub open: bool,
@@ -108,23 +116,27 @@ pub struct CommandPaletteState {
 impl CommandPaletteState {
     /// A closed palette with an empty query.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Open with a fresh query and selection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn show(&mut self) {
         self.open = true;
         self.set_query("");
     }
 
     /// Close and clear the query and selection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn hide(&mut self) {
         self.open = false;
         self.set_query("");
     }
 
     /// Open when closed, close when open.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle(&mut self) {
         if self.open {
             self.hide();
@@ -134,18 +146,21 @@ impl CommandPaletteState {
     }
 
     /// Replace the query and rewind the selection to the first result.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_query(&mut self, query: impl Into<String>) {
         self.query = query.into();
         self.selected = 0;
     }
 
     /// Append one typed character and rewind the selection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn push_char(&mut self, character: char) {
         self.query.push(character);
         self.selected = 0;
     }
 
     /// Delete the last typed character and rewind the selection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pop_char(&mut self) {
         self.query.pop();
         self.selected = 0;
@@ -156,6 +171,7 @@ impl CommandPaletteState {
     /// Matching is a case-insensitive substring test over the connection's
     /// name, host, protocol and tags (or the action's label).
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn results(&self, connections: &[ConnectionEntry]) -> Vec<PaletteItem> {
         let needle = self.query.trim().to_lowercase();
         let mut items = connections
@@ -173,6 +189,7 @@ impl CommandPaletteState {
     }
 
     /// Highlight one result further down, clamped at the last row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_next(&mut self, len: usize) {
         self.selected = if len == 0 {
             0
@@ -182,17 +199,20 @@ impl CommandPaletteState {
     }
 
     /// Highlight one result further up, clamped at the first row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
     }
 
     /// The highlighted result, if the selection is still in range.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn selected_item<'a>(&self, results: &'a [PaletteItem]) -> Option<&'a PaletteItem> {
         results.get(self.selected)
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn connection_item(conn: &ConnectionEntry) -> PaletteItem {
     let detail = if conn.tags.is_empty() {
         conn.host.clone()
@@ -213,6 +233,7 @@ fn connection_item(conn: &ConnectionEntry) -> PaletteItem {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn connection_matches(conn: &ConnectionEntry, needle: &str) -> bool {
     contains(&conn.name, needle)
         || contains(&conn.host, needle)
@@ -220,6 +241,7 @@ fn connection_matches(conn: &ConnectionEntry, needle: &str) -> bool {
         || conn.tags.iter().any(|tag| contains(tag, needle))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn contains(haystack: &str, needle: &str) -> bool {
     needle.is_empty() || haystack.to_lowercase().contains(needle)
 }

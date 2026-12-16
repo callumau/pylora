@@ -18,43 +18,41 @@ pub struct TourStep {
 /// The five steps of the welcome guide, in the order they are shown.
 pub const STEPS: [TourStep; 5] = [
     TourStep {
-        title: "Git-Backed PQC Vaults",
+        title: "Git-Backed Encrypted Vaults",
         description: "Personal and shared vaults are real Git repositories, so every connection \
                       change has history, branches and pull-request review. Each connection is one \
-                      pretty-printed canonical JSON file, and with encryption at rest enabled every \
-                      file is sealed on its own with XChaCha20-Poly1305 under a hybrid ML-KEM-1024 + \
-                      X25519 wrapped key — post-quantum, tamper-evident, and still diff-friendly
-                      when left unencrypted.",
+                      readable file, and with encryption at rest enabled every file is encrypted \
+                      on its own while staying diff-friendly when left unencrypted.",
     },
     TourStep {
-        title: "Local Overlays & Zero Plaintext Secrets",
+        title: "Local Overrides & No Plaintext Secrets",
         description: "Shared vaults never carry your secrets. Personal usernames, keys and \
-                      per-connection overrides live in a local overlay outside the working tree \
-                      (0700 directory, 0600 file) that is never pushed. Passwords and keys stay in \
-                      a password manager, the OS Keychain or ssh-agent and are referenced as op://, \
-                      keychain:// or ssh-agent:// — nothing plaintext in Git, nothing in argv.",
+                      per-connection overrides live only on this machine with owner-only \
+                      permissions and are never pushed. Passwords and keys stay in a password \
+                      manager, the OS Keychain or SSH Agent and are referenced as op://, \
+                      keychain:// or ssh-agent:// — nothing plaintext in Git, nothing on the \
+                      command line.",
     },
     TourStep {
-        title: "Discovered Hosts & Cipher Probing",
+        title: "Discovered Hosts & SSH Security Review",
         description: "Hosts already configured in ~/.ssh/config appear under Discovered (SSH) with \
-                      one-click Import to Vault and Launch. SSH probes negotiate modern post-quantum \
-                      hybrid KEX (mlkem768x25519-sha256, sntrup761x25519-sha512) and CNSA-compliant \
-                      ciphers, so weak or legacy server algorithms surface as warnings before you \
-                      connect.",
+                      one-click Import to Vault and Launch. SSH security checks flag weak or \
+                      outdated server algorithms before you connect, while the detailed review \
+                      stays inside its own dialog.",
     },
     TourStep {
         title: "External Terminal & Native Client Handoff",
         description: "SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, \
                       Foot or Windows Terminal — while RDP and VNC go to FreeRDP, mstsc, Windows App, \
-                      Remmina or TigerVNC. Pylora never embeds a terminal emulator: it builds an \
-                      argument-only launch spec and hands the session off.",
+                      Remmina or TigerVNC. Pylora never embeds a terminal emulator: it launches the \
+                      session in the app you already use.",
     },
     TourStep {
         title: "Live Session Logging & Git History",
-        description: "While a logged session is open, the raw PTY stream is captured live to .raw \
-                      and rendered through a VT100 state machine into a readable .log, with optional \
-                      asciicast v2 .cast — secrets redacted automatically. Logs stay 0600 outside \
-                      every vault, and the Git inspector tab shows commits and working-tree status.",
+        description: "While a logged session is open, the raw terminal output is captured live to \
+                      .raw and rendered into a readable .log, with an optional .cast replay — \
+                      secrets redacted automatically. Logs stay private outside every vault, and \
+                      the Git inspector tab shows commits and working-tree status.",
     },
 ];
 
@@ -76,18 +74,21 @@ impl TourState {
 
     /// Number of steps in the tour.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn step_count(&self) -> usize {
         STEPS.len()
     }
 
     /// The currently visible step (clamped, never panics).
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn current_step(&self) -> TourStep {
         STEPS[self.step.min(STEPS.len() - 1)]
     }
 
     /// Whether the visible step is the last one.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_last(&self) -> bool {
         self.step + 1 >= STEPS.len()
     }
@@ -125,9 +126,9 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Git-Backed PQC Vaults",
-                "Local Overlays & Zero Plaintext Secrets",
-                "Discovered Hosts & Cipher Probing",
+                "Git-Backed Encrypted Vaults",
+                "Local Overrides & No Plaintext Secrets",
+                "Discovered Hosts & SSH Security Review",
                 "External Terminal & Native Client Handoff",
                 "Live Session Logging & Git History",
             ]
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn next_and_prev_clamp_at_both_ends() {
         let mut tour = TourState::new(true);
-        assert_eq!(tour.current_step().title, "Git-Backed PQC Vaults");
+        assert_eq!(tour.current_step().title, "Git-Backed Encrypted Vaults");
         assert!(!tour.is_last());
 
         tour.prev();

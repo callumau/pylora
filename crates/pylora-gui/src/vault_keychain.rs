@@ -1,10 +1,15 @@
-//! Optional OS-keychain cache for the active vault's passphrase.
+//! Optional OS-keychain cache for the active vault's 256-bit master-key handle.
 //!
-//! The vault password never reaches a process argument list: Linux hands it to
-//! `secret-tool` over stdin, macOS pipes a `security -i` script over stdin, and
-//! Windows reads it from stdin and stores DPAPI (`CurrentUser`) protected bytes
-//! under `%LOCALAPPDATA%\pylora\vault-keys`. Reads come back over stdout only and
-//! are wrapped in zeroizing buffers before they become a `SecretString`.
+//! The vault password is never stored in the keychain. After a successful
+//! unlock the vault exports its 32-byte VMK handle, base64-encodes it with a
+//! `vmk-v1:` prefix, and caches that handle instead. A legacy raw passphrase
+//! entry is detected, cleared, and treated as stale so the user is prompted to
+//! unlock once and store a fresh key handle.
+//!
+//! Linux hands the value to `secret-tool` over stdin, macOS pipes a
+//! `security -i` script over stdin, and Windows reads it from stdin and stores
+//! DPAPI (`CurrentUser`) protected bytes under `%LOCALAPPDATA%\pylora\vault-keys`.
+//! Reads come back over stdout only and are wrapped in zeroizing buffers.
 //!
 //! Nothing here is required for the app to work: an absent CLI, a locked
 //! keychain or an unsupported platform simply means the user types the vault
@@ -13,6 +18,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use pylora_vault::crypto::VaultMasterKey;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -20,17 +26,100 @@ use zeroize::Zeroizing;
 /// Service name every stored item is filed under.
 const SERVICE: &str = "pylora-vault";
 
-/// Store (or replace) the passphrase of one vault.
+/// Versioned prefix marking a cached VMK handle rather than a legacy passphrase.
+const VMK_PREFIX: &str = "vmk-v1:";
+
+/// Base64 alphabet used by the versioned key-handle format.
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode a 32-byte VMK handle as `vmk-v1:<base64>` inside a zeroizing buffer.
+pub(crate) fn encode_vmk_secret(bytes: &[u8; 32]) -> Zeroizing<String> {
+    let mut encoded = Zeroizing::new(String::with_capacity(VMK_PREFIX.len() + 44));
+    encoded.push_str(VMK_PREFIX);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(BASE64_ALPHABET[(first >> 2) as usize] as char);
+        encoded.push(BASE64_ALPHABET[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        match chunk.len() {
+            3 => {
+                encoded.push(
+                    BASE64_ALPHABET[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char,
+                );
+                encoded.push(BASE64_ALPHABET[(third & 0x3f) as usize] as char);
+            }
+            2 => {
+                encoded.push(BASE64_ALPHABET[((second & 0x0f) << 2) as usize] as char);
+                encoded.push('=');
+            }
+            _ => {
+                encoded.push('=');
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
+/// Decode a stored `vmk-v1:<base64>` value into a zeroizing VMK handle.
+///
+/// A legacy raw passphrase (anything without the prefix) or malformed payload
+/// is rejected so the caller can clear it and prompt once for a fresh unlock.
+pub(crate) fn decode_vmk_secret(raw: &str) -> Result<VaultMasterKey, ()> {
+    let encoded = raw.strip_prefix(VMK_PREFIX).ok_or(())?;
+    if encoded.len() != 44 || !encoded.ends_with('=') || encoded.ends_with("==") {
+        return Err(());
+    }
+    let trimmed = &encoded[..43];
+    let mut decoded = Zeroizing::new([0_u8; 32]);
+    let mut accumulator = 0_u32;
+    let mut bits = 0_u32;
+    let mut index = 0_usize;
+    for byte in trimmed.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(()),
+        };
+        accumulator = (accumulator << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if index >= decoded.len() {
+                return Err(());
+            }
+            decoded[index] = ((accumulator >> bits) & 0xff) as u8;
+            index += 1;
+        }
+    }
+    if index != decoded.len() || (accumulator & ((1_u32 << bits) - 1)) != 0 {
+        return Err(());
+    }
+    Ok(VaultMasterKey::from_bytes(*decoded))
+}
+
+/// Store (or replace) the master-key handle of one vault.
 ///
 /// # Errors
 ///
 /// Returns a user-facing message when the platform keychain CLI is missing or
 /// rejects the write. The caller keeps working and only reports the notice.
-pub fn store_vault_passphrase(
+pub fn store_vault_vmk(
     vault_id: Uuid,
     vault_name: &str,
-    secret: &SecretString,
+    vmk_bytes: &[u8; 32],
 ) -> Result<(), String> {
+    let encoded = encode_vmk_secret(vmk_bytes);
+    let secret = SecretString::from(encoded.as_str());
+    store_secret(vault_id, vault_name, &secret)
+}
+
+fn store_secret(vault_id: Uuid, vault_name: &str, secret: &SecretString) -> Result<(), String> {
     // Only the Linux `secret-tool` label uses the vault name; macOS/Windows
     // key items by vault ID alone.
     #[cfg(not(target_os = "linux"))]
@@ -54,9 +143,34 @@ pub fn store_vault_passphrase(
     }
 }
 
-/// Read one vault's saved passphrase, or `None` when nothing is stored.
-#[must_use]
-pub fn load_vault_passphrase(vault_id: Uuid) -> Option<SecretString> {
+/// Read one vault's cached master-key handle, clearing stale legacy entries.
+///
+/// Returns `Ok(None)` when nothing is stored, `Ok(Some(vmk))` for a valid
+/// `vmk-v1:` handle, and `Err(message)` after removing a legacy or malformed
+/// entry so the caller can prompt the user to unlock once with the password.
+///
+/// # Errors
+///
+/// Returns a user-facing message when a legacy raw passphrase or malformed
+/// entry was found and cleared; the vault remains locked and the next unlock
+/// stores a fresh `vmk-v1:` key handle.
+pub fn load_vault_vmk(vault_id: Uuid) -> Result<Option<VaultMasterKey>, String> {
+    let Some(secret) = load_secret(vault_id) else {
+        return Ok(None);
+    };
+    match decode_vmk_secret(secret.expose_secret()) {
+        Ok(vmk) => Ok(Some(vmk)),
+        Err(()) => {
+            let _ = delete_vault_vmk(vault_id);
+            Err(
+                "Saved key is outdated — unlock once with your password to save a new key"
+                    .to_owned(),
+            )
+        }
+    }
+}
+
+fn load_secret(vault_id: Uuid) -> Option<SecretString> {
     #[cfg(target_os = "linux")]
     {
         load_linux(vault_id)
@@ -76,13 +190,13 @@ pub fn load_vault_passphrase(vault_id: Uuid) -> Option<SecretString> {
     }
 }
 
-/// Delete one vault's saved passphrase.
+/// Delete one vault's saved master-key handle.
 ///
 /// # Errors
 ///
 /// Returns a user-facing message when the platform keychain CLI rejects the
 /// deletion.
-pub fn delete_vault_passphrase(vault_id: Uuid) -> Result<(), String> {
+pub fn delete_vault_vmk(vault_id: Uuid) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         delete_linux(vault_id)
@@ -102,9 +216,10 @@ pub fn delete_vault_passphrase(vault_id: Uuid) -> Result<(), String> {
     }
 }
 
-/// Whether a passphrase is cached for `vault_id`, without reading its value.
+/// Whether a key handle is cached for `vault_id`, without reading its value.
 #[must_use]
-pub fn has_stored_vault_passphrase(vault_id: Uuid) -> bool {
+#[cfg_attr(test, allow(dead_code))]
+pub fn has_stored_vault_vmk(vault_id: Uuid) -> bool {
     #[cfg(target_os = "linux")]
     {
         // `lookup` prints the secret; its stdout is discarded, so the value
@@ -522,8 +637,22 @@ fn delete_windows(vault_id: Uuid) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use super::*;
+
+    #[test]
+    fn vmk_secret_round_trips_with_versioned_prefix() {
+        let bytes = [0x42_u8; 32];
+        let encoded = encode_vmk_secret(&bytes);
+        assert!(encoded.starts_with("vmk-v1:"), "{}", encoded.as_str());
+        let decoded = decode_vmk_secret(encoded.as_str()).expect("decode vmk");
+        assert_eq!(decoded.as_bytes(), &bytes);
+    }
+
+    #[test]
+    fn legacy_raw_passphrase_is_rejected_as_stale() {
+        assert!(decode_vmk_secret("correct horse battery staple").is_err());
+        assert!(decode_vmk_secret("vmk-v1:not-base64").is_err());
+    }
 
     /// The account attribute is always the vault's UUID string.
     #[cfg(target_os = "linux")]

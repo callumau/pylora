@@ -19,6 +19,7 @@ fn boundary(text: &str, index: usize) -> usize {
 /// The cursor is clamped to a valid character boundary, so the returned halves
 /// always concatenate back to exactly `buf`.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn split_at_cursor(buf: &str, cursor: usize) -> (&str, &str) {
     buf.split_at(boundary(buf, cursor))
 }
@@ -31,6 +32,7 @@ pub fn insert_str_at(buf: &mut String, cursor: &mut usize, text: &str) {
 }
 
 /// Delete the character before `cursor` (`Backspace`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn backspace_at(buf: &mut String, cursor: &mut usize) {
     let end = boundary(buf, *cursor);
     let Some((start, _)) = buf[..end].char_indices().next_back() else {
@@ -42,6 +44,7 @@ pub fn backspace_at(buf: &mut String, cursor: &mut usize) {
 }
 
 /// Delete the character after `cursor` (`Delete`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn delete_at(buf: &mut String, cursor: &mut usize) {
     let start = boundary(buf, *cursor);
     let Some(ch) = buf[start..].chars().next() else {
@@ -57,6 +60,7 @@ pub fn delete_at(buf: &mut String, cursor: &mut usize) {
 ///
 /// Trailing whitespace is dropped first, then the run of non-whitespace
 /// characters in front of it, mirroring shell and editor word deletion.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn delete_word_back(buf: &mut String, cursor: &mut usize) {
     let end = boundary(buf, *cursor);
     let trimmed = buf[..end].trim_end_matches(char::is_whitespace);
@@ -68,6 +72,7 @@ pub fn delete_word_back(buf: &mut String, cursor: &mut usize) {
 }
 
 /// Move the cursor one character towards the start.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn move_left(buf: &str, cursor: &mut usize) {
     let index = boundary(buf, *cursor);
     *cursor = buf[..index]
@@ -77,6 +82,7 @@ pub fn move_left(buf: &str, cursor: &mut usize) {
 }
 
 /// Move the cursor one character towards the end.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn move_right(buf: &str, cursor: &mut usize) {
     let index = boundary(buf, *cursor);
     *cursor = buf[index..]
@@ -86,11 +92,13 @@ pub fn move_right(buf: &str, cursor: &mut usize) {
 }
 
 /// Move the cursor to the start of the buffer (`Home`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn move_home(cursor: &mut usize) {
     *cursor = 0;
 }
 
 /// Move the cursor to the end of the buffer (`End`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn move_end(buf: &str, cursor: &mut usize) {
     *cursor = buf.len();
 }
