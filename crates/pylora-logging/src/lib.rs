@@ -48,4 +48,4 @@ pub use store::{
 pub use time_buckets::{
     TimeBucket, classify_time_bucket, current_unix_secs, format_human_timestamp,
 };
-pub use vt::{SessionLogBuffers, VtCleaner};
+pub use vt::{ALT_SCREEN_ENTER_MARKER, ALT_SCREEN_EXIT_MARKER, SessionLogBuffers, VtCleaner};

@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -158,6 +159,14 @@ pub fn run_pty_recorded(
         spawn_stdin_forwarder(pty_writer);
     }
 
+    let master = Arc::new(Mutex::new(master));
+    #[cfg(unix)]
+    let resize_monitor = if interactive {
+        spawn_resize_monitor(Arc::clone(&master), size.cols, size.rows)
+    } else {
+        None
+    };
+
     let mut stdout = std::io::stdout();
     let mut buffer = [0_u8; 8192];
     loop {
@@ -174,9 +183,15 @@ pub fn run_pty_recorded(
     }
 
     let status = child.wait()?;
-    // Restore the user's terminal before touching anything else.
+    // Stop the resize monitor and restore the user's terminal first.
+    #[cfg(unix)]
+    if let Some((stop, handle)) = resize_monitor {
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
     #[cfg(unix)]
     drop(raw_guard);
+    drop(master);
 
     // Record the child's exit code in the session's `meta.json`; a code that
     // does not fit `i32` stays unknown instead of being truncated.
@@ -190,6 +205,51 @@ pub fn run_pty_recorded(
             cast_path: summary.cast_path,
         },
     })
+}
+
+/// Spawn a background monitor that polls the outer terminal size and
+/// propagates changes to the recorded PTY via `MasterPty::resize`.
+///
+/// Uses the safe `stty size` query (no `unsafe` / `TIOCGWINSZ` FFI) and stops
+/// promptly when the returned flag is set.
+#[cfg(unix)]
+fn spawn_resize_monitor(
+    master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
+    initial_cols: u16,
+    initial_rows: u16,
+) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let monitor_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut last = (initial_cols, initial_rows);
+        while !monitor_stop.load(Ordering::Relaxed) {
+            if let Some((cols, rows)) = query_terminal_size()
+                && (cols, rows) != last
+            {
+                last = (cols, rows);
+                let new_size = PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                };
+                let resized = match master.lock() {
+                    Ok(guard) => guard.resize(new_size).is_ok(),
+                    Err(_) => false,
+                };
+                if !resized {
+                    break;
+                }
+            }
+            for _ in 0..10 {
+                if monitor_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    });
+    Some((stop, handle))
 }
 
 /// Wait for a single key after a session ended and map it onto an action.
