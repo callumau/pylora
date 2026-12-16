@@ -9,33 +9,46 @@
 
 #![deny(unsafe_code)]
 
+mod key_files;
+
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pylora_core::{
-    ConnectionEntry, CoreError, DeviceDiscovery, LaunchSpec, ProtocolAdapter, ProtocolKind,
-    VariableLayers,
+    AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, LaunchContext, LaunchSpec,
+    ProtocolAdapter, ProtocolKind, RdpClientKind, SecretProvider, SecretRef, TrustedCommandKind,
+    VariableLayers, resolve_template,
 };
 use pylora_launcher::{
-    ASKPASS_HANDOFF_FLAG, AuthReply, RdpProtocolAdapter, SESSION_BROKER_FLAG, SessionClient,
-    SessionState, SshConfigDiscovery, SshProtocolAdapter, VncProtocolAdapter, spawn_launch_spec,
+    ASKPASS_HANDOFF_FLAG, AuthReply, CustomProtocolAdapter, RdpProtocolAdapter,
+    SESSION_BROKER_FLAG, SerialProtocolAdapter, SessionClient, SessionState, SshConfigDiscovery,
+    SshProtocolAdapter, VncProtocolAdapter, discover_serial_ports, enable_rdp_stdin_password,
+    spawn_launch_spec, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
+#[cfg(unix)]
+use pylora_launcher::{AskpassExpectation, attach_ssh_askpass_with_expectation};
 use pylora_logging::{
-    LogFolderLayout, PostSessionAction, PtyRecordConfig, SessionLogStore, read_post_session_key,
-    read_post_session_key_with_wake, run_pty_recorded,
+    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, PostSessionAction, PtyRecordConfig,
+    SessionLogStore, format_session_id_now, read_post_session_key, read_post_session_key_with_wake,
+    run_pty_recorded,
 };
 use pylora_secrets::{
-    BitwardenProvider, DashlaneProvider, DopplerProvider, InfisicalProvider, KeePassXcProvider,
-    KeeperProvider, KeychainProvider, OnePasswordProvider, PassProvider, ProtonPassProvider,
-    ProviderStatus, SshAgentProvider,
+    BitwardenProvider, CompositeSecretProvider, DashlaneProvider, DopplerProvider,
+    InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
+    PassProvider, ProtonPassProvider, ProviderStatus, SshAgentProvider,
 };
+use pylora_vault::crypto::VaultMasterKey;
 use pylora_vault::{
-    ImportReport, OverlayStore, VaultCatalog, VaultRegistry, VaultRepository, export_to_csv,
-    export_to_json, import_into_vault, parse_import_csv, parse_import_json,
+    ImportReport, LocalOverlay, ManifestSignatureFile, ManifestSignatureStatus, OverlayStore,
+    VaultCatalog, VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
+    parse_import_csv, parse_import_json, to_canonical_json,
 };
+use secrecy::SecretString;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use secrecy::ExposeSecret;
@@ -47,8 +60,13 @@ Usage:
   pylora --version                  Print the CLI version
   pylora info                       Print build and vault-format information
   pylora askpass                    SSH_ASKPASS helper mode (self-invoked)
-  pylora discover                   List SSH hosts found in ~/.ssh/config
+  pylora discover                   List SSH hosts found in ~/.ssh/config (or serial ports with --serial)
   pylora status                     Probe the external secret providers
+  pylora vault init <path> [--name <name>] [--encrypted] [--passphrase-stdin]
+  pylora vault verify <path>        Verify the persisted manifest signature
+  pylora vault sign <path> --signer-id <id> --key <keypair.json>
+  pylora vault recipients list|add|remove <path> ...
+                                    Manage hybrid PQC team recipients
   pylora record --vault-root <path> --vault-id <uuid> --session-id <id>
                 [--layout <year-month|flat>] [--log-dir <path>] [--cast] [--no-redact]
                 [--no-raw] [--no-clean] [--askpass-handoff <path>]
@@ -64,16 +82,28 @@ Usage:
                                     --session-broker claims a GUI session so a
                                     relaunch can focus/reconnect this tab and
                                     re-resolve credentials on reconnect
-  pylora connect [--vault <path>] [--dry-run] <query>
-  pylora launch  [--vault <path>] [--dry-run] <query>
+  pylora connect [--vault <path>] [--dry-run] [--passphrase-stdin]
+                 [--recipient-key <path>] [--var KEY=VALUE]...
+                 [--baud <u32>] [--device <path>]
+                 [--rdp-client auto|freerdp|mstsc|remmina]
+                 [--approve-command] [--auto-login] [--approve-secret-host]
+                 [--record] [--log-dir <path>] <query>
+  pylora launch  [--vault <path>] [--dry-run] [--passphrase-stdin]
+                 [--recipient-key <path>] [--var KEY=VALUE]...
+                 [--baud <u32>] [--device <path>]
+                 [--rdp-client auto|freerdp|mstsc|remmina]
+                 [--approve-command] [--auto-login] [--approve-secret-host]
+                 [--record] [--log-dir <path>] <query>
                                     Launch the vault connection matching <query> (a
                                     UUID, an exact name, or a unique host), or
                                     print its argv with --dry-run
   pylora export --format <json|csv> [--vault <path>] [--output <file>]
+                [--passphrase-stdin] [--recipient-key <path>]
                                     Export folders and connections without any
                                     secrets or secret references (stdout by
                                     default, otherwise an owner-only file)
-  pylora import --format <json|csv> [--vault <path>] <file>
+  pylora import --format <json|csv> [--vault <path>]
+                [--passphrase-stdin] [--recipient-key <path>] <file>
                                     Import folders and connections into a vault
   pylora --help                     Show this help";
 
@@ -113,8 +143,9 @@ fn main() -> ExitCode {
             println!("Logging: lossless raw PTY capture plus VT100 clean transcript");
             ExitCode::SUCCESS
         }
-        Some("discover") => run_discover(),
+        Some("discover") => run_discover(args),
         Some("status") => run_status(),
+        Some("vault") => run_vault(args),
         Some("record") => run_record(args),
         Some("exec") => run_exec(args),
         Some("connect" | "launch") => run_connect(args),
@@ -190,8 +221,29 @@ fn write_askpass_secret(
         .map_err(|error| format!("failed to write secret to stdout: {error}"))
 }
 
-/// `pylora discover`: list `~/.ssh/config` hosts as `label\tprotocol\tendpoint`.
-fn run_discover() -> ExitCode {
+/// `pylora discover`: list SSH config hosts, or local serial ports with
+/// `--serial`. Serial ports print `label\tserial\tdevice`.
+fn run_discover(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_discover_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("pylora discover: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if parsed.serial {
+        let ports = discover_serial_ports(parsed.all);
+        if ports.is_empty() {
+            println!("No serial ports discovered.");
+            return ExitCode::SUCCESS;
+        }
+        for port in ports {
+            println!("{}\tserial\t{}", port.label, port.device);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     match SshConfigDiscovery::default().discover() {
         Ok(devices) if devices.is_empty() => {
             println!("No SSH config hosts discovered.");
@@ -213,6 +265,33 @@ fn run_discover() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Parsed `pylora discover` flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DiscoverArgs {
+    serial: bool,
+    all: bool,
+}
+
+fn parse_discover_args(args: impl Iterator<Item = String>) -> Result<DiscoverArgs, String> {
+    let mut parsed = DiscoverArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--serial" => parsed.serial = true,
+            "--all" => parsed.all = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => {
+                return Err(format!("unexpected argument '{other}'"));
+            }
+        }
+    }
+    if parsed.all && !parsed.serial {
+        return Err("--all requires --serial".to_owned());
+    }
+    Ok(parsed)
 }
 
 /// Lowercase wire name of a protocol for tabular output.
@@ -664,6 +743,46 @@ struct ConnectArgs {
     vault: Option<PathBuf>,
     dry_run: bool,
     query: String,
+    unlock: UnlockArgs,
+    runtime_vars: BTreeMap<String, String>,
+    baud: Option<u32>,
+    device: Option<String>,
+    rdp_client: Option<RdpClientKind>,
+    approve_command: bool,
+    auto_login: bool,
+    approve_secret_host: bool,
+    record: bool,
+    log_dir: Option<PathBuf>,
+}
+
+/// Flags that unlock an encrypted vault for a CLI operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UnlockArgs {
+    passphrase_stdin: bool,
+    recipient_key: Option<PathBuf>,
+}
+
+impl UnlockArgs {
+    fn validate(&self) -> Result<(), String> {
+        if self.passphrase_stdin && self.recipient_key.is_some() {
+            Err("pass --passphrase-stdin or --recipient-key, not both".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A vault unlocked for one CLI command.
+struct UnlockedVault {
+    vmk: Option<VaultMasterKey>,
+    password: Option<SecretString>,
+}
+
+/// Everything needed to launch (or dry-run) one resolved connection.
+struct PreparedLaunch {
+    spec: LaunchSpec,
+    connection: ConnectionEntry,
+    layers: VariableLayers,
 }
 
 /// `pylora connect`: load the vault, then launch or print the matching argv.
@@ -695,11 +814,58 @@ fn parse_connect_args(mut args: impl Iterator<Item = String>) -> Result<ConnectA
     let mut vault = None;
     let mut dry_run = false;
     let mut query = None;
+    let mut unlock = UnlockArgs::default();
+    let mut runtime_vars = BTreeMap::new();
+    let mut baud = None;
+    let mut device = None;
+    let mut rdp_client = None;
+    let mut approve_command = false;
+    let mut auto_login = false;
+    let mut approve_secret_host = false;
+    let mut record = false;
+    let mut log_dir = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--vault" => vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
             "--dry-run" => dry_run = true,
+            "--passphrase-stdin" => unlock.passphrase_stdin = true,
+            "--recipient-key" => {
+                unlock.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
+            "--var" => {
+                let (key, value) = parse_runtime_var(&take_value(&mut args, "--var")?)?;
+                runtime_vars.insert(key, value);
+            }
+            other if other.starts_with("--var=") => {
+                let (key, value) = parse_runtime_var(&other[6..])?;
+                runtime_vars.insert(key, value);
+            }
+            "--baud" => {
+                let raw = take_value(&mut args, "--baud")?;
+                let value = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --baud '{raw}' (expected a positive integer)"))?;
+                if value == 0 {
+                    return Err("invalid --baud '0' (expected a positive integer)".to_owned());
+                }
+                baud = Some(value);
+            }
+            "--device" => {
+                device = Some(take_value(&mut args, "--device")?);
+            }
+            "--rdp-client" => {
+                let raw = take_value(&mut args, "--rdp-client")?;
+                rdp_client = Some(parse_rdp_client(&raw)?);
+            }
+            "--approve-command" => approve_command = true,
+            "--auto-login" => auto_login = true,
+            "--approve-secret-host" => approve_secret_host = true,
+            "--record" => record = true,
+            "--log-dir" => {
+                log_dir = Some(PathBuf::from(take_value(&mut args, "--log-dir")?));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
@@ -711,29 +877,397 @@ fn parse_connect_args(mut args: impl Iterator<Item = String>) -> Result<ConnectA
             }
         }
     }
+    unlock.validate()?;
 
     Ok(ConnectArgs {
         vault,
         dry_run,
         query: query.ok_or_else(|| "missing <query> (a UUID, name, or host)".to_owned())?,
+        unlock,
+        runtime_vars,
+        baud,
+        device,
+        rdp_client,
+        approve_command,
+        auto_login,
+        approve_secret_host,
+        record,
+        log_dir,
     })
+}
+
+fn parse_runtime_var(raw: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(format!("invalid --var '{raw}' (expected KEY=VALUE)"));
+    };
+    if key.is_empty() || key.trim() != key || key.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid --var '{raw}' (expected a non-empty KEY=VALUE)"
+        ));
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+fn parse_rdp_client(raw: &str) -> Result<RdpClientKind, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok(RdpClientKind::Auto),
+        "freerdp" | "free-rdp" => Ok(RdpClientKind::FreeRdp),
+        "mstsc" => Ok(RdpClientKind::Mstsc),
+        "remmina" => Ok(RdpClientKind::Remmina),
+        other => Err(format!(
+            "invalid --rdp-client '{other}' (expected auto, freerdp, mstsc, or remmina)"
+        )),
+    }
 }
 
 /// Load the vault, resolve one connection, and launch (or print) its argv.
 fn connect(args: &ConnectArgs) -> Result<ExitCode, String> {
-    let spec = load_launch_spec(args)?;
+    let prepared = prepare_launch(args)?;
 
     if args.dry_run {
-        println!("{}", format_argv(&spec));
+        println!("{}", format_argv(&prepared.spec));
         return Ok(ExitCode::SUCCESS);
     }
 
+    launch_prepared(args, prepared)
+}
+
+fn prepare_launch(args: &ConnectArgs) -> Result<PreparedLaunch, String> {
+    let root = match &args.vault {
+        Some(path) => path.clone(),
+        None => default_vault_root()?,
+    };
+    ensure_vault_exists(&root)?;
+
+    let mut repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    let unlocked = unlock_repository(&mut repository, &args.unlock)?;
+    let catalog = repository
+        .load_all(unlocked.vmk.as_ref())
+        .map_err(|error| error.to_string())?;
+    let connection = select_connection(&catalog.connections, &args.query)?;
+    let layers = variable_layers(&root, &catalog, connection, &args.runtime_vars)?;
+
+    let mut connection = connection.clone();
+    apply_connect_overrides(&mut connection, args)?;
+
+    let shared_vault = vault_has_git_remote(&root);
+    if args.auto_login
+        && shared_vault
+        && connection.secret_ref.is_some()
+        && !args.approve_secret_host
+    {
+        let secret_uri = connection
+            .secret_ref
+            .as_ref()
+            .map(SecretRef::as_uri)
+            .unwrap_or_default();
+        return Err(format!(
+            "Shared vault secret '{secret_uri}' auto-login requires explicit --approve-secret-host"
+        ));
+    }
+
+    let vault_id = repository.manifest().vault_id;
+    let context = launch_context(vault_id, &connection, args.approve_command);
+    let spec =
+        build_launch_spec(&connection, &layers, &context).map_err(|error| error.to_string())?;
+    let spec = if args.record {
+        wrap_spec_for_recording(&spec, &connection, &root, vault_id, args.log_dir.as_deref())?
+    } else {
+        spec
+    };
+
+    Ok(PreparedLaunch {
+        spec,
+        connection,
+        layers,
+    })
+}
+
+fn apply_connect_overrides(
+    connection: &mut ConnectionEntry,
+    args: &ConnectArgs,
+) -> Result<(), String> {
+    if args.baud.is_some() || args.device.is_some() {
+        if connection.protocol != ProtocolKind::Serial {
+            return Err("--baud and --device only apply to serial connections".to_owned());
+        }
+        let mut config = connection.serial.clone().unwrap_or_default();
+        if let Some(device) = &args.device {
+            config.device = device.clone();
+        }
+        if let Some(baud) = args.baud {
+            config.baud_rate = baud;
+        }
+        connection.serial = Some(config);
+    }
+    if let Some(kind) = args.rdp_client {
+        if connection.protocol != ProtocolKind::Rdp {
+            return Err("--rdp-client only applies to RDP connections".to_owned());
+        }
+        connection.rdp_client = Some(kind);
+    }
+    Ok(())
+}
+
+fn launch_context(vault_id: Uuid, connection: &ConnectionEntry, approve: bool) -> LaunchContext {
+    let mut context = LaunchContext::new(vault_id);
+    if approve {
+        for kind in [
+            TrustedCommandKind::ProxyCommand,
+            TrustedCommandKind::InitScript,
+            TrustedCommandKind::CustomCommand,
+        ] {
+            context.approve_connection_command(connection, kind);
+        }
+    }
+    context
+}
+
+fn vault_has_git_remote(root: &Path) -> bool {
+    let Ok(repository) = pylora_git::GitRepo::open(root) else {
+        return false;
+    };
+    if repository
+        .run(&pylora_git::GitInvocation::new().list_remotes())
+        .is_ok_and(|output| !output.stdout.trim().is_empty())
+    {
+        return true;
+    }
+    ["origin", "upstream"].into_iter().any(
+        |remote| matches!(repository.remote_url(remote), Ok(Some(url)) if !url.trim().is_empty()),
+    )
+}
+
+fn build_launch_spec(
+    connection: &ConnectionEntry,
+    layers: &VariableLayers,
+    context: &LaunchContext,
+) -> Result<LaunchSpec, CoreError> {
+    match &connection.protocol {
+        ProtocolKind::Ssh => {
+            SshProtocolAdapter.build_launch_spec_with_context(connection, layers, context)
+        }
+        ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(connection, layers),
+        ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(connection, layers),
+        ProtocolKind::Serial => SerialProtocolAdapter::new().build_launch_spec(connection, layers),
+        ProtocolKind::Custom(_) => {
+            CustomProtocolAdapter.build_launch_spec_with_context(connection, layers, context)
+        }
+    }
+}
+
+fn wrap_spec_for_recording(
+    spec: &LaunchSpec,
+    connection: &ConnectionEntry,
+    vault_root: &Path,
+    vault_id: Uuid,
+    log_dir: Option<&Path>,
+) -> Result<LaunchSpec, String> {
+    let pylora_bin = std::env::current_exe()
+        .map_err(|error| format!("failed to locate the pylora helper binary: {error}"))?;
+    let short_id: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(6)
+        .collect();
+    let session_id = format_session_id_now(
+        DEFAULT_FILENAME_TEMPLATE,
+        &connection.name,
+        &connection.host,
+        &short_id,
+    );
+    let mut args = vec![
+        "record".to_owned(),
+        "--vault-root".to_owned(),
+        vault_root.display().to_string(),
+        "--vault-id".to_owned(),
+        vault_id.to_string(),
+        "--session-id".to_owned(),
+        session_id,
+        "--cast".to_owned(),
+    ];
+    if let Some(dir) = log_dir {
+        args.push("--log-dir".to_owned());
+        args.push(dir.display().to_string());
+    }
+    args.push("--".to_owned());
+    args.push(spec.program.clone());
+    args.extend(spec.args.iter().cloned());
+    Ok(LaunchSpec {
+        program: pylora_bin.display().to_string(),
+        args,
+        env: spec.env.clone(),
+    })
+}
+
+fn launch_prepared(args: &ConnectArgs, prepared: PreparedLaunch) -> Result<ExitCode, String> {
+    let PreparedLaunch {
+        mut spec,
+        connection,
+        layers,
+        ..
+    } = prepared;
+
+    let secret = if args.auto_login {
+        let provider = CompositeSecretProvider::with_standard_providers();
+        resolve_auto_login_secret(&connection, &layers, &provider)?
+    } else {
+        None
+    };
+
+    match connection.protocol {
+        ProtocolKind::Ssh => {
+            let mut askpass = None;
+            if let Some(secret) = secret {
+                #[cfg(unix)]
+                {
+                    let expectation = ssh_askpass_expectation(&connection, &layers)?;
+                    let (attached, handle) =
+                        attach_ssh_askpass_with_expectation(spec, secret, expectation).map_err(
+                            |error| format!("failed to attach SSH askpass auto-login: {error}"),
+                        )?;
+                    spec = attached;
+                    askpass = Some(handle);
+                }
+                #[cfg(not(unix))]
+                {
+                    let pylora_bin = std::env::current_exe().map_err(|error| {
+                        format!("failed to locate the pylora helper binary: {error}")
+                    })?;
+                    let _handle =
+                        pylora_launcher::attach_ssh_askpass(&mut spec, secret, &pylora_bin)
+                            .map_err(|error| {
+                                format!("failed to attach SSH askpass auto-login: {error}")
+                            })?;
+                }
+            }
+            let result = spawn_and_wait(&spec);
+            drop(askpass);
+            result
+        }
+        ProtocolKind::Rdp => {
+            if let Some(secret) = secret {
+                enable_rdp_stdin_password(&mut spec);
+                let mut child = spawn_with_stdin_secret(&spec, &secret)
+                    .map_err(|error| format!("failed to launch: {error}"))?;
+                let status = child
+                    .wait()
+                    .map_err(|error| format!("failed to wait for '{}': {error}", spec.program))?;
+                Ok(exit_code(status))
+            } else {
+                spawn_and_wait(&spec)
+            }
+        }
+        ProtocolKind::Vnc => {
+            if let Some(secret) = secret {
+                let mut child = spawn_vnc_with_secret(&spec, &secret)
+                    .map_err(|error| format!("failed to launch: {error}"))?;
+                let status = child
+                    .wait()
+                    .map_err(|error| format!("failed to wait for '{}': {error}", spec.program))?;
+                Ok(exit_code(status))
+            } else {
+                spawn_and_wait(&spec)
+            }
+        }
+        ProtocolKind::Serial | ProtocolKind::Custom(_) => {
+            if secret.is_some() {
+                return Err("auto-login is not supported for this protocol".to_owned());
+            }
+            spawn_and_wait(&spec)
+        }
+    }
+}
+
+fn spawn_and_wait(spec: &LaunchSpec) -> Result<ExitCode, String> {
     let mut child =
-        spawn_launch_spec(&spec).map_err(|error| format!("failed to launch: {error}"))?;
+        spawn_launch_spec(spec).map_err(|error| format!("failed to launch: {error}"))?;
     let status = child
         .wait()
         .map_err(|error| format!("failed to wait for '{}': {error}", spec.program))?;
     Ok(exit_code(status))
+}
+
+fn resolve_auto_login_secret(
+    connection: &ConnectionEntry,
+    layers: &VariableLayers,
+    provider: &dyn SecretProvider,
+) -> Result<Option<SecretString>, String> {
+    let Some(secret_ref) = connection.secret_ref.as_ref() else {
+        return Ok(None);
+    };
+    let resolved = match secret_ref {
+        SecretRef::SshAgent(_) => return Ok(None),
+        SecretRef::Variable(name) => resolve_variable_secret_ref(layers, name)?,
+        other => other.clone(),
+    };
+    if matches!(resolved, SecretRef::SshAgent(_)) {
+        return Ok(None);
+    }
+    provider.resolve(&resolved).map(Some).map_err(|error| {
+        format!(
+            "cannot resolve the {} secret reference: {error}",
+            resolved.scheme()
+        )
+    })
+}
+
+fn resolve_variable_secret_ref(layers: &VariableLayers, name: &str) -> Result<SecretRef, String> {
+    let value = layers
+        .runtime_overrides
+        .get(name)
+        .or_else(|| layers.local_connection_overrides.get(name))
+        .or_else(|| layers.local_scope_vars.get(name));
+    let Some(value) = value else {
+        return Err(format!(
+            "cannot resolve the var secret '{name}': no local variable is bound"
+        ));
+    };
+    let reference = SecretRef::parse(value).map_err(|_| {
+        format!("cannot resolve the var secret '{name}': the binding is not a secret reference")
+    })?;
+    if matches!(reference, SecretRef::Variable(_)) {
+        return Err(format!(
+            "cannot resolve the var secret '{name}': the binding points at another var:// reference"
+        ));
+    }
+    Ok(reference)
+}
+
+#[cfg(unix)]
+fn ssh_askpass_expectation(
+    connection: &ConnectionEntry,
+    layers: &VariableLayers,
+) -> Result<AskpassExpectation, String> {
+    let use_key_passphrase = connection.auth_method == Some(AuthMethod::SshKey)
+        || (connection.auth_method.is_none() && connection.identity_file.is_some());
+    if use_key_passphrase {
+        Ok(AskpassExpectation::KeyPassphrase {
+            key_path: connection
+                .identity_file
+                .as_deref()
+                .map(|template| resolve_template(template, layers))
+                .transpose()
+                .map_err(|error| error.to_string())?,
+        })
+    } else {
+        Ok(AskpassExpectation::TargetPassword {
+            host: resolve_template(&connection.host, layers).map_err(|error| error.to_string())?,
+            username: connection
+                .username
+                .as_deref()
+                .map(|template| resolve_template(template, layers))
+                .transpose()
+                .map_err(|error| error.to_string())?,
+        })
+    }
+}
+
+/// Resolve `<query>` in the selected vault into a validated client argv.
+#[cfg(test)]
+fn load_launch_spec(args: &ConnectArgs) -> Result<LaunchSpec, String> {
+    prepare_launch(args).map(|prepared| prepared.spec)
 }
 
 /// Export/import format selected with `--format`.
@@ -761,6 +1295,7 @@ struct ExportArgs {
     format: TransferFormat,
     vault: Option<PathBuf>,
     output: Option<PathBuf>,
+    unlock: UnlockArgs,
 }
 
 /// Parsed `pylora import` invocation.
@@ -769,6 +1304,7 @@ struct ImportArgs {
     format: TransferFormat,
     vault: Option<PathBuf>,
     file: PathBuf,
+    unlock: UnlockArgs,
 }
 
 /// `pylora export`: write a zero-secret JSON or CSV bundle to stdout or a file.
@@ -822,6 +1358,7 @@ fn parse_export_args(mut args: impl Iterator<Item = String>) -> Result<ExportArg
     let mut format = None;
     let mut vault = None;
     let mut output = None;
+    let mut unlock = UnlockArgs::default();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -830,17 +1367,24 @@ fn parse_export_args(mut args: impl Iterator<Item = String>) -> Result<ExportArg
             }
             "--vault" => vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
             "--output" => output = Some(PathBuf::from(take_value(&mut args, "--output")?)),
+            "--passphrase-stdin" => unlock.passphrase_stdin = true,
+            "--recipient-key" => {
+                unlock.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
             other => return Err(format!("unexpected argument '{other}'")),
         }
     }
+    unlock.validate()?;
 
     Ok(ExportArgs {
         format: format.ok_or_else(|| "missing --format <json|csv>".to_owned())?,
         vault,
         output,
+        unlock,
     })
 }
 
@@ -855,6 +1399,7 @@ fn parse_import_args(mut args: impl Iterator<Item = String>) -> Result<ImportArg
     let mut format = None;
     let mut vault = None;
     let mut file = None;
+    let mut unlock = UnlockArgs::default();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -862,6 +1407,11 @@ fn parse_import_args(mut args: impl Iterator<Item = String>) -> Result<ImportArg
                 format = Some(TransferFormat::parse(&take_value(&mut args, "--format")?)?)
             }
             "--vault" => vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
+            "--passphrase-stdin" => unlock.passphrase_stdin = true,
+            "--recipient-key" => {
+                unlock.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
@@ -873,43 +1423,130 @@ fn parse_import_args(mut args: impl Iterator<Item = String>) -> Result<ImportArg
             }
         }
     }
+    unlock.validate()?;
 
     Ok(ImportArgs {
         format: format.ok_or_else(|| "missing --format <json|csv>".to_owned())?,
         vault,
         file: file.ok_or_else(|| "missing <file>".to_owned())?,
+        unlock,
     })
 }
 
-/// Open the plaintext vault selected by `--vault`, or the default one.
-fn open_transfer_vault(vault: Option<&Path>) -> Result<VaultRepository, String> {
-    let root = match vault {
-        Some(path) => path.to_path_buf(),
-        None => default_vault_root()?,
-    };
+fn ensure_vault_exists(root: &Path) -> Result<(), String> {
     if !root.join("vault.json").is_file() {
         return Err(format!(
             "no vault at '{}' — create one in the Pylora app, or pass --vault <path>",
             root.display()
         ));
     }
+    Ok(())
+}
 
-    let repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
-    if repository.manifest().encrypted {
-        return Err(format!(
-            "vault '{}' at '{}' is encrypted and locked — unlock it in the app, or pass an unencrypted vault with --vault <path>",
-            repository.manifest().name,
-            root.display()
-        ));
+fn read_stdin_passphrase() -> Result<SecretString, String> {
+    let mut raw = Zeroizing::new(String::new());
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|error| format!("failed to read the vault passphrase from stdin: {error}"))?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err("vault passphrase from stdin is empty".to_owned());
     }
-    Ok(repository)
+    Ok(SecretString::from(trimmed.to_owned()))
+}
+
+fn env_passphrase() -> Result<Option<SecretString>, String> {
+    let Some(raw) = std::env::var_os("PYLORA_VAULT_PASSPHRASE") else {
+        return Ok(None);
+    };
+    let value = raw
+        .into_string()
+        .map_err(|_| "PYLORA_VAULT_PASSPHRASE is not valid UTF-8".to_owned())?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SecretString::from(value)))
+}
+
+fn unlock_repository(
+    repository: &mut VaultRepository,
+    unlock: &UnlockArgs,
+) -> Result<UnlockedVault, String> {
+    unlock.validate()?;
+    if !repository.manifest().encrypted {
+        return Ok(UnlockedVault {
+            vmk: None,
+            password: None,
+        });
+    }
+
+    if unlock.passphrase_stdin {
+        let password = read_stdin_passphrase()?;
+        let vmk = repository
+            .unlock_with_password(&password)
+            .map_err(|error| {
+                format!(
+                    "failed to unlock vault '{}': {error}",
+                    repository.manifest().name
+                )
+            })?;
+        return Ok(UnlockedVault {
+            vmk: Some(vmk),
+            password: Some(password),
+        });
+    }
+
+    if let Some(path) = &unlock.recipient_key {
+        let key = key_files::RecipientSecretKey::from_file(path)?;
+        let vmk = key_files::unlock_with_recipient_key(repository, &key)?;
+        return Ok(UnlockedVault {
+            vmk: Some(vmk),
+            password: None,
+        });
+    }
+
+    if let Some(password) = env_passphrase()? {
+        let vmk = repository
+            .unlock_with_password(&password)
+            .map_err(|error| {
+                format!(
+                    "failed to unlock vault '{}': {error}",
+                    repository.manifest().name
+                )
+            })?;
+        return Ok(UnlockedVault {
+            vmk: Some(vmk),
+            password: Some(password),
+        });
+    }
+
+    Err(format!(
+        "vault '{}' at '{}' is encrypted and locked — pass --passphrase-stdin, set PYLORA_VAULT_PASSPHRASE, or pass --recipient-key <path>",
+        repository.manifest().name,
+        repository.root().display()
+    ))
+}
+
+/// Open the vault selected by `--vault`, unlocking it when supplied.
+fn open_transfer_vault(
+    vault: Option<&Path>,
+    unlock: &UnlockArgs,
+) -> Result<(VaultRepository, Option<VaultMasterKey>), String> {
+    let root = match vault {
+        Some(path) => path.to_path_buf(),
+        None => default_vault_root()?,
+    };
+    ensure_vault_exists(&root)?;
+    let mut repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    let unlocked = unlock_repository(&mut repository, unlock)?;
+    Ok((repository, unlocked.vmk))
 }
 
 /// Export the selected vault as JSON or CSV, never including secrets.
 fn export_vault(args: &ExportArgs) -> Result<(), String> {
-    let repository = open_transfer_vault(args.vault.as_deref())?;
+    let (repository, vmk) = open_transfer_vault(args.vault.as_deref(), &args.unlock)?;
     let catalog = repository
-        .load_all(None)
+        .load_all(vmk.as_ref())
         .map_err(|error| error.to_string())?;
     let contents = match args.format {
         TransferFormat::Json => export_to_json(&catalog.folders, &catalog.connections)
@@ -931,7 +1568,7 @@ fn export_vault(args: &ExportArgs) -> Result<(), String> {
 
 /// Import a JSON or CSV bundle into the selected vault.
 fn import_vault(args: &ImportArgs) -> Result<ImportReport, String> {
-    let repository = open_transfer_vault(args.vault.as_deref())?;
+    let (repository, vmk) = open_transfer_vault(args.vault.as_deref(), &args.unlock)?;
     let raw = std::fs::read_to_string(&args.file)
         .map_err(|error| format!("failed to read '{}': {error}", args.file.display()))?;
     let bundle = match args.format {
@@ -940,7 +1577,7 @@ fn import_vault(args: &ImportArgs) -> Result<ImportReport, String> {
     }
     .map_err(|error| error.to_string())?;
 
-    import_into_vault(&repository, None, &bundle).map_err(|error| error.to_string())
+    import_into_vault(&repository, vmk.as_ref(), &bundle).map_err(|error| error.to_string())
 }
 
 /// Print the secret-free one-line import summary.
@@ -1025,34 +1662,415 @@ fn reject_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Resolve `<query>` in the selected vault into a validated client argv.
-fn load_launch_spec(args: &ConnectArgs) -> Result<LaunchSpec, String> {
-    let root = match &args.vault {
-        Some(path) => path.clone(),
-        None => default_vault_root()?,
+/// Parsed `pylora vault` operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VaultCommand {
+    Init {
+        path: PathBuf,
+        name: Option<String>,
+        encrypted: bool,
+        passphrase_stdin: bool,
+    },
+    Verify {
+        path: PathBuf,
+    },
+    Sign {
+        path: PathBuf,
+        signer_id: String,
+        key: PathBuf,
+    },
+    RecipientsList {
+        path: PathBuf,
+        unlock: UnlockArgs,
+    },
+    RecipientsAdd {
+        path: PathBuf,
+        recipient_id: String,
+        public_key: PathBuf,
+        unlock: UnlockArgs,
+    },
+    RecipientsRemove {
+        path: PathBuf,
+        recipient_id: String,
+        rotate: bool,
+        unlock: UnlockArgs,
+    },
+}
+
+fn run_vault(args: impl Iterator<Item = String>) -> ExitCode {
+    let command = match parse_vault_args(args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("pylora vault: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    if !root.join("vault.json").is_file() {
-        return Err(format!(
-            "no vault at '{}' — create one in the Pylora app, or pass --vault <path>",
-            root.display()
-        ));
-    }
 
-    let repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
-    if repository.manifest().encrypted {
-        return Err(format!(
-            "vault '{}' at '{}' is encrypted and locked — unlock it in the app, or pass an unencrypted vault with --vault <path>",
-            repository.manifest().name,
-            root.display()
-        ));
+    match execute_vault_command(&command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("pylora vault: {message}");
+            ExitCode::FAILURE
+        }
     }
+}
 
-    let catalog = repository
-        .load_all(None)
-        .map_err(|error| error.to_string())?;
-    let connection = select_connection(&catalog.connections, &args.query)?;
-    let layers = variable_layers(&root, &catalog, connection)?;
-    build_launch_spec(connection, &layers).map_err(|error| error.to_string())
+fn parse_vault_args(mut args: impl Iterator<Item = String>) -> Result<VaultCommand, String> {
+    let action = args
+        .next()
+        .ok_or_else(|| "missing vault subcommand (init, verify, sign, recipients)".to_owned())?;
+    match action.as_str() {
+        "init" => parse_vault_init(args),
+        "verify" => parse_vault_verify(args),
+        "sign" => parse_vault_sign(args),
+        "recipients" => parse_vault_recipients(args),
+        other => Err(format!(
+            "unknown vault subcommand '{other}' (expected init, verify, sign, or recipients)"
+        )),
+    }
+}
+
+fn set_single_path(path: &mut Option<PathBuf>, raw: String, label: &str) -> Result<(), String> {
+    if path.is_some() {
+        return Err(format!("unexpected argument '{raw}' (one {label} only)"));
+    }
+    *path = Some(PathBuf::from(raw));
+    Ok(())
+}
+
+fn parse_vault_init(mut args: impl Iterator<Item = String>) -> Result<VaultCommand, String> {
+    let mut path = None;
+    let mut name = None;
+    let mut encrypted = false;
+    let mut passphrase_stdin = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--name" => name = Some(take_value(&mut args, "--name")?),
+            "--encrypted" => encrypted = true,
+            "--passphrase-stdin" => passphrase_stdin = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => set_single_path(&mut path, other.to_owned(), "path")?,
+        }
+    }
+    if passphrase_stdin && !encrypted {
+        return Err("--passphrase-stdin requires --encrypted".to_owned());
+    }
+    Ok(VaultCommand::Init {
+        path: path.ok_or_else(|| "missing <path>".to_owned())?,
+        name,
+        encrypted,
+        passphrase_stdin,
+    })
+}
+
+fn parse_vault_verify(args: impl Iterator<Item = String>) -> Result<VaultCommand, String> {
+    let mut path = None;
+    for arg in args {
+        match arg.as_str() {
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => set_single_path(&mut path, other.to_owned(), "path")?,
+        }
+    }
+    Ok(VaultCommand::Verify {
+        path: path.ok_or_else(|| "missing <path>".to_owned())?,
+    })
+}
+
+fn parse_vault_sign(mut args: impl Iterator<Item = String>) -> Result<VaultCommand, String> {
+    let mut path = None;
+    let mut signer_id = None;
+    let mut key = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--signer-id" => signer_id = Some(take_value(&mut args, "--signer-id")?),
+            "--key" => key = Some(PathBuf::from(take_value(&mut args, "--key")?)),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => set_single_path(&mut path, other.to_owned(), "path")?,
+        }
+    }
+    let signer_id = signer_id.ok_or_else(|| "missing --signer-id <id>".to_owned())?;
+    if signer_id.trim().is_empty() {
+        return Err("--signer-id must not be empty".to_owned());
+    }
+    Ok(VaultCommand::Sign {
+        path: path.ok_or_else(|| "missing <path>".to_owned())?,
+        signer_id,
+        key: key.ok_or_else(|| "missing --key <keypair.json>".to_owned())?,
+    })
+}
+
+fn parse_vault_recipients(mut args: impl Iterator<Item = String>) -> Result<VaultCommand, String> {
+    let action = args
+        .next()
+        .ok_or_else(|| "missing recipients subcommand (list, add, remove)".to_owned())?;
+    match action.as_str() {
+        "list" => parse_vault_recipients_list(args),
+        "add" => parse_vault_recipients_add(args),
+        "remove" => parse_vault_recipients_remove(args),
+        other => Err(format!(
+            "unknown recipients subcommand '{other}' (expected list, add, or remove)"
+        )),
+    }
+}
+
+fn parse_vault_recipients_list(
+    mut args: impl Iterator<Item = String>,
+) -> Result<VaultCommand, String> {
+    let mut path = None;
+    let mut unlock = UnlockArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--passphrase-stdin" => unlock.passphrase_stdin = true,
+            "--recipient-key" => {
+                unlock.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => set_single_path(&mut path, other.to_owned(), "path")?,
+        }
+    }
+    unlock.validate()?;
+    Ok(VaultCommand::RecipientsList {
+        path: path.ok_or_else(|| "missing <path>".to_owned())?,
+        unlock,
+    })
+}
+
+fn parse_vault_recipients_add(
+    mut args: impl Iterator<Item = String>,
+) -> Result<VaultCommand, String> {
+    let mut path = None;
+    let mut recipient_id = None;
+    let mut public_key = None;
+    let mut unlock = UnlockArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--id" => recipient_id = Some(take_value(&mut args, "--id")?),
+            "--pubkey" => {
+                public_key = Some(PathBuf::from(take_value(&mut args, "--pubkey")?));
+            }
+            "--passphrase-stdin" => unlock.passphrase_stdin = true,
+            "--recipient-key" => {
+                unlock.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => set_single_path(&mut path, other.to_owned(), "path")?,
+        }
+    }
+    unlock.validate()?;
+    Ok(VaultCommand::RecipientsAdd {
+        path: path.ok_or_else(|| "missing <path>".to_owned())?,
+        recipient_id: recipient_id.ok_or_else(|| "missing --id <recipient-id>".to_owned())?,
+        public_key: public_key.ok_or_else(|| "missing --pubkey <pubkey.json>".to_owned())?,
+        unlock,
+    })
+}
+
+fn parse_vault_recipients_remove(
+    mut args: impl Iterator<Item = String>,
+) -> Result<VaultCommand, String> {
+    let mut path = None;
+    let mut recipient_id = None;
+    let mut rotate = false;
+    let mut unlock = UnlockArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--id" => recipient_id = Some(take_value(&mut args, "--id")?),
+            "--rotate" => rotate = true,
+            "--passphrase-stdin" => unlock.passphrase_stdin = true,
+            "--recipient-key" => {
+                unlock.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => set_single_path(&mut path, other.to_owned(), "path")?,
+        }
+    }
+    unlock.validate()?;
+    Ok(VaultCommand::RecipientsRemove {
+        path: path.ok_or_else(|| "missing <path>".to_owned())?,
+        recipient_id: recipient_id.ok_or_else(|| "missing --id <recipient-id>".to_owned())?,
+        rotate,
+        unlock,
+    })
+}
+
+fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
+    match command {
+        VaultCommand::Init {
+            path,
+            name,
+            encrypted,
+            passphrase_stdin,
+        } => {
+            let name = name.clone().unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("default")
+                    .to_owned()
+            });
+            if *encrypted {
+                let password = if *passphrase_stdin {
+                    read_stdin_passphrase()?
+                } else {
+                    env_passphrase()?.ok_or_else(|| {
+                        "vault init --encrypted requires --passphrase-stdin or PYLORA_VAULT_PASSPHRASE"
+                            .to_owned()
+                    })?
+                };
+                VaultRepository::init_encrypted_password(
+                    path,
+                    &name,
+                    &password,
+                    pylora_vault::crypto::Argon2Params::default(),
+                )
+                .map_err(|error| error.to_string())?;
+                println!(
+                    "Initialized encrypted vault '{name}' at '{}'",
+                    path.display()
+                );
+            } else {
+                VaultRepository::init_plaintext(path, &name).map_err(|error| error.to_string())?;
+                println!(
+                    "Initialized plaintext vault '{name}' at '{}'",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        VaultCommand::Verify { path } => {
+            let repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            match repository.manifest_signature_status() {
+                ManifestSignatureStatus::Unsigned => {
+                    println!("Manifest signature: unsigned");
+                }
+                ManifestSignatureStatus::Verified {
+                    signer_id,
+                    public_key_fingerprint,
+                } => {
+                    println!(
+                        "Manifest signature: verified (signer '{signer_id}', key fingerprint {public_key_fingerprint})"
+                    );
+                }
+            }
+            Ok(())
+        }
+        VaultCommand::Sign {
+            path,
+            signer_id,
+            key,
+        } => {
+            let repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            let manifest_path = path.join("vault.json");
+            reject_symlink(&manifest_path)
+                .map_err(|error| format!("cannot read '{}': {error}", manifest_path.display()))?;
+            let manifest_bytes = std::fs::read(&manifest_path)
+                .map_err(|error| format!("cannot read '{}': {error}", manifest_path.display()))?;
+            let signing_key = key_files::SigningSecretKey::from_file(key, signer_id)?;
+            let (public_key, signature) = signing_key.sign_manifest(&manifest_bytes)?;
+            let signed_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let envelope = ManifestSignatureFile {
+                format_version: pylora_vault::crypto::MANIFEST_SIGNATURE_FORMAT_VERSION,
+                vault_id: repository.manifest().vault_id,
+                signer_id: signer_id.clone(),
+                public_key,
+                signature,
+                signed_at,
+            };
+            let contents = to_canonical_json(&envelope).map_err(|error| error.to_string())?;
+            let signature_path = path.join("vault.manifest.sig");
+            write_private_output(&signature_path, contents.as_bytes())
+                .map_err(|error| format!("cannot write '{}': {error}", signature_path.display()))?;
+            println!(
+                "Signed vault manifest for '{}' (signer '{signer_id}')",
+                repository.manifest().name
+            );
+            Ok(())
+        }
+        VaultCommand::RecipientsList { path, unlock } => {
+            let mut repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            let _unlocked = unlock_repository(&mut repository, unlock)?;
+            let recipients = repository
+                .list_recipients()
+                .map_err(|error| error.to_string())?;
+            if recipients.is_empty() {
+                println!("No recipients enrolled.");
+            }
+            for recipient in recipients {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    recipient.recipient_id,
+                    recipient.label,
+                    recipient.key_fingerprint,
+                    recipient.created_at
+                );
+            }
+            Ok(())
+        }
+        VaultCommand::RecipientsAdd {
+            path,
+            recipient_id,
+            public_key,
+            unlock,
+        } => {
+            let public_key = key_files::parse_recipient_public_key(public_key, recipient_id)?;
+            let mut repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            let _unlocked = unlock_repository(&mut repository, unlock)?;
+            repository
+                .add_recipient(recipient_id, &public_key)
+                .map_err(|error| error.to_string())?;
+            println!("Added recipient '{recipient_id}'");
+            Ok(())
+        }
+        VaultCommand::RecipientsRemove {
+            path,
+            recipient_id,
+            rotate,
+            unlock,
+        } => {
+            let mut repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
+            let unlocked = unlock_repository(&mut repository, unlock)?;
+            let has_password_wrap = repository
+                .keyring()
+                .and_then(|keyring| keyring.password_wrap.as_ref())
+                .is_some();
+            if *rotate && has_password_wrap {
+                let password = unlocked.password.as_ref().ok_or_else(|| {
+                    "rotating the VMK on a password-wrapped vault requires --passphrase-stdin or PYLORA_VAULT_PASSPHRASE"
+                        .to_owned()
+                })?;
+                repository
+                    .remove_recipient_with_password(recipient_id, password)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                repository
+                    .remove_recipient(recipient_id, *rotate)
+                    .map_err(|error| error.to_string())?;
+            }
+            if *rotate {
+                println!("Removed recipient '{recipient_id}' and rotated the vault key");
+            } else {
+                println!("Removed recipient '{recipient_id}'");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Pick exactly one connection by UUID, exact (case-insensitive) name, or host.
@@ -1094,24 +2112,6 @@ fn select_connection<'a>(
                 names.join(", ")
             ))
         }
-    }
-}
-
-/// Build the protocol client argv, using the same adapters as the desktop app.
-fn build_launch_spec(
-    connection: &ConnectionEntry,
-    layers: &VariableLayers,
-) -> Result<LaunchSpec, CoreError> {
-    match &connection.protocol {
-        ProtocolKind::Ssh => SshProtocolAdapter.build_launch_spec(connection, layers),
-        ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(connection, layers),
-        ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(connection, layers),
-        ProtocolKind::Serial => Err(CoreError::Adapter(
-            "serial protocol launch is not wired into the CLI yet".to_owned(),
-        )),
-        ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
-            "no launcher adapter for custom protocol '{name}'"
-        ))),
     }
 }
 
@@ -1207,6 +2207,7 @@ fn variable_layers(
     vault_root: &Path,
     catalog: &VaultCatalog,
     connection: &ConnectionEntry,
+    runtime_overrides: &BTreeMap<String, String>,
 ) -> Result<VariableLayers, String> {
     let mut folder_chain = Vec::new();
     let mut cursor = connection.folder_id;
@@ -1237,16 +2238,24 @@ fn variable_layers(
     // per-vault overlay is loaded by vault_id.
     verify_vault_registry(vault_root, catalog)?;
 
-    let overlay = OverlayStore::default_xdg()
-        .ok()
-        .and_then(|store| store.load(catalog.manifest.vault_id).ok().flatten())
-        .unwrap_or_default();
+    let overlay = match OverlayStore::default_xdg() {
+        Ok(store) => store
+            .load_for_vault(catalog.manifest.vault_id, vault_root)
+            .map_err(|error| {
+                format!(
+                    "cannot load local overlay for vault '{}': {error}",
+                    vault_root.display()
+                )
+            })?
+            .unwrap_or_default(),
+        Err(_) => LocalOverlay::default(),
+    };
     Ok(overlay.to_variable_layers(
         shared_defaults,
         &folder_chain,
         &connection.tags,
         connection.id,
-        BTreeMap::new(),
+        runtime_overrides.clone(),
     ))
 }
 
@@ -1445,6 +2454,24 @@ mod tests {
             .map(|value| (*value).to_owned())
             .collect::<Vec<_>>()
             .into_iter()
+    }
+
+    fn connect_args(vault: Option<PathBuf>, dry_run: bool, query: &str) -> ConnectArgs {
+        ConnectArgs {
+            vault,
+            dry_run,
+            query: query.to_owned(),
+            unlock: UnlockArgs::default(),
+            runtime_vars: BTreeMap::new(),
+            baud: None,
+            device: None,
+            rdp_client: None,
+            approve_command: false,
+            auto_login: false,
+            approve_secret_host: false,
+            record: false,
+            log_dir: None,
+        }
     }
 
     #[test]
@@ -2039,12 +3066,8 @@ mod tests {
             .save_connection(&connection, None)
             .expect("save connection");
 
-        let spec = load_launch_spec(&ConnectArgs {
-            vault: Some(root.clone()),
-            dry_run: true,
-            query: "PROD-WEB".to_owned(),
-        })
-        .expect("launch spec");
+        let spec = load_launch_spec(&connect_args(Some(root.clone()), true, "PROD-WEB"))
+            .expect("launch spec");
 
         assert_eq!(spec.program, "ssh");
         assert!(
@@ -2072,12 +3095,8 @@ mod tests {
     #[test]
     fn connect_errors_clearly_for_missing_and_locked_vaults() {
         let missing = temp_vault("missing");
-        let error = load_launch_spec(&ConnectArgs {
-            vault: Some(missing),
-            dry_run: true,
-            query: "anything".to_owned(),
-        })
-        .expect_err("missing vault");
+        let error = load_launch_spec(&connect_args(Some(missing), true, "anything"))
+            .expect_err("missing vault");
         assert!(error.contains("no vault at"), "{error}");
 
         // A locked vault never touches the entity files.
@@ -2090,12 +3109,8 @@ mod tests {
         .expect("manifest");
         std::fs::write(root.join("vault.key.json"), "{}").expect("keyring");
 
-        let error = load_launch_spec(&ConnectArgs {
-            vault: Some(root.clone()),
-            dry_run: true,
-            query: "anything".to_owned(),
-        })
-        .expect_err("locked vault");
+        let error = load_launch_spec(&connect_args(Some(root.clone()), true, "anything"))
+            .expect_err("locked vault");
         assert!(error.contains("encrypted and locked"), "{error}");
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2290,6 +3305,7 @@ mod tests {
                 format: TransferFormat::Csv,
                 vault: Some(PathBuf::from("/tmp/vault")),
                 output: Some(PathBuf::from("/tmp/out.csv")),
+                unlock: UnlockArgs::default(),
             }
         );
 
@@ -2315,6 +3331,7 @@ mod tests {
                 format: TransferFormat::Json,
                 vault: Some(PathBuf::from("/tmp/vault")),
                 file: PathBuf::from("/tmp/bundle.json"),
+                unlock: UnlockArgs::default(),
             }
         );
     }
@@ -2392,6 +3409,7 @@ mod tests {
                 format,
                 vault: Some(source_root.clone()),
                 output: Some(export_path.clone()),
+                unlock: UnlockArgs::default(),
             })
             .expect("export vault");
 
@@ -2407,6 +3425,7 @@ mod tests {
                 format,
                 vault: Some(target_root.clone()),
                 file: export_path,
+                unlock: UnlockArgs::default(),
             })
             .expect("import vault");
             assert_eq!(
@@ -2450,6 +3469,7 @@ mod tests {
             format: TransferFormat::Json,
             vault: Some(root.clone()),
             output: Some(output.clone()),
+            unlock: UnlockArgs::default(),
         })
         .expect("export vault");
 
@@ -2461,5 +3481,389 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn parses_connect_runtime_vars_and_launch_options() {
+        let parsed = parse_connect_args(args(&[
+            "--vault",
+            "/tmp/vault",
+            "--dry-run",
+            "--passphrase-stdin",
+            "--var",
+            "user=alice",
+            "--var=host=prod.internal",
+            "--baud",
+            "57600",
+            "--device",
+            "/dev/ttyUSB7",
+            "--rdp-client",
+            "freerdp",
+            "--approve-command",
+            "--auto-login",
+            "--approve-secret-host",
+            "--record",
+            "--log-dir",
+            "/tmp/logs",
+            "prod-web",
+        ]))
+        .expect("parse");
+
+        assert!(parsed.dry_run);
+        assert!(parsed.unlock.passphrase_stdin);
+        assert_eq!(
+            parsed.runtime_vars,
+            BTreeMap::from([
+                ("host".to_owned(), "prod.internal".to_owned()),
+                ("user".to_owned(), "alice".to_owned()),
+            ])
+        );
+        assert_eq!(parsed.baud, Some(57_600));
+        assert_eq!(parsed.device.as_deref(), Some("/dev/ttyUSB7"));
+        assert_eq!(parsed.rdp_client, Some(RdpClientKind::FreeRdp));
+        assert!(parsed.approve_command);
+        assert!(parsed.auto_login);
+        assert!(parsed.approve_secret_host);
+        assert!(parsed.record);
+        assert_eq!(parsed.log_dir, Some(PathBuf::from("/tmp/logs")));
+        assert_eq!(parsed.query, "prod-web");
+    }
+
+    #[test]
+    fn rejects_bad_connect_var_baud_rdp_and_unlock_combinations() {
+        let error =
+            parse_connect_args(args(&["--var", "missing-equals", "host"])).expect_err("bad var");
+        assert!(error.contains("invalid --var 'missing-equals'"), "{error}");
+
+        let error = parse_connect_args(args(&["--var", "=value", "host"])).expect_err("empty key");
+        assert!(error.contains("expected a non-empty KEY=VALUE"), "{error}");
+
+        let error = parse_connect_args(args(&["--baud", "0", "host"])).expect_err("zero baud");
+        assert!(error.contains("invalid --baud '0'"), "{error}");
+
+        let error =
+            parse_connect_args(args(&["--rdp-client", "vnc", "host"])).expect_err("bad rdp client");
+        assert!(error.contains("invalid --rdp-client 'vnc'"), "{error}");
+
+        let error = parse_connect_args(args(&[
+            "--passphrase-stdin",
+            "--recipient-key",
+            "/tmp/key.json",
+            "host",
+        ]))
+        .expect_err("both unlock modes");
+        assert!(error.contains("not both"), "{error}");
+
+        assert_eq!(
+            parse_rdp_client("mstsc").expect("mstsc"),
+            RdpClientKind::Mstsc
+        );
+        assert_eq!(parse_rdp_client("auto").expect("auto"), RdpClientKind::Auto);
+        assert_eq!(
+            parse_rdp_client("remmina").expect("remmina"),
+            RdpClientKind::Remmina
+        );
+    }
+
+    #[test]
+    fn parses_discover_and_vault_subcommands() {
+        assert_eq!(
+            parse_discover_args(args(&["--serial", "--all"])).expect("serial discover"),
+            DiscoverArgs {
+                serial: true,
+                all: true
+            }
+        );
+        assert!(parse_discover_args(args(&["--all"])).is_err());
+        assert!(
+            parse_discover_args(args(&["--serial"]))
+                .expect("serial")
+                .serial
+        );
+
+        assert_eq!(
+            parse_vault_args(args(&[
+                "init",
+                "/tmp/new-vault",
+                "--name",
+                "team",
+                "--encrypted",
+                "--passphrase-stdin"
+            ]))
+            .expect("vault init"),
+            VaultCommand::Init {
+                path: PathBuf::from("/tmp/new-vault"),
+                name: Some("team".to_owned()),
+                encrypted: true,
+                passphrase_stdin: true,
+            }
+        );
+
+        assert_eq!(
+            parse_vault_args(args(&[
+                "sign",
+                "/tmp/vault",
+                "--signer-id",
+                "alice",
+                "--key",
+                "/tmp/alice.json"
+            ]))
+            .expect("vault sign"),
+            VaultCommand::Sign {
+                path: PathBuf::from("/tmp/vault"),
+                signer_id: "alice".to_owned(),
+                key: PathBuf::from("/tmp/alice.json"),
+            }
+        );
+
+        assert_eq!(
+            parse_vault_args(args(&[
+                "recipients",
+                "add",
+                "/tmp/vault",
+                "--id",
+                "bob",
+                "--pubkey",
+                "/tmp/bob.json",
+                "--passphrase-stdin"
+            ]))
+            .expect("recipients add"),
+            VaultCommand::RecipientsAdd {
+                path: PathBuf::from("/tmp/vault"),
+                recipient_id: "bob".to_owned(),
+                public_key: PathBuf::from("/tmp/bob.json"),
+                unlock: UnlockArgs {
+                    passphrase_stdin: true,
+                    recipient_key: None,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_vault_args(args(&[
+                "recipients",
+                "remove",
+                "/tmp/vault",
+                "--id",
+                "bob",
+                "--rotate"
+            ]))
+            .expect("recipients remove"),
+            VaultCommand::RecipientsRemove {
+                path: PathBuf::from("/tmp/vault"),
+                recipient_id: "bob".to_owned(),
+                rotate: true,
+                unlock: UnlockArgs::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn runtime_var_overrides_win_when_building_launch_spec() {
+        let root = temp_vault("runtime-var");
+        let repository = VaultRepository::init_plaintext(&root, "team").expect("init vault");
+        let folder = FolderEntry {
+            id: Uuid::new_v4(),
+            name: "prod".to_owned(),
+            parent_id: None,
+            sort_order: 0,
+            defaults: BTreeMap::from([("user".to_owned(), "shared".to_owned())]),
+        };
+        repository.save_folder(&folder, None).expect("save folder");
+        let mut connection = vault_connection("prod-web", "web.example.com");
+        connection.folder_id = Some(folder.id);
+        connection.username = Some("{{ user }}".to_owned());
+        repository
+            .save_connection(&connection, None)
+            .expect("save connection");
+
+        let mut args = connect_args(Some(root.clone()), true, "prod-web");
+        args.runtime_vars
+            .insert("user".to_owned(), "cli-override".to_owned());
+        let spec = load_launch_spec(&args).expect("spec");
+        assert_eq!(
+            spec.args.last().map(String::as_str),
+            Some("cli-override@web.example.com")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serial_overrides_apply_to_serial_spec() {
+        let mut connection = vault_connection("console", "/dev/ttyUSB0");
+        connection.protocol = ProtocolKind::Serial;
+        connection.host = String::new();
+        connection.serial = Some(pylora_core::SerialConfig {
+            device: "/dev/ttyUSB0".to_owned(),
+            baud_rate: 115_200,
+            ..pylora_core::SerialConfig::default()
+        });
+        let args = ConnectArgs {
+            baud: Some(57_600),
+            device: Some("/dev/ttyUSB7".to_owned()),
+            ..connect_args(None, true, "console")
+        };
+        apply_connect_overrides(&mut connection, &args).expect("overrides");
+        let config = connection.serial.as_ref().expect("serial config");
+        assert_eq!(config.baud_rate, 57_600);
+        assert_eq!(config.device, "/dev/ttyUSB7");
+
+        let spec = SerialProtocolAdapter::with_binary("tio")
+            .build_launch_spec(&connection, &VariableLayers::default())
+            .expect("serial spec");
+        assert_eq!(
+            spec.args,
+            [
+                "--baudrate",
+                "57600",
+                "--databits",
+                "8",
+                "--parity",
+                "none",
+                "--stopbits",
+                "1",
+                "--flow",
+                "none",
+                "--",
+                "/dev/ttyUSB7",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn approve_command_gates_proxy_and_custom_commands() {
+        let root = temp_vault("approvals");
+        let repository = VaultRepository::init_plaintext(&root, "team").expect("init vault");
+        let mut ssh = vault_connection("proxy-host", "example.com");
+        ssh.proxy_command = Some("nc %h %p".to_owned());
+        repository.save_connection(&ssh, None).expect("save ssh");
+        let mut custom = vault_connection("custom-host", "example.com");
+        custom.protocol = ProtocolKind::Custom("custom".to_owned());
+        custom.custom_command = Some(vec!["echo".to_owned(), "hello".to_owned()]);
+        repository
+            .save_connection(&custom, None)
+            .expect("save custom");
+
+        let denied = load_launch_spec(&connect_args(Some(root.clone()), true, "proxy-host"))
+            .expect_err("proxy_command requires approval");
+        assert!(
+            denied.contains("untrusted proxy-command requires explicit approval"),
+            "{denied}"
+        );
+
+        let mut approved = connect_args(Some(root.clone()), true, "proxy-host");
+        approved.approve_command = true;
+        let spec = load_launch_spec(&approved).expect("approved proxy spec");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ProxyCommand=nc %h %p"]),
+            "{:?}",
+            spec.args
+        );
+
+        let denied = load_launch_spec(&connect_args(Some(root.clone()), true, "custom-host"))
+            .expect_err("custom requires approval");
+        assert!(
+            denied.contains("untrusted custom-command requires explicit approval"),
+            "{denied}"
+        );
+
+        let mut approved = connect_args(Some(root.clone()), true, "custom-host");
+        approved.approve_command = true;
+        let spec = load_launch_spec(&approved).expect("approved custom spec");
+        assert_eq!(spec.program, "echo");
+        assert_eq!(spec.args, ["hello".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct StubSecretProvider;
+
+    impl SecretProvider for StubSecretProvider {
+        fn scheme(&self) -> &'static str {
+            "stub"
+        }
+
+        fn resolve(&self, secret_ref: &SecretRef) -> Result<SecretString, CoreError> {
+            Ok(SecretString::from(secret_ref.as_uri()))
+        }
+    }
+
+    #[test]
+    fn auto_login_resolution_skips_ssh_agent_and_resolves_local_vars() {
+        let mut connection = vault_connection("prod", "example.com");
+        connection.secret_ref = Some(SecretRef::SshAgent("id_ed25519".to_owned()));
+        assert!(
+            resolve_auto_login_secret(&connection, &VariableLayers::default(), &StubSecretProvider)
+                .expect("agent is key auth")
+                .is_none()
+        );
+
+        connection.secret_ref = Some(SecretRef::Variable("prod.password".to_owned()));
+        let layers = VariableLayers {
+            local_scope_vars: BTreeMap::from([(
+                "prod.password".to_owned(),
+                "keychain://pylora/prod-web".to_owned(),
+            )]),
+            ..VariableLayers::default()
+        };
+        let resolved = resolve_auto_login_secret(&connection, &layers, &StubSecretProvider)
+            .expect("resolve var")
+            .expect("secret");
+        assert_eq!(secret_expose(&resolved), "keychain://pylora/prod-web");
+
+        // Shared defaults are never allowed to supply a secret binding.
+        let layers = VariableLayers {
+            shared_defaults: BTreeMap::from([(
+                "prod.password".to_owned(),
+                "keychain://pylora/prod-web".to_owned(),
+            )]),
+            ..VariableLayers::default()
+        };
+        assert!(resolve_auto_login_secret(&connection, &layers, &StubSecretProvider).is_err());
+    }
+
+    fn secret_expose(secret: &SecretString) -> &str {
+        use secrecy::ExposeSecret as _;
+        secret.expose_secret()
+    }
+
+    #[test]
+    fn record_wrapper_keeps_inner_command_after_terminator() {
+        let root = temp_vault("record-wrap");
+        let repository = VaultRepository::init_plaintext(&root, "team").expect("init vault");
+        let connection = vault_connection("prod-web", "web.example.com");
+        let inner = LaunchSpec {
+            program: "ssh".to_owned(),
+            args: vec!["--".to_owned(), "alice@web.example.com".to_owned()],
+            env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+        };
+        let log_dir = root.join("logs");
+        let wrapped = wrap_spec_for_recording(
+            &inner,
+            &connection,
+            &root,
+            repository.manifest().vault_id,
+            Some(&log_dir),
+        )
+        .expect("wrap");
+        assert!(wrapped.args.iter().any(|arg| arg == "--cast"));
+        assert!(wrapped.args.iter().any(|arg| arg == "--log-dir"));
+        let terminator = wrapped
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("terminator");
+        assert_eq!(
+            wrapped.args[terminator + 1..].to_vec(),
+            ["ssh", "--", "alice@web.example.com"].map(str::to_owned)
+        );
+        assert_eq!(
+            wrapped.env.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
