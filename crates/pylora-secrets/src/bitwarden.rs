@@ -9,14 +9,17 @@
 //! or `bw://<item>/<custom-field>`.
 
 use std::io::ErrorKind;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 use serde::Deserialize;
 
-use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry, secret_from_stdout};
+use crate::{
+    COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout,
+    secret_from_stdout,
+};
 
 const DEFAULT_BINARY: &str = "bw";
 
@@ -99,8 +102,8 @@ impl BitwardenProvider {
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("status").stdin(Stdio::null());
-        let output = match output_with_busy_retry(&mut cmd) {
+        cmd.arg("status");
+        let output = match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return ProviderStatus::CliMissing {
@@ -176,8 +179,8 @@ impl BitwardenProvider {
     /// Run `bw` with an argv array and detached stdin.
     fn run(&self, args: &[&str]) -> Result<Output, CoreError> {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(args).stdin(Stdio::null());
-        output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
+        cmd.args(args);
+        run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
             ErrorKind::NotFound => {
                 CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
             }

@@ -10,13 +10,13 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
-use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry};
+use crate::{COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout};
 
 const DEFAULT_BINARY: &str = "pass";
 const STORE_DIR_ENV: &str = "PASSWORD_STORE_DIR";
@@ -174,8 +174,8 @@ impl PassProvider {
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("version").stdin(Stdio::null());
-        match output_with_busy_retry(&mut cmd) {
+        cmd.arg("version");
+        match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) if output.status.success() => ProviderStatus::Connected {
                 detail: "pass store ready".to_owned(),
             },
@@ -202,13 +202,14 @@ impl SecretProvider for PassProvider {
         let entry = pass_entry(secret_ref)?;
 
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["show", "--", entry]).stdin(Stdio::null());
-        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => {
-                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-            }
-            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-        })?;
+        cmd.args(["show", "--", entry]);
+        let output =
+            run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })?;
 
         if !output.status.success() {
             return Err(CoreError::SecretNotFound {

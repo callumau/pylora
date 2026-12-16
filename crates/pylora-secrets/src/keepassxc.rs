@@ -7,12 +7,14 @@
 //! `keepassxc://<db_path>#<entry>`.
 
 use std::io::ErrorKind;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, output_with_busy_retry, secret_from_stdout};
+use crate::{
+    COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, run_with_timeout, secret_from_stdout,
+};
 
 const DEFAULT_BINARY: &str = "keepassxc-cli";
 
@@ -55,8 +57,8 @@ impl KeePassXcProvider {
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("--version").stdin(Stdio::null());
-        match output_with_busy_retry(&mut cmd) {
+        cmd.arg("--version");
+        match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) if output.status.success() => ProviderStatus::Connected {
                 detail: "KeePassXC CLI ready".to_owned(),
             },
@@ -83,14 +85,14 @@ impl SecretProvider for KeePassXcProvider {
         let (database, entry) = keepassxc_parts(secret_ref)?;
 
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["show", "-s", "-a", "Password", "--", database, entry])
-            .stdin(Stdio::null());
-        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => {
-                CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
-            }
-            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-        })?;
+        cmd.args(["show", "-s", "-a", "Password", "--", database, entry]);
+        let output =
+            run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })?;
 
         if !output.status.success() {
             return Err(CoreError::SecretNotFound {

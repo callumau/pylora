@@ -131,6 +131,12 @@ impl SecretProvider for MemoryMockProvider {
 /// Per-stream cap on captured CLI output (16 MiB).
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Timeout for short provider status/probe subprocesses.
+pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout for provider catalog listings and secret resolution subprocesses.
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Retry `operation` while it fails with
 /// [`io::ErrorKind::ExecutableFileBusy`] (`ETXTBSY`), up to 5 retries with
 /// `10ms * attempt` backoff.
@@ -157,29 +163,33 @@ fn retry_executable_busy<T>(mut operation: impl FnMut() -> io::Result<T>) -> io:
     }
 }
 
-/// Run `cmd`, retrying briefly on [`io::ErrorKind::ExecutableFileBusy`]
-/// (`ETXTBSY`). See [`retry_executable_busy`].
-pub(crate) fn output_with_busy_retry(cmd: &mut Command) -> io::Result<Output> {
-    retry_executable_busy(|| cmd.output())
-}
-
 /// Run `cmd` with detached stdin and piped stdout/stderr, bounded by `timeout`.
 ///
-/// Stdout and stderr are drained on two short-lived reader threads (each
-/// capped at [`MAX_OUTPUT_BYTES`]) so a CLI emitting more than a pipe buffer
-/// can never deadlock against a parent that is only polling `try_wait`. On
-/// timeout the child is killed and reaped and a [`io::ErrorKind::TimedOut`]
-/// error with a secret-free message is returned without joining the reader
-/// threads (a grandchild may still hold a pipe open): provider CLIs that
-/// block on an interactive sign-in prompt are reported rather than hanging
-/// the launch (or the GUI provider probe) forever.
+/// Spawns retry briefly on [`io::ErrorKind::ExecutableFileBusy`] (`ETXTBSY`),
+/// see [`retry_executable_busy`]. Stdout and stderr are drained on two
+/// short-lived reader threads (each capped at [`MAX_OUTPUT_BYTES`]) so a CLI
+/// emitting more than a pipe buffer can never deadlock against a parent that
+/// is only polling `try_wait`. On timeout the child is killed and reaped and a
+/// [`io::ErrorKind::TimedOut`] error with a secret-free message is returned
+/// without joining the reader threads (a grandchild may still hold a pipe
+/// open): provider CLIs that block on an interactive sign-in prompt are
+/// reported rather than hanging the launch (or the GUI provider probe)
+/// forever.
 pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, io::Error> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = retry_executable_busy(|| cmd.spawn())?;
-    let stdout_pipe = child.stdout.take().expect("stdout was piped");
-    let stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let Some(stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("secret provider stdout was not piped"));
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("secret provider stderr was not piped"));
+    };
     let stdout_thread = thread::spawn(move || {
         let mut buffer = Vec::new();
         stdout_pipe
@@ -326,6 +336,23 @@ mod tests {
     fn run_with_timeout_kills_a_hanging_command() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
+        let started = Instant::now();
+        let error =
+            run_with_timeout(&mut cmd, Duration::from_millis(120)).expect_err("must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_kills_a_hanging_mock_cli_script() {
+        let temp = test_support::TempDir::new("timeout-script");
+        let script = test_support::mock_cli(temp.path(), "hang", "exec sleep 30\n");
+        let mut cmd = Command::new(script);
         let started = Instant::now();
         let error =
             run_with_timeout(&mut cmd, Duration::from_millis(120)).expect_err("must time out");

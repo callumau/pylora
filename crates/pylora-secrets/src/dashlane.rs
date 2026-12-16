@@ -8,7 +8,6 @@
 
 use std::io::ErrorKind;
 use std::process::{Command, Output};
-use std::time::Duration;
 
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
@@ -16,12 +15,11 @@ use secrecy::zeroize::Zeroizing;
 use serde::Deserialize;
 
 use crate::{
-    ProviderStatus, SecretCatalogItem, run_with_timeout, secret_from_stdout, split_validated_path,
+    COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout,
+    secret_from_stdout, split_validated_path,
 };
 
 const DEFAULT_BINARY: &str = "dcli";
-const TIMEOUT: Duration = Duration::from_secs(10);
-const STATUS_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Substrings in `dcli` output that mean "installed but not authenticated".
 const LOCKED_HINTS: [&str; 6] = [
@@ -173,7 +171,7 @@ impl DashlaneProvider {
     fn run(&self, args: &[&str]) -> Result<Output, CoreError> {
         let mut cmd = Command::new(&self.binary);
         cmd.args(args);
-        run_with_timeout(&mut cmd, TIMEOUT).map_err(|error| match error.kind() {
+        run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
             ErrorKind::NotFound => {
                 CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
             }
