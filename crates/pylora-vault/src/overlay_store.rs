@@ -351,6 +351,22 @@ impl OverlayStore {
         Ok(final_path)
     }
 
+    /// Read `vault_id`'s overlay after enforcing that the overlay store sits
+    /// outside `vault_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::OverlayInsideVault`] when the store is inside
+    /// `vault_root`, plus the errors documented on [`Self::load`].
+    pub fn load_for_vault(
+        &self,
+        vault_id: Uuid,
+        vault_root: &Path,
+    ) -> Result<Option<LocalOverlay>, VaultError> {
+        self.assert_outside_vault(vault_root)?;
+        self.load(vault_id)
+    }
+
     /// Read `vault_id`'s overlay, or `None` when no overlay has been saved yet.
     ///
     /// # Errors
@@ -751,7 +767,7 @@ pub(crate) fn reject_if_symlink(path: &Path) -> Result<(), VaultError> {
 
 /// Canonicalise `path`, resolving the deepest existing ancestor and re-applying
 /// the components that do not exist yet.
-fn normalize(path: &Path) -> Result<PathBuf, VaultError> {
+pub(crate) fn normalize(path: &Path) -> Result<PathBuf, VaultError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
