@@ -136,6 +136,26 @@ impl SecretRedactor {
         String::from_utf8_lossy(&output).into_owned()
     }
 
+    /// Redact command-line arguments using this redactor's registered known
+    /// secrets plus the built-in patterns.
+    ///
+    /// Each argument is redacted independently so a PEM state left open in
+    /// one argument cannot affect the next.
+    #[must_use]
+    pub fn redact_argv(&self, argv: &[String]) -> Vec<String> {
+        argv.iter()
+            .map(|argument| {
+                let mut fresh = Self {
+                    known_secrets: self.known_secrets.clone(),
+                    in_pem_block: false,
+                    pem_suppressed_bytes: 0,
+                    pending: Vec::new(),
+                };
+                fresh.redact_str(argument)
+            })
+            .collect()
+    }
+
     /// Redact a streaming PTY chunk, buffering a trailing partial line.
     ///
     /// Only complete lines are emitted (plus the pending fragment when it

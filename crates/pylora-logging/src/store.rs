@@ -39,13 +39,39 @@ pub const LOG_TRUNCATED_MARKER: &[u8] = b"[LOG_TRUNCATED: session size limit rea
 pub struct SessionLogOptions {
     /// Maximum input bytes accepted for one session; `None` is unlimited.
     pub max_session_bytes: Option<u64>,
+    /// Also redact the `.raw` stream (default `false`: `.raw` is lossless).
+    pub redact_raw: bool,
+    /// Optional command argv recorded (redacted) in `meta.json`.
+    pub argv: Vec<String>,
 }
 
 impl Default for SessionLogOptions {
     fn default() -> Self {
         Self {
             max_session_bytes: Some(DEFAULT_MAX_SESSION_BYTES),
+            redact_raw: false,
+            argv: Vec::new(),
         }
+    }
+}
+
+impl SessionLogOptions {
+    /// Builder form of the `redact_raw` flag.
+    #[must_use]
+    pub fn with_redact_raw(mut self, redact_raw: bool) -> Self {
+        self.redact_raw = redact_raw;
+        self
+    }
+
+    /// Builder form of the recorded command argv.
+    #[must_use]
+    pub fn with_argv<I, S>(mut self, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.argv = argv.into_iter().map(Into::into).collect();
+        self
     }
 }
 
@@ -91,6 +117,9 @@ pub struct LogSettings {
     /// Scrub known secrets and token/password patterns from every artifact.
     #[serde(default = "default_true")]
     pub redact_secrets: bool,
+    /// Also redact the lossless `.raw` stream; off by default.
+    #[serde(default)]
+    pub redact_raw: bool,
 }
 
 impl LogSettings {
@@ -112,6 +141,7 @@ impl Default for LogSettings {
             enable_cast: false,
             filename_template: default_filename_template(),
             redact_secrets: true,
+            redact_raw: false,
         }
     }
 }
@@ -262,7 +292,8 @@ pub struct SessionLogPaths {
 /// Non-secret metadata recorded next to a session's log artifacts.
 ///
 /// Written to `<session-id>.meta.json` (`0600`) when a session finishes. It
-/// never carries transcript contents, argv, environment, or secrets.
+/// never carries transcript contents, environment, or secrets; `argv` is
+/// redacted before it reaches disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMetadata {
     /// Session identifier shared by the session's artifacts.
@@ -276,6 +307,9 @@ pub struct SessionMetadata {
     /// Exit code reported by the recorded child, absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Command argv (secrets redacted), omitted when not recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
     /// Size of the `.log` artifact in bytes (`0` when not stored).
     pub clean_log_bytes: u64,
     /// Size of the `.raw` artifact in bytes (`0` when not stored).
@@ -315,15 +349,43 @@ pub struct SessionLogSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLogStore {
     base_dir: PathBuf,
+    layout: LogFolderLayout,
 }
 
 impl SessionLogStore {
-    /// Use `base_dir` as the log root.
+    /// Use `base_dir` as the log root with the default [`LogFolderLayout`].
     #[must_use]
     pub fn new(base_dir: impl Into<PathBuf>) -> Self {
         Self {
             base_dir: base_dir.into(),
+            layout: LogFolderLayout::default(),
         }
+    }
+
+    /// Use `base_dir` as the log root with an explicit directory layout.
+    #[must_use]
+    pub fn with_layout(base_dir: impl Into<PathBuf>, layout: LogFolderLayout) -> Self {
+        Self {
+            base_dir: base_dir.into(),
+            layout,
+        }
+    }
+
+    /// Use `base_dir` and the layout from `settings`.
+    #[must_use]
+    pub fn with_settings(base_dir: impl Into<PathBuf>, settings: &LogSettings) -> Self {
+        Self::with_layout(base_dir, settings.layout)
+    }
+
+    /// Directory layout used by [`Self::create_session`].
+    #[must_use]
+    pub fn layout(&self) -> LogFolderLayout {
+        self.layout
+    }
+
+    /// Change the directory layout used by [`Self::create_session`].
+    pub fn set_layout(&mut self, layout: LogFolderLayout) {
+        self.layout = layout;
     }
 
     /// Resolve the platform state directory for session logs.
@@ -426,7 +488,7 @@ impl SessionLogStore {
             vault_root,
             vault_id,
             session_id,
-            LogFolderLayout::Flat,
+            self.layout,
             enable_cast,
             cols,
             rows,
@@ -609,6 +671,8 @@ impl SessionLogStore {
             cast_path = Some(path);
         }
 
+        let width = if cols == 0 { 80 } else { usize::from(cols) };
+        let height = if rows == 0 { 24 } else { usize::from(rows) };
         Ok(SessionLogWriter {
             session_id: session_id.to_owned(),
             raw_path,
@@ -618,10 +682,13 @@ impl SessionLogStore {
             raw,
             clean,
             cast,
+            cast_utf8: Vec::new(),
             line_buf: Vec::new(),
-            cleaner: VtCleaner::new(),
+            cleaner: VtCleaner::with_size(width, height).with_streaming(true),
             redactor: Some(SecretRedactor::new()),
             clean_redactor: Some(SecretRedactor::new()),
+            redact_raw: options.redact_raw,
+            argv: options.argv.clone(),
             max_session_bytes: options.max_session_bytes,
             session_bytes: 0,
             truncated: false,
@@ -642,6 +709,29 @@ impl SessionLogStore {
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
     }
+
+    /// List sessions across the store after asserting the log root is outside
+    /// `vault_root` (when supplied).
+    ///
+    /// Symlinks anywhere in the log tree are rejected rather than followed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::LogInsideVault`] when the log root sits inside
+    /// `vault_root`, and [`LoggingError::Io`] when listing fails or encounters
+    /// a symlink.
+    pub fn list_sessions_outside_vault(
+        &self,
+        vault_root: Option<&Path>,
+    ) -> Result<Vec<SessionLogSummary>, LoggingError> {
+        if let Some(vault_root) = vault_root {
+            self.assert_outside_vault(vault_root)?;
+        }
+        let mut sessions = Vec::new();
+        collect_sessions(&self.base_dir, 0, &mut sessions)?;
+        sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
+        Ok(sessions)
+    }
 }
 
 /// Streaming writer for one session's raw, clean, cast, and metadata artifacts.
@@ -655,15 +745,21 @@ pub struct SessionLogWriter {
     raw: Option<BufWriter<File>>,
     clean: Option<BufWriter<File>>,
     cast: Option<BufWriter<File>>,
+    /// Pending incomplete UTF-8 bytes for the next asciicast event.
+    cast_utf8: Vec<u8>,
     /// Reused per-chunk line scratch space so huge dumps stay O(1) in memory.
     line_buf: Vec<String>,
     cleaner: VtCleaner,
-    /// Scrubs secrets before any artifact sees the bytes.
+    /// Streaming redactor for `.log`/`.cast` (and `.raw` when `redact_raw`).
     redactor: Option<SecretRedactor>,
     /// Dedicated redactor for clean-line defense in depth, kept separate
-    /// from the raw stream redactor so re-redacting a cleaned line can
+    /// from the stream redactor so re-redacting a cleaned line can
     /// never corrupt the stream redactor's PEM-block state.
     clean_redactor: Option<SecretRedactor>,
+    /// Whether the `.raw` stream is also redacted (default false: lossless).
+    redact_raw: bool,
+    /// Command argv recorded (redacted) in `meta.json`.
+    argv: Vec<String>,
     /// Per-session input byte cap; `None` is unlimited.
     max_session_bytes: Option<u64>,
     /// Input bytes accepted so far toward `max_session_bytes`.
@@ -697,6 +793,42 @@ impl SessionLogWriter {
     /// Apply [`SessionLogOptions`] to this writer.
     pub fn set_session_options(&mut self, options: &SessionLogOptions) {
         self.max_session_bytes = options.max_session_bytes;
+        self.redact_raw = options.redact_raw;
+        if !options.argv.is_empty() {
+            self.argv.clone_from(&options.argv);
+        }
+    }
+
+    /// Record command argv for `meta.json` (redacted before writing).
+    pub fn set_argv<I, S>(&mut self, argv: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.argv = argv.into_iter().map(Into::into).collect();
+    }
+
+    /// Builder form of [`Self::set_argv`].
+    #[must_use]
+    pub fn with_argv<I, S>(mut self, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_argv(argv);
+        self
+    }
+
+    /// Toggle redaction of the `.raw` stream (default false: lossless raw).
+    pub fn set_redact_raw(&mut self, redact_raw: bool) {
+        self.redact_raw = redact_raw;
+    }
+
+    /// Builder form of [`Self::set_redact_raw`].
+    #[must_use]
+    pub fn with_redact_raw(mut self, redact_raw: bool) -> Self {
+        self.redact_raw = redact_raw;
+        self
     }
 
     /// Builder form of [`Self::set_max_session_bytes`].
@@ -719,10 +851,10 @@ impl SessionLogWriter {
 
     /// Append one chunk of PTY stdout to every enabled artifact.
     ///
-    /// The chunk is redacted once via the streaming redactor (so a secret
-    /// split across chunks is reassembled first), before it reaches
-    /// `.raw`, `.log`, or `.cast`, so all three artifacts agree. Chunks
-    /// beyond the per-session byte cap are dropped after a single
+    /// `.raw` receives the exact chunk bytes by default (lossless); `.log`
+    /// and `.cast` receive the streaming-redacted bytes so a secret split
+    /// across chunks is reassembled first. Set `redact_raw` to redact `.raw`
+    /// too. Chunks beyond the per-session byte cap are dropped after a single
     /// [`LOG_TRUNCATED_MARKER`] line.
     ///
     /// # Errors
@@ -742,36 +874,76 @@ impl SessionLogWriter {
                 .as_mut()
                 .map(|redactor| redactor.flush_stream());
             if let Some(flushed) = flushed.filter(|flushed| !flushed.is_empty()) {
-                self.write_sink_bytes(&flushed)?;
+                self.write_redacted_sinks_with_raw(&flushed)?;
             }
-            self.write_sink_bytes(LOG_TRUNCATED_MARKER)?;
+            self.write_raw_bytes(LOG_TRUNCATED_MARKER)?;
+            self.write_redacted_sinks(LOG_TRUNCATED_MARKER)?;
             self.truncated = true;
             return self.flush();
         }
         self.session_bytes = accepted;
 
+        if !self.redact_raw {
+            self.write_raw_bytes(bytes)?;
+        }
         let redacted = self
             .redactor
             .as_mut()
             .map(|redactor| redactor.redact_stream_chunk(bytes));
-        let bytes = redacted.as_deref().unwrap_or(bytes);
+        let rendered = redacted.as_deref().unwrap_or(bytes);
+        if self.redact_raw {
+            self.write_raw_bytes(rendered)?;
+        }
         // Even when the streaming redactor buffered a partial line (empty
         // output), still emit the per-chunk cast event for this chunk.
-        self.write_sink_bytes(bytes)?;
+        self.write_redacted_sinks(rendered)?;
         self.flush()
     }
 
-    /// Write already-redacted bytes to the raw, clean, and cast sinks.
-    fn write_sink_bytes(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
+    fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
         if let Some(raw) = self.raw.as_mut() {
             raw.write_all(bytes)?;
         }
+        Ok(())
+    }
+
+    fn write_redacted_sinks_with_raw(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
+        if self.redact_raw {
+            self.write_raw_bytes(bytes)?;
+        }
+        self.write_redacted_sinks(bytes)
+    }
+
+    /// Write redacted bytes to the clean and cast sinks (and raw when redacted
+    /// raw is enabled, handled by the caller).
+    fn write_redacted_sinks(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
         if self.clean.is_some() {
             self.cleaner.process(bytes, &mut self.line_buf);
             self.write_clean_lines()?;
         }
+        let cast_text = if self.cast.is_some() {
+            self.cast_utf8.extend_from_slice(bytes);
+            Some(extract_valid_utf8(&mut self.cast_utf8, false))
+        } else {
+            None
+        };
+        if let Some(text) = cast_text
+            && let Some(cast) = self.cast.as_mut()
+        {
+            let event = serde_json::to_string(&text)?;
+            let elapsed = self.started.elapsed().as_secs_f64();
+            writeln!(cast, "[{elapsed}, \"o\", {event}]")?;
+        }
+        Ok(())
+    }
+
+    fn write_cast_final_utf8(&mut self) -> Result<(), LoggingError> {
+        if self.cast_utf8.is_empty() || self.cast.is_none() {
+            return Ok(());
+        }
+        let text = extract_valid_utf8(&mut self.cast_utf8, true);
         if let Some(cast) = self.cast.as_mut() {
-            let event = serde_json::to_string(&String::from_utf8_lossy(bytes))?;
+            let event = serde_json::to_string(&text)?;
             let elapsed = self.started.elapsed().as_secs_f64();
             writeln!(cast, "[{elapsed}, \"o\", {event}]")?;
         }
@@ -815,8 +987,8 @@ impl SessionLogWriter {
     /// Flush every sink, write `meta.json`, and summarize the session.
     ///
     /// `meta.json` records the session id, wall-clock start and finish times,
-    /// duration, `exit_code` (when known), and the artifact byte sizes. It
-    /// never contains transcript bytes, argv, environment, or secrets.
+    /// duration, `exit_code` (when known), redacted argv (when supplied), and
+    /// the artifact byte sizes. It never contains transcript bytes or secrets.
     ///
     /// # Errors
     ///
@@ -831,8 +1003,9 @@ impl SessionLogWriter {
             .as_mut()
             .map(|redactor| redactor.flush_stream());
         if let Some(flushed) = flushed.filter(|flushed| !flushed.is_empty()) {
-            self.write_sink_bytes(&flushed)?;
+            self.write_redacted_sinks_with_raw(&flushed)?;
         }
+        self.write_cast_final_utf8()?;
         if self.clean.is_some() {
             self.cleaner.finish(&mut self.line_buf);
             self.write_clean_lines()?;
@@ -848,6 +1021,10 @@ impl SessionLogWriter {
         let cast_bytes = path_len(self.cast_path.as_deref())?;
         let finished_at_unix = unix_now();
         let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let argv = match self.clean_redactor.as_ref() {
+            Some(redactor) => redactor.redact_argv(&self.argv),
+            None => self.argv.clone(),
+        };
 
         let metadata = SessionMetadata {
             session_id: self.session_id,
@@ -855,6 +1032,7 @@ impl SessionLogWriter {
             finished_at_unix,
             duration_ms,
             exit_code,
+            argv,
             clean_log_bytes: clean_bytes.unwrap_or(0),
             raw_bytes: raw_bytes.unwrap_or(0),
             cast_bytes: cast_bytes.unwrap_or(0),
@@ -896,6 +1074,7 @@ impl SessionLogWriter {
         }
         lines.clear();
         self.line_buf = lines;
+        self.cleaner.release_line_refs();
         result
     }
 }
@@ -907,6 +1086,45 @@ struct CastHeader {
     width: u16,
     height: u16,
     timestamp: u64,
+}
+
+/// Drain every complete UTF-8 sequence from `pending` and return it as text.
+///
+/// An incomplete trailing sequence (at most three bytes) is retained for the
+/// next chunk unless `final_chunk` is set, in which case it is replaced once.
+fn extract_valid_utf8(pending: &mut Vec<u8>, final_chunk: bool) -> String {
+    let mut output = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                output.push_str(text);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if let Ok(text) = std::str::from_utf8(&pending[..valid_up_to]) {
+                    output.push_str(text);
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        output.push('\u{fffd}');
+                        pending.drain(..valid_up_to + invalid_len);
+                    }
+                    None => {
+                        if final_chunk {
+                            output.push('\u{fffd}');
+                            pending.clear();
+                        } else {
+                            pending.drain(..valid_up_to);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    output
 }
 
 /// Whether any artifact file for `session_id` already exists in `dir`.
@@ -947,6 +1165,17 @@ fn collect_sessions(
     depth: usize,
     sessions: &mut Vec<SessionLogSummary>,
 ) -> Result<(), LoggingError> {
+    let dir_metadata = match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(LoggingError::Io(error)),
+    };
+    if dir_metadata.file_type().is_symlink() {
+        return Err(LoggingError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink: {}", dir.display()),
+        )));
+    }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -955,7 +1184,14 @@ fn collect_sessions(
 
     for entry in entries {
         let path = entry?.path();
-        if path.is_dir() {
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(LoggingError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to follow symlink: {}", path.display()),
+            )));
+        }
+        if metadata.is_dir() {
             if depth < 3 {
                 collect_sessions(&path, depth + 1, sessions)?;
             }
@@ -1012,8 +1248,12 @@ fn collect_sessions(
 /// Modification time of `path` as a Unix timestamp, for legacy sessions that
 /// predate `meta.json`; `None` when it cannot be read.
 fn modified_unix(path: &Path) -> Option<u64> {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        return None;
+    }
+    metadata
+        .modified()
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|elapsed| elapsed.as_secs())
@@ -1021,6 +1261,10 @@ fn modified_unix(path: &Path) -> Option<u64> {
 
 /// Read a session's companion metadata, ignoring missing or corrupt files.
 fn read_metadata(path: &Path) -> Option<SessionMetadata> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1035,7 +1279,13 @@ fn path_len(path: Option<&Path>) -> Result<Option<u64>, LoggingError> {
 
 /// Size of `path` in bytes, or `None` when it does not exist.
 fn file_len(path: &Path) -> Result<Option<u64>, LoggingError> {
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(LoggingError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to follow symlink: {}", path.display()),
+            )))
+        }
         Ok(metadata) => Ok(Some(metadata.len())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(LoggingError::Io(error)),
@@ -1204,7 +1454,7 @@ mod tests {
 
     fn store_and_vault(temp: &TempDir) -> (SessionLogStore, PathBuf) {
         (
-            SessionLogStore::new(temp.path().join("logs")),
+            SessionLogStore::with_layout(temp.path().join("logs"), LogFolderLayout::Flat),
             temp.path().join("shared-vault"),
         )
     }
@@ -1238,6 +1488,7 @@ mod tests {
         assert!(!no_sinks.any_sink_enabled());
         assert_eq!(defaults.filename_template, DEFAULT_FILENAME_TEMPLATE);
         assert!(defaults.redact_secrets);
+        assert!(!defaults.redact_raw);
         assert_eq!(
             serde_json::from_str::<LogSettings>("{}").expect("defaults from empty object"),
             defaults
@@ -1252,6 +1503,7 @@ mod tests {
             enable_cast: true,
             filename_template: "{name}-{id}".to_owned(),
             redact_secrets: false,
+            redact_raw: true,
         };
         let json = serde_json::to_string(&custom).expect("serialize settings");
         assert!(json.contains("\"layout\":\"flat\""), "{json}");
@@ -1521,12 +1773,59 @@ mod tests {
     }
 
     #[test]
-    fn write_chunk_redacts_raw_clean_and_cast() {
+    fn write_chunk_keeps_raw_lossless_and_redacts_clean_and_cast() {
         let temp = TempDir::new("redacted");
         let (store, vault_root) = store_and_vault(&temp);
 
         let mut writer = store
             .create_session(&vault_root, vault_id(), "redacted", true, 80, 24)
+            .expect("create session");
+        writer.add_known_secret("hunter2");
+        let first = b"login password hunter2\n";
+        let second = b"Authorization: Bearer ghp_0123456789abcdef\n";
+        writer.write_chunk(first).expect("write");
+        writer.write_chunk(second).expect("write");
+        let paths = writer.finish().expect("finish");
+
+        let expected = "login password [REDACTED]\nAuthorization: Bearer [REDACTED]\n";
+        // By default `.raw` is the lossless PTY byte stream.
+        let mut raw_expected = first.to_vec();
+        raw_expected.extend_from_slice(second);
+        assert_eq!(
+            fs::read(paths.raw_path.as_deref().expect("raw path")).expect("read raw"),
+            raw_expected
+        );
+        assert_eq!(
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path"))
+                .expect("read clean"),
+            expected
+        );
+
+        let cast = fs::read_to_string(paths.cast_path.expect("cast enabled")).expect("read cast");
+        assert!(!cast.contains("hunter2"), "{cast}");
+        assert!(!cast.contains("ghp_"), "{cast}");
+        assert_eq!(cast.matches("[REDACTED]").count(), 2, "{cast}");
+    }
+
+    #[test]
+    fn redact_raw_option_also_redacts_raw_stream() {
+        let temp = TempDir::new("redacted-raw");
+        let (store, vault_root) = store_and_vault(&temp);
+        let options = SessionLogOptions::default().with_redact_raw(true);
+
+        let mut writer = store
+            .create_session_with_log_options(
+                &vault_root,
+                vault_id(),
+                "redacted-raw",
+                LogFolderLayout::Flat,
+                true,
+                true,
+                true,
+                80,
+                24,
+                &options,
+            )
             .expect("create session");
         writer.add_known_secret("hunter2");
         writer
@@ -1547,11 +1846,6 @@ mod tests {
                 .expect("read clean"),
             expected
         );
-
-        let cast = fs::read_to_string(paths.cast_path.expect("cast enabled")).expect("read cast");
-        assert!(!cast.contains("hunter2"), "{cast}");
-        assert!(!cast.contains("ghp_"), "{cast}");
-        assert_eq!(cast.matches("[REDACTED]").count(), 2, "{cast}");
     }
 
     #[test]
@@ -1579,14 +1873,19 @@ mod tests {
         let temp = TempDir::new("pem-clean-isolation");
         let (store, vault_root) = store_and_vault(&temp);
 
+        let options = SessionLogOptions::default().with_redact_raw(true);
         let mut writer = store
-            .create_session(
+            .create_session_with_log_options(
                 &vault_root,
                 vault_id(),
                 "pem-clean-isolation",
+                LogFolderLayout::Flat,
+                true,
+                true,
                 false,
                 80,
                 24,
+                &options,
             )
             .expect("create session");
         // The backspace-obfuscated END is not an END in the raw stream view
@@ -2001,6 +2300,7 @@ mod tests {
         let (store, vault_root) = store_and_vault(&temp);
         let options = SessionLogOptions {
             max_session_bytes: Some(10),
+            ..SessionLogOptions::default()
         };
         let mut writer = store
             .create_session_with_log_options(
@@ -2045,6 +2345,38 @@ mod tests {
         let paths = writer.finish().expect("finish");
         let raw =
             fs::read_to_string(paths.raw_path.as_deref().expect("raw path")).expect("read raw");
+        assert_eq!(raw, "password=hunter2\n");
+        let clean =
+            fs::read_to_string(paths.clean_path.as_deref().expect("clean path")).expect("clean");
+        assert_eq!(clean, "password=[REDACTED]\n");
+        let cast = fs::read_to_string(paths.cast_path.expect("cast path")).expect("read cast");
+        assert!(!cast.contains("hunter2"), "{cast}");
+    }
+
+    #[test]
+    fn chunk_split_secret_is_redacted_in_raw_when_requested() {
+        let temp = TempDir::new("split-secret-raw");
+        let (store, vault_root) = store_and_vault(&temp);
+        let options = SessionLogOptions::default().with_redact_raw(true);
+        let mut writer = store
+            .create_session_with_log_options(
+                &vault_root,
+                vault_id(),
+                "split-raw",
+                LogFolderLayout::Flat,
+                true,
+                true,
+                true,
+                80,
+                24,
+                &options,
+            )
+            .expect("create session");
+        writer.write_chunk(b"password=hunt").expect("write partial");
+        writer.write_chunk(b"er2\n").expect("write rest");
+        let paths = writer.finish().expect("finish");
+        let raw =
+            fs::read_to_string(paths.raw_path.as_deref().expect("raw path")).expect("read raw");
         assert_eq!(raw, "password=[REDACTED]\n");
         let cast = fs::read_to_string(paths.cast_path.expect("cast path")).expect("read cast");
         assert!(!cast.contains("hunter2"), "{cast}");
@@ -2083,5 +2415,236 @@ mod tests {
         assert!(open_private(&file_link).is_err());
         assert!(write_private(&file_link, b"overwritten").is_err());
         assert_eq!(fs::read(&victim).expect("read victim"), b"victim");
+    }
+    #[test]
+    fn metadata_records_redacted_argv_and_omits_it_when_absent() {
+        let temp = TempDir::new("argv");
+        let (store, vault_root) = store_and_vault(&temp);
+        let options = SessionLogOptions::default().with_argv([
+            "ssh".to_owned(),
+            "-i".to_owned(),
+            "/home/u/.ssh/id_ed25519".to_owned(),
+            "password=hunter2".to_owned(),
+            "ghp_0123456789abcdef".to_owned(),
+        ]);
+        let mut writer = store
+            .create_session_with_log_options(
+                &vault_root,
+                vault_id(),
+                "argv-session",
+                LogFolderLayout::Flat,
+                true,
+                true,
+                false,
+                80,
+                24,
+                &options,
+            )
+            .expect("create session");
+        writer.add_known_secret("hunter2");
+        writer.write_chunk(b"hello\n").expect("write");
+        let summary = writer.finish_with_exit_code(Some(0)).expect("finish");
+
+        let meta_path = summary
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension(META_EXTENSION);
+        let json = fs::read_to_string(&meta_path).expect("read metadata");
+        assert!(!json.contains("hunter2"), "{json}");
+        assert!(!json.contains("ghp_0123456789abcdef"), "{json}");
+        let metadata: SessionMetadata = serde_json::from_str(&json).expect("parse metadata");
+        assert_eq!(
+            metadata.argv,
+            vec![
+                "ssh".to_owned(),
+                "-i".to_owned(),
+                "/home/u/.ssh/id_ed25519".to_owned(),
+                "password=[REDACTED]".to_owned(),
+                "[REDACTED]".to_owned(),
+            ]
+        );
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "no-argv", false, 80, 24)
+            .expect("create session");
+        writer.set_argv(["ssh", "host"]);
+        writer.write_chunk(b"hello\n").expect("write");
+        let summary = writer.finish().expect("finish");
+        let meta_path = summary
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension(META_EXTENSION);
+        let metadata: SessionMetadata =
+            serde_json::from_slice(&fs::read(&meta_path).expect("read metadata"))
+                .expect("parse metadata");
+        assert_eq!(metadata.argv, vec!["ssh".to_owned(), "host".to_owned()]);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "empty-argv", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"hello\n").expect("write");
+        let summary = writer.finish().expect("finish");
+        let meta_path = summary
+            .raw_path
+            .as_deref()
+            .expect("raw path")
+            .with_extension(META_EXTENSION);
+        let json = fs::read_to_string(&meta_path).expect("read metadata");
+        assert!(!json.contains("\"argv\""), "{json}");
+    }
+
+    #[test]
+    fn cast_preserves_multibyte_utf8_split_across_chunks() {
+        let temp = TempDir::new("cast-utf8");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "cast-utf8", true, 80, 24)
+            .expect("create session");
+        writer.set_redaction_enabled(false);
+        let text = "héllo 😀 世界\n".as_bytes();
+        for chunk in text.chunks(2) {
+            writer.write_chunk(chunk).expect("write chunk");
+        }
+        let paths = writer.finish().expect("finish");
+        let cast = fs::read_to_string(paths.cast_path.expect("cast")).expect("read cast");
+        let mut replay = String::new();
+        for line in cast.lines().skip(1) {
+            let event: serde_json::Value = serde_json::from_str(line).expect("parse event");
+            replay.push_str(
+                event.as_array().expect("event array")[2]
+                    .as_str()
+                    .expect("text"),
+            );
+        }
+        assert_eq!(replay, "héllo 😀 世界\n");
+        assert!(!replay.contains('\u{fffd}'), "{replay:?}");
+    }
+
+    #[test]
+    fn default_store_layout_is_year_month_and_can_be_overridden() {
+        let temp = TempDir::new("layout-default");
+        let vault_root = temp.path().join("shared-vault");
+        let store = SessionLogStore::new(temp.path().join("logs"));
+        assert_eq!(store.layout(), LogFolderLayout::YearMonth);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "default-layout", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"x\n").expect("write");
+        let paths = writer.finish().expect("finish");
+        let month_dir = paths
+            .raw_path
+            .as_deref()
+            .and_then(Path::parent)
+            .expect("month dir");
+        let vault_dir = store.base_dir().join(vault_id().to_string());
+        assert_ne!(month_dir, vault_dir);
+        assert_eq!(
+            month_dir.parent().and_then(Path::parent),
+            Some(vault_dir.as_path())
+        );
+
+        // create_session_with_options keeps honoring its explicit layout.
+        let mut writer = store
+            .create_session_with_options(
+                &vault_root,
+                vault_id(),
+                "explicit-flat",
+                LogFolderLayout::Flat,
+                true,
+                true,
+                false,
+                80,
+                24,
+            )
+            .expect("create session");
+        writer.write_chunk(b"y\n").expect("write");
+        let paths = writer.finish().expect("finish");
+        assert_eq!(
+            paths.raw_path.as_deref().and_then(Path::parent),
+            Some(vault_dir.as_path())
+        );
+
+        let settings = LogSettings {
+            layout: LogFolderLayout::Flat,
+            ..LogSettings::default()
+        };
+        let flat_store = SessionLogStore::with_settings(temp.path().join("flat-logs"), &settings);
+        assert_eq!(flat_store.layout(), LogFolderLayout::Flat);
+        let mut writer = flat_store
+            .create_session(&vault_root, vault_id(), "settings-flat", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"z\n").expect("write");
+        let paths = writer.finish().expect("finish");
+        assert_eq!(
+            paths.raw_path.as_deref().and_then(Path::parent),
+            Some(flat_store.base_dir().join(vault_id().to_string()).as_path())
+        );
+    }
+
+    #[test]
+    fn list_sessions_outside_vault_asserts_root_and_lists_sessions() {
+        let temp = TempDir::new("outside-list");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "outside", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"hello\n").expect("write");
+        writer.finish().expect("finish");
+
+        let listed = store
+            .list_sessions_outside_vault(Some(&vault_root))
+            .expect("list outside vault");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, "outside");
+        assert_eq!(
+            store
+                .list_sessions_outside_vault(None)
+                .expect("list without root")
+                .len(),
+            1
+        );
+
+        let inside = SessionLogStore::new(vault_root.join("logs"));
+        assert!(matches!(
+            inside.list_sessions_outside_vault(Some(&vault_root)),
+            Err(LoggingError::LogInsideVault(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_sessions_rejects_symlinks_without_following_them() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("list-symlink");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "real", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"hello\n").expect("write");
+        writer.finish().expect("finish");
+
+        let outside = temp.path().join("outside.raw");
+        fs::write(&outside, b"secret outside data").expect("write outside");
+        let vault_dir = store.base_dir().join(vault_id().to_string());
+        symlink(&outside, vault_dir.join("planted.raw")).expect("plant symlink");
+        assert!(matches!(
+            store.list_sessions(vault_id()),
+            Err(LoggingError::Io(_))
+        ));
+
+        // A symlinked directory is also never traversed.
+        fs::remove_file(vault_dir.join("planted.raw")).expect("remove symlink");
+        let outside_dir = temp.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(outside_dir.join("nested.raw"), b"nested").expect("write nested");
+        symlink(&outside_dir, vault_dir.join("linked-dir")).expect("plant dir symlink");
+        assert!(matches!(
+            store.list_sessions(vault_id()),
+            Err(LoggingError::Io(_))
+        ));
     }
 }
