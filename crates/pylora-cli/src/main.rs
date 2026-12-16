@@ -1967,7 +1967,7 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
         }
         VaultCommand::Verify { path } => {
             let repository = VaultRepository::open(path).map_err(|error| error.to_string())?;
-            let registry = registry_for_vault(path, repository.manifest())?;
+            let mut registry = registry_for_vault(path, repository.manifest())?;
             let pinned = registry
                 .as_ref()
                 .and_then(|registry| registry.pin_for(path))
@@ -1991,9 +1991,18 @@ fn execute_vault_command(command: &VaultCommand) -> Result<(), String> {
                     signer_id,
                     public_key_fingerprint,
                 } => {
-                    println!(
-                        "Manifest signature: unpinned (signer '{signer_id}', key fingerprint {public_key_fingerprint})"
-                    );
+                    if let Some(registry) = registry.as_mut() {
+                        registry
+                            .pin_manifest_signer(path, &public_key_fingerprint)
+                            .map_err(|error| format!("cannot pin manifest signer: {error}"))?;
+                        println!(
+                            "Manifest signature: verified and pinned (signer '{signer_id}', key fingerprint {public_key_fingerprint})"
+                        );
+                    } else {
+                        println!(
+                            "Manifest signature: unpinned (signer '{signer_id}', key fingerprint {public_key_fingerprint})"
+                        );
+                    }
                 }
             }
             Ok(())

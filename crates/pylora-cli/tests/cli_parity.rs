@@ -529,6 +529,55 @@ fn plaintext_vault_verify_and_sign_round_trip() {
 }
 
 #[test]
+fn plaintext_vault_verify_pins_signer_and_rejects_replacement() {
+    use pylora_vault::crypto::HybridSigningKeypair;
+
+    let temp = TempDir::new("pinned");
+    let vault = temp.path("vault");
+    let vault_arg = vault.to_str().expect("vault path");
+
+    let output = run_cli(
+        &temp,
+        &s(&["vault", "init", vault_arg, "--name", "pinned"]),
+        None,
+        &[],
+    );
+    assert_success(&output, "vault init plaintext");
+
+    let signer_a = HybridSigningKeypair::generate("alice").expect("generate signer A");
+    let repository = VaultRepository::open(&vault).expect("open vault");
+    repository
+        .sign_manifest("alice", &signer_a)
+        .expect("sign with signer A");
+
+    let output = run_cli(&temp, &s(&["vault", "verify", vault_arg]), None, &[]);
+    assert_success(&output, "verify with unpinned signer pins it");
+    let text = stdout(&output);
+    assert!(
+        text.contains("pinned") && text.contains("alice"),
+        "expected explicit pin confirmation, got: {text}"
+    );
+
+    let signer_b = HybridSigningKeypair::generate("bob").expect("generate signer B");
+    repository
+        .sign_manifest("bob", &signer_b)
+        .expect("replace signature with signer B");
+
+    let output = run_cli(&temp, &s(&["vault", "verify", vault_arg]), None, &[]);
+    assert!(
+        !output.status.success(),
+        "replacing the pinned signer must fail closed: stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("pinned signer"),
+        "expected pinned-signer rejection, got: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn serial_rdp_runtime_vars_and_command_approval_launch_specs() {
     let temp = TempDir::new("launch");
     let vault = temp.path("vault");

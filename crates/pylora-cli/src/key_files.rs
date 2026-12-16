@@ -11,7 +11,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use pylora_vault::VaultRepository;
 use pylora_vault::crypto::{
@@ -34,8 +34,10 @@ impl RecipientSecretKey {
         if let Ok(inner) = HybridKemKeypair::from_secret_key_json(raw.as_str()) {
             return Ok(Self { inner });
         }
-        let value: Value = serde_json::from_str(raw.as_str())
-            .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?;
+        let value = ZeroizingJsonValue(
+            serde_json::from_str(raw.as_str())
+                .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?,
+        );
         let canonical = canonical_recipient_json(&value)
             .map_err(|error| format!("invalid recipient key '{}': {error}", path.display()))?;
         let inner = HybridKemKeypair::from_secret_key_json(canonical.as_str())
@@ -130,8 +132,10 @@ impl SigningSecretKey {
         if let Ok(inner) = HybridSigningKeypair::from_secret_key_json(raw.as_str()) {
             return Ok(Self { inner });
         }
-        let value: Value = serde_json::from_str(raw.as_str())
-            .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?;
+        let value = ZeroizingJsonValue(
+            serde_json::from_str(raw.as_str())
+                .map_err(|error| format!("invalid key file '{}': {error}", path.display()))?,
+        );
         let key_id = find_string_field(&value, &["key_id", "signer_id", "recipient_id", "id"])
             .filter(|value| !value.is_empty())
             .unwrap_or(default_key_id)
@@ -217,6 +221,44 @@ impl SigningSecretKey {
         let signature = sign_hybrid(&self.inner, DOMAIN_VAULT_MANIFEST, manifest_bytes)
             .map_err(|error| format!("ML-DSA-87 / Ed25519 signing failed: {error}"))?;
         Ok((self.inner.verifying_key(), signature))
+    }
+}
+
+/// A parsed JSON key document whose string leaves are zeroized on drop.
+///
+/// The legacy aliases (`serde_json::Value` fallback) may carry secret seed or
+/// key material in arbitrary fields, including inside nested arrays/objects.
+/// `serde_json::Value` does not zeroize its heap strings itself, so wrap the
+/// tree and recursively wipe every string leaf when it goes out of scope.
+struct ZeroizingJsonValue(Value);
+
+impl std::ops::Deref for ZeroizingJsonValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingJsonValue {
+    fn drop(&mut self) {
+        fn zeroize_value(value: &mut Value) {
+            match value {
+                Value::String(text) => text.zeroize(),
+                Value::Array(items) => {
+                    for item in items {
+                        zeroize_value(item);
+                    }
+                }
+                Value::Object(map) => {
+                    for nested in map.values_mut() {
+                        zeroize_value(nested);
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            }
+        }
+        zeroize_value(&mut self.0);
     }
 }
 

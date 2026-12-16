@@ -832,7 +832,12 @@ fn snapshot(state: &AppState) -> AppSnapshot {
                         state.recipient_count,
                     )
                 } else {
-                    vault_signature_metadata(&vault.root)
+                    let pinned = state
+                        .vault_registry
+                        .as_ref()
+                        .and_then(|registry| registry.pin_for(&vault.root))
+                        .and_then(|pin| pin.pinned_manifest_signer.as_deref());
+                    vault_signature_metadata(&vault.root, pinned)
                 };
                 let (inactive_folders, inactive_connections) = if !row_active && vault.encrypted {
                     vault_structure_counts(&vault.root)
@@ -2971,22 +2976,20 @@ fn vault_structure_counts(root: &Path) -> (usize, usize) {
 }
 
 /// Signature/recipient metadata for one vault row in the navigator.
-fn vault_signature_metadata(root: &Path) -> (String, Option<String>, usize) {
+fn vault_signature_metadata(root: &Path, pinned: Option<&str>) -> (String, Option<String>, usize) {
     match VaultRepository::open(root) {
         Ok(repository) => {
-            let status = match repository.manifest_signature_status() {
-                pylora_vault::ManifestSignatureStatus::Unsigned => "unsigned".to_owned(),
-                pylora_vault::ManifestSignatureStatus::Verified { .. } => "verified".to_owned(),
-                pylora_vault::ManifestSignatureStatus::VerifiedUnpinned { .. } => {
-                    "unpinned".to_owned()
+            let (status, signer) = match repository.verify_manifest_signature_with_pin(pinned) {
+                Ok(pylora_vault::ManifestSignatureStatus::Unsigned) => {
+                    ("unsigned".to_owned(), None)
                 }
-            };
-            let signer = match repository.manifest_signature_status() {
-                pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }
-                | pylora_vault::ManifestSignatureStatus::VerifiedUnpinned { signer_id, .. } => {
-                    Some(signer_id.clone())
+                Ok(pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }) => {
+                    ("verified".to_owned(), Some(signer_id))
                 }
-                pylora_vault::ManifestSignatureStatus::Unsigned => None,
+                Ok(pylora_vault::ManifestSignatureStatus::VerifiedUnpinned {
+                    signer_id, ..
+                }) => ("unpinned".to_owned(), Some(signer_id)),
+                Err(_) => return ("invalid".to_owned(), None, 0),
             };
             let recipients = repository
                 .keyring()
