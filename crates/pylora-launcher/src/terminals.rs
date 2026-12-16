@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pylora_core::{CoreError, LaunchSpec, TerminalAdapter};
 
@@ -276,6 +277,29 @@ impl TerminalAdapter for TerminalKind {
     }
 }
 
+/// When set, all host window-focus attempts are skipped without spawning
+/// desktop helpers. Integration tests can set this via
+/// [`disable_host_focus_for_tests`].
+static HOST_FOCUS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Disable host window-focus commands for the remainder of the process.
+///
+/// Intended for integration tests that exercise terminal launching without
+/// touching the host desktop. Unit tests are already guarded by `cfg!(test)`,
+/// and `PYLORA_DISABLE_HOST_FOCUS=1` offers the same escape hatch to any
+/// subprocess.
+pub fn disable_host_focus_for_tests() {
+    HOST_FOCUS_DISABLED.store(true, Ordering::Relaxed);
+}
+
+/// Whether host focus commands must be skipped (tests, env var, or runtime
+/// test hook).
+fn host_focus_disabled() -> bool {
+    HOST_FOCUS_DISABLED.load(Ordering::Relaxed)
+        || cfg!(test)
+        || std::env::var_os("PYLORA_DISABLE_HOST_FOCUS").is_some()
+}
+
 /// Whether `path` is a regular file the current user may execute.
 fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
@@ -338,6 +362,10 @@ pub fn detect_available_terminals() -> Vec<TerminalKind> {
 /// any EWMH X11 window manager (`wmctrl`, then `xdotool`). macOS uses
 /// `open -a`; Windows focuses the window by its window class via `user32.dll`.
 pub fn focus_terminal_window(kind: TerminalKind) {
+    if host_focus_disabled() {
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     {
         let Some(class) = kind.wm_class() else {
@@ -385,6 +413,9 @@ pub fn focus_terminal_window(kind: TerminalKind) {
 /// digits (the exact shape `wezterm cli spawn` prints), so a tampered or
 /// future-formatted id can never smuggle extra argv into the CLI.
 pub fn focus_session_target(kind: TerminalKind, pane_id: Option<&str>) {
+    if host_focus_disabled() {
+        return;
+    }
     if kind == TerminalKind::WezTerm
         && let Some(pane_id) = pane_id.filter(|id| is_valid_pane_id(id))
     {

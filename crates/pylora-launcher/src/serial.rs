@@ -17,6 +17,31 @@ use pylora_core::{
 /// Discovery source name reported on every serial device.
 pub const SOURCE: &str = "serial";
 
+/// Active-state-aware serial port metadata, including best-effort USB
+/// identity and detected line parameters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SerialPortInfo {
+    pub device: String,
+    pub label: String,
+    pub is_active: bool,
+    pub is_usb: bool,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub detected_baud_rate: Option<u32>,
+    pub detected_data_bits: Option<u8>,
+    pub detected_parity: Option<SerialParity>,
+    pub detected_stop_bits: Option<u8>,
+}
+
+/// Line parameters detected from an already configured serial device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DetectedSerialParams {
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub parity: SerialParity,
+    pub stop_bits: u8,
+}
+
 /// Serial terminal clients in order of preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SerialClientKind {
@@ -238,6 +263,315 @@ impl SerialDeviceDiscovery {
         devices.sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
         Ok(devices)
     }
+}
+
+/// Discover serial ports, including active/inactive classification, USB
+/// metadata, and best-effort parameter probing.
+#[must_use]
+pub fn discover_serial_ports(include_inactive: bool) -> Vec<SerialPortInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = include_inactive;
+        return discover_windows_com_ports()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|port| SerialPortInfo {
+                device: port.endpoint,
+                label: port.label,
+                is_active: true,
+                is_usb: false,
+                manufacturer: None,
+                product: None,
+                detected_baud_rate: None,
+                detected_data_bits: None,
+                detected_parity: None,
+                detected_stop_bits: None,
+            })
+            .collect();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        discover_serial_ports_in(
+            Path::new("/dev"),
+            Some(Path::new("/sys/class/tty")),
+            include_inactive,
+            true,
+        )
+    }
+}
+
+/// Testable port discovery over explicit `/dev` and `/sys/class/tty` roots.
+#[must_use]
+pub fn discover_serial_ports_in(
+    dev_dir: &Path,
+    sys_tty_dir: Option<&Path>,
+    include_inactive: bool,
+    probe_params: bool,
+) -> Vec<SerialPortInfo> {
+    let entries = match fs::read_dir(dev_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut ports = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some((mut is_active, is_usb)) = classify_serial_port(name) else {
+            continue;
+        };
+        let path = entry.path();
+        if !is_serious_device_metadata(&path) {
+            continue;
+        }
+
+        if name.starts_with("ttyS") {
+            is_active = sys_tty_dir.is_some_and(|root| root.join(name).join("device").exists());
+        }
+
+        let (manufacturer, product) = match sys_tty_dir {
+            Some(root) => {
+                let usb_dir = root.join(name).join("device").join("..").join("..");
+                (
+                    read_trimmed_bounded(&usb_dir.join("manufacturer"), 64),
+                    read_trimmed_bounded(&usb_dir.join("product"), 64),
+                )
+            }
+            None => (None, None),
+        };
+        let label = build_port_label(name, manufacturer.as_deref(), product.as_deref());
+        let device = path.to_string_lossy().into_owned();
+
+        let detected = if probe_params && is_active {
+            probe_serial_params(&device)
+        } else {
+            None
+        };
+
+        ports.push(SerialPortInfo {
+            device,
+            label,
+            is_active,
+            is_usb,
+            manufacturer,
+            product,
+            detected_baud_rate: detected.map(|params| params.baud_rate),
+            detected_data_bits: detected.map(|params| params.data_bits),
+            detected_parity: detected.map(|params| params.parity),
+            detected_stop_bits: detected.map(|params| params.stop_bits),
+        });
+    }
+
+    if !include_inactive {
+        ports.retain(|port| port.is_active);
+    }
+    ports.sort_by(|left, right| {
+        port_sort_rank(left)
+            .cmp(&port_sort_rank(right))
+            .then_with(|| left.device.cmp(&right.device))
+    });
+    ports
+}
+
+fn port_sort_rank(port: &SerialPortInfo) -> u8 {
+    if port.is_active && port.is_usb {
+        0
+    } else if port.is_active {
+        1
+    } else {
+        2
+    }
+}
+
+fn classify_serial_port(name: &str) -> Option<(bool, bool)> {
+    let with_suffix = |prefix: &str| name.starts_with(prefix) && name.len() > prefix.len();
+
+    if with_suffix("ttyUSB") || with_suffix("ttyACM") {
+        return Some((true, true));
+    }
+    if with_suffix("ttyAMA") || with_suffix("rfcomm") || with_suffix("ttyS") {
+        return Some((true, false));
+    }
+
+    if name.starts_with("cu.") {
+        const INACTIVE_MAC_PREFIXES: [&str; 6] = [
+            "cu.Bluetooth",
+            "cu.debug-console",
+            "cu.wlan-debug",
+            "cu.MALS",
+            "cu.SOC",
+            "cu.BLTH",
+        ];
+        if INACTIVE_MAC_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return Some((false, false));
+        }
+        const USB_MAC_PREFIXES: [&str; 6] = [
+            "cu.usbserial",
+            "cu.usbmodem",
+            "cu.SLAB_",
+            "cu.wchusbserial",
+            "cu.FT",
+            "cu.PL2303",
+        ];
+        let is_usb = USB_MAC_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        return Some((true, is_usb));
+    }
+
+    let is_windows_com = name.len() >= 4
+        && name.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
+        && pylora_core::validate_serial_device(name).is_ok();
+    if is_windows_com {
+        return Some((true, false));
+    }
+
+    None
+}
+
+fn read_trimmed_bounded(path: &Path, max_chars: usize) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed: String = raw.trim().chars().take(max_chars).collect();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn build_port_label(name: &str, manufacturer: Option<&str>, product: Option<&str>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for value in [manufacturer, product].into_iter().flatten() {
+        if !value.is_empty() && !parts.contains(&value) {
+            parts.push(value);
+        }
+    }
+    if parts.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{} ({name})", parts.join(" "))
+    }
+}
+
+/// Probe an existing serial device with `stty -a` and parse its configured
+/// line parameters. Returns `None` on validation failure, unsupported
+/// platforms, errors, or a timeout above 500 ms.
+#[must_use]
+pub fn probe_serial_params(device: &str) -> Option<DetectedSerialParams> {
+    if pylora_core::validate_serial_device(device).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let flag = if cfg!(target_os = "linux") {
+            "-F"
+        } else {
+            "-f"
+        };
+        let mut child = Command::new("stty")
+            .arg(flag)
+            .arg(device)
+            .arg("-a")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut output = String::new();
+                    child.stdout.take()?.read_to_string(&mut output).ok()?;
+                    return parse_stty_output(&output);
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = device;
+        None
+    }
+}
+
+/// Parse GNU or BSD `stty -a` output into serial line parameters.
+#[must_use]
+pub fn parse_stty_output(output: &str) -> Option<DetectedSerialParams> {
+    let tokens: Vec<&str> = output
+        .split(|character: char| character.is_whitespace() || character == ';' || character == ',')
+        .filter(|token| !token.is_empty())
+        .collect();
+
+    let mut baud_rate = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if *token == "baud"
+            && index > 0
+            && let Ok(value) = tokens[index - 1].parse::<u32>()
+        {
+            baud_rate = Some(value);
+            break;
+        }
+    }
+
+    let mut data_bits = None;
+    let mut parenb = None;
+    let mut parodd = None;
+    let mut stop_bits = 1;
+    for token in &tokens {
+        match *token {
+            "cs5" => data_bits = Some(5),
+            "cs6" => data_bits = Some(6),
+            "cs7" => data_bits = Some(7),
+            "cs8" => data_bits = Some(8),
+            "parenb" => parenb = Some(true),
+            "-parenb" => parenb = Some(false),
+            "parodd" => parodd = Some(true),
+            "-parodd" => parodd = Some(false),
+            "cstopb" => stop_bits = 2,
+            "-cstopb" => stop_bits = 1,
+            _ => {}
+        }
+    }
+
+    let parity = if parenb.unwrap_or(false) {
+        if parodd.unwrap_or(false) {
+            SerialParity::Odd
+        } else {
+            SerialParity::Even
+        }
+    } else {
+        SerialParity::None
+    };
+
+    Some(DetectedSerialParams {
+        baud_rate: baud_rate?,
+        data_bits: data_bits?,
+        parity,
+        stop_bits,
+    })
 }
 
 impl DeviceDiscovery for SerialDeviceDiscovery {
@@ -862,5 +1196,118 @@ mod tests {
             .expect_err("no serial client");
         assert!(matches!(error, CoreError::Adapter(_)));
         assert!(error.to_string().contains("no serial terminal client"));
+    }
+
+    #[test]
+    fn parses_linux_gnu_stty_output() {
+        let output = "speed 115200 baud; rows 40; columns 120; line = 0;\n\
+            intr = ^C; quit = ^\\; erase = ^?;\n\
+            -parenb -parodd -cmspar cs8 -hupcl -cstopb cread clocal -crtscts\n";
+        assert_eq!(
+            parse_stty_output(output),
+            Some(DetectedSerialParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_macos_bsd_stty_output() {
+        let output = "speed 9600 baud; 24 rows; 80 columns;\n\
+            lflags: icanon isig iexten echo echoe -echok echoke -echonl echoctl\n\
+            iflags: -istrip -inlcr -igncr icrnl ixon -ixoff -ixany -imaxbel\n\
+            oflags: opost -ocrnl -onlcr -onocr -onlret -oflag\n\
+            cflags: cs7 parenb -parodd cstopb hupcl cread clocal -crtscts\n";
+        assert_eq!(
+            parse_stty_output(output),
+            Some(DetectedSerialParams {
+                baud_rate: 9600,
+                data_bits: 7,
+                parity: SerialParity::Even,
+                stop_bits: 2,
+            })
+        );
+
+        let odd = parse_stty_output("speed 57600 baud; cs5 parenb parodd -cstopb");
+        assert_eq!(
+            odd,
+            Some(DetectedSerialParams {
+                baud_rate: 57_600,
+                data_bits: 5,
+                parity: SerialParity::Odd,
+                stop_bits: 1,
+            })
+        );
+
+        assert_eq!(parse_stty_output("garbage"), None);
+    }
+
+    #[test]
+    fn discovers_and_ranks_active_serial_ports() {
+        let temp = TempDir::new();
+        let dev = temp.0.join("dev");
+        let sys = temp.0.join("sys");
+        fs::create_dir_all(&dev).expect("create dev dir");
+        for name in [
+            "ttyUSB1",
+            "ttyACM0",
+            "ttyS0",
+            "ttyS1",
+            "cu.usbserial-1234",
+            "cu.Bluetooth-Incoming-Port",
+            "cu.debug-console",
+            "tty1",
+        ] {
+            fs::write(dev.join(name), b"").expect("create device fixture");
+        }
+        fs::create_dir_all(sys.join("ttyS0").join("device")).expect("ttyS0 sysfs");
+        fs::create_dir_all(sys.join("ttyUSB1").join("device").join("usb")).expect("usb sysfs");
+        fs::write(sys.join("manufacturer"), "FTDI\n").expect("manufacturer");
+        fs::write(sys.join("product"), "USB-UART\n").expect("product");
+
+        let ports = discover_serial_ports_in(&dev, Some(&sys), false, false);
+        let names: Vec<&str> = ports
+            .iter()
+            .map(|port| port.device.rsplit('/').next().expect("device basename"))
+            .collect();
+        assert_eq!(names, ["cu.usbserial-1234", "ttyACM0", "ttyUSB1", "ttyS0"]);
+        let usb = ports
+            .iter()
+            .find(|port| port.device.ends_with("ttyUSB1"))
+            .expect("ttyUSB1");
+        assert!(usb.is_active && usb.is_usb);
+        assert_eq!(usb.manufacturer.as_deref(), Some("FTDI"));
+        assert_eq!(usb.product.as_deref(), Some("USB-UART"));
+        assert_eq!(usb.label, "FTDI USB-UART (ttyUSB1)");
+        assert!(ports.iter().any(|port| port.device.ends_with("ttyS0")));
+
+        let all = discover_serial_ports_in(&dev, Some(&sys), true, false);
+        let inactive: Vec<&str> = all
+            .iter()
+            .filter(|port| !port.is_active)
+            .map(|port| port.device.as_str())
+            .collect();
+        assert_eq!(inactive.len(), 3);
+        assert!(inactive.iter().any(|device| device.ends_with("ttyS1")));
+        assert!(
+            inactive
+                .iter()
+                .any(|device| device.ends_with("cu.Bluetooth-Incoming-Port"))
+        );
+        assert!(
+            inactive
+                .iter()
+                .any(|device| device.ends_with("cu.debug-console"))
+        );
+    }
+
+    #[test]
+    fn probing_rejects_invalid_device_names_without_spawning() {
+        assert_eq!(probe_serial_params("../etc/passwd"), None);
+        assert_eq!(probe_serial_params("--help"), None);
+        assert_eq!(probe_serial_params(""), None);
     }
 }

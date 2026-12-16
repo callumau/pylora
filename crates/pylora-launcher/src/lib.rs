@@ -41,8 +41,9 @@ pub use discovery::{
 };
 pub use rdp::{DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in};
 pub use serial::{
-    SerialClientKind, SerialDeviceDiscovery, SerialProtocolAdapter, detect_serial_clients,
-    detect_serial_clients_in,
+    DetectedSerialParams, SerialClientKind, SerialDeviceDiscovery, SerialPortInfo,
+    SerialProtocolAdapter, detect_serial_clients, detect_serial_clients_in, discover_serial_ports,
+    discover_serial_ports_in, parse_stty_output, probe_serial_params,
 };
 pub use session::{
     AuthReply, AuthResolver, PendingSession, ReuseOutcome, SESSION_BROKER_FLAG, SessionBroker,
@@ -53,8 +54,8 @@ pub use ssh_probe::{
     probe_ssh_algorithms_with_legacy, validate_ssh_algorithm_list,
 };
 pub use terminals::{
-    LaunchTerminalResult, TerminalKind, detect_available_terminals, focus_session_target,
-    launch_in_terminal, launch_in_terminal_with_info,
+    LaunchTerminalResult, TerminalKind, detect_available_terminals, disable_host_focus_for_tests,
+    focus_session_target, launch_in_terminal, launch_in_terminal_with_info,
 };
 pub use vnc::{DEFAULT_VNC_PORT, VncProtocolAdapter};
 
