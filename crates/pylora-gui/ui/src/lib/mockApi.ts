@@ -25,7 +25,9 @@ import type {
   IdentityDto,
   IdentitiesDto,
   InspectorDto,
+  LaunchSerialPortInput,
   LogLayoutId,
+  ManifestSignatureStatusDto,
   NoticeDto,
   PasswordManagerDto,
   ProtocolFilterId,
@@ -33,7 +35,10 @@ import type {
   ProvidersDto,
   SaveConnectionInput,
   SaveIdentityInput,
+  SaveSerialPortToVaultInput,
   SecretCatalogItemDto,
+  SerialConfigDto,
+  SerialPortDto,
   SessionDto,
   SettingsDto,
   SettingsPatchInput,
@@ -44,6 +49,7 @@ import type {
   TourStepDto,
   VaultDto,
   VaultFolderTreeDto,
+  VaultRecipientDto,
 } from './types'
 
 // ---------------------------------------------------------------------------
@@ -70,6 +76,69 @@ const AVAILABLE_TERMINALS = [
   { id: 'foot', label: 'Foot' },
 ]
 
+const SERIAL_PORTS: SerialPortDto[] = [
+  {
+    device: '/dev/ttyUSB0',
+    label: 'FTDI FT232R USB UART',
+    isActive: true,
+    isUsb: true,
+    manufacturer: 'FTDI',
+    product: 'FT232R USB UART',
+    detectedBaudRate: 115200,
+    detectedDataBits: 8,
+    detectedParity: 'none',
+    detectedStopBits: 1,
+  },
+  {
+    device: '/dev/ttyACM0',
+    label: 'Arduino Uno',
+    isActive: true,
+    isUsb: true,
+    manufacturer: 'Arduino LLC',
+    product: 'Arduino Uno',
+    detectedBaudRate: 9600,
+    detectedDataBits: 8,
+    detectedParity: 'none',
+    detectedStopBits: 1,
+  },
+  {
+    device: '/dev/ttyUSB1',
+    label: 'Prolific PL2303 Serial',
+    isActive: true,
+    isUsb: true,
+    manufacturer: 'Prolific Technology Inc.',
+    product: 'PL2303 Serial Port',
+    detectedBaudRate: 57600,
+    detectedDataBits: 8,
+    detectedParity: 'even',
+    detectedStopBits: 1,
+  },
+  {
+    device: '/dev/ttyS0',
+    label: 'Built-in serial port (COM1)',
+    isActive: false,
+    isUsb: false,
+    manufacturer: null,
+    product: null,
+    detectedBaudRate: null,
+    detectedDataBits: null,
+    detectedParity: null,
+    detectedStopBits: null,
+  },
+  {
+    device: '/dev/ttyS1',
+    label: 'Built-in serial port (COM2)',
+    isActive: false,
+    isUsb: false,
+    manufacturer: null,
+    product: null,
+    detectedBaudRate: null,
+    detectedDataBits: null,
+    detectedParity: null,
+    detectedStopBits: null,
+  },
+]
+
 const PASSWORD_MANAGERS: PasswordManagerDto[] = [
   { id: 'auto', label: 'Auto' },
   { id: 'keychain', label: 'OS Keychain' },
@@ -86,24 +155,24 @@ const PASSWORD_MANAGERS: PasswordManagerDto[] = [
 
 const TOUR_STEPS: TourStepDto[] = [
   {
-    title: 'Git-Backed PQC Vaults',
-    body: 'Personal and shared vaults are real Git repositories, so every connection change has history, branches and pull-request review. Each connection is one pretty-printed canonical JSON file, and with encryption at rest enabled every file is sealed on its own with XChaCha20-Poly1305 under a hybrid ML-KEM-1024 + X25519 wrapped key — post-quantum, tamper-evident, and still diff-friendly when left unencrypted.',
+    title: 'Git-Backed Encrypted Vaults',
+    body: 'Personal and shared vaults are real Git repositories, so every connection change has history, branches and pull-request review. Each connection is one readable file, and with encryption at rest enabled every file is encrypted on its own while staying diff-friendly when left unencrypted.',
   },
   {
-    title: 'Local Overlays & Zero Plaintext Secrets',
-    body: 'Shared vaults never carry your secrets. Personal usernames, keys and per-connection overrides live in a local overlay outside the working tree (0700 directory, 0600 file) that is never pushed. Passwords and keys stay in a password manager, the OS Keychain or ssh-agent and are referenced as op://, keychain:// or ssh-agent:// — nothing plaintext in Git, nothing in argv.',
+    title: 'Local Overrides & No Plaintext Secrets',
+    body: 'Shared vaults never carry your secrets. Personal usernames, keys and per-connection overrides live only on this machine with owner-only permissions and are never pushed. Passwords and keys stay in a password manager, the OS Keychain or SSH Agent and are referenced as op://, keychain:// or ssh-agent:// — nothing plaintext in Git, nothing on the command line.',
   },
   {
-    title: 'Discovered Hosts & Cipher Probing',
-    body: 'Hosts already configured in ~/.ssh/config appear under Discovered (SSH) with one-click Import to Vault and Launch. SSH probes negotiate modern post-quantum hybrid KEX (mlkem768x25519-sha256, sntrup761x25519-sha512) and CNSA-compliant ciphers, so weak or legacy server algorithms surface as warnings before you connect.',
+    title: 'Discovered Hosts & SSH Security Review',
+    body: 'Hosts already configured in ~/.ssh/config appear under Discovered (SSH) with one-click Import to Vault and Launch. SSH security checks flag weak or outdated server algorithms before you connect, while the detailed review stays inside its own dialog.',
   },
   {
     title: 'External Terminal & Native Client Handoff',
-    body: 'SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, Foot or Windows Terminal — while RDP and VNC go to FreeRDP, mstsc, Windows App, Remmina or TigerVNC. Pylora never embeds a terminal emulator: it builds an argument-only launch spec and hands the session off.',
+    body: 'SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, Foot or Windows Terminal — while RDP and VNC go to FreeRDP, mstsc, Windows App, Remmina or TigerVNC. Pylora never embeds a terminal emulator: it launches the session in the app you already use.',
   },
   {
     title: 'Live Session Logging & Git History',
-    body: 'While a logged session is open, the raw PTY stream is captured live to .raw and rendered through a VT100 state machine into a readable .log, with optional asciicast v2 .cast — secrets redacted automatically. Logs stay 0600 outside every vault, and the Git inspector tab shows commits and working-tree status.',
+    body: 'While a logged session is open, the raw terminal output is captured live to .raw and rendered into a readable .log, with an optional .cast replay — secrets redacted automatically. Logs stay private outside every vault, and the Git inspector tab shows commits and working-tree status.',
   },
 ]
 
@@ -216,6 +285,10 @@ interface ConnRow {
   identityFile: string | null
   loggingEnabled: boolean
   extra: Record<string, string>
+  serialConfig?: SerialConfigDto | null
+  rdpClient?: string | null
+  proxyCommand?: string | null
+  initScript?: string | null
 }
 
 interface IdentityRow {
@@ -285,6 +358,8 @@ interface VaultState {
   gitStatusScope: GitScopeId
   sessions: SessionRow[]
   logDir: string
+  recipients: VaultRecipientDto[]
+  manifestSignature: ManifestSignatureStatusDto
 }
 
 interface ProviderRow {
@@ -332,6 +407,7 @@ interface MockDb {
   gitSyncMode: GitSyncModeId
   gitAutoPullMins: number
   autoLockMins: number
+  locale: string
   tour: { open: boolean; step: number }
 }
 
@@ -503,7 +579,7 @@ function acmeConnections(): ConnRow[] {
       jumpHost: 'bastion1.acme.internal',
       identityFile: '~/.ssh/id_ed25519_lab',
       loggingEnabled: true,
-      extra: { ssh_security_tier: 'Legacy — review' },
+      extra: { ssh_security_tier: 'Legacy' },
     },
     {
       id: CONN_METRICS,
@@ -520,7 +596,7 @@ function acmeConnections(): ConnRow[] {
       jumpHost: 'db1.prod.acme.internal',
       identityFile: '~/.ssh/id_ed25519_metrics',
       loggingEnabled: true,
-      extra: { ssh_security_tier: 'CNSA 2.0' },
+      extra: { ssh_security_tier: 'PostQuantum' },
     },
   ]
 }
@@ -797,6 +873,19 @@ function personalVault(): VaultState {
       },
     ],
     logDir,
+    recipients: [
+      {
+        recipientId: 'alice@personal',
+        publicKeyFingerprint: 'SHA256:9e21c4b7a0f6d35c',
+        createdAt: '2025-12-05T09:15:00Z',
+      },
+    ],
+    manifestSignature: {
+      status: 'unsigned',
+      signerId: null,
+      fingerprint: null,
+      detail: null,
+    },
   }
 }
 
@@ -838,6 +927,24 @@ function acmeVault(): VaultState {
     gitStatusScope: 'selected-connection',
     sessions: acmeSessions(logDir),
     logDir,
+    recipients: [
+      {
+        recipientId: 'alice@acme.dev',
+        publicKeyFingerprint: 'SHA256:7a3f5c91b2d84e60',
+        createdAt: '2025-12-05T10:00:00Z',
+      },
+      {
+        recipientId: 'maya@acme.dev',
+        publicKeyFingerprint: 'SHA256:4d1be8a02c6f9731',
+        createdAt: '2025-12-06T11:30:00Z',
+      },
+    ],
+    manifestSignature: {
+      status: 'verified',
+      signerId: 'alice@acme.dev',
+      fingerprint: 'SHA256:7a3f5c91b2d84e60',
+      detail: 'Vault manifest signed by alice@acme.dev',
+    },
   }
 }
 
@@ -901,6 +1008,7 @@ function initialDb(): MockDb {
     gitSyncMode: 'instant',
     gitAutoPullMins: 5,
     autoLockMins: 15,
+    locale: 'en',
     tour: { open: false, step: 0 },
   }
 }
@@ -939,7 +1047,10 @@ function setNotice(message: string, tone: ToneId = 'idle'): void {
 }
 
 function protocolLabel(protocol: ProtocolId): string {
-  return protocol === 'ssh' ? 'SSH' : protocol === 'rdp' ? 'RDP' : 'VNC'
+  if (protocol === 'ssh') return 'SSH'
+  if (protocol === 'rdp') return 'RDP'
+  if (protocol === 'vnc') return 'VNC'
+  return 'Serial'
 }
 
 function authMethodLabel(method: string | null): string {
@@ -969,7 +1080,10 @@ function identityAuthLabel(method: string): string {
 }
 
 function defaultPort(protocol: ProtocolId): number {
-  return protocol === 'rdp' ? 3389 : protocol === 'vnc' ? 5900 : 22
+  if (protocol === 'rdp') return 3389
+  if (protocol === 'vnc') return 5900
+  if (protocol === 'serial') return 0
+  return 22
 }
 
 function folderById(vault: VaultState, id: string | null): FolderRow | undefined {
@@ -1106,7 +1220,7 @@ function bashQuote(value: string): string {
 }
 
 function launchPreview(vault: VaultState, conn: ConnRow): string {
-  if (vault.locked) return '[locked] — unlock the vault to inspect argv'
+  if (vault.locked) return '[locked] — unlock the vault to view the launch command'
   const username = resolvedUsername(vault, conn)
   const user = username ? `${username}@` : ''
   let base: string
@@ -1122,6 +1236,26 @@ function launchPreview(vault: VaultState, conn: ConnRow): string {
       '-p',
       String(conn.port),
       `${user}${conn.host}`,
+    ].join(' ')
+  } else if (conn.protocol === 'serial') {
+    const cfg = conn.serialConfig
+    const device = cfg?.device ?? conn.host
+    const baud = cfg?.baudRate ?? 115200
+    const dataBits = cfg?.dataBits ?? 8
+    const parity = cfg?.parity ?? 'none'
+    const stopBits = cfg?.stopBits ?? 1
+    base = [
+      'pylora-serial',
+      '--device',
+      device,
+      '--baud',
+      String(baud),
+      '--data-bits',
+      String(dataBits),
+      '--parity',
+      parity,
+      '--stop-bits',
+      String(stopBits),
     ].join(' ')
   } else if (conn.protocol === 'rdp') {
     base = [
@@ -1238,6 +1372,10 @@ function connectionDto(vault: VaultState, conn: ConnRow): ConnectionDto {
         : null,
     sshCipherTier: conn.extra.ssh_security_tier ?? null,
     launchPreview: launchPreview(vault, conn),
+    serialConfig: conn.serialConfig ?? null,
+    rdpClient: conn.rdpClient ?? null,
+    proxyCommand: conn.proxyCommand ? (vault.locked ? '[locked]' : conn.proxyCommand) : null,
+    initScript: conn.initScript ? (vault.locked ? '[locked]' : conn.initScript) : null,
   }
 }
 
@@ -1529,6 +1667,7 @@ function settingsDto(): SettingsDto {
     gitSyncMode: db.gitSyncMode,
     gitAutoPullMins: db.gitAutoPullMins,
     autoLockMins: db.autoLockMins,
+    locale: db.locale,
   }
 }
 
@@ -1598,6 +1737,11 @@ function snapshot(): AppSnapshot {
       active: row === vault,
       expanded: !db.collapsedVaults.has(row.root),
       connectionCount: row === vault ? row.connections.length : 0,
+      lockedFolderCount: row.locked ? row.folders.length : 0,
+      lockedConnectionCount: row.locked ? row.connections.length : 0,
+      manifestSignatureStatus: row.manifestSignature.status,
+      manifestSignerId: row.manifestSignature.signerId,
+      recipientCount: row.recipients.length,
     })),
     activeVault: {
       name: vault.name,
@@ -1608,10 +1752,10 @@ function snapshot(): AppSnapshot {
       lockLabel: vault.locked
         ? 'Locked · Unlock'
         : vault.encrypted
-          ? 'Unlocked · XChaCha20'
+          ? 'Unlocked · Encrypted'
           : 'Plaintext · Encrypt',
       lockTone: vault.encrypted && !vault.locked ? 'success' : 'warning',
-      modeLabel: vault.encrypted ? 'PQC · Encrypted Vault' : 'Local · Plaintext Vault',
+      modeLabel: vault.encrypted ? 'Encrypted Vault' : 'Local · Plaintext Vault',
       gitRemote: vault.git.remote || 'No remote configured',
       gitSyncMode: vault.gitSyncMode,
       gitAutoPullMins: vault.gitAutoPullMins,
@@ -1740,7 +1884,13 @@ function pushCommit(
 export async function mockInvoke(
   command: string,
   rawArgs?: Record<string, unknown>,
-): Promise<AppSnapshot | GitRemoteTestResult> {
+): Promise<
+  | AppSnapshot
+  | GitRemoteTestResult
+  | SerialPortDto[]
+  | VaultRecipientDto[]
+  | ManifestSignatureStatusDto
+> {
   const args = rawArgs as Args
   let vault = active()
 
@@ -1906,6 +2056,11 @@ export async function mockInvoke(
     case 'launch_connection': {
       const id = stringArg(args, 'id')
       const forceNew = boolArg(args, 'forceNew')
+      const runtimeOverrides = args?.runtimeOverrides
+      const overrideCount =
+        runtimeOverrides && typeof runtimeOverrides === 'object'
+          ? Object.keys(runtimeOverrides as Record<string, unknown>).length
+          : 0
       const connection = vault.connections.find(conn => conn.id === id)
       if (!connection) {
         setNotice('Launch failed: connection not found', 'error')
@@ -1930,11 +2085,14 @@ export async function mockInvoke(
             : 'Ghostty'
           : connection.protocol === 'rdp'
             ? 'FreeRDP'
-            : 'TigerVNC'
+            : connection.protocol === 'serial'
+              ? 'serial device'
+              : 'TigerVNC'
+      const overrideNote = overrideCount > 0 ? ` with ${overrideCount} one-off override(s)` : ''
       setNotice(
         forceNew
-          ? `Opening new session '${connection.name}' in ${target}`
-          : `Launching '${connection.name}' into ${target}`,
+          ? `Opening new session '${connection.name}' in ${target}${overrideNote}`
+          : `Launching '${connection.name}' into ${target}${overrideNote}`,
         'success',
       )
       return snapshot()
@@ -2001,10 +2159,10 @@ export async function mockInvoke(
       db.probingConnectionId = connection.id
       await delay(650)
       connection.extra.ssh_security_tier =
-        connection.extra.ssh_security_tier === 'CNSA 2.0' ? 'Hybrid PQC · CNSA 2.0' : 'CNSA 2.0'
+        connection.extra.ssh_security_tier === 'PostQuantum' ? 'Modern' : 'PostQuantum'
       db.probingConnectionId = null
       setNotice(
-        `SSH algorithms probed for '${connection.name}' — mlkem768x25519-sha256 available`,
+        `SSH security checked for '${connection.name}'`,
         'success',
       )
       return snapshot()
@@ -2185,6 +2343,10 @@ export async function mockInvoke(
       connection.jumpHost = trimmed(input.jumpHost)
       connection.identityFile = trimmed(input.identityFile)
       connection.loggingEnabled = input.loggingEnabled
+      connection.serialConfig = input.serialConfig ?? null
+      connection.rdpClient = trimmed(input.rdpClient)
+      connection.proxyCommand = trimmed(input.proxyCommand)
+      connection.initScript = trimmed(input.initScript)
       if (!existing) vault.connections.push(connection)
       db.selectedConnectionId = connection.id
       db.showDiscovered = false
@@ -2211,6 +2373,130 @@ export async function mockInvoke(
       syncSelection()
       pushCommit(vault, `connections: remove ${connection.name}`, ['*'], `connections/${id}.json`)
       setNotice(`Deleted connection '${connection.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'bulk_delete_connections': {
+      const ids = Array.isArray(args?.connectionIds) ? (args?.connectionIds as unknown[]) : []
+      const connectionIds = ids.filter((id): id is string => typeof id === 'string')
+      if (connectionIds.length === 0) {
+        setNotice('Select at least one connection to delete', 'error')
+        return snapshot()
+      }
+      const idSet = new Set(connectionIds)
+      const removed = vault.connections.filter(conn => idSet.has(conn.id))
+      if (removed.length === 0) {
+        setNotice('Delete failed: selected connections not found', 'error')
+        return snapshot()
+      }
+      vault.connections = vault.connections.filter(conn => !idSet.has(conn.id))
+      for (const id of connectionIds) delete vault.overlay.connectionOverrides[id]
+      if (db.selectedConnectionId && idSet.has(db.selectedConnectionId)) {
+        db.selectedConnectionId = null
+      }
+      syncSelection()
+      pushCommit(
+        vault,
+        `connections: remove ${removed.length} connection${removed.length === 1 ? '' : 's'}`,
+        ['*'],
+        'connections',
+      )
+      setNotice(`Deleted ${removed.length} connection${removed.length === 1 ? '' : 's'}`, 'success')
+      return snapshot()
+    }
+
+    case 'bulk_move_connections': {
+      const ids = Array.isArray(args?.connectionIds) ? (args?.connectionIds as unknown[]) : []
+      const connectionIds = ids.filter((id): id is string => typeof id === 'string')
+      const folderId = optionalStringArg(args, 'folderId')
+      if (connectionIds.length === 0) {
+        setNotice('Select at least one connection to move', 'error')
+        return snapshot()
+      }
+      if (folderId && !folderById(vault, folderId)) {
+        setNotice('Move failed: folder not found', 'error')
+        return snapshot()
+      }
+      const idSet = new Set(connectionIds)
+      const moved = vault.connections.filter(conn => idSet.has(conn.id))
+      if (moved.length === 0) {
+        setNotice('Move failed: selected connections not found', 'error')
+        return snapshot()
+      }
+      for (const conn of moved) conn.folderId = folderId
+      pushCommit(
+        vault,
+        `connections: move ${moved.length} connection${moved.length === 1 ? '' : 's'}`,
+        moved.map(conn => conn.id),
+        'connections',
+      )
+      setNotice(
+        `Moved ${moved.length} connection${moved.length === 1 ? '' : 's'} to ${
+          folderId ? `'${folderById(vault, folderId)?.name ?? 'folder'}'` : 'the vault root'
+        }`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'bulk_tag_connections': {
+      const ids = Array.isArray(args?.connectionIds) ? (args?.connectionIds as unknown[]) : []
+      const connectionIds = ids.filter((id): id is string => typeof id === 'string')
+      const addRaw = Array.isArray(args?.addTags) ? (args?.addTags as unknown[]) : []
+      const removeRaw = Array.isArray(args?.removeTags) ? (args?.removeTags as unknown[]) : []
+      const cleanTag = (value: unknown) =>
+        typeof value === 'string' ? value.trim() : ''
+      const addTags = [...new Set(addRaw.map(cleanTag).filter(Boolean))]
+      const removeTags = [...new Set(removeRaw.map(cleanTag).filter(Boolean))]
+      const removeSet = new Set(removeTags.map(tag => tag.toLowerCase()))
+      if (connectionIds.length === 0) {
+        setNotice('Select at least one connection to tag', 'error')
+        return snapshot()
+      }
+      if (addTags.length === 0 && removeTags.length === 0) {
+        setNotice('Enter at least one tag to add or remove', 'error')
+        return snapshot()
+      }
+      const idSet = new Set(connectionIds)
+      const tagged = vault.connections.filter(conn => idSet.has(conn.id))
+      if (tagged.length === 0) {
+        setNotice('Tag update failed: selected connections not found', 'error')
+        return snapshot()
+      }
+      for (const conn of tagged) {
+        const kept = conn.tags.filter(tag => !removeSet.has(tag.toLowerCase()))
+        for (const tag of addTags) {
+          if (!kept.some(existing => existing.toLowerCase() === tag.toLowerCase())) {
+            kept.push(tag)
+          }
+        }
+        conn.tags = kept
+      }
+      pushCommit(
+        vault,
+        `connections: update tags on ${tagged.length} connection${tagged.length === 1 ? '' : 's'}`,
+        tagged.map(conn => conn.id),
+        'connections',
+      )
+      setNotice(
+        `Updated tags on ${tagged.length} connection${tagged.length === 1 ? '' : 's'}`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'approve_connection_command': {
+      const connectionId = stringArg(args, 'connectionId')
+      const connection = vault.connections.find(conn => conn.id === connectionId)
+      if (!connection) {
+        setNotice('Approve failed: connection not found', 'error')
+        return snapshot()
+      }
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before approving a command', 'error')
+        return snapshot()
+      }
+      setNotice(`Approved custom command for '${connection.name}'`, 'success')
       return snapshot()
     }
 
@@ -2438,6 +2724,13 @@ export async function mockInvoke(
         },
         sessions: [],
         logDir: `${LOG_ROOT}/${id}`,
+        recipients: [],
+        manifestSignature: {
+          status: 'unsigned',
+          signerId: null,
+          fingerprint: null,
+          detail: null,
+        },
       }
       db.vaults.push(created)
       db.activeIndex = db.vaults.length - 1
@@ -2449,7 +2742,7 @@ export async function mockInvoke(
       db.selectedDiscoveredId = null
       setNotice(
         encrypt
-          ? `Created encrypted vault '${name}' — ML-KEM-1024 + X25519${
+          ? `Created encrypted vault '${name}'${
               remember ? ' · passphrase saved in the OS keychain' : ''
             }`
           : `Created vault '${name}'`,
@@ -2517,6 +2810,13 @@ export async function mockInvoke(
         },
         sessions: [],
         logDir: `${LOG_ROOT}/${id}`,
+        recipients: [],
+        manifestSignature: {
+          status: 'unsigned',
+          signerId: null,
+          fingerprint: null,
+          detail: null,
+        },
       }
       db.vaults.push(created)
       db.activeIndex = db.vaults.length - 1
@@ -2544,7 +2844,7 @@ export async function mockInvoke(
       vault.locked = false
       vault.keychainPassphrase = remember
       setNotice(
-        `Vault '${vault.name}' unlocked — XChaCha20 key held in memory${
+        `Vault '${vault.name}' unlocked${
           remember ? ' · passphrase saved in the OS keychain' : ''
         }`,
         'success',
@@ -2568,7 +2868,7 @@ export async function mockInvoke(
         return snapshot()
       }
       vault.locked = true
-      setNotice(`Vault '${vault.name}' locked — keys dropped from memory`, 'success')
+      setNotice(`Vault '${vault.name}' locked`, 'success')
       return snapshot()
     }
 
@@ -2583,7 +2883,7 @@ export async function mockInvoke(
       vault.locked = false
       vault.keychainPassphrase = remember
       setNotice(
-        `Vault encrypted at rest — Argon2id + ML-KEM-1024 + X25519${
+        `Vault encrypted at rest${
           remember ? ' · passphrase saved in the OS keychain' : ''
         }`,
         'success',
@@ -2783,6 +3083,164 @@ export async function mockInvoke(
       )
       return snapshot()
     }
+
+    case 'list_serial_ports': {
+      const includeInactive = boolArg(args, 'includeInactive')
+      return SERIAL_PORTS.filter(port => includeInactive || port.isActive).map(port => ({ ...port }))
+    }
+
+    case 'launch_serial_port': {
+      const input = args as LaunchSerialPortInput | undefined
+      const device = typeof input?.device === 'string' ? input.device.trim() : ''
+      const baudRate = typeof input?.baudRate === 'number' ? input.baudRate : 0
+      if (!device) {
+        setNotice('Launch failed: serial device is required', 'error')
+        return snapshot()
+      }
+      if (!Number.isFinite(baudRate) || baudRate <= 0) {
+        setNotice('Launch failed: baud rate must be a positive number', 'error')
+        return snapshot()
+      }
+      const record = input?.recordSession !== false
+      setNotice(
+        `Connected to ${device} at ${baudRate} baud${record ? ' — session recording on' : ''}`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'save_serial_port_to_vault': {
+      const input = args as SaveSerialPortToVaultInput | undefined
+      const name = typeof input?.name === 'string' ? input.name.trim() : ''
+      const device = typeof input?.device === 'string' ? input.device.trim() : ''
+      const folderId = optionalStringArg(args, 'folderId')
+      if (!name) {
+        setNotice('Save failed: connection name cannot be empty', 'error')
+        return snapshot()
+      }
+      if (!device) {
+        setNotice('Save failed: serial device is required', 'error')
+        return snapshot()
+      }
+      if (folderId && !folderById(vault, folderId)) {
+        setNotice('Save failed: folder not found', 'error')
+        return snapshot()
+      }
+      const parity =
+        input?.parity === 'odd' || input?.parity === 'even' ? input.parity : 'none'
+      const flowControl =
+        input?.flowControl === 'hardware' || input?.flowControl === 'software'
+          ? input.flowControl
+          : 'none'
+      const serialConfig: SerialConfigDto = {
+        device,
+        baudRate:
+          typeof input?.baudRate === 'number' && input.baudRate > 0
+            ? input.baudRate
+            : 115200,
+        dataBits:
+          typeof input?.dataBits === 'number' && input.dataBits >= 5 && input.dataBits <= 8
+            ? input.dataBits
+            : 8,
+        parity,
+        stopBits: input?.stopBits === 2 ? 2 : 1,
+        flowControl,
+      }
+      const connection: ConnRow = {
+        id: newId(),
+        name,
+        protocol: 'serial',
+        host: device,
+        port: 0,
+        username: null,
+        folderId,
+        tags: ['serial'],
+        authMethod: null,
+        identityId: null,
+        secretRef: null,
+        jumpHost: null,
+        identityFile: null,
+        loggingEnabled: true,
+        extra: {},
+        serialConfig,
+        rdpClient: null,
+        proxyCommand: null,
+        initScript: null,
+      }
+      vault.connections.push(connection)
+      db.selectedConnectionId = connection.id
+      db.showDiscovered = false
+      pushCommit(vault, `connections: add ${connection.name}`, [connection.id], `connections/${connection.id}.json`)
+      setNotice(`Saved serial connection '${connection.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'list_vault_recipients':
+      return vault.recipients.map(recipient => ({ ...recipient }))
+
+    case 'add_vault_recipient': {
+      const recipientId = stringArg(args, 'recipientId').trim()
+      const publicKeyJson = stringArg(args, 'publicKeyJson').trim()
+      if (!recipientId || !publicKeyJson) {
+        setNotice('Recipient ID and public key are both required', 'error')
+        return snapshot()
+      }
+      if (vault.recipients.some(row => row.recipientId === recipientId)) {
+        setNotice(`Recipient '${recipientId}' already exists`, 'warning')
+        return snapshot()
+      }
+      const fingerprint = `SHA256:${randomHash().slice(0, 16)}`
+      vault.recipients.push({
+        recipientId,
+        publicKeyFingerprint: fingerprint,
+        createdAt: nowIso(),
+      })
+      pushCommit(vault, `vault: add recipient ${recipientId}`, ['*'], 'vault.json')
+      setNotice(`Added recipient '${recipientId}'`, 'success')
+      return snapshot()
+    }
+
+    case 'remove_vault_recipient': {
+      const recipientId = stringArg(args, 'recipientId')
+      const rotateVmk = boolArg(args, 'rotateVmk')
+      const passphrase = optionalStringArg(args, 'passphrase')
+      const index = vault.recipients.findIndex(row => row.recipientId === recipientId)
+      if (index < 0) {
+        setNotice('Remove failed: recipient not found', 'error')
+        return snapshot()
+      }
+      if (rotateVmk && vault.encrypted && !passphrase) {
+        setNotice('Enter the vault password to rotate the vault key', 'error')
+        return snapshot()
+      }
+      vault.recipients.splice(index, 1)
+      pushCommit(vault, `vault: remove recipient ${recipientId}`, ['*'], 'vault.json')
+      setNotice(
+        rotateVmk
+          ? `Removed recipient '${recipientId}' and rotated the vault key`
+          : `Removed recipient '${recipientId}'`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'unlock_vault_with_recipient': {
+      const secretKeyJson = stringArg(args, 'secretKeyJson').trim()
+      if (!vault.encrypted) {
+        setNotice('This vault is not encrypted — nothing to unlock')
+        return snapshot()
+      }
+      if (!secretKeyJson) {
+        setNotice('Paste or choose a key file to unlock', 'error')
+        return snapshot()
+      }
+      vault.locked = false
+      setNotice(`Vault '${vault.name}' unlocked with team key`, 'success')
+      return snapshot()
+    }
+
+    case 'verify_vault_signature':
+      return { ...vault.manifestSignature }
 
     case 'save_identity': {
       const input = payloadArg<SaveIdentityInput>(args, 'payload')
@@ -3033,6 +3491,14 @@ export async function mockInvoke(
       }
       if (patch.autoLockMins !== undefined) {
         db.autoLockMins = Math.min(1440, Math.max(0, Math.round(patch.autoLockMins)))
+      }
+      if (patch.locale !== undefined) {
+        const locale = patch.locale.trim()
+        if (!locale) {
+          setNotice('Language cannot be empty', 'error')
+          return snapshot()
+        }
+        db.locale = locale
       }
       if (themeChanged) setNotice(`Theme: ${presetFor(db.themePreset).label}`, 'success')
       else setNotice('Settings saved', 'success')

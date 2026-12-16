@@ -11,6 +11,7 @@ import type {
   ToneId,
 } from '@/lib/types'
 import { cn, contrastForeground, contrastRatio, ensureContrast, isLightColor, luminance } from '@/lib/utils'
+import { I18nProvider } from '@/i18n'
 import {
   WorkspaceContext,
   type ConfirmOptions,
@@ -32,6 +33,7 @@ import VaultModals, { ConfirmDialog } from '@/components/VaultModals'
 import IdentitiesModal from '@/components/IdentitiesModal'
 import BulkSshProbeModal from '@/components/BulkSshProbeModal'
 import SettingsView from '@/components/SettingsView'
+import SerialPortsView from '@/components/SerialPortsView'
 import TourModal from '@/components/TourModal'
 import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
 
@@ -255,6 +257,7 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('appearance')
+  const [mainPane, setMainPane] = useState<'connections' | 'serial-ports'>('connections')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -569,10 +572,16 @@ export default function App() {
   )
 
   const launchConnection = useCallback(
-    async (id: string, forceNew = false): Promise<AppSnapshot | null> => {
+    async (
+      id: string,
+      forceNew = false,
+      runtimeOverrides?: Record<string, string>,
+    ): Promise<AppSnapshot | null> => {
       const name = snapshotRef.current?.connections.find(c => c.id === id)?.name ?? 'connection'
       const toastId = pushToast(`Launching ${name}…`, 'info', true)
-      const outcome = await runCaptured(api.launchConnection(id, forceNew))
+      const outcome = await runCaptured(
+        api.launchConnection(id, forceNew, runtimeOverrides),
+      )
       if (outcome.error !== null) {
         updateToast(toastId, { tone: 'error', message: outcome.error, loading: false })
       } else if (outcome.snapshot) {
@@ -748,8 +757,11 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [launchConnection, launchDiscovered, modalOpen, run])
 
+  const locale = snapshot?.settings.locale ?? 'en'
+
   if (loadError) {
     return (
+      <I18nProvider locale={locale}>
       <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-6 text-center">
         <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--red-tint)] text-[var(--red)]">
           <TriangleAlert size={20} />
@@ -760,15 +772,18 @@ export default function App() {
           Reload window
         </Button>
       </div>
+      </I18nProvider>
     )
   }
 
   if (!snapshot) {
     return (
+      <I18nProvider locale={locale}>
       <div className="flex h-full items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-muted)]">
         <Loader2 size={18} className="animate-spin text-[var(--accent)]" />
         <span className="text-[13px]">Loading vault catalog…</span>
       </div>
+      </I18nProvider>
     )
   }
 
@@ -801,6 +816,12 @@ export default function App() {
     openConnectionEditor,
     openIdentities: () => setIdentitiesOpen(true),
     openSettings,
+    mainPane,
+    openSerialPorts: () => {
+      setSettingsOpen(false)
+      setMainPane('serial-ports')
+    },
+    showConnectionCatalog: () => setMainPane('connections'),
     openVaultModal: kind => setVaultModal(kind),
     openBulkSshProbe: scope => setBulkSshProbeScope(scope),
     openTour: () => {
@@ -812,6 +833,7 @@ export default function App() {
   }
 
   return (
+    <I18nProvider locale={snapshot?.settings?.locale ?? 'en'}>
     <TooltipProvider>
       <WorkspaceContext.Provider value={workspace}>
         <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -833,6 +855,8 @@ export default function App() {
                   onClose={() => setSettingsOpen(false)}
                 />
               </>
+            ) : mainPane === 'serial-ports' ? (
+              <SerialPortsView />
             ) : (
               <>
                 <ConnectionTable />
@@ -873,5 +897,6 @@ export default function App() {
         </div>
       </WorkspaceContext.Provider>
     </TooltipProvider>
+    </I18nProvider>
   )
 }

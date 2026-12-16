@@ -17,11 +17,16 @@ import type {
   GitAuthMode,
   GitRemoteTestResult,
   GitSyncModeId,
+  LaunchSerialPortInput,
+  ManifestSignatureStatusDto,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
+  SaveSerialPortToVaultInput,
   SecretCatalogItemDto,
+  SerialPortDto,
   SettingsPatchInput,
+  VaultRecipientDto,
 } from './types'
 
 export function isTauri(): boolean {
@@ -121,8 +126,19 @@ export const api = {
 
   selectDiscovered: (index: number) => send('select_discovered', { index }),
 
-  launchConnection: (id: string, forceNew = false) =>
-    send('launch_connection', { id, forceNew }),
+  launchConnection: (
+    id: string,
+    forceNew = false,
+    runtimeOverrides?: Record<string, string>,
+  ) =>
+    send('launch_connection', {
+      id,
+      forceNew,
+      runtimeOverrides:
+        runtimeOverrides && Object.keys(runtimeOverrides).length > 0
+          ? runtimeOverrides
+          : null,
+    }),
 
   launchDiscovered: (index: number) => send('launch_discovered', { index }),
 
@@ -145,6 +161,46 @@ export const api = {
   saveConnection: (payload: SaveConnectionInput) => mutation('save_connection', { payload }),
 
   deleteConnection: (id: string) => mutation('delete_connection', { id }),
+
+  bulkDeleteConnections: (connectionIds: string[]) =>
+    mutation('bulk_delete_connections', { connectionIds }),
+
+  bulkMoveConnections: (connectionIds: string[], folderId: string | null) =>
+    mutation('bulk_move_connections', { connectionIds, folderId }),
+
+  bulkTagConnections: (connectionIds: string[], addTags: string[], removeTags: string[]) =>
+    mutation('bulk_tag_connections', { connectionIds, addTags, removeTags }),
+
+  approveConnectionCommand: (connectionId: string) =>
+    mutation('approve_connection_command', { connectionId }),
+
+  listSerialPorts: (args: { includeInactive?: boolean } = {}) =>
+    send<SerialPortDto[]>('list_serial_ports', {
+      includeInactive: args.includeInactive ?? false,
+    }),
+
+  launchSerialPort: (input: LaunchSerialPortInput) =>
+    send<AppSnapshot>('launch_serial_port', {
+      device: input.device,
+      baudRate: input.baudRate,
+      dataBits: input.dataBits,
+      parity: input.parity,
+      stopBits: input.stopBits,
+      flowControl: input.flowControl,
+      recordSession: input.recordSession ?? true,
+    }),
+
+  saveSerialPortToVault: (input: SaveSerialPortToVaultInput) =>
+    mutation('save_serial_port_to_vault', {
+      name: input.name,
+      folderId: input.folderId,
+      device: input.device,
+      baudRate: input.baudRate,
+      dataBits: input.dataBits,
+      parity: input.parity,
+      stopBits: input.stopBits,
+      flowControl: input.flowControl,
+    }),
 
   createFolder: (name: string, parentId: string | null) =>
     mutation('create_folder', { name, parentId }),
@@ -172,6 +228,23 @@ export const api = {
     trackUnlock(send('unlock_vault', { password, rememberInKeychain })),
 
   unlockVaultFromKeychain: () => trackUnlock(send('unlock_vault_from_keychain')),
+
+  unlockVaultWithRecipient: (secretKeyJson: string) =>
+    trackUnlock(send('unlock_vault_with_recipient', { secretKeyJson })),
+
+  listVaultRecipients: () => send<VaultRecipientDto[]>('list_vault_recipients', {}),
+
+  addVaultRecipient: (recipientId: string, publicKeyJson: string) =>
+    mutation('add_vault_recipient', { recipientId, publicKeyJson }),
+
+  removeVaultRecipient: (
+    recipientId: string,
+    rotateVmk = false,
+    passphrase: string | null = null,
+  ) => mutation('remove_vault_recipient', { recipientId, rotateVmk, passphrase }),
+
+  verifyVaultSignature: () =>
+    send<ManifestSignatureStatusDto>('verify_vault_signature', {}),
 
   lockVault: () => send('lock_vault'),
 

@@ -23,6 +23,7 @@ import {
   Trash2,
   TriangleAlert,
   Unlock,
+  Usb,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -30,6 +31,7 @@ import { api } from '@/lib/api'
 import type { FolderDto, VaultDto } from '@/lib/types'
 import { cn, toneDotClass } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
+import { useI18n } from '@/i18n'
 import {
   Tooltip,
   menuContentClass,
@@ -140,7 +142,11 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
     openVaultModal,
     openBulkSshProbe,
     confirm,
+    mainPane,
+    openSerialPorts,
+    showConnectionCatalog,
   } = useWorkspace()
+  const { t } = useI18n()
   const [query, setQuery] = useState(snapshot.selection.searchQuery)
   const [treeExpanded, setTreeExpanded] = useState(true)
   const [tagsExpanded, setTagsExpanded] = useState(true)
@@ -263,7 +269,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
           }
         >
           <Radar size={15} className="text-[var(--text-muted)]" />
-          Probe SSH Ciphers…
+          Review SSH security…
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
@@ -349,7 +355,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
           }
         >
           <Radar size={15} className="text-[var(--text-muted)]" />
-          Probe SSH Ciphers…
+          Review SSH security…
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
@@ -440,6 +446,35 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
+        <div className="mb-0.5 mt-0.5 flex h-7 items-center gap-1.5 pl-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+          {t('nav.local')}
+        </div>
+        <div className="mb-1 space-y-0.5">
+          <button
+            type="button"
+            aria-label={t('nav.serialPorts')}
+            aria-current={mainPane === 'serial-ports' ? 'page' : undefined}
+            onClick={openSerialPorts}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors focus-ring',
+              mainPane === 'serial-ports'
+                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <Usb
+              size={14}
+              className={
+                mainPane === 'serial-ports'
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--text-muted)]'
+              }
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.serialPorts')}</span>
+          </button>
+        </div>
+        <div className="my-2 h-px bg-[var(--border-color)]" />
+
         <div className="mb-0.5 flex h-7 items-center justify-between pl-1 pr-0.5">
           <button
             type="button"
@@ -447,7 +482,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
             className="flex min-w-0 items-center gap-1.5 rounded px-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             {treeExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            Vaults &amp; Folders
+            {t('nav.vaults')}
           </button>
         </div>
 
@@ -505,6 +540,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
                         void run(api.moveFolderToParent(dragged.id, null))
                       }}
                       onClick={() => {
+                        showConnectionCatalog()
                         void run(api.selectVault(vault.root))
                       }}
                       onKeyDown={event => {
@@ -665,6 +701,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
                               )}
                               style={{ paddingLeft: 24 + folder.depth * 14 }}
                               onClick={() => {
+                                showConnectionCatalog()
                                 void run(api.selectFolder(folder.id))
                               }}
                               onKeyDown={event => {
@@ -773,6 +810,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
           type="button"
           aria-label="Discovered SSH hosts"
           onClick={() => {
+            showConnectionCatalog()
             void run(api.selectDiscoveredFolder())
           }}
           className={cn(

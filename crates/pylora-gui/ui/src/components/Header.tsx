@@ -74,6 +74,11 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
     </div>
   )
   const lockTone = vault.lockTone === 'success' ? 'success' : 'warning'
+  const lockLabel = vault.locked
+    ? 'Locked · Unlock'
+    : vault.encrypted
+      ? 'Unlocked · Encrypted'
+      : 'Plaintext · Encrypt'
   const lockIcon = vault.locked ? (
     <Lock size={14} />
   ) : vault.encrypted ? (
@@ -240,8 +245,8 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
           }}
           title={
             vault.locked && vault.hasKeychainPassphrase
-              ? 'Click to unlock with OS Keychain'
-              : vault.lockLabel
+              ? 'Click to unlock with system keychain'
+              : lockLabel
           }
           className={cn(
             'focus-ring inline-flex h-8 items-center gap-1.5 rounded-md border bg-[var(--surface-button)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]',
@@ -260,8 +265,10 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
             </>
           ) : (
             <>
-              <span className="hidden xl:inline">{vault.lockLabel}</span>
-              <span className="xl:hidden">{vault.locked ? 'Locked' : 'PQC'}</span>
+              <span className="hidden xl:inline">{lockLabel}</span>
+              <span className="xl:hidden">
+                {vault.locked ? 'Locked' : vault.encrypted ? 'Encrypted' : 'Plaintext'}
+              </span>
             </>
           )}
         </button>
@@ -296,7 +303,7 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
                 <div className="min-w-0">
                   <p className="text-[12.5px] font-semibold">Secret providers</p>
                   <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                    References resolved at launch — no values cross IPC.
+                    References resolve at launch — secret values never reach this window.
                   </p>
                 </div>
                 <Button

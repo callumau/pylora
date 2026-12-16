@@ -550,7 +550,7 @@ export default function IdentitiesModal({
               Link a local identity to &lsquo;{pendingLink.name}&rsquo;?
             </p>
             <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              The link is stored only in your local overlay (never in Git). Each teammate links
+              The link is stored only on this machine (never in Git). Each teammate links
               their own personal identity to this shared vault identity.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -692,7 +692,7 @@ export default function IdentitiesModal({
                 <p className="max-w-sm text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                   {tab === 'vault'
                     ? 'Shared identities carry username, key and secret-reference bindings that every teammate can reuse.'
-                    : 'Personal identities hold your own usernames, key paths, and password-manager references (never plaintext secrets). They stay in your local 0600 store and never enter Git.'}
+                    : 'Personal identities hold your own usernames, key paths, and password-manager references (never plaintext secrets). They stay in your owner-only local store and never enter Git.'}
                 </p>
                 <Button variant="secondary" size="xs" onClick={startAdd}>
                   <Plus size={12} />

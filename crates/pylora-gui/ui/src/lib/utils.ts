@@ -131,6 +131,8 @@ export function protocolTint(protocol: string): string {
       return 'bg-[var(--amber-tint)] text-[var(--amber)] border-[var(--amber-border)]'
     case 'VNC':
       return 'bg-[var(--green-tint)] text-[var(--green)] border-[var(--green-border)]'
+    case 'SERIAL':
+      return 'bg-[var(--accent-tint)] text-[var(--accent)] border-[var(--accent-border)]'
     default:
       return 'bg-[var(--hover)] text-[var(--text-muted)] border-[var(--border-color)]'
   }

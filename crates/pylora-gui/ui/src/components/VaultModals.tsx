@@ -32,6 +32,7 @@ import type {
 } from '@/lib/types'
 import { basename, cn, formatBytes, formatDuration, formatIsoTimestamp, formatTimestamp, toneClass } from '@/lib/utils'
 import { useWorkspace, type ConfirmOptions, type VaultModalKind } from '@/lib/workspace'
+import { useI18n } from '@/i18n'
 import { Badge, Button, Field, FormError, inputClass, Modal, Select, Switch } from '@/components/ui'
 
 /** Shortest vault password Pylora accepts when a vault is encrypted. */
@@ -115,14 +116,14 @@ function KeychainSwitch({
       <div className="min-w-0">
         <p className="flex items-center gap-1.5 text-[12.5px] font-medium">
           <KeyRound size={13} className="text-[var(--accent)]" />
-          Remember passphrase in OS Keychain
+          Remember in system keychain
         </p>
         <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">{hint}</p>
       </div>
       <Switch
         checked={checked}
         onCheckedChange={onCheckedChange}
-        label="Remember passphrase in OS Keychain"
+        label="Remember in system keychain"
       />
     </div>
   )
@@ -206,7 +207,7 @@ function CreateVaultDialog({ onClose }: { onClose: () => void }) {
         if (!open) onClose()
       }}
       title="New Vault"
-      description="A vault is a Git repository with one canonical JSON file per entity."
+      description="A vault is a Git repository with one readable file per connection, folder or identity."
       icon={<Plus size={16} />}
       size="sm"
       footer={
@@ -278,10 +279,10 @@ function CreateVaultDialog({ onClose }: { onClose: () => void }) {
           <div className="min-w-0">
             <p className="flex items-center gap-1.5 text-[12.5px] font-medium">
               <ShieldCheck size={14} className="text-[var(--accent)]" />
-              PQC encryption at rest
+              Vault encryption
             </p>
             <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-              Argon2id wraps the VMK; every file is sealed with XChaCha20-Poly1305.
+              Every vault file is encrypted on its own; your password unlocks the vault.
             </p>
           </div>
           <Switch
@@ -329,7 +330,7 @@ function CreateVaultDialog({ onClose }: { onClose: () => void }) {
             <KeychainSwitch
               checked={remember}
               onCheckedChange={setRemember}
-              hint="Stores the passphrase with your OS credential store — the CLI receives it over stdin, never argv."
+              hint="Stores the passphrase in your system credential store — never passed on the command line."
             />
           </>
         ) : (
@@ -382,7 +383,7 @@ function CloneVaultDialog({ onClose }: { onClose: () => void }) {
         if (!open) onClose()
       }}
       title="Clone Git Vault"
-      description="Uses the system git binary, so SSH keys, YubiKeys and proxies work natively."
+      description="Uses Git over SSH or HTTPS so your existing keys, hardware keys and proxies work natively."
       icon={<Download size={16} />}
       size="sm"
       footer={
@@ -451,15 +452,20 @@ function CloneVaultDialog({ onClose }: { onClose: () => void }) {
 
 function UnlockVaultDialog({ onClose }: { onClose: () => void }) {
   const { snapshot, runCaptured } = useWorkspace()
+  const { t } = useI18n()
+  const [mode, setMode] = useState<'password' | 'key-file'>('password')
   const [password, setPassword] = useState('')
   const [remember, setRemember] = useState(true)
+  const [secretKeyJson, setSecretKeyJson] = useState('')
+  const [keyFileName, setKeyFileName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [keychainSubmitting, setKeychainSubmitting] = useState(false)
+  const [keySubmitting, setKeySubmitting] = useState(false)
 
   const submit = async () => {
     if (!password) {
-      setError('Enter the vault password to unlock')
+      setError(t('unlock.passwordRequired'))
       return
     }
     setError(null)
@@ -480,6 +486,29 @@ function UnlockVaultDialog({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const submitWithKey = async () => {
+    if (!secretKeyJson.trim()) {
+      setError(t('unlock.keyFileRequired'))
+      return
+    }
+    setError(null)
+    setKeySubmitting(true)
+    const submitted = secretKeyJson
+    setSecretKeyJson('')
+    try {
+      const { snapshot: next, error: failure } = await runCaptured(
+        api.unlockVaultWithRecipient(submitted),
+      )
+      if (failure) {
+        setError(failure)
+        return
+      }
+      if (next) onClose()
+    } finally {
+      setKeySubmitting(false)
+    }
+  }
+
   const unlockFromKeychain = async () => {
     setError(null)
     setKeychainSubmitting(true)
@@ -497,90 +526,205 @@ function UnlockVaultDialog({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const readKeyFile = (file: File | undefined) => {
+    if (!file) return
+    setError(null)
+    file
+      .text()
+      .then(text => {
+        setSecretKeyJson(text)
+        setKeyFileName(file.name)
+      })
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      })
+  }
+
   return (
     <Modal
       open
       onOpenChange={open => {
-        if (!open) onClose()
+        if (!open) {
+          setSecretKeyJson('')
+          onClose()
+        }
       }}
-      title={`Unlock ${snapshot.activeVault.name}`}
+      title={t('modal.unlock.title', { name: snapshot.activeVault.name })}
       description={
-        remember
-          ? 'The password unwraps the vault master key in memory. Stored in your OS Keychain for automatic unlock; never written to Git.'
-          : 'The password unwraps the vault master key in memory. Stays in memory only for this session; never written to disk or Git.'
+        mode === 'key-file'
+          ? t('unlock.keyFileDescription')
+          : remember
+            ? t('unlock.passwordDescription')
+            : t('unlock.passwordDescriptionNoRemember')
       }
       icon={<Unlock size={16} />}
       size="sm"
       footer={
         <>
-          {snapshot.activeVault.hasKeychainPassphrase ? (
+          {mode === 'password' && snapshot.activeVault.hasKeychainPassphrase ? (
             <Button
               variant="secondary"
               onClick={() => void unlockFromKeychain()}
-              disabled={submitting || keychainSubmitting}
+              disabled={submitting || keychainSubmitting || keySubmitting}
             >
               {keychainSubmitting ? (
                 <Loader2 size={14} className="animate-spin" />
               ) : (
                 <KeyRound size={14} />
               )}
-              {keychainSubmitting ? 'Unlocking…' : 'Unlock with OS Keychain'}
+              {keychainSubmitting
+                ? t('unlock.unlocking')
+                : t('unlock.unlockWithKeychain')}
             </Button>
           ) : null}
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {t('common.cancel')}
           </Button>
-          <SubmitButton
-            submitting={submitting}
-            label="Unlock vault"
-            busyLabel="Unlocking…"
-            icon={<Unlock size={14} />}
-            onClick={() => void submit()}
-          />
+          {mode === 'key-file' ? (
+            <SubmitButton
+              submitting={keySubmitting}
+              label={t('unlock.unlockWithKey')}
+              busyLabel={t('unlock.unlockingWithKey')}
+              icon={<KeyRound size={14} />}
+              onClick={() => void submitWithKey()}
+            />
+          ) : (
+            <SubmitButton
+              submitting={submitting}
+              label={t('unlock.unlockVault')}
+              busyLabel={t('unlock.unlocking')}
+              icon={<Unlock size={14} />}
+              onClick={() => void submit()}
+            />
+          )}
         </>
       }
     >
       <div className="space-y-4">
         <FormError message={error} />
 
-        <Field label="Vault password" htmlFor="unlock-password">
-          <input
-            id="unlock-password"
-            type="password"
-            value={password}
-            onChange={event => {
+        <div
+          role="tablist"
+          aria-label={t('unlock.passwordTab')}
+          className="flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'password'}
+            onClick={() => {
               setError(null)
-              setPassword(event.target.value)
+              setMode('password')
             }}
-            onKeyDown={event => {
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                void submit()
+            className={cn(
+              'focus-ring h-8 flex-1 rounded px-2 text-[12px] font-medium transition-colors',
+              mode === 'password'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            {t('unlock.passwordTab')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'key-file'}
+            onClick={() => {
+              setError(null)
+              setMode('key-file')
+            }}
+            className={cn(
+              'focus-ring h-8 flex-1 rounded px-2 text-[12px] font-medium transition-colors',
+              mode === 'key-file'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            {t('unlock.keyFileTab')}
+          </button>
+        </div>
+
+        {mode === 'password' ? (
+          <>
+            <Field label={t('unlock.passwordTab')} htmlFor="unlock-password">
+              <input
+                id="unlock-password"
+                type="password"
+                value={password}
+                onChange={event => {
+                  setError(null)
+                  setPassword(event.target.value)
+                }}
+                onKeyDown={event => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    void submit()
+                  }
+                }}
+                placeholder="Enter the vault password"
+                autoComplete="current-password"
+                spellCheck={false}
+                autoFocus
+                className={passwordInputClass()}
+              />
+            </Field>
+            <KeychainSwitch
+              checked={remember}
+              onCheckedChange={setRemember}
+              hint={
+                snapshot.activeVault.hasKeychainPassphrase
+                  ? t('unlock.rememberKeychainReplaceHint')
+                  : t('unlock.rememberKeychainHint')
               }
-            }}
-            placeholder="Enter the vault password"
-            autoComplete="current-password"
-            spellCheck={false}
-            autoFocus
-            className={passwordInputClass()}
-          />
-        </Field>
-        <KeychainSwitch
-          checked={remember}
-          onCheckedChange={setRemember}
-          hint={
-            snapshot.activeVault.hasKeychainPassphrase
-              ? 'A passphrase is already saved for this vault; this replaces it.'
-              : 'Lets Pylora unlock this vault on the next open without a prompt.'
-          }
-        />
-        <p className="mono break-all rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
-          {snapshot.activeVault.root}
-        </p>
-        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-          The submit handler clears the input immediately and drops every plaintext buffer after the
-          vault key is unwrapped.
-        </p>
+            />
+            <p className="mono break-all rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+              {snapshot.activeVault.root}
+            </p>
+          </>
+        ) : (
+          <>
+            <Field
+              label={t('unlock.keyFileLabel')}
+              htmlFor="unlock-key-file"
+              hint={t('unlock.keyFileHint')}
+            >
+              <textarea
+                id="unlock-key-file"
+                value={secretKeyJson}
+                onChange={event => {
+                  setError(null)
+                  setSecretKeyJson(event.target.value)
+                }}
+                placeholder={t('unlock.keyFilePlaceholder')}
+                rows={5}
+                spellCheck={false}
+                className={cn(inputClass, 'mono h-auto py-2 text-[11.5px]')}
+                autoFocus
+              />
+            </Field>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="focus-ring inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--surface-button)] px-2 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]">
+                <KeyRound size={12} />
+                {t('unlock.chooseKeyFile')}
+                <input
+                  type="file"
+                  accept=".json,application/json,text/plain"
+                  className="sr-only"
+                  onChange={event => {
+                    readKeyFile(event.target.files?.[0])
+                    event.target.value = ''
+                  }}
+                />
+              </label>
+              <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">
+                {keyFileName ? t('unlock.keyFileLoaded', { name: keyFileName }) : ''}
+              </span>
+            </div>
+            <p className="mono break-all rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+              {snapshot.activeVault.root}
+            </p>
+          </>
+        )}
       </div>
     </Modal>
   )
@@ -630,7 +774,7 @@ function EncryptVaultDialog({ onClose }: { onClose: () => void }) {
         if (!open) onClose()
       }}
       title={`Encrypt ${snapshot.activeVault.name}`}
-      description="Seal every entity and the vault manifest for the Git remote."
+      description="Encrypt every vault file before it is pushed to the Git remote."
       icon={<ShieldCheck size={16} />}
       size="sm"
       footer={
@@ -1042,7 +1186,7 @@ function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
       <div>
         <p className="text-xs font-medium text-[var(--text-muted)]">Git Authentication</p>
         <p className="mb-2 mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-          Stored locally in your overlay — never committed to Git.
+          Stored only on this machine — never committed to Git.
         </p>
         {authFields}
       </div>
@@ -1234,7 +1378,7 @@ function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
               <div>
                 <p className="text-[12.5px] font-medium">Git Authentication</p>
                 <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                  Stored locally in your overlay — never committed to Git.
+                  Stored only on this machine — never committed to Git.
                 </p>
               </div>
               {authFields}
@@ -1331,7 +1475,7 @@ function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
             </p>
             <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
               {vault.encrypted
-                ? 'XChaCha20-Poly1305 per file, hybrid ML-KEM-1024 + X25519 key wrapping.'
+                ? 'Every vault file is encrypted on its own and protected for the Git remote.'
                 : 'Hostnames, ports and topology are readable on the Git remote.'}
             </p>
           </div>
@@ -1713,7 +1857,7 @@ function VaultLogsModal({ onClose }: { onClose: () => void }) {
         if (!open) onClose()
       }}
       title={`${snapshot.activeVault.name} · Session Logs`}
-      description="Every recording in this vault — raw PTY stream, clean transcript and asciicast."
+      description="Every recording in this vault — raw output, readable transcript and replay."
       icon={<FileTerminal size={16} />}
       size="md"
       footer={
@@ -1729,7 +1873,7 @@ function VaultLogsModal({ onClose }: { onClose: () => void }) {
               <FileTerminal size={12} />
               Log directory
             </span>
-            <Badge tone="green">0600 · outside Git vaults</Badge>
+            <Badge tone="green">Private · outside Git vaults</Badge>
           </div>
           <p className="mono mt-2 break-all text-[10.5px] leading-relaxed text-[var(--text-primary)]">
             {inspector.logDir}
@@ -1795,7 +1939,7 @@ function VaultLogsModal({ onClose }: { onClose: () => void }) {
             <div className="px-3 py-5 text-center">
               <p className="text-[12px] font-medium">No sessions recorded yet</p>
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Launch a logged connection; the raw PTY stream and clean transcript land here.
+                Launch a logged connection; the raw output and readable transcript land here.
               </p>
             </div>
           )}

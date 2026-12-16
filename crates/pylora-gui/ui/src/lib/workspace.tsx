@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { AppSnapshot, BulkSshProbeScope, ConnectionDto, ToneId } from './types'
 
-export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'providers'
+export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'providers'
 
 export type InspectorTabId = 'details' | 'git' | 'logs'
 
@@ -37,13 +37,20 @@ export interface WorkspaceValue {
    * instead of relying on the status toast alone.
    */
   runCaptured: (promise: Promise<AppSnapshot>) => Promise<RunOutcome>
-  launchConnection: (id: string, forceNew?: boolean) => Promise<AppSnapshot | null>
+  launchConnection: (
+    id: string,
+    forceNew?: boolean,
+    runtimeOverrides?: Record<string, string>,
+  ) => Promise<AppSnapshot | null>
   launchDiscovered: (index: number) => Promise<AppSnapshot | null>
   notify: (message: string, tone?: ToneId) => void
   openPalette: () => void
   openConnectionEditor: (connection?: ConnectionDto | null, folderId?: string | null) => void
   openIdentities: () => void
   openSettings: (section?: SettingsSectionId) => void
+  mainPane: 'connections' | 'serial-ports'
+  openSerialPorts: () => void
+  showConnectionCatalog: () => void
   openVaultModal: (kind: VaultModalKind) => void
   openBulkSshProbe: (scope: BulkSshProbeScope) => void
   openTour: () => void

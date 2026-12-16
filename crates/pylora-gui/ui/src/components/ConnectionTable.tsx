@@ -3,6 +3,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   ArrowDownToLine,
   Filter,
+  FolderInput,
   History,
   ListFilter,
   Lock,
@@ -15,22 +16,28 @@ import {
   Plus,
   Radar,
   SearchX,
+  Tag,
   Terminal,
   Trash2,
+  Usb,
   X,
 } from 'lucide-react'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api'
 import type { ConnectionDto, ProtocolFilterId } from '@/lib/types'
 import { cn, protocolTint } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
+import { useI18n } from '@/i18n'
 import {
   Button,
+  Field,
   IconButton,
+  inputClass,
   menuContentClass,
   menuDangerClass,
   menuItemClass,
   menuSeparatorClass,
+  Select,
   Tooltip,
 } from '@/components/ui'
 
@@ -44,7 +51,26 @@ const FILTERS: { id: ProtocolFilterId; label: string }[] = [
 function ProtocolIcon({ protocol, size = 15 }: { protocol: string; size?: number }) {
   if (protocol === 'RDP') return <Monitor size={size} />
   if (protocol === 'VNC') return <MonitorPlay size={size} />
+  if (protocol === 'Serial') return <Usb size={size} />
   return <Terminal size={size} />
+}
+
+function serialParams(connection: ConnectionDto): string | null {
+  if (connection.protocol !== 'Serial' || !connection.serialConfig) return null
+  const cfg = connection.serialConfig
+  const parity = cfg.parity === 'odd' ? 'O' : cfg.parity === 'even' ? 'E' : 'N'
+  return `${cfg.baudRate} ${cfg.dataBits}${parity}${cfg.stopBits}`
+}
+
+function splitTags(raw: string): string[] {
+  return [
+    ...new Set(
+      raw
+        .split(',')
+        .map(tag => tag.trim())
+        .filter(Boolean),
+    ),
+  ]
 }
 
 function ProtocolPill({ protocol }: { protocol: string }) {
@@ -88,7 +114,15 @@ export default function ConnectionTable() {
     openVaultModal,
     confirm,
   } = useWorkspace()
+  const { t } = useI18n()
   const tableRef = useRef<HTMLDivElement>(null)
+  const selectAllRef = useRef<HTMLInputElement>(null)
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [bulkPanel, setBulkPanel] = useState<'move' | 'tags' | null>(null)
+  const [moveFolderId, setMoveFolderId] = useState('')
+  const [addTags, setAddTags] = useState('')
+  const [removeTags, setRemoveTags] = useState('')
+  const [bulkBusy, setBulkBusy] = useState(false)
   const selection = snapshot.selection
   const filtersActive =
     selection.folderFilter !== null ||
@@ -100,6 +134,100 @@ export default function ConnectionTable() {
     const row = tableRef.current?.querySelector<HTMLElement>('[data-row-selected="true"]')
     row?.scrollIntoView({ block: 'nearest' })
   }, [selection.connectionId, selection.discoveredIndex, selection.showDiscoveredFolder])
+
+  useEffect(() => {
+    const visible = new Set(snapshot.connections.map(connection => connection.id))
+    setCheckedIds(current => {
+      const next = new Set([...current].filter(id => visible.has(id)))
+      return next.size === current.size ? current : next
+    })
+  }, [snapshot.connections])
+
+  const selectedIds = [...checkedIds]
+  const selectedCount = selectedIds.length
+  const allVisibleSelected =
+    snapshot.connections.length > 0 && selectedCount === snapshot.connections.length
+  const someVisibleSelected = selectedCount > 0 && !allVisibleSelected
+
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected
+  }, [someVisibleSelected])
+
+  const toggleConnectionChecked = (id: string, checked: boolean) => {
+    setCheckedIds(current => {
+      const next = new Set(current)
+      if (checked) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  const toggleSelectAll = (checked: boolean) => {
+    setCheckedIds(checked ? new Set(snapshot.connections.map(c => c.id)) : new Set())
+    if (!checked) setBulkPanel(null)
+  }
+
+  const clearSelection = () => {
+    setCheckedIds(new Set())
+    setBulkPanel(null)
+  }
+
+  const applyBulkMove = async () => {
+    if (selectedCount === 0) return
+    setBulkBusy(true)
+    try {
+      const next = await run(
+        api.bulkMoveConnections(selectedIds, moveFolderId || null),
+      )
+      if (next) {
+        setMoveFolderId('')
+        clearSelection()
+      }
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  const applyBulkTags = async () => {
+    if (selectedCount === 0) return
+    const add = splitTags(addTags)
+    const remove = splitTags(removeTags)
+    if (add.length === 0 && remove.length === 0) return
+    setBulkBusy(true)
+    try {
+      const next = await run(api.bulkTagConnections(selectedIds, add, remove))
+      if (next) {
+        setAddTags('')
+        setRemoveTags('')
+        clearSelection()
+      }
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  const confirmBulkDelete = () => {
+    if (selectedCount === 0) return
+    const ids = [...selectedIds]
+    confirm({
+      title: t('bulk.deleteTitle', { count: ids.length }),
+      description: t('bulk.deleteDescription'),
+      confirmLabel: t('bulk.deleteConfirm', { count: ids.length }),
+      tone: 'danger',
+      action: async () => {
+        const next = await run(api.bulkDeleteConnections(ids))
+        if (next) clearSelection()
+      },
+    })
+  }
+
+  const folderOptions = [
+    { value: '', label: t('serial.rootFolder') },
+    ...snapshot.folders.map(folder => ({
+      value: folder.id,
+      label: `${'  '.repeat(folder.depth)}${folder.name}`,
+    })),
+  ]
 
   const title = selection.showDiscoveredFolder
     ? 'Discovered (SSH)'
@@ -134,7 +262,7 @@ export default function ConnectionTable() {
         }}
       >
         <Radar size={15} className="text-[var(--text-muted)]" />
-        Probe SSH Ciphers
+        Review SSH security
       </DropdownMenu.Item>
       <DropdownMenu.Item
         className={menuItemClass}
@@ -153,7 +281,7 @@ export default function ConnectionTable() {
           confirm({
             title: `Delete connection '${connection.name}'?`,
             description:
-              'The canonical JSON entity is removed from this vault and the deletion is committed to Git. Local overlay bindings for it are dropped as well.',
+              'The connection file is removed from this vault and the deletion is committed to Git. Local overrides for it are dropped too.',
             confirmLabel: 'Delete connection',
             tone: 'danger',
             action: async () => {
@@ -205,7 +333,7 @@ export default function ConnectionTable() {
           }}
         >
           <Radar size={15} className="text-[var(--text-muted)]" />
-          Probe SSH Ciphers
+          Review SSH security
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
@@ -224,7 +352,7 @@ export default function ConnectionTable() {
             confirm({
               title: `Delete connection '${connection.name}'?`,
               description:
-                'The canonical JSON entity is removed from this vault and the deletion is committed to Git. Local overlay bindings for it are dropped as well.',
+                'The connection file is removed from this vault and the deletion is committed to Git. Local overrides for it are dropped too.',
               confirmLabel: 'Delete connection',
               tone: 'danger',
               action: async () => {
@@ -303,7 +431,7 @@ export default function ConnectionTable() {
         <div className="flex shrink-0 items-center gap-2 border-b border-[var(--amber-border)] bg-[var(--amber-tint)] px-4 py-1.5 text-[11.5px] text-[var(--amber)]">
           <Lock size={13} />
           <span className="min-w-0 flex-1 truncate">
-            Vault is locked — hosts and launch argv are masked until you unlock it.
+            Vault is locked — hosts and launch commands are hidden until you unlock it.
           </span>
           <button
             type="button"
@@ -321,6 +449,114 @@ export default function ConnectionTable() {
           >
             Unlock vault
           </button>
+        </div>
+      ) : null}
+
+      {selectedCount > 0 && !selection.showDiscoveredFolder ? (
+        <div className="shrink-0 border-b border-[var(--border-color)] bg-[var(--bg-panel)] px-4 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+              {t('bulk.selected', { count: selectedCount })}
+            </span>
+            <Button
+              variant={bulkPanel === 'move' ? 'subtle' : 'secondary'}
+              size="xs"
+              disabled={bulkBusy}
+              onClick={() => setBulkPanel(current => (current === 'move' ? null : 'move'))}
+            >
+              <FolderInput size={12} />
+              {t('bulk.move')}
+            </Button>
+            <Button
+              variant={bulkPanel === 'tags' ? 'subtle' : 'secondary'}
+              size="xs"
+              disabled={bulkBusy}
+              onClick={() => setBulkPanel(current => (current === 'tags' ? null : 'tags'))}
+            >
+              <Tag size={12} />
+              {t('bulk.tags')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              className="text-[var(--red)] hover:bg-[var(--red-tint)]"
+              disabled={bulkBusy}
+              onClick={confirmBulkDelete}
+            >
+              <Trash2 size={12} />
+              {t('bulk.delete')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              className="ml-auto"
+              disabled={bulkBusy}
+              onClick={clearSelection}
+            >
+              <X size={12} />
+              {t('bulk.clearSelection')}
+            </Button>
+          </div>
+
+          {bulkPanel === 'move' ? (
+            <div className="mt-2 flex flex-wrap items-end gap-2 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-2.5">
+              <div className="min-w-[200px] flex-1">
+                <Field label={t('bulk.moveFolder')} htmlFor="bulk-move-folder">
+                  <Select
+                    id="bulk-move-folder"
+                    value={moveFolderId}
+                    onValueChange={setMoveFolderId}
+                    options={folderOptions}
+                  />
+                </Field>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={bulkBusy}
+                onClick={() => void applyBulkMove()}
+              >
+                {t('bulk.moveApply')}
+              </Button>
+            </div>
+          ) : null}
+
+          {bulkPanel === 'tags' ? (
+            <div className="mt-2 flex flex-wrap items-end gap-2 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-2.5">
+              <div className="min-w-[160px] flex-1">
+                <Field label={t('bulk.addTags')} htmlFor="bulk-add-tags">
+                  <input
+                    id="bulk-add-tags"
+                    value={addTags}
+                    onChange={event => setAddTags(event.target.value)}
+                    placeholder={t('bulk.tagsPlaceholder')}
+                    className={inputClass}
+                    spellCheck={false}
+                  />
+                </Field>
+              </div>
+              <div className="min-w-[160px] flex-1">
+                <Field label={t('bulk.removeTags')} htmlFor="bulk-remove-tags">
+                  <input
+                    id="bulk-remove-tags"
+                    value={removeTags}
+                    onChange={event => setRemoveTags(event.target.value)}
+                    placeholder={t('bulk.tagsPlaceholder')}
+                    className={inputClass}
+                    spellCheck={false}
+                  />
+                </Field>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={bulkBusy || (addTags.trim() === '' && removeTags.trim() === '')}
+                onClick={() => void applyBulkTags()}
+              >
+                {t('bulk.tagsApply')}
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -442,7 +678,17 @@ export default function ConnectionTable() {
           <table className="w-full table-fixed border-collapse text-left">
             <thead className="sticky top-0 z-10 bg-[var(--bg-panel)]">
               <tr className="h-9 border-b border-[var(--border-color)] text-[11px] uppercase tracking-wider text-[var(--text-secondary)]">
-                <th className="col-name w-[20%] pl-4 pr-3 font-semibold">Name</th>
+                <th className="w-9 pl-3 pr-0">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={event => toggleSelectAll(event.target.checked)}
+                    aria-label={t('table.selectAll')}
+                    className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+                  />
+                </th>
+                <th className="col-name w-[20%] pl-2 pr-3 font-semibold">Name</th>
                 <th className="col-protocol w-[68px] px-3 font-semibold">Protocol</th>
                 <th className="col-host w-[27%] px-3 font-semibold">Host</th>
                 <th className="col-user w-[12%] px-3 font-semibold">User / Override</th>
@@ -477,7 +723,20 @@ export default function ConnectionTable() {
                           selected ? 'bg-[var(--accent-tint)]' : 'hover:bg-[var(--bg-hover)]',
                         )}
                       >
-                        <td className="col-name pl-4 pr-3">
+                        <td className="pl-3 pr-0">
+                          <input
+                            type="checkbox"
+                            checked={checkedIds.has(connection.id)}
+                            onChange={event =>
+                              toggleConnectionChecked(connection.id, event.target.checked)
+                            }
+                            onClick={event => event.stopPropagation()}
+                            onDoubleClick={event => event.stopPropagation()}
+                            aria-label={t('table.selectRow', { name: connection.name })}
+                            className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+                          />
+                        </td>
+                        <td className="col-name pl-2 pr-3">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span
                               className={cn(
@@ -507,13 +766,25 @@ export default function ConnectionTable() {
                           <ProtocolPill protocol={connection.protocol} />
                         </td>
                         <td className="col-host px-3">
-                          <span
-                            className="mono block truncate text-[12.5px] font-medium text-[var(--text-primary)]"
-                            title={`${connection.host}:${connection.port}`}
-                          >
-                            {connection.host}
-                            <span className="text-[var(--text-muted)]">:{connection.port}</span>
-                          </span>
+                          {serialParams(connection) ? (
+                            <span
+                              className="mono block truncate text-[12.5px] font-medium text-[var(--text-primary)]"
+                              title={`${connection.serialConfig?.device ?? connection.host} · ${serialParams(connection)}`}
+                            >
+                              {connection.serialConfig?.device ?? connection.host}{' '}
+                              <span className="text-[var(--text-muted)]">
+                                {serialParams(connection)}
+                              </span>
+                            </span>
+                          ) : (
+                            <span
+                              className="mono block truncate text-[12.5px] font-medium text-[var(--text-primary)]"
+                              title={`${connection.host}:${connection.port}`}
+                            >
+                              {connection.host}
+                              <span className="text-[var(--text-muted)]">:{connection.port}</span>
+                            </span>
+                          )}
                         </td>
                         <td className="col-user px-3">
                           <div className="flex min-w-0 items-center gap-1.5">
@@ -521,7 +792,7 @@ export default function ConnectionTable() {
                               {connection.resolvedUsername ?? '—'}
                             </span>
                             {connection.hasLocalOverride && !snapshot.activeVault.locked ? (
-                              <Tooltip label="Local override active (0600, never pushed to Git)">
+                              <Tooltip label="Local override active (saved only on this machine, never pushed to Git)">
                                 <span className="flex h-2 w-2 shrink-0 items-center justify-center">
                                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--green)]" />
                                 </span>
@@ -610,7 +881,7 @@ export default function ConnectionTable() {
               <p className="mt-1 max-w-sm text-[12px] leading-relaxed text-[var(--text-muted)]">
                 {filtersActive
                   ? 'Adjust the folder, tag, protocol or search filters to see more of the catalog.'
-                  : 'Add your first SSH, RDP or VNC connection. It becomes one canonical JSON file in this Git vault.'}
+                  : 'Add your first SSH, RDP, VNC or Serial connection. It becomes one file in this Git vault.'}
               </p>
             </div>
             <div className="flex items-center gap-2">

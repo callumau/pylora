@@ -4,23 +4,34 @@ import {
   ExternalLink,
   FileTerminal,
   Folder,
+  Languages,
+  Loader2,
   Lock,
   Palette,
   RefreshCw,
   ShieldCheck,
   SquareTerminal,
   Terminal,
+  Trash2,
+  UserPlus,
   X,
 } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
-import type { SettingsPatchInput, ThemePresetDto } from '@/lib/types'
-import { cn, toneClass, toneDotClass } from '@/lib/utils'
+import type {
+  ManifestSignatureStatusDto,
+  SettingsPatchInput,
+  ThemePresetDto,
+  VaultRecipientDto,
+} from '@/lib/types'
+import { cn, formatIsoTimestamp, toneClass, toneDotClass } from '@/lib/utils'
+import { SUPPORTED_LOCALES, useI18n } from '@/i18n'
 import { useWorkspace, type SettingsSectionId } from '@/lib/workspace'
 import {
   Badge,
   Button,
   Field,
+  FormError,
   IconButton,
   inputClass,
   Select,
@@ -35,7 +46,8 @@ const SECTIONS: {
 }[] = [
   { id: 'appearance', label: 'Appearance', description: 'Themes, fonts and colours', icon: Palette },
   { id: 'terminal', label: 'Terminal', description: 'Where SSH sessions open', icon: SquareTerminal },
-  { id: 'logging', label: 'Logging', description: 'Lossless session transcripts', icon: FileTerminal },
+  { id: 'logging', label: 'Logging', description: 'Recorded session logs', icon: FileTerminal },
+  { id: 'security', label: 'Vault Security', description: 'Encryption, team access and signatures', icon: ShieldCheck },
   { id: 'providers', label: 'Secrets & Providers', description: 'Resolved at launch', icon: ShieldCheck },
 ]
 
@@ -50,7 +62,11 @@ const SECTION_COPY: Record<SettingsSectionId, { title: string; description: stri
   },
   logging: {
     title: 'Session Logging',
-    description: 'Raw PTY capture, clean VT100 transcripts and asciicast v2 artifacts.',
+    description: 'Raw session capture, readable transcripts and replay files.',
+  },
+  security: {
+    title: 'Vault Security',
+    description: 'Encryption, team access and manifest signature for the active vault.',
   },
   providers: {
     title: 'Secrets & Providers',
@@ -167,11 +183,128 @@ export default function SettingsView({
   onSectionChange: (section: SettingsSectionId) => void
   onClose: () => void
 }) {
-  const { snapshot, run, openTour, openVaultModal } = useWorkspace()
+  const { snapshot, run, runCaptured, openTour, openVaultModal, notify, confirm } = useWorkspace()
+  const { t } = useI18n()
   const settings = snapshot.settings
   const [customBg, setCustomBg] = useState(settings.customBg ?? '')
   const [customText, setCustomText] = useState(settings.customText ?? '')
   const [filenameTemplate, setFilenameTemplate] = useState(settings.filenameTemplate)
+
+  const activeVaultRoot = snapshot.activeVault.root
+  const activeVaultSummary = snapshot.vaults.find(row => row.root === activeVaultRoot)
+  const [signatureStatus, setSignatureStatus] = useState<ManifestSignatureStatusDto | null>(null)
+  const [signatureError, setSignatureError] = useState<string | null>(null)
+  const [verifying, setVerifying] = useState(false)
+  const [recipients, setRecipients] = useState<VaultRecipientDto[]>([])
+  const [recipientsLoading, setRecipientsLoading] = useState(false)
+  const [recipientsError, setRecipientsError] = useState<string | null>(null)
+  const [recipientsRefresh, setRecipientsRefresh] = useState(0)
+  const [recipientId, setRecipientId] = useState('')
+  const [publicKeyJson, setPublicKeyJson] = useState('')
+  const [recipientFormError, setRecipientFormError] = useState<string | null>(null)
+  const [recipientSubmitting, setRecipientSubmitting] = useState(false)
+  const [rotateVmk, setRotateVmk] = useState(false)
+  const [rotatePassphrase, setRotatePassphrase] = useState('')
+
+  useEffect(() => {
+    setSignatureStatus(null)
+    setSignatureError(null)
+    setRecipients([])
+    setRecipientsError(null)
+    setRecipientId('')
+    setPublicKeyJson('')
+    setRecipientFormError(null)
+    setRotateVmk(false)
+    setRotatePassphrase('')
+  }, [activeVaultRoot])
+
+  useEffect(() => {
+    if (section !== 'security') return
+    let cancelled = false
+    setRecipientsLoading(true)
+    setRecipientsError(null)
+    api
+      .listVaultRecipients()
+      .then(list => {
+        if (cancelled) return
+        setRecipients(list)
+        setRecipientsLoading(false)
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setRecipientsError(cause instanceof Error ? cause.message : String(cause))
+        setRecipientsLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [section, activeVaultRoot, recipientsRefresh])
+
+  const verifySignature = async () => {
+    setVerifying(true)
+    setSignatureError(null)
+    try {
+      const result = await api.verifyVaultSignature()
+      setSignatureStatus(result)
+    } catch (cause) {
+      setSignatureError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setVerifying(false)
+    }
+  }
+
+  const addRecipient = async () => {
+    const id = recipientId.trim()
+    const key = publicKeyJson.trim()
+    if (!id || !key) {
+      setRecipientFormError(t('vaultSecurity.recipientFieldsRequired'))
+      return
+    }
+    setRecipientFormError(null)
+    setRecipientSubmitting(true)
+    try {
+      const { snapshot: next, error } = await runCaptured(api.addVaultRecipient(id, key))
+      if (error) {
+        setRecipientFormError(error)
+        return
+      }
+      if (next) {
+        setRecipientId('')
+        setPublicKeyJson('')
+        setRecipientsRefresh(value => value + 1)
+      }
+    } finally {
+      setRecipientSubmitting(false)
+    }
+  }
+
+  const removeRecipient = (recipient: VaultRecipientDto) => {
+    confirm({
+      title: t('vaultSecurity.removeTitle', { id: recipient.recipientId }),
+      description: t('vaultSecurity.removeDescription'),
+      confirmLabel: t('vaultSecurity.removeConfirm'),
+      tone: 'danger',
+      action: async () => {
+        if (rotateVmk && snapshot.activeVault.encrypted && !rotatePassphrase.trim()) {
+          notify(t('vaultSecurity.passphraseRequired'), 'error')
+          return
+        }
+        const { error } = await runCaptured(
+          api.removeVaultRecipient(
+            recipient.recipientId,
+            rotateVmk,
+            rotateVmk ? rotatePassphrase : null,
+          ),
+        )
+        if (error) {
+          notify(error, 'error')
+          return
+        }
+        setRotatePassphrase('')
+        setRecipientsRefresh(value => value + 1)
+      },
+    })
+  }
 
   useEffect(() => {
     setCustomBg(settings.customBg ?? '')
@@ -267,6 +400,26 @@ export default function SettingsView({
               </div>
             {section === 'appearance' ? (
               <>
+                <Card>
+                  <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold">
+                    <Languages size={14} className="text-[var(--accent)]" />
+                    {t('settings.language')}
+                  </h3>
+                  <Select
+                    id="settings-language"
+                    ariaLabel={t('settings.language')}
+                    value={settings.locale ?? 'en'}
+                    onValueChange={value => patchSettings({ locale: value })}
+                    options={SUPPORTED_LOCALES.map(locale => ({
+                      value: locale.code,
+                      label: locale.label,
+                    }))}
+                  />
+                  <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                    {t('settings.languageHint')}
+                  </p>
+                </Card>
+
                 <div>
                   <div className="mb-2 flex items-end justify-between">
                     <div>
@@ -495,7 +648,7 @@ export default function SettingsView({
                   <h3 className="mb-1 text-[13px] font-semibold">Artifacts</h3>
                   <SettingRow
                     title="Session logging"
-                    description="Wrap launched sessions in the pylora record PTY shim."
+                    description="Record launched sessions with the built-in session recorder."
                   >
                     <Switch
                       checked={settings.defaultLogging}
@@ -504,13 +657,13 @@ export default function SettingsView({
                     />
                   </SettingRow>
                   <SettingRow
-                    title="Asciicast capture (.cast)"
-                    description="Write a lossless asciicast v2 recording alongside log and raw."
+                    title="Replay capture (.cast)"
+                    description="Save a replayable recording alongside the clean log and raw capture."
                   >
                     <Switch
                       checked={settings.recordCast}
                       onCheckedChange={value => patchSettings({ recordCast: value })}
-                      label="Asciicast capture"
+                      label="Replay capture"
                     />
                   </SettingRow>
                   <SettingRow
@@ -602,8 +755,258 @@ export default function SettingsView({
                     </Button>
                   </div>
                   <div className="mt-2 flex items-center gap-2">
-                    <Badge tone="green">0600 · outside Git vaults</Badge>
+                    <Badge tone="green">Private · outside Git vaults</Badge>
                     <Badge>{settings.logLayout === 'flat' ? 'Flat layout' : 'YYYY/MM layout'}</Badge>
+                  </div>
+                </Card>
+              </>
+            ) : null}
+
+            {section === 'security' ? (
+              <>
+                <Card>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="flex items-center gap-1.5 text-[13px] font-semibold">
+                        <ShieldCheck size={14} className="text-[var(--green)]" />
+                        {t('vaultSecurity.signatureTitle')}
+                      </h3>
+                      <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                        {t('vaultSecurity.signatureDescription')}
+                      </p>
+                    </div>
+                    <Badge
+                      tone={
+                        (signatureStatus?.status ??
+                          activeVaultSummary?.manifestSignatureStatus ??
+                          'unsigned') === 'verified'
+                          ? 'green'
+                          : (signatureStatus?.status ??
+                                activeVaultSummary?.manifestSignatureStatus ??
+                                'unsigned') === 'invalid'
+                            ? 'red'
+                            : 'neutral'
+                      }
+                    >
+                      {t(
+                        `vaultSecurity.${
+                          signatureStatus?.status ??
+                          activeVaultSummary?.manifestSignatureStatus ??
+                          'unsigned'
+                        }`,
+                      )}
+                    </Badge>
+                  </div>
+                  <div className="mt-3 space-y-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[11.5px]">
+                    <p className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[var(--text-muted)]">
+                        {t('vaultSecurity.signer')}:
+                      </span>
+                      <span className="mono">
+                        {signatureStatus?.signerId ??
+                          activeVaultSummary?.manifestSignerId ??
+                          '—'}
+                      </span>
+                    </p>
+                    {signatureStatus?.fingerprint ? (
+                      <p className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[var(--text-muted)]">
+                          {t('vaultSecurity.fingerprint')}:
+                        </span>
+                        <span className="mono break-all">{signatureStatus.fingerprint}</span>
+                      </p>
+                    ) : null}
+                    <p className="text-[var(--text-muted)]">
+                      {signatureStatus?.detail ?? t('vaultSecurity.noDetail')}
+                    </p>
+                  </div>
+                  {signatureError ? (
+                    <div className="mt-2">
+                      <FormError message={signatureError} />
+                    </div>
+                  ) : null}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 text-[11px] text-[var(--text-muted)]">
+                      <Badge tone={snapshot.activeVault.encrypted ? 'green' : 'amber'}>
+                        {snapshot.activeVault.encrypted
+                          ? t('settings.encryptionOn')
+                          : t('settings.encryptionOff')}
+                      </Badge>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={verifying}
+                      onClick={() => void verifySignature()}
+                    >
+                      {verifying ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <ShieldCheck size={12} />
+                      )}
+                      {verifying
+                        ? t('vaultSecurity.verifying')
+                        : t('vaultSecurity.verify')}
+                    </Button>
+                  </div>
+                </Card>
+
+                <Card>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="flex items-center gap-1.5 text-[13px] font-semibold">
+                        <UserPlus size={14} className="text-[var(--accent)]" />
+                        {t('vaultSecurity.teamAccessTitle')}
+                      </h3>
+                      <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                        {t('vaultSecurity.teamAccessDescription')}
+                      </p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={recipientsLoading}
+                      onClick={() => setRecipientsRefresh(value => value + 1)}
+                    >
+                      <RefreshCw size={12} className={recipientsLoading ? 'animate-spin' : undefined} />
+                      {t('vaultSecurity.refreshRecipients')}
+                    </Button>
+                  </div>
+
+                  <div className="mt-3 overflow-hidden rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)]">
+                    {recipientsLoading && recipients.length === 0 ? (
+                      <p className="flex items-center gap-2 px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
+                        <Loader2 size={12} className="animate-spin text-[var(--accent)]" />
+                        {t('vaultSecurity.loadingRecipients')}
+                      </p>
+                    ) : recipients.length > 0 ? (
+                      recipients.map(recipient => (
+                        <div
+                          key={recipient.recipientId}
+                          className="flex items-start justify-between gap-3 border-b border-[var(--border-color)]/60 px-3 py-2.5 last:border-b-0"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-[12.5px] font-medium">
+                              {recipient.recipientId}
+                            </p>
+                            <p className="mono mt-0.5 break-all text-[10.5px] text-[var(--text-muted)]">
+                              {recipient.publicKeyFingerprint}
+                            </p>
+                            {recipient.createdAt ? (
+                              <p className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                                {formatIsoTimestamp(recipient.createdAt)}
+                              </p>
+                            ) : null}
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            className="shrink-0 text-[var(--red)] hover:bg-[var(--red-tint)]"
+                            onClick={() => removeRecipient(recipient)}
+                          >
+                            <Trash2 size={12} />
+                            {t('vaultSecurity.removeRecipient')}
+                          </Button>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+                        {t('vaultSecurity.noRecipients')}
+                      </p>
+                    )}
+                  </div>
+
+                  {recipientsError ? (
+                    <div className="mt-2">
+                      <FormError message={recipientsError} />
+                    </div>
+                  ) : null}
+
+                  <div className="mt-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-3">
+                    <p className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                      {t('vaultSecurity.addRecipient')}
+                    </p>
+                    <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <Field
+                        label={t('vaultSecurity.recipientId')}
+                        htmlFor="vault-recipient-id"
+                      >
+                        <input
+                          id="vault-recipient-id"
+                          value={recipientId}
+                          onChange={event => {
+                            setRecipientFormError(null)
+                            setRecipientId(event.target.value)
+                          }}
+                          placeholder={t('vaultSecurity.recipientIdPlaceholder')}
+                          className={inputClass}
+                          spellCheck={false}
+                        />
+                      </Field>
+                      <Field
+                        label={t('vaultSecurity.publicKey')}
+                        htmlFor="vault-recipient-key"
+                      >
+                        <textarea
+                          id="vault-recipient-key"
+                          value={publicKeyJson}
+                          onChange={event => {
+                            setRecipientFormError(null)
+                            setPublicKeyJson(event.target.value)
+                          }}
+                          placeholder={t('vaultSecurity.publicKeyPlaceholder')}
+                          rows={2}
+                          className={cn(inputClass, 'mono h-auto py-2 text-[11.5px]')}
+                          spellCheck={false}
+                        />
+                      </Field>
+                    </div>
+                    {recipientFormError ? (
+                      <div className="mt-2">
+                        <FormError message={recipientFormError} />
+                      </div>
+                    ) : null}
+                    <div className="mt-3 flex flex-wrap items-end justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          <input
+                            type="checkbox"
+                            checked={rotateVmk}
+                            onChange={event => setRotateVmk(event.target.checked)}
+                            className="h-3.5 w-3.5 accent-[var(--accent)]"
+                          />
+                          {t('vaultSecurity.rotateKey')}
+                        </label>
+                        {rotateVmk ? (
+                          <div className="mt-1.5 max-w-[260px]">
+                            <input
+                              type="password"
+                              value={rotatePassphrase}
+                              onChange={event => setRotatePassphrase(event.target.value)}
+                              placeholder={t('vaultSecurity.passphrase')}
+                              autoComplete="current-password"
+                              className={inputClass}
+                            />
+                            <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                              {t('vaultSecurity.rotateKeyHint')}
+                            </p>
+                          </div>
+                        ) : null}
+                      </div>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={recipientSubmitting}
+                        onClick={() => void addRecipient()}
+                      >
+                        {recipientSubmitting ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <UserPlus size={13} />
+                        )}
+                        {t('vaultSecurity.addRecipientAction')}
+                      </Button>
+                    </div>
                   </div>
                 </Card>
               </>
@@ -702,11 +1105,11 @@ export default function SettingsView({
                     Zero plaintext secrets
                   </h3>
                   <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                    Vault entities store only references such as <span className="mono">op://</span>,{' '}
+                    Vault files store only references such as <span className="mono">op://</span>,{' '}
                     <span className="mono">keychain://</span> and{' '}
                     <span className="mono">ssh-agent://</span>. Pylora never implements its own
-                    password database, never puts secrets in argv, and zeroizes resolved values after
-                    the client handoff.
+                    password database, never puts secrets on the command line, and clears resolved
+                    values from memory after handoff.
                   </p>
                 </Card>
               </>

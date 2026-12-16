@@ -8,7 +8,7 @@
 
 export type ToneId = 'idle' | 'success' | 'warning' | 'error'
 export type ProtocolFilterId = 'all' | 'ssh' | 'rdp' | 'vnc'
-export type ProtocolId = 'ssh' | 'rdp' | 'vnc'
+export type ProtocolId = 'ssh' | 'rdp' | 'vnc' | 'serial'
 export type GitScopeId = 'selected-connection' | 'entire-vault'
 export type GitSyncModeId = 'instant' | 'manual'
 export type GitAuthMode = 'system-default' | 'ssh-key'
@@ -36,6 +36,70 @@ export interface VaultDto {
   active: boolean
   expanded: boolean
   connectionCount: number
+  lockedFolderCount?: number
+  lockedConnectionCount?: number
+  manifestSignatureStatus?: 'unsigned' | 'verified' | 'invalid'
+  manifestSignerId?: string | null
+  recipientCount?: number
+}
+
+/** Alias for callers that refer to the vault list entry as a summary DTO. */
+export type VaultSummaryDto = VaultDto
+
+export interface SerialConfigDto {
+  device: string
+  baudRate: number
+  dataBits: number
+  parity: 'none' | 'odd' | 'even'
+  stopBits: number
+  flowControl: 'none' | 'hardware' | 'software'
+}
+
+export interface SerialPortDto {
+  device: string
+  label: string
+  isActive: boolean
+  isUsb: boolean
+  manufacturer: string | null
+  product: string | null
+  detectedBaudRate: number | null
+  detectedDataBits: number | null
+  detectedParity: string | null
+  detectedStopBits: number | null
+}
+
+export interface VaultRecipientDto {
+  recipientId: string
+  publicKeyFingerprint: string
+  createdAt: string | null
+}
+
+export interface ManifestSignatureStatusDto {
+  status: 'unsigned' | 'verified' | 'invalid'
+  signerId: string | null
+  fingerprint: string | null
+  detail: string | null
+}
+
+export interface LaunchSerialPortInput {
+  device: string
+  baudRate: number
+  dataBits: number
+  parity: string
+  stopBits: number
+  flowControl: string
+  recordSession?: boolean
+}
+
+export interface SaveSerialPortToVaultInput {
+  name: string
+  folderId: string | null
+  device: string
+  baudRate: number
+  dataBits: number
+  parity: string
+  stopBits: number
+  flowControl: string
 }
 
 export interface ActiveVaultDto {
@@ -57,6 +121,11 @@ export interface ActiveVaultDto {
   workingTreeSummary: string
   /** Whether this vault's passphrase is cached in the OS keychain. */
   hasKeychainPassphrase: boolean
+  lockedFolderCount?: number
+  lockedConnectionCount?: number
+  manifestSignatureStatus?: 'unsigned' | 'verified' | 'invalid'
+  manifestSignerId?: string | null
+  recipientCount?: number
 }
 
 export interface FolderDto {
@@ -115,6 +184,10 @@ export interface ConnectionDto {
   localOverrideIdentityId: string | null
   sshCipherTier: string | null
   launchPreview: string
+  serialConfig?: SerialConfigDto | null
+  rdpClient?: string | null
+  proxyCommand?: string | null
+  initScript?: string | null
 }
 
 export interface DiscoveredDto {
@@ -291,6 +364,8 @@ export interface SettingsDto {
   gitAutoPullMins: number
   /** Lock the vault after this many inactive minutes; `0` disables it. */
   autoLockMins: number
+  /** UI language code; defaults to `en`. */
+  locale?: string
 }
 
 export interface NoticeDto {
@@ -347,6 +422,10 @@ export interface SaveConnectionInput {
   jumpHost?: string | null
   identityFile?: string | null
   loggingEnabled: boolean
+  serialConfig?: SerialConfigDto | null
+  rdpClient?: string | null
+  proxyCommand?: string | null
+  initScript?: string | null
 }
 
 export interface SaveIdentityInput {
@@ -412,4 +491,5 @@ export interface SettingsPatchInput {
   gitSyncMode?: GitSyncModeId
   gitAutoPullMins?: number
   autoLockMins?: number
+  locale?: string
 }

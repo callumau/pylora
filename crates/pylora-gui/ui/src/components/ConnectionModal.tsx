@@ -1,7 +1,13 @@
-import { KeyRound, Loader2, Pencil, Plus, ShieldCheck, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, KeyRound, Loader2, Pencil, Plus, ShieldCheck, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
-import type { ConnectionDto, IdentityDto, ProtocolId, SaveConnectionInput } from '@/lib/types'
+import type {
+  ConnectionDto,
+  IdentityDto,
+  ProtocolId,
+  SaveConnectionInput,
+  SerialConfigDto,
+} from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
 import { Button, Field, FormError, inputClass, Modal, Select, Switch } from '@/components/ui'
@@ -37,7 +43,27 @@ interface FormState {
   tags: string[]
   tagInput: string
   loggingEnabled: boolean
+  serialConfig: SerialConfigDto
+  rdpClient: string
+  proxyCommand: string
+  initScript: string
 }
+
+const DEFAULT_SERIAL_CONFIG: SerialConfigDto = {
+  device: '',
+  baudRate: 115200,
+  dataBits: 8,
+  parity: 'none',
+  stopBits: 1,
+  flowControl: 'none',
+}
+
+const RDP_CLIENT_OPTIONS = [
+  { value: '', label: 'Auto' },
+  { value: 'freerdp', label: 'FreeRDP' },
+  { value: 'mstsc', label: 'Windows Remote Desktop (mstsc)' },
+  { value: 'remmina', label: 'Remmina' },
+]
 
 function defaultPort(protocol: ProtocolId): number {
   return protocol === 'rdp' ? 3389 : protocol === 'vnc' ? 5900 : 22
@@ -45,7 +71,8 @@ function defaultPort(protocol: ProtocolId): number {
 
 function protocolId(protocol: string): ProtocolId {
   const lower = protocol.toLowerCase()
-  return lower === 'rdp' || lower === 'vnc' ? lower : 'ssh'
+  if (lower === 'rdp' || lower === 'vnc' || lower === 'serial') return lower
+  return 'ssh'
 }
 
 /** Mode an existing connection uses, so editing lands on the right panel. */
@@ -69,6 +96,7 @@ export default function ConnectionModal({
   const [authMode, setAuthMode] = useState<AuthMode>('ssh-key')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [form, setForm] = useState<FormState>({
     name: '',
     protocol: 'ssh',
@@ -83,6 +111,10 @@ export default function ConnectionModal({
     tags: [],
     tagInput: '',
     loggingEnabled: true,
+    serialConfig: { ...DEFAULT_SERIAL_CONFIG },
+    rdpClient: '',
+    proxyCommand: '',
+    initScript: '',
   })
 
   useEffect(() => {
@@ -92,10 +124,12 @@ export default function ConnectionModal({
     const connection = editor.connection
     if (connection) {
       setAuthMode(authModeFor(connection))
+      const protocol = protocolId(connection.protocol)
+      const host = connection.host === '[locked]' ? '' : connection.host
       setForm({
         name: connection.name,
-        protocol: protocolId(connection.protocol),
-        host: connection.host === '[locked]' ? '' : connection.host,
+        protocol,
+        host,
         port: String(connection.port),
         folderId: connection.folderId ?? '',
         vaultRoot: snapshot.activeVault.root,
@@ -106,9 +140,18 @@ export default function ConnectionModal({
         tags: [...connection.tags],
         tagInput: '',
         loggingEnabled: connection.loggingEnabled,
+        serialConfig: connection.serialConfig
+          ? { ...connection.serialConfig }
+          : { ...DEFAULT_SERIAL_CONFIG, device: host },
+        rdpClient: connection.rdpClient ?? '',
+        proxyCommand:
+          connection.proxyCommand === '[locked]' ? '' : (connection.proxyCommand ?? ''),
+        initScript: connection.initScript === '[locked]' ? '' : (connection.initScript ?? ''),
       })
+      setAdvancedOpen(Boolean(connection.proxyCommand || connection.initScript))
     } else {
       setAuthMode('ssh-key')
+      setAdvancedOpen(false)
       setForm({
         name: '',
         protocol: 'ssh',
@@ -123,6 +166,10 @@ export default function ConnectionModal({
         tags: [],
         tagInput: '',
         loggingEnabled: snapshot.settings.defaultLogging,
+        serialConfig: { ...DEFAULT_SERIAL_CONFIG },
+        rdpClient: '',
+        proxyCommand: '',
+        initScript: '',
       })
     }
   }, [editor, snapshot.settings.defaultLogging, snapshot.currentOsUser])
@@ -130,6 +177,17 @@ export default function ConnectionModal({
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setError(null)
     setForm(current => ({ ...current, [key]: value }))
+  }
+
+  const updateSerial = <K extends keyof SerialConfigDto>(
+    key: K,
+    value: SerialConfigDto[K],
+  ) => {
+    setError(null)
+    setForm(current => ({
+      ...current,
+      serialConfig: { ...current.serialConfig, [key]: value },
+    }))
   }
 
   const addTag = (raw: string) => {
@@ -160,31 +218,43 @@ export default function ConnectionModal({
 
   const submit = async () => {
     setError(null)
+    const serial = form.protocol === 'serial'
     const name = form.name.trim()
-    const host = form.host.trim()
+    const host = serial ? form.serialConfig.device.trim() : form.host.trim()
     if (!name) {
       setError('Connection name cannot be empty')
       return
     }
     if (!host) {
-      setError('Host cannot be empty')
+      setError(serial ? 'Serial device cannot be empty' : 'Host cannot be empty')
       return
     }
-    if (authMode === 'identity' && !form.identityId) {
+    if (!serial && authMode === 'identity' && !form.identityId) {
       setError('Select an identity or choose another authentication mode')
       return
     }
+    if (serial && (!Number.isFinite(form.serialConfig.baudRate) || form.serialConfig.baudRate <= 0)) {
+      setError('Baud rate must be a positive number')
+      return
+    }
     const rawPort = form.port.trim()
-    const port = rawPort ? Number.parseInt(rawPort, 10) : defaultPort(form.protocol)
-    if (!Number.isFinite(port) || port < 1 || port > 65535) {
+    const port = serial ? 0 : rawPort ? Number.parseInt(rawPort, 10) : defaultPort(form.protocol)
+    if (!serial && (!Number.isFinite(port) || port < 1 || port > 65535)) {
       setError('Port must be between 1 and 65535')
       return
     }
     // An identity owns username, secret ref and key file, so the connection
     // only carries the link — a stale local username would silently override
     // the identity's own username at launch time.
-    const credentials =
-      authMode === 'identity'
+    const credentials = serial
+      ? {
+          username: null,
+          authMethod: null,
+          identityId: null,
+          secretRef: null,
+          identityFile: null,
+        }
+      : authMode === 'identity'
         ? {
             username: null,
             authMethod: 'shared-identity',
@@ -232,6 +302,10 @@ export default function ConnectionModal({
       vaultRoot: form.vaultRoot || null,
       tags,
       loggingEnabled: form.loggingEnabled,
+      serialConfig: serial ? { ...form.serialConfig, device: host } : null,
+      rdpClient: form.protocol === 'rdp' ? form.rdpClient.trim() || null : null,
+      proxyCommand: form.proxyCommand.trim() || null,
+      initScript: form.initScript.trim() || null,
       // `jump_host` is no longer editable, but existing vaults keep their value.
       jumpHost:
         editing && editing.jumpHost && editing.jumpHost !== '[locked]' ? editing.jumpHost : null,
@@ -254,7 +328,7 @@ export default function ConnectionModal({
     <Field
       label="Username"
       htmlFor="connection-username"
-      hint={`Templates like {{ user }} resolve through the local overlay. Defaults to ${fallbackUser}.`}
+      hint={`Templates like {{ user }} are filled in from your local settings at launch. Defaults to ${fallbackUser}.`}
     >
       <input
         id="connection-username"
@@ -271,7 +345,7 @@ export default function ConnectionModal({
     <Field
       label={label}
       htmlFor="connection-secret"
-      hint="op://, keychain://, ssh-agent:// — reference only, never a value."
+      hint="Reference only — Pylora looks up the secret at launch; it is never stored here."
     >
       <div className="flex items-center gap-1.5">
         <input
@@ -299,8 +373,8 @@ export default function ConnectionModal({
       title={editing ? `Edit ${editing.name}` : 'New Connection'}
       description={
         editing
-          ? 'Changes are written as one canonical JSON file and committed to this vault.'
-          : 'Add an SSH, RDP or VNC target. Secrets stay as references — never plaintext.'
+          ? 'Changes are written as one readable file and committed to this vault.'
+          : 'Add an SSH, RDP, VNC or Serial target. Secrets stay as references — never plaintext.'
       }
       icon={editing ? <Pencil size={15} /> : <Plus size={16} />}
       size="lg"
@@ -346,45 +420,143 @@ export default function ConnectionModal({
             value={form.protocol}
             onValueChange={value => {
               const protocol = protocolId(value)
-              setForm(current => ({
-                ...current,
-                protocol,
-                port:
-                  current.port === '' || current.port === String(defaultPort(current.protocol))
-                    ? String(defaultPort(protocol))
-                    : current.port,
-              }))
+              setForm(current => {
+                const host =
+                  protocol === 'serial' && current.protocol !== 'serial'
+                    ? current.host
+                    : current.protocol === 'serial' && protocol !== 'serial'
+                      ? current.serialConfig.device
+                      : current.host
+                return {
+                  ...current,
+                  protocol,
+                  host: protocol === 'serial' ? current.host : host,
+                  serialConfig:
+                    protocol === 'serial'
+                      ? {
+                          ...current.serialConfig,
+                          device: current.serialConfig.device || current.host,
+                        }
+                      : current.serialConfig,
+                  port:
+                    current.port === '' || current.port === String(defaultPort(current.protocol))
+                      ? String(defaultPort(protocol))
+                      : current.port,
+                }
+              })
             }}
             options={[
               { value: 'ssh', label: 'SSH' },
               { value: 'rdp', label: 'RDP' },
               { value: 'vnc', label: 'VNC' },
+              { value: 'serial', label: 'Serial' },
             ]}
           />
         </Field>
 
-        <Field label="Port" htmlFor="connection-port" hint="Defaults by protocol when left blank.">
-          <input
-            id="connection-port"
-            type="number"
-            min={1}
-            max={65535}
-            value={form.port}
-            onChange={event => update('port', event.target.value)}
-            className={inputClass}
-          />
-        </Field>
+        {form.protocol === 'serial' ? (
+          <>
+            <Field
+              label="Serial device"
+              htmlFor="connection-serial-device"
+              hint="Local device path on this machine."
+              className="sm:col-span-2"
+            >
+              <input
+                id="connection-serial-device"
+                value={form.serialConfig.device}
+                onChange={event => updateSerial('device', event.target.value)}
+                placeholder="/dev/ttyUSB0"
+                className={cn(inputClass, 'mono')}
+                spellCheck={false}
+              />
+            </Field>
+            <Field label="Baud rate" htmlFor="connection-serial-baud">
+              <input
+                id="connection-serial-baud"
+                type="number"
+                min={50}
+                max={4000000}
+                value={form.serialConfig.baudRate}
+                onChange={event => {
+                  const value = Number.parseInt(event.target.value, 10)
+                  if (Number.isFinite(value)) updateSerial('baudRate', value)
+                }}
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Data bits" htmlFor="connection-serial-data">
+              <Select
+                id="connection-serial-data"
+                value={String(form.serialConfig.dataBits)}
+                onValueChange={value => updateSerial('dataBits', Number(value))}
+                options={[5, 6, 7, 8].map(bits => ({ value: String(bits), label: String(bits) }))}
+              />
+            </Field>
+            <Field label="Parity" htmlFor="connection-serial-parity">
+              <Select
+                id="connection-serial-parity"
+                value={form.serialConfig.parity}
+                onValueChange={value => updateSerial('parity', value as SerialConfigDto['parity'])}
+                options={[
+                  { value: 'none', label: 'None' },
+                  { value: 'odd', label: 'Odd' },
+                  { value: 'even', label: 'Even' },
+                ]}
+              />
+            </Field>
+            <Field label="Stop bits" htmlFor="connection-serial-stop">
+              <Select
+                id="connection-serial-stop"
+                value={String(form.serialConfig.stopBits)}
+                onValueChange={value => updateSerial('stopBits', Number(value))}
+                options={[
+                  { value: '1', label: '1' },
+                  { value: '2', label: '2' },
+                ]}
+              />
+            </Field>
+            <Field label="Flow control" htmlFor="connection-serial-flow">
+              <Select
+                id="connection-serial-flow"
+                value={form.serialConfig.flowControl}
+                onValueChange={value =>
+                  updateSerial('flowControl', value as SerialConfigDto['flowControl'])
+                }
+                options={[
+                  { value: 'none', label: 'None' },
+                  { value: 'hardware', label: 'Hardware' },
+                  { value: 'software', label: 'Software' },
+                ]}
+              />
+            </Field>
+          </>
+        ) : (
+          <>
+            <Field label="Port" htmlFor="connection-port" hint="Defaults by protocol when left blank.">
+              <input
+                id="connection-port"
+                type="number"
+                min={1}
+                max={65535}
+                value={form.port}
+                onChange={event => update('port', event.target.value)}
+                className={inputClass}
+              />
+            </Field>
 
-        <Field label="Host" htmlFor="connection-host">
-          <input
-            id="connection-host"
-            value={form.host}
-            onChange={event => update('host', event.target.value)}
-            placeholder="bastion1.acme.internal"
-            className={inputClass}
-            spellCheck={false}
-          />
-        </Field>
+            <Field label="Host" htmlFor="connection-host">
+              <input
+                id="connection-host"
+                value={form.host}
+                onChange={event => update('host', event.target.value)}
+                placeholder="bastion1.acme.internal"
+                className={inputClass}
+                spellCheck={false}
+              />
+            </Field>
+          </>
+        )}
 
         <Field label="Folder" htmlFor="connection-folder">
           <VaultFolderPicker
@@ -406,6 +578,27 @@ export default function ConnectionModal({
           />
         </Field>
 
+        {form.protocol === 'rdp' ? (
+          <Field
+            label="RDP client"
+            htmlFor="connection-rdp-client"
+            hint="Auto picks the default RDP client on this platform."
+          >
+            <Select
+              id="connection-rdp-client"
+              value={form.rdpClient}
+              onValueChange={value => update('rdpClient', value)}
+              options={RDP_CLIENT_OPTIONS}
+            />
+          </Field>
+        ) : null}
+
+        {form.protocol === 'serial' ? (
+          <div className="rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[11.5px] leading-relaxed text-[var(--text-muted)] sm:col-span-2">
+            Serial connections use the device's own line settings — no username or password is stored.
+          </div>
+        ) : (
+          <>
         <div className="sm:col-span-2">
           <p className="mb-1.5 text-xs font-medium text-[var(--text-muted)]">Authentication mode</p>
           <div
@@ -528,8 +721,7 @@ export default function ConnectionModal({
           <>
             {usernameField}
             <p className="self-end rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2 text-[11px] leading-snug text-[var(--text-muted)]">
-              Keys are offered by <span className="mono">ssh-agent</span> — no secret reference or
-              key file is stored on the connection.
+              Keys come from your <span className="mono">SSH Agent</span> — no secret reference or key file is stored on the connection.
             </p>
           </>
         ) : null}
@@ -542,6 +734,9 @@ export default function ConnectionModal({
             </div>
           </>
         ) : null}
+
+          </>
+        )}
 
         <div className="sm:col-span-2">
           <p className="mb-1.5 text-xs font-medium text-[var(--text-muted)]">Tags</p>
@@ -592,7 +787,7 @@ export default function ConnectionModal({
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium">Session logging</p>
             <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-              Capture the raw PTY stream and a clean VT100 transcript outside the vault.
+              Capture the raw terminal output and a readable transcript outside the vault.
             </p>
           </div>
           <Switch
@@ -600,6 +795,58 @@ export default function ConnectionModal({
             onCheckedChange={value => update('loggingEnabled', value)}
             label="Session logging"
           />
+        </div>
+
+        <div className="rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] sm:col-span-2">
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen(open => !open)}
+            className="flex w-full items-start justify-between gap-2 px-3 py-2.5 text-left"
+          >
+            <span className="min-w-0">
+              <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                Advanced
+              </span>
+              <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-muted)]">
+                Optional command proxying and startup script.
+              </span>
+            </span>
+          </button>
+          {advancedOpen ? (
+            <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-color)] p-3 sm:grid-cols-2">
+              <Field
+                label="Proxy command"
+                htmlFor="connection-proxy-command"
+                hint="Shared vaults ask for your approval before running a custom command on this machine."
+              >
+                <input
+                  id="connection-proxy-command"
+                  value={form.proxyCommand}
+                  onChange={event => update('proxyCommand', event.target.value)}
+                  placeholder="ssh -W %h:%p jump.example.com"
+                  className={cn(inputClass, 'mono text-[12px]')}
+                  spellCheck={false}
+                />
+              </Field>
+              <Field
+                label="Init script"
+                htmlFor="connection-init-script"
+                hint="Optional script run after connecting. Shared vaults require local approval first."
+              >
+                <textarea
+                  id="connection-init-script"
+                  value={form.initScript}
+                  onChange={event => update('initScript', event.target.value)}
+                  placeholder="Optional startup commands…"
+                  rows={3}
+                  className={cn(inputClass, 'mono h-auto py-2 text-[12px]')}
+                  spellCheck={false}
+                />
+              </Field>
+            </div>
+          ) : null}
         </div>
       </div>
     </Modal>

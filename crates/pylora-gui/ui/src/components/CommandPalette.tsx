@@ -115,10 +115,10 @@ export default function CommandPalette({
         subtitle: snapshot.activeVault.locked
           ? 'Enter the vault password'
           : snapshot.activeVault.encrypted
-            ? 'Drop the vault master key from memory'
-            : 'Seal every entity with PQC encryption at rest',
+            ? 'Lock the vault and clear its key from memory'
+            : 'Encrypt every vault file at rest',
         icon: <LockKeyhole size={15} />,
-        haystack: 'lock unlock encrypt vault password pqc',
+        haystack: 'lock unlock encrypt vault password encryption',
         action: () => {
           if (snapshot.activeVault.locked) {
             if (snapshot.activeVault.hasKeychainPassphrase) {
@@ -217,9 +217,9 @@ export default function CommandPalette({
         id: 'action:vault-logs',
         group: 'Actions',
         title: 'Vault Session Logs…',
-        subtitle: 'Raw PTY streams, clean transcripts and asciicast captures',
+        subtitle: 'Raw captures, readable transcripts and replay files',
         icon: <FileTerminal size={15} />,
-        haystack: 'vault session logs recordings transcripts asciicast audit',
+        haystack: 'vault session logs recordings transcripts replay audit',
         action: () => openVaultModal('vault-logs'),
       },
       {

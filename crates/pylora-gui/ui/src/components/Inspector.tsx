@@ -21,10 +21,12 @@ import {
   RefreshCcw,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   Undo2,
+  Usb,
 } from 'lucide-react'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api'
 import type { ConnectionDto, SessionDto } from '@/lib/types'
 import {
@@ -40,7 +42,9 @@ import { useWorkspace, type InspectorTabId } from '@/lib/workspace'
 import {
   Badge,
   Button,
+  Field,
   IconButton,
+  inputClass,
   KeyValueRow,
   Tooltip,
 } from '@/components/ui'
@@ -48,7 +52,58 @@ import {
 function ProtocolIcon({ protocol, size = 15 }: { protocol: string; size?: number }) {
   if (protocol === 'RDP') return <Monitor size={size} />
   if (protocol === 'VNC') return <MonitorPlay size={size} />
+  if (protocol === 'Serial') return <Usb size={size} />
   return <Terminal size={size} />
+}
+
+const TEMPLATE_VARIABLE_RE = /\{\{\s*(?:var\.)?([\w.-]+)\s*\}\}/g
+
+function templateVariables(connection: ConnectionDto): string[] {
+  const fields = [
+    connection.host,
+    connection.username ?? '',
+    connection.jumpHost ?? '',
+    connection.identityFile ?? '',
+    connection.proxyCommand ?? '',
+    connection.initScript ?? '',
+    connection.serialConfig?.device ?? '',
+  ]
+  const names = new Set<string>()
+  for (const field of fields) {
+    for (const match of field.matchAll(TEMPLATE_VARIABLE_RE)) {
+      names.add(match[1])
+    }
+  }
+  return [...names]
+}
+
+function sshSecurityLabel(tier: string | null): { label: string; tone: 'green' | 'amber' | 'neutral' } {
+  if (!tier) return { label: 'Not checked', tone: 'neutral' }
+  const lower = tier.toLowerCase()
+  if (
+    lower.includes('legacy') ||
+    lower.includes('ancient') ||
+    lower.includes('compat') ||
+    lower.includes('review')
+  ) {
+    return { label: 'Review recommended', tone: 'amber' }
+  }
+  return { label: 'Strong', tone: 'green' }
+}
+
+function serialSummary(connection: ConnectionDto): string | null {
+  const cfg = connection.serialConfig
+  if (!cfg) return null
+  const parity = cfg.parity === 'odd' ? 'O' : cfg.parity === 'even' ? 'E' : 'N'
+  return `${cfg.device} · ${cfg.baudRate} ${cfg.dataBits}${parity}${cfg.stopBits}`
+}
+
+function rdpClientLabel(client: string | null | undefined): string | null {
+  if (!client || client === 'auto') return null
+  if (client === 'freerdp') return 'FreeRDP'
+  if (client === 'mstsc') return 'Windows Remote Desktop (mstsc)'
+  if (client === 'remmina') return 'Remmina'
+  return client
 }
 
 const TAB_LABELS: { id: InspectorTabId; label: string }[] = [
@@ -79,6 +134,19 @@ export default function Inspector({ width }: { width: number }) {
       ? snapshot.discovered.find(host => host.index === snapshot.selection.discoveredIndex)
       : undefined
   const inspectedRef = useRef<HTMLDivElement | null>(null)
+  const [runtimeOverrides, setRuntimeOverrides] = useState<Record<string, string>>({})
+  const overrideVariables = selected ? templateVariables(selected) : []
+
+  useEffect(() => {
+    setRuntimeOverrides({})
+  }, [selected?.id])
+
+  const overridePayload = (): Record<string, string> =>
+    Object.fromEntries(
+      Object.entries(runtimeOverrides)
+        .map(([name, value]) => [name, value.trim()] as const)
+        .filter(([, value]) => value !== ''),
+    )
 
   useEffect(() => {
     // Git history in the inspector is always the selected connection's history;
@@ -165,7 +233,7 @@ export default function Inspector({ width }: { width: number }) {
               variant="primary"
               size="xs"
               onClick={event => {
-                void launchConnection(selected.id, event.shiftKey)
+                void launchConnection(selected.id, event.shiftKey, overridePayload())
               }}
               title="Launch (focuses existing session; Shift+Click for new)"
             >
@@ -330,6 +398,25 @@ export default function Inspector({ width }: { width: number }) {
               locked={snapshot.activeVault.locked}
               probing={probing}
               identityDisplay={selectedIdentityDisplay}
+              overrideVariables={overrideVariables}
+              runtimeOverrides={runtimeOverrides}
+              onOverrideChange={(name, value) =>
+                setRuntimeOverrides(current => ({ ...current, [name]: value }))
+              }
+              onLaunchOverrides={() => {
+                void launchConnection(selected.id, false, overridePayload())
+              }}
+              onApproveCommand={() =>
+                confirm({
+                  title: 'Approve custom command for this connection?',
+                  description:
+                    'This vault stores a custom proxy command or init script. Approve it once on this machine so Pylora may run it when launching this connection.',
+                  confirmLabel: 'Approve',
+                  action: async () => {
+                    await run(api.approveConnectionCommand(selected.id))
+                  },
+                })
+              }
               onApproveSecret={() => {
                 const pendingRef = selected.pendingSecretRef
                 const pendingHost = selected.pendingSecretHost
@@ -599,6 +686,11 @@ function DetailsTab({
   locked,
   probing,
   identityDisplay,
+  overrideVariables,
+  runtimeOverrides,
+  onOverrideChange,
+  onLaunchOverrides,
+  onApproveCommand,
   onApproveSecret,
   onProbe,
   onCopy,
@@ -607,16 +699,19 @@ function DetailsTab({
   locked: boolean
   probing: boolean
   identityDisplay: string
+  overrideVariables: string[]
+  runtimeOverrides: Record<string, string>
+  onOverrideChange: (name: string, value: string) => void
+  onLaunchOverrides: () => void
+  onApproveCommand: () => void
   onApproveSecret: () => void
   onProbe: () => void
   onCopy: () => void
 }) {
-  const tierTone =
-    connection.sshCipherTier?.includes('CNSA') || connection.sshCipherTier?.includes('Hybrid')
-      ? 'green'
-      : connection.sshCipherTier
-        ? 'amber'
-        : 'neutral'
+  const security = sshSecurityLabel(connection.sshCipherTier)
+  const serial = serialSummary(connection)
+  const rdpClient = rdpClientLabel(connection.rdpClient)
+  const hasCustomCommand = Boolean(connection.proxyCommand || connection.initScript)
   return (
     <>
       {locked ? (
@@ -646,6 +741,20 @@ function DetailsTab({
             onClick={onApproveSecret}
           >
             Approve secret for host
+          </Button>
+        </div>
+      ) : null}
+      {!locked && hasCustomCommand ? (
+        <div className="rounded-lg border border-[var(--amber-border)] bg-[var(--amber-tint)] p-3 text-[11.5px] leading-relaxed text-[var(--amber)]">
+          <div className="flex items-start gap-2">
+            <ShieldCheck size={13} className="mt-px shrink-0" />
+            <span>
+              This connection has a custom command. Approve it once on this machine before Pylora
+              runs it on launch.
+            </span>
+          </div>
+          <Button variant="secondary" size="xs" className="mt-2" onClick={onApproveCommand}>
+            Approve custom command
           </Button>
         </div>
       ) : null}
@@ -684,14 +793,34 @@ function DetailsTab({
         <KeyValueRow label="Identity file" mono>
           {connection.identityFile ?? '—'}
         </KeyValueRow>
-        <KeyValueRow label="SSH cipher tier">
+        {serial ? (
+          <KeyValueRow label="Serial" mono>
+            {serial}
+          </KeyValueRow>
+        ) : null}
+        {rdpClient ? (
+          <KeyValueRow label="RDP client" mono>
+            {rdpClient}
+          </KeyValueRow>
+        ) : null}
+        {connection.proxyCommand ? (
+          <KeyValueRow label="Proxy command" mono>
+            {connection.proxyCommand}
+          </KeyValueRow>
+        ) : null}
+        {connection.initScript ? (
+          <KeyValueRow label="Init script" mono>
+            {connection.initScript}
+          </KeyValueRow>
+        ) : null}
+        <KeyValueRow label="SSH security">
           <span className="inline-flex items-center gap-1.5">
             {probing ? (
               <Loader2 size={12} className="animate-spin text-[var(--accent)]" />
             ) : connection.sshCipherTier ? (
-              <Badge tone={tierTone}>{connection.sshCipherTier}</Badge>
+              <Badge tone={security.tone}>{security.label}</Badge>
             ) : (
-              <span className="text-[var(--text-muted)]">Not probed</span>
+              <span className="text-[var(--text-muted)]">{security.label}</span>
             )}
             {connection.protocol === 'SSH' ? (
               <button
@@ -700,7 +829,7 @@ function DetailsTab({
                 disabled={probing}
                 className="focus-ring rounded px-1 text-[11.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50"
               >
-                Probe
+                Check
               </button>
             ) : null}
           </span>
@@ -714,6 +843,38 @@ function DetailsTab({
           {connection.folderPath}
         </KeyValueRow>
       </div>
+
+      {overrideVariables.length > 0 ? (
+        <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2">
+            <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+              <SlidersHorizontal size={12} />
+              Launch overrides (one-off)
+            </span>
+            <Button variant="primary" size="xs" onClick={onLaunchOverrides}>
+              <Play size={12} />
+              Launch with overrides
+            </Button>
+          </div>
+          <div className="space-y-2 p-3">
+            <p className="text-[11px] leading-snug text-[var(--text-muted)]">
+              Values entered here are used only for this launch and never saved.
+            </p>
+            {overrideVariables.map(name => (
+              <Field key={name} label={name} htmlFor={`override-${name}`}>
+                <input
+                  id={`override-${name}`}
+                  value={runtimeOverrides[name] ?? ''}
+                  onChange={event => onOverrideChange(name, event.target.value)}
+                  placeholder={`Value for ${name}`}
+                  className={cn(inputClass, 'mono h-8 text-[12px]')}
+                  spellCheck={false}
+                />
+              </Field>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
         <div className="flex items-center justify-between border-b border-[var(--border-color)] px-3 py-2">
@@ -730,7 +891,7 @@ function DetailsTab({
           {connection.launchPreview}
         </pre>
         <p className="border-t border-[var(--border-color)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
-          Argument-only argv. Passwords reach the client over stdin / askpass, never argv.
+          Passwords are handed to the client securely, never on the command line.
         </p>
       </div>
     </>
@@ -758,7 +919,7 @@ function LogsTab({
             <FileTerminal size={12} />
             Log directory
           </span>
-          <Badge tone="green">0600 · outside Git vaults</Badge>
+          <Badge tone="green">Private · outside Git vaults</Badge>
         </div>
         <p className="mono mt-2 break-all text-[11.5px] leading-relaxed text-[var(--text-primary)]">
           {logDir}
@@ -844,8 +1005,8 @@ function LogsTab({
           <div className="px-3 py-5 text-center">
             <p className="text-[13px] font-semibold">No sessions for this connection</p>
             <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-              Launch this connection with logging enabled; the raw PTY stream and clean transcript
-              land in the log directory. Every vault recording is in the vault's Session Logs modal.
+              Launch this connection with logging enabled; the raw output and readable transcript land in
+              the log directory. Every vault recording is in the vault's Session Logs modal.
             </p>
           </div>
         )}

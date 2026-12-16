@@ -21,7 +21,7 @@ export default function TourModal() {
         if (!open) void run(api.tourAction('dismiss'))
       }}
       title="Welcome to Pylora"
-      description={`${tour.step + 1} of ${tour.steps.length} — Git-backed, post-quantum connection operations`}
+      description={`${tour.step + 1} of ${tour.steps.length} — Git-backed, secure connection management`}
       icon={<Sparkles size={16} />}
       size="md"
       footer={
