@@ -1,6 +1,21 @@
+---
+title: ADR 001 — Initial UI Layout & Vault Identity Model
+tags:
+  - pylora
+  - adr
+  - architecture
+  - ui
+status: superseded
+superseded_by: docs/design/ui-layout.md
+created: 2026-12-06
+---
+
+<!-- markdownlint-disable MD025 -- frontmatter `title` is the document title; the H1 keeps plain Markdown viewers readable -->
+
+
 # ADR 001: Initial UI Layout & Vault Identity Model
 
-- **Status:** Draft (Initial Test Design)
+- **Status:** superseded by [[ui-layout]] (`docs/design/ui-layout.md`)
 - **Wireframe:** [ui-wireframe-v1.png](../ui-wireframe-v1.png)
 
 ## 1. Desktop UI Layout (3-Pane)

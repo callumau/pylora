@@ -3,11 +3,12 @@
  *
  * In the Tauri shell every call is a real `invoke<AppSnapshot>` against
  * `ipc.rs`; in a plain browser (Vite dev server, headless Chromium preview) the
- * same commands are served by the stateful mock so the UI stays fully live.
+ * same commands are served by the stateful mock so the UI stays fully live. The
+ * mock is loaded dynamically and only in development builds, so it is never
+ * bundled into production output.
  */
 
 import { invoke } from '@tauri-apps/api/core'
-import { mockInvoke, mockListSecretItems } from './mockApi'
 import type {
   ApplyBulkSshProbeItemInput,
   AppSnapshot,
@@ -34,7 +35,11 @@ async function send<T = AppSnapshot>(
   if (isTauri()) {
     return invoke<T>(command, args)
   }
-  return mockInvoke(command, args) as Promise<T>
+  if (import.meta.env.DEV) {
+    const { mockInvoke } = await import('./mockApi')
+    return mockInvoke(command, args) as Promise<T>
+  }
+  throw new Error('Pylora desktop IPC bridge unavailable')
 }
 
 /**
@@ -264,11 +269,15 @@ export const api = {
    * Returns metadata and reference URIs only — the provider never hands a
    * secret value to the webview.
    */
-  listSecretItems: (scheme: string): Promise<SecretCatalogItemDto[]> => {
+  listSecretItems: async (scheme: string): Promise<SecretCatalogItemDto[]> => {
     if (isTauri()) {
       return invoke<SecretCatalogItemDto[]>('list_secret_items', { scheme })
     }
-    return mockListSecretItems(scheme)
+    if (import.meta.env.DEV) {
+      const { mockListSecretItems } = await import('./mockApi')
+      return mockListSecretItems(scheme)
+    }
+    throw new Error('Pylora desktop IPC bridge unavailable')
   },
 
 }

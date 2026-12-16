@@ -28,14 +28,15 @@ model — vault entities, variable resolution, secret references, transport
 launching, logging — while the desktop window is replaceable decoration on top.
 Two failure modes had to be ruled out from the first commit:
 
-1. **UI coupling.** Business logic drifting into GPUI views, which makes it
+1. **UI coupling.** Business logic drifting into desktop UI views, which makes it
    untestable on a headless CI box and impossible to reuse from a CLI.
 2. **Protocol lock-in.** Hard-coding SSH/RDP/VNC (and later Serial/UART, SFTP,
    Docker, Kubernetes, Mosh) into the vault schema or the launcher, so that
    every new protocol touches core types and UI code.
 
 A single binary crate cannot express either constraint: nothing stops a core
-module from `use gpui::*`, and nothing forces protocol code behind a trait.
+module from importing Tauri, webview, or UI-framework types, and nothing forces
+protocol code behind a trait.
 
 ## Decision
 
@@ -55,7 +56,7 @@ nothing may depend on it.
 | `pylora-launcher` | `ProtocolAdapter` (SSH/RDP/VNC), `TerminalAdapter` (Ghostty first), `DeviceDiscovery`, `SSH_ASKPASS` helper plumbing. | `pylora-core`, `pylora-secrets`, `pylora-logging` |
 | `pylora-logging` | PTY recording shim (`pylora record`) and the VT100/ANSI clean-log renderer (see [[0004-terminal-logging-and-vt100]]). | `pylora-core` |
 | `pylora-cli` | Headless CLI, self-invoked `SSH_ASKPASS` mode, PTY logger shim entry point. | every library crate |
-| `pylora-gui` | GPUI + `gpui-component` desktop UI (see [[ui-layout]]). Presentation only. | every library crate |
+| `pylora-gui` | Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI desktop shell (see [[ui-layout]]). Presentation only. | every library crate |
 
 ### Dependency rules
 
@@ -72,7 +73,7 @@ nothing may depend on it.
 
 ```mermaid
 flowchart TD
-    GUI["pylora-gui — GPUI thin presentation"]
+    GUI["pylora-gui — Tauri v2 + React thin presentation"]
     CLI["pylora-cli — CLI, askpass mode, record shim"]
     LAUNCHER["pylora-launcher — ProtocolAdapter, TerminalAdapter, DeviceDiscovery"]
     LOGGING["pylora-logging — PTY shim, VT100 renderer"]
