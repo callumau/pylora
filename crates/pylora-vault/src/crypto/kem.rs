@@ -98,6 +98,18 @@ pub struct HybridWrappedVmk {
     pub nonce_b64: String,
     /// Base64 of the wrapped VMK ciphertext and tag.
     pub ciphertext_b64: String,
+    /// Optional human-readable label stored as public keyring metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Stable fingerprint of the recipient's public key material.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_fingerprint: String,
+    /// Unix timestamp (seconds) when this wrap block was created.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_at: u64,
+    /// Recipient public key retained so a later VMK rotation can re-wrap it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_public_key: Option<HybridKemPublicKey>,
 }
 
 /// Wrap `vmk` for one team recipient with hybrid ML-KEM-1024 + X25519.
@@ -112,6 +124,7 @@ pub fn wrap_vmk_for_recipient(
     recipient: &HybridKemPublicKey,
     vault_id: Uuid,
 ) -> Result<HybridWrappedVmk, VaultError> {
+    let key_fingerprint = recipient_key_fingerprint(recipient)?;
     let ml_kem_ek = decode_ml_kem_encapsulation_key(&recipient.ml_kem_1024_ek_b64)?;
     let recipient_x25519_pk = PublicKey::from(decode_32(
         &recipient.x25519_pk_b64,
@@ -143,6 +156,10 @@ pub fn wrap_vmk_for_recipient(
         x25519_ephemeral_pk_b64: b64_encode(ephemeral_pk.as_bytes()),
         nonce_b64: b64_encode(&*nonce),
         ciphertext_b64: b64_encode(&ciphertext),
+        label: Some(recipient.recipient_id.clone()),
+        key_fingerprint,
+        created_at: super::unix_timestamp_seconds(),
+        recipient_public_key: Some(recipient.clone()),
     })
 }
 
@@ -263,6 +280,41 @@ fn decode_32(encoded: &str, field: &'static str) -> Result<[u8; 32], VaultError>
 
 fn kem_context(vault_id: Uuid, recipient_id: &str) -> String {
     format!("{KEM_CONTEXT_PREFIX}\0{vault_id}\0{recipient_id}")
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Compute a stable lowercase-hex fingerprint of a recipient's public key
+/// material (ML-KEM-1024 encapsulation key plus static X25519 public key).
+///
+/// # Errors
+///
+/// Returns a [`VaultError`] when the recipient public key is malformed.
+pub fn recipient_key_fingerprint(recipient: &HybridKemPublicKey) -> Result<String, VaultError> {
+    let ml_kem_ek = decode_ml_kem_encapsulation_key(&recipient.ml_kem_1024_ek_b64)?;
+    let x25519_pk = decode_32(&recipient.x25519_pk_b64, "X25519 recipient public key")?;
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"pylora-kem-recipient-fingerprint-v1\0");
+    let ml_kem_bytes = ml_kem_ek.to_bytes();
+    hasher.update(&ml_kem_bytes[..]);
+    hasher.update(b"\0");
+    hasher.update(x25519_pk);
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Fallback fingerprint for legacy wrap blocks that predate stored recipient
+/// metadata; hashes the public KEM transcript fields.
+pub(crate) fn wrapped_recipient_fingerprint(wrapped: &HybridWrappedVmk) -> String {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"pylora-wrap-fingerprint-v1\0");
+    hasher.update(wrapped.ml_kem_ct_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(wrapped.x25519_ephemeral_pk_b64.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

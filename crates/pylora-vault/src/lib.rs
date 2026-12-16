@@ -79,16 +79,32 @@ pub enum VaultError {
     SymlinkNotAllowed(PathBuf),
     #[error("vault registry conflict: {0}")]
     VaultRegistryConflict(String),
+    #[error("unsupported vault schema version {found} (supported: 1..={supported})")]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
+    #[error("invalid vault manifest signature: {0}")]
+    InvalidManifestSignature(String),
+    #[error("vault recipient not found: {0}")]
+    RecipientNotFound(String),
+    #[error("refusing to remove the last unlock mechanism from the vault")]
+    LastUnlockMechanism,
+    #[error("rotating the VMK while a password wrap exists requires the vault password")]
+    RotationRequiresPassword,
 }
 
 pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
+pub use crypto::{
+    HybridSigningPublicKey, ManifestSignatureFile, sign_trusted_command, verify_trusted_command,
+};
 pub use overlay_store::{
     GitAuthConfig, IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, VaultPin,
     VaultRegistry, resolve_identity, resolve_identity_with_personal,
 };
 pub use personal_identities::PersonalIdentityStore;
-pub use repo::{VaultCatalog, VaultKeyring, VaultRepository};
+pub use repo::{
+    ManifestSignatureStatus, RecipientInfo, SUPPORTED_SCHEMA_VERSION, VaultCatalog, VaultKeyring,
+    VaultRepository,
+};
 pub use transfer::{
     ExportBundle, ExportConnection, ExportFolder, ImportReport, export_to_csv, export_to_json,
     import_into_vault, parse_import_csv, parse_import_json,

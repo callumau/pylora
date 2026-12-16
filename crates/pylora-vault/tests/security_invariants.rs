@@ -23,10 +23,13 @@ use uuid::Uuid;
 
 use pylora_core::{ConnectionEntry, FolderEntry, ProtocolKind, SecretRef};
 use pylora_vault::crypto::{
-    Argon2Params, EncryptedFileEnvelope, HybridKemKeypair, HybridSigningKeypair, VaultMasterKey,
-    wrap_vmk_with_password,
+    Argon2Params, EncryptedFileEnvelope, HybridKemKeypair, HybridSigningKeypair,
+    ManifestSignatureFile, VaultMasterKey, wrap_vmk_with_password,
 };
-use pylora_vault::{VaultError, VaultRepository, to_canonical_json};
+use pylora_vault::{
+    LocalOverlay, ManifestSignatureStatus, OverlayStore, PersonalIdentityStore, VaultError,
+    VaultRepository, to_canonical_json,
+};
 
 /// Distinctive plaintext markers that must never survive encryption.
 const CANARY_NAME: &str = "canary-prod-db-01";
@@ -459,5 +462,370 @@ fn secret_types_debug_output_never_leaks_key_material() -> Result<(), Box<dyn Er
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn unsupported_schema_versions_are_rejected_on_open() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("schema-version");
+    for version in [0_u32, 99_u32] {
+        let root = temp.path().join(format!("vault-{version}"));
+        let repository = VaultRepository::init_plaintext(&root, "Team")?;
+        let mut manifest = repository.manifest().clone();
+        manifest.schema_version = version;
+        fs::write(root.join("vault.json"), to_canonical_json(&manifest)?)?;
+
+        let error = VaultRepository::open(&root).expect_err("unsupported schema must fail");
+        assert!(
+            matches!(
+                error,
+                VaultError::UnsupportedSchemaVersion { found, supported }
+                    if found == version && supported == 1
+            ),
+            "unexpected error for schema {version}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn persisted_manifest_signature_verifies_and_rejects_tampering() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("manifest-signature");
+    let root = temp.path().join("vault");
+    let repository = VaultRepository::init_plaintext(&root, "Signed Team")?;
+    assert_eq!(
+        repository.manifest_signature_status(),
+        &ManifestSignatureStatus::Unsigned
+    );
+
+    let keypair = HybridSigningKeypair::generate("alice@example.com")?;
+    let envelope = repository.sign_manifest("alice@example.com", &keypair)?;
+    assert_eq!(envelope.format_version, 1);
+    assert_eq!(envelope.vault_id, repository.manifest().vault_id);
+    assert_eq!(envelope.signer_id, "alice@example.com");
+    assert!(root.join("vault.manifest.sig").is_file());
+
+    let status = repository.verify_manifest_signature()?;
+    let fingerprint = match &status {
+        ManifestSignatureStatus::Verified {
+            signer_id,
+            public_key_fingerprint,
+        } => {
+            assert_eq!(signer_id, "alice@example.com");
+            assert_eq!(public_key_fingerprint.len(), 64);
+            public_key_fingerprint.clone()
+        }
+        ManifestSignatureStatus::Unsigned => panic!("signature must verify"),
+    };
+    let reopened = VaultRepository::open(&root)?;
+    assert_eq!(
+        reopened.manifest_signature_status(),
+        &ManifestSignatureStatus::Verified {
+            signer_id: "alice@example.com".to_owned(),
+            public_key_fingerprint: fingerprint,
+        }
+    );
+
+    // Tampering with vault.json must fail closed on open and on verification.
+    let manifest_path = root.join("vault.json");
+    let original_manifest = fs::read(&manifest_path)?;
+    let manifest_text = String::from_utf8(original_manifest.clone())?;
+    fs::write(
+        &manifest_path,
+        manifest_text.replace("Signed Team", "Tampered Team"),
+    )?;
+    assert!(matches!(
+        reopened.verify_manifest_signature(),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
+    assert!(matches!(
+        VaultRepository::open(&root),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
+    fs::write(&manifest_path, &original_manifest)?;
+
+    let signature_path = root.join("vault.manifest.sig");
+    let original_signature = fs::read(&signature_path)?;
+
+    // A single-bit change to either signature half must fail closed.
+    let mut forged: ManifestSignatureFile = serde_json::from_slice(&original_signature)?;
+    forged.signature.ed25519_sig_b64 = flip_first_char(&forged.signature.ed25519_sig_b64);
+    fs::write(&signature_path, to_canonical_json(&forged)?)?;
+    assert!(matches!(
+        VaultRepository::open(&root),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
+    fs::write(&signature_path, &original_signature)?;
+
+    // A signature envelope bound to a different vault ID is rejected.
+    let mut wrong_vault: ManifestSignatureFile = serde_json::from_slice(&original_signature)?;
+    wrong_vault.vault_id = Uuid::from_u128(0xdead_beef);
+    fs::write(&signature_path, to_canonical_json(&wrong_vault)?)?;
+    assert!(matches!(
+        VaultRepository::open(&root),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
+    fs::write(&signature_path, &original_signature)?;
+
+    // Malformed signature files are rejected instead of falling back to unsigned.
+    fs::write(&signature_path, b"{ not json")?;
+    assert!(matches!(
+        VaultRepository::open(&root),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
+    fs::write(&signature_path, &original_signature)?;
+
+    // Even malformed manifest bytes under an existing signature fail as an
+    // invalid signature rather than a parse error.
+    fs::write(&manifest_path, b"{ not json")?;
+    assert!(matches!(
+        VaultRepository::open(&root),
+        Err(VaultError::InvalidManifestSignature(_))
+    ));
+    fs::write(&manifest_path, &original_manifest)?;
+
+    // Removing the signature restores the unsigned vault state.
+    fs::remove_file(&signature_path)?;
+    assert_eq!(
+        VaultRepository::open(&root)?.manifest_signature_status(),
+        &ManifestSignatureStatus::Unsigned
+    );
+    Ok(())
+}
+
+fn flip_first_char(encoded: &str) -> String {
+    let mut chars: Vec<char> = encoded.chars().collect();
+    let replacement = if chars[0] == 'A' { 'B' } else { 'A' };
+    chars[0] = replacement;
+    chars.into_iter().collect()
+}
+
+#[test]
+fn multi_recipient_lifecycle_add_list_unlock_remove_and_orphan_guard() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new("recipients");
+    let root = temp.path().join("team-vault");
+    let password = SecretString::from("vault password".to_owned());
+    let (mut repository, vmk) = VaultRepository::init_encrypted_password(
+        &root,
+        "Team",
+        &password,
+        Argon2Params::default(),
+    )?;
+    let alice = HybridKemKeypair::generate("alice")?;
+    let bob = HybridKemKeypair::generate("bob")?;
+
+    repository.add_recipient("alice", &alice.public_key())?;
+    repository.add_recipient("bob", &bob.public_key())?;
+    repository.add_recipient("alice", &alice.public_key())?;
+    let recipients = repository.list_recipients()?;
+    assert_eq!(recipients.len(), 2, "duplicate recipient ID is replaced");
+    let alice_info = recipients
+        .iter()
+        .find(|info| info.recipient_id == "alice")
+        .expect("alice listed");
+    assert_eq!(alice_info.label, "alice");
+    assert_eq!(alice_info.key_fingerprint.len(), 64);
+    assert!(alice_info.created_at > 0);
+
+    let reopened = VaultRepository::open(&root)?;
+    assert!(matches!(
+        reopened.list_recipients(),
+        Err(VaultError::VaultLocked)
+    ));
+    assert_eq!(
+        reopened.unlock_with_recipient(&alice)?.as_bytes(),
+        vmk.as_bytes()
+    );
+    assert_eq!(
+        reopened.unlock_with_recipient(&bob)?.as_bytes(),
+        vmk.as_bytes()
+    );
+
+    let mut management = VaultRepository::open(&root)?;
+    assert_eq!(
+        management.unlock_with_password(&password)?.as_bytes(),
+        vmk.as_bytes()
+    );
+    assert_eq!(management.list_recipients()?.len(), 2);
+
+    // Rotating with a password wrap requires the password helper.
+    assert!(matches!(
+        management.remove_recipient("alice", true),
+        Err(VaultError::RotationRequiresPassword)
+    ));
+    assert_eq!(management.list_recipients()?.len(), 2);
+
+    management.remove_recipient("alice", false)?;
+    assert_eq!(management.list_recipients()?.len(), 1);
+    assert!(matches!(
+        management.remove_recipient("missing", false),
+        Err(VaultError::RecipientNotFound(_))
+    ));
+    let after_removal = VaultRepository::open(&root)?;
+    assert!(matches!(
+        after_removal.unlock_with_recipient(&alice),
+        Err(VaultError::MissingKeyring)
+    ));
+    assert_eq!(
+        after_removal.unlock_with_recipient(&bob)?.as_bytes(),
+        vmk.as_bytes()
+    );
+
+    // A recipient-only vault refuses to remove its last unlock mechanism.
+    let single_root = temp.path().join("single-recipient");
+    let (mut single, _) = VaultRepository::init_encrypted_for_recipients(
+        &single_root,
+        "Single",
+        &[alice.public_key()],
+    )?;
+    assert!(matches!(
+        single.remove_recipient("alice", false),
+        Err(VaultError::LastUnlockMechanism)
+    ));
+    assert_eq!(single.list_recipients()?.len(), 1);
+
+    // Rotating after removal re-encrypts entities under a fresh VMK.
+    let multi_root = temp.path().join("multi-recipient");
+    let (mut multi, old_vmk) = VaultRepository::init_encrypted_for_recipients(
+        &multi_root,
+        "Multi",
+        &[alice.public_key(), bob.public_key()],
+    )?;
+    let connection = canary_connection(Uuid::from_u128(0xd0_0001), Uuid::from_u128(0xd0_0002));
+    multi.save_connection(&connection, Some(&old_vmk))?;
+    multi.remove_recipient("alice", true)?;
+    let after_rotation = multi.list_recipients()?;
+    assert_eq!(after_rotation.len(), 1);
+    assert_eq!(after_rotation[0].recipient_id, "bob");
+
+    let rotated_reopen = VaultRepository::open(&multi_root)?;
+    assert!(matches!(
+        rotated_reopen.unlock_with_recipient(&alice),
+        Err(VaultError::MissingKeyring)
+    ));
+    let new_vmk = rotated_reopen.unlock_with_recipient(&bob)?;
+    assert_ne!(new_vmk.as_bytes(), old_vmk.as_bytes());
+    assert!(matches!(
+        rotated_reopen.load_all(Some(&old_vmk)),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    let catalog = rotated_reopen.load_all(Some(&new_vmk))?;
+    assert_eq!(catalog.connections, vec![connection]);
+    Ok(())
+}
+
+#[test]
+fn unlock_with_vmk_rejects_wrong_keys_and_supports_legacy_keyrings() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("vmk-handle");
+    let root = temp.path().join("vault");
+    let (repository, vmk) = VaultRepository::init_encrypted_password(
+        &root,
+        "Team",
+        &vault_password(),
+        Argon2Params::default(),
+    )?;
+    let connection = canary_connection(Uuid::from_u128(0xe0_0001), Uuid::from_u128(0xe0_0002));
+    repository.save_connection(&connection, Some(&vmk))?;
+
+    let mut reopened = VaultRepository::open(&root)?;
+    assert!(matches!(
+        reopened.export_vmk_bytes_for_keychain(),
+        Err(VaultError::VaultLocked)
+    ));
+    assert!(matches!(
+        reopened.unlock_with_vmk(VaultMasterKey::from_bytes([0x11; 32])),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    reopened.unlock_with_vmk(VaultMasterKey::from_bytes(*vmk.as_bytes()))?;
+    let exported = reopened.export_vmk_bytes_for_keychain()?;
+    assert_eq!(&*exported, vmk.as_bytes());
+
+    // Strip the verifier to simulate a keyring written before the field existed.
+    let keyring_path = root.join("vault.key.json");
+    let mut keyring: serde_json::Value = serde_json::from_slice(&fs::read(&keyring_path)?)?;
+    keyring
+        .as_object_mut()
+        .expect("keyring object")
+        .remove("vmk_verifier");
+    fs::write(&keyring_path, to_canonical_json(&keyring)?)?;
+
+    let mut legacy = VaultRepository::open(&root)?;
+    assert!(matches!(
+        legacy.unlock_with_vmk(VaultMasterKey::from_bytes([0x22; 32])),
+        Err(VaultError::AuthenticationFailed)
+    ));
+    legacy.unlock_with_vmk(VaultMasterKey::from_bytes(*vmk.as_bytes()))?;
+    assert_eq!(&*legacy.export_vmk_bytes_for_keychain()?, vmk.as_bytes());
+
+    // An empty legacy keyring with no entity to probe still unlocks cleanly.
+    let empty_root = temp.path().join("empty-legacy");
+    let (empty_repository, empty_vmk) = VaultRepository::init_encrypted_password(
+        &empty_root,
+        "Empty",
+        &vault_password(),
+        Argon2Params::default(),
+    )?;
+    drop(empty_repository);
+    let empty_keyring_path = empty_root.join("vault.key.json");
+    let mut empty_keyring: serde_json::Value =
+        serde_json::from_slice(&fs::read(&empty_keyring_path)?)?;
+    empty_keyring
+        .as_object_mut()
+        .expect("keyring object")
+        .remove("vmk_verifier");
+    fs::write(&empty_keyring_path, to_canonical_json(&empty_keyring)?)?;
+
+    let mut empty_legacy = VaultRepository::open(&empty_root)?;
+    empty_legacy.unlock_with_vmk(VaultMasterKey::from_bytes(*empty_vmk.as_bytes()))?;
+    assert_eq!(
+        &*empty_legacy.export_vmk_bytes_for_keychain()?,
+        empty_vmk.as_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn outside_vault_read_helpers_reject_paths_inside_the_vault() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("outside-read");
+    let vault_root = temp.path().join("shared-vault");
+    fs::create_dir_all(&vault_root)?;
+
+    let overlay = LocalOverlay {
+        vault_id: Uuid::from_u128(0xf0_0001),
+        ..LocalOverlay::default()
+    };
+    let inside_overlays = OverlayStore::new(vault_root.join("overlays"));
+    assert!(matches!(
+        inside_overlays.load_for_vault(overlay.vault_id, &vault_root),
+        Err(VaultError::OverlayInsideVault(_))
+    ));
+
+    let outside_overlays = OverlayStore::new(temp.path().join("overlays"));
+    assert_eq!(
+        outside_overlays.load_for_vault(overlay.vault_id, &vault_root)?,
+        None
+    );
+    outside_overlays.save(&vault_root, &overlay)?;
+    assert_eq!(
+        outside_overlays.load_for_vault(overlay.vault_id, &vault_root)?,
+        Some(overlay)
+    );
+
+    let inside_identities_path = vault_root.join("pylora/identities.json");
+    assert!(matches!(
+        PersonalIdentityStore::assert_outside_vault(&inside_identities_path, &vault_root),
+        Err(VaultError::OverlayInsideVault(_))
+    ));
+    let inside_identities = PersonalIdentityStore::new(inside_identities_path);
+    assert!(matches!(
+        inside_identities.load_for_vault(&vault_root),
+        Err(VaultError::OverlayInsideVault(_))
+    ));
+
+    let outside_identities_path = temp.path().join("pylora/identities.json");
+    PersonalIdentityStore::assert_outside_vault(&outside_identities_path, &vault_root)?;
+    let outside_identities = PersonalIdentityStore::new(outside_identities_path);
+    assert!(outside_identities.load_for_vault(&vault_root)?.is_empty());
     Ok(())
 }

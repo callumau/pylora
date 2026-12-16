@@ -16,6 +16,7 @@ use ml_dsa::{
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+use uuid::Uuid;
 
 use crate::VaultError;
 use crate::crypto::{b64_decode, b64_encode, random_array};
@@ -25,6 +26,8 @@ use zeroize::Zeroizing;
 pub const DOMAIN_VAULT_MANIFEST: &str = "pylora-manifest-v1";
 /// Domain separator for trusted command/script approvals.
 pub const DOMAIN_TRUSTED_COMMAND: &str = "pylora-trusted-cmd-v1";
+/// Format version of the persisted `vault.manifest.sig` envelope.
+pub const MANIFEST_SIGNATURE_FORMAT_VERSION: u32 = 1;
 
 /// Public verification material for one signer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +38,27 @@ pub struct HybridVerifyingKey {
     pub ml_dsa_87_vk_b64: String,
     /// Base64 of the Ed25519 verifying key.
     pub ed25519_vk_b64: String,
+}
+
+/// Public verification material under the signing-facing name used by
+/// persisted manifest signature envelopes.
+pub type HybridSigningPublicKey = HybridVerifyingKey;
+
+/// Persisted canonical-JSON envelope stored at `<vault_root>/vault.manifest.sig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSignatureFile {
+    /// Envelope format version, currently [`MANIFEST_SIGNATURE_FORMAT_VERSION`].
+    pub format_version: u32,
+    /// Vault this signature was issued for; must match the manifest's vault ID.
+    pub vault_id: Uuid,
+    /// Stable signer identifier recorded with the signature.
+    pub signer_id: String,
+    /// Hybrid ML-DSA-87 + Ed25519 public verification material.
+    pub public_key: HybridSigningPublicKey,
+    /// Hybrid dual signature over the canonical manifest bytes.
+    pub signature: HybridSignature,
+    /// Unix timestamp (seconds since the Unix epoch) when the manifest was signed.
+    pub signed_at: u64,
 }
 
 /// Secret signing keypair for hybrid dual signatures.
@@ -181,6 +205,54 @@ pub fn verify_hybrid(
     }
 }
 
+/// Sign a user-approved custom command or init script with both ML-DSA-87 and
+/// Ed25519 under [`DOMAIN_TRUSTED_COMMAND`].
+///
+/// # Errors
+///
+/// Returns a [`VaultError`] when signing fails.
+pub fn sign_trusted_command(
+    keypair: &HybridSigningKeypair,
+    command: &[u8],
+) -> Result<HybridSignature, VaultError> {
+    sign_hybrid(keypair, DOMAIN_TRUSTED_COMMAND, command)
+}
+
+/// Verify an approved custom command or init script signature under
+/// [`DOMAIN_TRUSTED_COMMAND`].
+///
+/// # Errors
+///
+/// Returns [`VaultError::SignatureVerificationFailed`] when the key ID, domain,
+/// or either signature half fails to verify.
+pub fn verify_trusted_command(
+    verifying_key: &HybridSigningPublicKey,
+    command: &[u8],
+    signature: &HybridSignature,
+) -> Result<(), VaultError> {
+    verify_hybrid(verifying_key, DOMAIN_TRUSTED_COMMAND, command, signature)
+}
+
+/// Compute a stable lowercase-hex fingerprint of a signer's public key material.
+///
+/// # Errors
+///
+/// Returns [`VaultError::InvalidKeyMaterial`] when either encoded public key is
+/// not valid base64.
+pub fn verifying_key_fingerprint(verifying_key: &HybridVerifyingKey) -> Result<String, VaultError> {
+    let ml_dsa_vk = b64_decode(&verifying_key.ml_dsa_87_vk_b64)?;
+    let ed25519_vk = b64_decode(&verifying_key.ed25519_vk_b64)?;
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"pylora-signing-key-fingerprint-v1\0");
+    hasher.update(verifying_key.key_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&ml_dsa_vk);
+    hasher.update(b"\0");
+    hasher.update(&ed25519_vk);
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 fn domain_digest(domain: &str, message: &[u8]) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(domain.as_bytes());
@@ -209,6 +281,29 @@ mod tests {
             let signature = sign_hybrid(&keypair, domain, message).expect("sign");
             verify_hybrid(&verifying_key, domain, message, &signature).expect("verify");
         }
+    }
+
+    #[test]
+    fn trusted_command_helpers_bind_their_domain_and_fingerprint_keys() {
+        let keypair = HybridSigningKeypair::generate("alice").expect("keygen");
+        let verifying_key = keypair.verifying_key();
+        let command = b"ssh -J jump.example.internal app.internal";
+        let signature = sign_trusted_command(&keypair, command).expect("sign");
+        verify_trusted_command(&verifying_key, command, &signature).expect("verify");
+        assert!(matches!(
+            verify_trusted_command(&verifying_key, b"different command", &signature),
+            Err(VaultError::SignatureVerificationFailed)
+        ));
+        assert!(matches!(
+            verify_hybrid(&verifying_key, DOMAIN_VAULT_MANIFEST, command, &signature),
+            Err(VaultError::SignatureVerificationFailed)
+        ));
+        let fingerprint = verifying_key_fingerprint(&verifying_key).expect("fingerprint");
+        assert_eq!(fingerprint.len(), 64);
+        assert_eq!(
+            fingerprint,
+            verifying_key_fingerprint(&keypair.verifying_key()).expect("fingerprint")
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
@@ -22,13 +23,21 @@ use pylora_core::{
     ConnectionEntry, FolderEntry, IdentityEntry, VaultManifest, validate_identity_custom_field,
 };
 
+pub use crate::crypto::ManifestSignatureFile;
+use crate::crypto::wrapped_recipient_fingerprint;
 use crate::crypto::{
-    Argon2Params, EncryptedFileEnvelope, HybridKemKeypair, HybridWrappedVmk, PasswordWrappedVmk,
-    VaultMasterKey, open_file, seal_file, unwrap_vmk_for_recipient, unwrap_vmk_with_password,
-    wrap_vmk_with_password,
+    Argon2Params, DOMAIN_VAULT_MANIFEST, EncryptedFileEnvelope, HybridKemKeypair,
+    HybridKemPublicKey, HybridSigningKeypair, HybridWrappedVmk, MANIFEST_SIGNATURE_FORMAT_VERSION,
+    PasswordWrappedVmk, VaultMasterKey, compute_vmk_verifier, open_file, seal_file, sign_hybrid,
+    unix_timestamp_seconds, unwrap_vmk_for_recipient, unwrap_vmk_with_password, verify_hybrid,
+    verifying_key_fingerprint, wrap_vmk_for_recipient, wrap_vmk_with_password,
 };
 use crate::{VaultError, to_canonical_json};
 
+/// Schema version understood by this crate.
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Persisted manifest dual-signature envelope filename.
+pub const MANIFEST_SIGNATURE_FILE: &str = "vault.manifest.sig";
 const MANIFEST_FILE: &str = "vault.json";
 const KEYRING_FILE: &str = "vault.key.json";
 const FOLDERS_DIR: &str = "folders";
@@ -44,6 +53,37 @@ pub struct VaultKeyring {
     /// VMK wrapped to each team recipient (multi-recipient PQC mode).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipient_wraps: Vec<HybridWrappedVmk>,
+    /// Public HKDF-SHA3-256 verifier tag for a cached VMK handle
+    /// (`HKDF(vmk, vault_id || "pylora-vmk-verifier-v1")`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmk_verifier: Option<String>,
+}
+
+/// Public metadata describing one enrolled team recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientInfo {
+    /// Stable recipient identifier.
+    pub recipient_id: String,
+    /// Human-readable label (defaults to the recipient ID).
+    pub label: String,
+    /// Lowercase-hex fingerprint of the recipient's hybrid public key.
+    pub key_fingerprint: String,
+    /// Unix timestamp (seconds) when the recipient was enrolled.
+    pub created_at: u64,
+}
+
+/// Result of checking the persisted `vault.manifest.sig` envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestSignatureStatus {
+    /// No `vault.manifest.sig` envelope is present.
+    Unsigned,
+    /// The hybrid ML-DSA-87 + Ed25519 signature verified against `vault.json`.
+    Verified {
+        /// Signer ID recorded in the verified envelope.
+        signer_id: String,
+        /// Fingerprint of the signer's hybrid public key.
+        public_key_fingerprint: String,
+    },
 }
 
 /// Everything a vault currently holds, loaded from disk.
@@ -60,11 +100,37 @@ pub struct VaultCatalog {
 }
 
 /// On-disk vault rooted at a Git working tree.
-#[derive(Debug, Clone)]
 pub struct VaultRepository {
     root: PathBuf,
     manifest: VaultManifest,
     keyring: Option<VaultKeyring>,
+    manifest_signature_status: ManifestSignatureStatus,
+    unlocked_vmk: Mutex<Option<VaultMasterKey>>,
+}
+
+impl std::fmt::Debug for VaultRepository {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VaultRepository")
+            .field("root", &self.root)
+            .field("manifest", &self.manifest)
+            .field("keyring", &self.keyring)
+            .field("manifest_signature_status", &self.manifest_signature_status)
+            .field("unlocked", &self.has_unlocked_vmk())
+            .finish()
+    }
+}
+
+impl Clone for VaultRepository {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            manifest: self.manifest.clone(),
+            keyring: self.keyring.clone(),
+            manifest_signature_status: self.manifest_signature_status.clone(),
+            unlocked_vmk: Mutex::new(self.stored_unlocked_vmk()),
+        }
+    }
 }
 
 impl VaultRepository {
@@ -84,12 +150,14 @@ impl VaultRepository {
             manifest: VaultManifest {
                 vault_id: Uuid::new_v4(),
                 name: name.into(),
-                schema_version: 1,
+                schema_version: SUPPORTED_SCHEMA_VERSION,
                 encrypted: false,
                 git_sync_mode: pylora_core::GitSyncMode::default(),
                 git_auto_pull_mins: pylora_core::default_git_auto_pull_mins(),
             },
             keyring: None,
+            manifest_signature_status: ManifestSignatureStatus::Unsigned,
+            unlocked_vmk: Mutex::new(None),
         };
         repository.create_layout()?;
         Ok(repository)
@@ -111,7 +179,7 @@ impl VaultRepository {
         let manifest = VaultManifest {
             vault_id: Uuid::new_v4(),
             name: name.into(),
-            schema_version: 1,
+            schema_version: SUPPORTED_SCHEMA_VERSION,
             encrypted: true,
             git_sync_mode: pylora_core::GitSyncMode::default(),
             git_auto_pull_mins: pylora_core::default_git_auto_pull_mins(),
@@ -120,11 +188,61 @@ impl VaultRepository {
         let keyring = VaultKeyring {
             password_wrap: Some(password_wrap),
             recipient_wraps: Vec::new(),
+            vmk_verifier: Some(compute_vmk_verifier(&vmk, manifest.vault_id)?),
         };
         let repository = Self {
             root: root.into(),
             manifest,
             keyring: Some(keyring),
+            manifest_signature_status: ManifestSignatureStatus::Unsigned,
+            unlocked_vmk: Mutex::new(Some(VaultMasterKey::from_bytes(*vmk.as_bytes()))),
+        };
+        repository.create_layout()?;
+        Ok((repository, vmk))
+    }
+
+    /// Create a new multi-recipient team vault encrypted under hybrid
+    /// `ML-KEM-1024` + `X25519` recipient wraps, returning its handle and VMK.
+    ///
+    /// At least one recipient public key is required; duplicate recipient IDs
+    /// are rejected so each recipient has one unambiguous wrap block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidKeyMaterial`] when the recipient list is
+    /// empty or malformed/duplicated, or [`VaultError`] when key generation,
+    /// wrapping, or filesystem writes fail.
+    pub fn init_encrypted_for_recipients(
+        root: impl Into<PathBuf>,
+        name: impl Into<String>,
+        recipients: &[HybridKemPublicKey],
+    ) -> Result<(Self, VaultMasterKey), VaultError> {
+        if recipients.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "at least one recipient is required",
+            ));
+        }
+        let vmk = VaultMasterKey::generate()?;
+        let manifest = VaultManifest {
+            vault_id: Uuid::new_v4(),
+            name: name.into(),
+            schema_version: SUPPORTED_SCHEMA_VERSION,
+            encrypted: true,
+            git_sync_mode: pylora_core::GitSyncMode::default(),
+            git_auto_pull_mins: pylora_core::default_git_auto_pull_mins(),
+        };
+        let recipient_wraps = wrap_vmk_for_recipients(&vmk, recipients, manifest.vault_id)?;
+        let keyring = VaultKeyring {
+            password_wrap: None,
+            recipient_wraps,
+            vmk_verifier: Some(compute_vmk_verifier(&vmk, manifest.vault_id)?),
+        };
+        let repository = Self {
+            root: root.into(),
+            manifest,
+            keyring: Some(keyring),
+            manifest_signature_status: ManifestSignatureStatus::Unsigned,
+            unlocked_vmk: Mutex::new(Some(VaultMasterKey::from_bytes(*vmk.as_bytes()))),
         };
         repository.create_layout()?;
         Ok((repository, vmk))
@@ -159,9 +277,6 @@ impl VaultRepository {
             return Err(VaultError::EmptyPassword);
         }
 
-        // Snapshot every plaintext entity before touching any file so a failed
-        // upgrade can roll back to a still-readable plaintext vault.
-        let catalog = self.load_all(None)?;
         let vmk = VaultMasterKey::generate()?;
         let keyring = VaultKeyring {
             password_wrap: Some(wrap_vmk_with_password(
@@ -171,22 +286,68 @@ impl VaultRepository {
                 Argon2Params::default(),
             )?),
             recipient_wraps: Vec::new(),
+            vmk_verifier: Some(compute_vmk_verifier(&vmk, self.manifest.vault_id)?),
         };
+        self.enable_encryption_in_place(&vmk, keyring)
+    }
+
+    /// Upgrade this plaintext vault to multi-recipient team encryption in place.
+    ///
+    /// Generates a fresh random VMK, wraps it for each supplied recipient with
+    /// hybrid `ML-KEM-1024` + `X25519`, re-seals every existing folder,
+    /// connection and identity, then flips the manifest to encrypted mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::AlreadyEncrypted`] when already encrypted,
+    /// [`VaultError::InvalidKeyMaterial`] for an empty/malformed/duplicate
+    /// recipient list, and [`VaultError`] on sealing or filesystem failure.
+    pub fn enable_recipient_encryption(
+        &mut self,
+        recipients: &[HybridKemPublicKey],
+    ) -> Result<(), VaultError> {
+        if self.manifest.encrypted {
+            return Err(VaultError::AlreadyEncrypted);
+        }
+        if recipients.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "at least one recipient is required",
+            ));
+        }
+        let vmk = VaultMasterKey::generate()?;
+        let recipient_wraps = wrap_vmk_for_recipients(&vmk, recipients, self.manifest.vault_id)?;
+        let keyring = VaultKeyring {
+            password_wrap: None,
+            recipient_wraps,
+            vmk_verifier: Some(compute_vmk_verifier(&vmk, self.manifest.vault_id)?),
+        };
+        self.enable_encryption_in_place(&vmk, keyring)
+    }
+
+    fn enable_encryption_in_place(
+        &mut self,
+        vmk: &VaultMasterKey,
+        keyring: VaultKeyring,
+    ) -> Result<(), VaultError> {
+        // Snapshot every plaintext entity before touching any file so a failed
+        // upgrade can roll back to a still-readable plaintext vault.
+        let catalog = self.load_all(None)?;
         self.write_contents(KEYRING_FILE, &to_canonical_json(&keyring)?)?;
 
         self.manifest.encrypted = true;
         self.keyring = Some(keyring);
-        if let Err(error) = self.seal_catalog(&catalog, &vmk) {
+        if let Err(error) = self.seal_catalog(&catalog, vmk) {
             // Roll back to the plaintext manifest still on disk and delete every
             // encryption artifact, so the vault stays a valid plaintext vault
             // instead of tripping the downgrade guard on the next open.
             self.manifest.encrypted = false;
             self.keyring = None;
+            self.clear_unlocked_vmk();
             let _ = fs::remove_file(self.root.join(KEYRING_FILE));
             let _ = self.remove_entity_files(ENCRYPTED_EXT);
             return Err(error);
         }
-
+        self.store_unlocked_vmk(vmk);
         self.remove_entity_files(PLAINTEXT_EXT)
     }
 
@@ -222,7 +383,6 @@ impl VaultRepository {
             return Err(VaultError::EmptyPassword);
         }
 
-        let catalog = self.load_all(Some(current_vmk))?;
         let new_vmk = VaultMasterKey::generate()?;
         let new_keyring = VaultKeyring {
             password_wrap: Some(wrap_vmk_with_password(
@@ -232,7 +392,35 @@ impl VaultRepository {
                 params,
             )?),
             recipient_wraps: Vec::new(),
+            vmk_verifier: Some(compute_vmk_verifier(&new_vmk, self.manifest.vault_id)?),
         };
+        self.rekey_with_keyring(current_vmk, &new_vmk, new_keyring)?;
+        Ok(new_vmk)
+    }
+
+    /// Alias for [`Self::rotate_vmk_with_password`] using passphrase wording.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::rotate_vmk_with_password`] failures.
+    pub fn rotate_vmk_with_passphrase(
+        &mut self,
+        current_vmk: &VaultMasterKey,
+        new_password: &SecretString,
+        params: Argon2Params,
+    ) -> Result<VaultMasterKey, VaultError> {
+        self.rotate_vmk_with_password(current_vmk, new_password, params)
+    }
+
+    /// Re-seal every entity under `new_vmk` and publish `new_keyring` last,
+    /// restoring the previous keyring and ciphertexts if any step fails.
+    fn rekey_with_keyring(
+        &mut self,
+        current_vmk: &VaultMasterKey,
+        new_vmk: &VaultMasterKey,
+        new_keyring: VaultKeyring,
+    ) -> Result<(), VaultError> {
+        let catalog = self.load_all(Some(current_vmk))?;
         let new_keyring_contents = to_canonical_json(&new_keyring)?;
 
         // Snapshot the old wrapping material and ciphertexts (public
@@ -281,16 +469,16 @@ impl VaultRepository {
 
         // Re-seal under the new VMK first and publish the new keyring last:
         // until that final write the vault still unlocks with the old
-        // password, and a failure anywhere restores the snapshot above.
+        // mechanism, and a failure anywhere restores the snapshot above.
         let attempt = (|| -> Result<(), VaultError> {
             for folder in &catalog.folders {
-                self.save_folder(folder, Some(&new_vmk))?;
+                self.save_folder(folder, Some(new_vmk))?;
             }
             for connection in &catalog.connections {
-                self.save_connection(connection, Some(&new_vmk))?;
+                self.save_connection(connection, Some(new_vmk))?;
             }
             for identity in &catalog.identities {
-                self.save_identity(identity, Some(&new_vmk))?;
+                self.save_identity(identity, Some(new_vmk))?;
             }
             self.write_contents(KEYRING_FILE, &new_keyring_contents)
         })();
@@ -311,7 +499,8 @@ impl VaultRepository {
         }
 
         self.keyring = Some(new_keyring);
-        Ok(new_vmk)
+        self.store_unlocked_vmk(new_vmk);
+        Ok(())
     }
 
     /// Open an existing vault without unlocking it.
@@ -319,26 +508,44 @@ impl VaultRepository {
     /// Opening also migrates an existing vault on disk to owner-only
     /// permissions (`0700` directories / `0600` files on Unix).
     ///
+    /// When `vault.manifest.sig` exists, it is verified against `vault.json`
+    /// during open and any malformed, mismatched, tampered, or failing
+    /// signature fails closed with [`VaultError::InvalidManifestSignature`].
+    ///
     /// # Errors
     ///
     /// Returns [`VaultError::Io`] when `vault.json` cannot be read,
     /// [`VaultError::Serialize`] when it is malformed,
+    /// [`VaultError::UnsupportedSchemaVersion`] when `schema_version` is `0` or
+    /// newer than [`SUPPORTED_SCHEMA_VERSION`],
     /// [`VaultError::EncryptionDowngrade`] when `vault.json` claims the vault is
-    /// plaintext while encrypted artifacts exist, and
-    /// [`VaultError::MissingKeyring`] when an encrypted vault has no
-    /// `vault.key.json`.
+    /// plaintext while encrypted artifacts exist,
+    /// [`VaultError::InvalidManifestSignature`] when the persisted signature
+    /// fails verification, and [`VaultError::MissingKeyring`] when an encrypted
+    /// vault has no `vault.key.json`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
         let root = root.into();
         reject_if_symlink(&root)?;
         reject_if_symlink(&root.join(MANIFEST_FILE))?;
         reject_if_symlink(&root.join(KEYRING_FILE))?;
+        reject_if_symlink(&root.join(MANIFEST_SIGNATURE_FILE))?;
         for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
             reject_if_symlink(&root.join(dir))?;
         }
         let manifest_path = root.join(MANIFEST_FILE);
         let contents =
             fs::read_to_string(&manifest_path).map_err(|error| io_error(&manifest_path, error))?;
-        let manifest: VaultManifest = serde_json::from_str(&contents)?;
+        let has_signature = root.join(MANIFEST_SIGNATURE_FILE).is_file();
+        let manifest: VaultManifest = match serde_json::from_str(&contents) {
+            Ok(manifest) => manifest,
+            Err(error) if has_signature => {
+                return Err(VaultError::InvalidManifestSignature(format!(
+                    "signed manifest is malformed: {error}"
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        validate_schema_version(manifest.schema_version)?;
 
         // A plaintext manifest next to encrypted artifacts is a downgrade
         // attack: refuse it instead of silently reading injected plaintext.
@@ -360,11 +567,14 @@ impl VaultRepository {
             None
         };
 
-        let repository = Self {
+        let mut repository = Self {
             root,
             manifest,
             keyring,
+            manifest_signature_status: ManifestSignatureStatus::Unsigned,
+            unlocked_vmk: Mutex::new(None),
         };
+        repository.manifest_signature_status = repository.verify_manifest_signature()?;
         repository.restrict_permissions()?;
         Ok(repository)
     }
@@ -391,7 +601,14 @@ impl VaultRepository {
     /// Returns [`VaultError::Serialize`] when serialization fails and
     /// [`VaultError::Io`] when the file cannot be written.
     pub fn save_manifest(&self) -> Result<(), VaultError> {
+        validate_schema_version(self.manifest.schema_version)?;
         self.write_contents(MANIFEST_FILE, &to_canonical_json(&self.manifest)?)
+    }
+
+    /// Status recorded when this handle opened the vault.
+    #[must_use]
+    pub fn manifest_signature_status(&self) -> &ManifestSignatureStatus {
+        &self.manifest_signature_status
     }
 
     /// Mutably borrow the manifest so callers can update shared settings
@@ -423,7 +640,9 @@ impl VaultRepository {
             .as_ref()
             .and_then(|keyring| keyring.password_wrap.as_ref())
             .ok_or(VaultError::MissingKeyring)?;
-        unwrap_vmk_with_password(wrapped, password, self.manifest.vault_id)
+        let vmk = unwrap_vmk_with_password(wrapped, password, self.manifest.vault_id)?;
+        self.store_unlocked_vmk(&vmk);
+        Ok(vmk)
     }
 
     /// Unwrap the VMK with a team recipient keypair.
@@ -448,7 +667,10 @@ impl VaultRepository {
             .filter(|wrapped| wrapped.recipient_id == keypair.recipient_id())
         {
             match unwrap_vmk_for_recipient(wrapped, keypair, self.manifest.vault_id) {
-                Ok(vmk) => return Ok(vmk),
+                Ok(vmk) => {
+                    self.store_unlocked_vmk(&vmk);
+                    return Ok(vmk);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -456,6 +678,382 @@ impl VaultRepository {
             Some(error) => Err(error),
             None => Err(VaultError::MissingKeyring),
         }
+    }
+
+    /// Sign canonical `vault.json` bytes with a hybrid ML-DSA-87 + Ed25519
+    /// keypair and atomically persist `vault.manifest.sig`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] when `vault.json` cannot be read, signing fails,
+    /// or the signature envelope cannot be serialized/written.
+    pub fn sign_manifest(
+        &self,
+        signer_id: &str,
+        keypair: &HybridSigningKeypair,
+    ) -> Result<ManifestSignatureFile, VaultError> {
+        reject_if_symlink(&self.root)?;
+        let manifest_path = self.root.join(MANIFEST_FILE);
+        reject_if_symlink(&manifest_path)?;
+        let manifest_bytes =
+            fs::read(&manifest_path).map_err(|error| io_error(&manifest_path, error))?;
+        let signature = sign_hybrid(keypair, DOMAIN_VAULT_MANIFEST, &manifest_bytes)?;
+        let envelope = ManifestSignatureFile {
+            format_version: MANIFEST_SIGNATURE_FORMAT_VERSION,
+            vault_id: self.manifest.vault_id,
+            signer_id: signer_id.to_owned(),
+            public_key: keypair.verifying_key(),
+            signature,
+            signed_at: unix_timestamp_seconds(),
+        };
+        self.write_contents(MANIFEST_SIGNATURE_FILE, &to_canonical_json(&envelope)?)?;
+        Ok(envelope)
+    }
+
+    /// Verify the persisted `vault.manifest.sig` envelope, if present.
+    ///
+    /// Returns [`ManifestSignatureStatus::Unsigned`] when no signature file
+    /// exists. Any malformed envelope, format-version mismatch, vault-ID
+    /// mismatch, tampered `vault.json`, or failed ML-DSA-87 / Ed25519 check is
+    /// reported as [`VaultError::InvalidManifestSignature`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidManifestSignature`] when a signature file
+    /// exists but does not verify, and [`VaultError`] on path/symlink errors.
+    pub fn verify_manifest_signature(&self) -> Result<ManifestSignatureStatus, VaultError> {
+        reject_if_symlink(&self.root)?;
+        let signature_path = self.root.join(MANIFEST_SIGNATURE_FILE);
+        reject_if_symlink(&signature_path)?;
+        let contents = match fs::read_to_string(&signature_path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(ManifestSignatureStatus::Unsigned);
+            }
+            Err(error) => {
+                return Err(VaultError::InvalidManifestSignature(format!(
+                    "cannot read signature file: {error}"
+                )));
+            }
+        };
+        let envelope: ManifestSignatureFile = serde_json::from_str(&contents).map_err(|error| {
+            VaultError::InvalidManifestSignature(format!("malformed signature file: {error}"))
+        })?;
+        if envelope.format_version != MANIFEST_SIGNATURE_FORMAT_VERSION {
+            return Err(VaultError::InvalidManifestSignature(format!(
+                "unsupported signature format version {}",
+                envelope.format_version
+            )));
+        }
+        if envelope.vault_id != self.manifest.vault_id {
+            return Err(VaultError::InvalidManifestSignature(
+                "signature vault_id does not match manifest vault_id".to_owned(),
+            ));
+        }
+        if envelope.signer_id.is_empty() {
+            return Err(VaultError::InvalidManifestSignature(
+                "signature signer_id must not be empty".to_owned(),
+            ));
+        }
+        let manifest_path = self.root.join(MANIFEST_FILE);
+        reject_if_symlink(&manifest_path)?;
+        let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
+            VaultError::InvalidManifestSignature(format!("cannot read manifest: {error}"))
+        })?;
+        verify_hybrid(
+            &envelope.public_key,
+            DOMAIN_VAULT_MANIFEST,
+            &manifest_bytes,
+            &envelope.signature,
+        )
+        .map_err(|error| {
+            VaultError::InvalidManifestSignature(format!("signature verification failed: {error}"))
+        })?;
+        let public_key_fingerprint =
+            verifying_key_fingerprint(&envelope.public_key).map_err(|error| {
+                VaultError::InvalidManifestSignature(format!("invalid signing public key: {error}"))
+            })?;
+        Ok(ManifestSignatureStatus::Verified {
+            signer_id: envelope.signer_id,
+            public_key_fingerprint,
+        })
+    }
+
+    /// Accept a cached 32-byte VMK handle, verify it belongs to this vault,
+    /// and mark the handle unlocked for recipient lifecycle operations.
+    ///
+    /// When the keyring carries a `vmk_verifier` tag it is checked directly;
+    /// legacy keyrings without one are checked by decrypting an existing
+    /// encrypted entity (an empty legacy vault is accepted).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::NotEncrypted`] for plaintext vaults,
+    /// [`VaultError::AuthenticationFailed`] when the VMK is wrong, and
+    /// [`VaultError`] on missing keyring or entity-decryption failure.
+    pub fn unlock_with_vmk(&mut self, vmk: VaultMasterKey) -> Result<(), VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        let keyring = self.keyring.as_ref().ok_or(VaultError::MissingKeyring)?;
+        match &keyring.vmk_verifier {
+            Some(expected) => {
+                let actual = compute_vmk_verifier(&vmk, self.manifest.vault_id)?;
+                if &actual != expected {
+                    return Err(VaultError::AuthenticationFailed);
+                }
+            }
+            None => self.verify_vmk_against_encrypted_entities(&vmk)?,
+        }
+        self.store_unlocked_vmk(&vmk);
+        Ok(())
+    }
+
+    /// Export the unlocked VMK bytes wrapped in [`Zeroizing`] for OS keychain
+    /// caching. Never exposed through `Debug` or `Serialize`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::NotEncrypted`] for plaintext vaults and
+    /// [`VaultError::VaultLocked`] when this handle has not been unlocked.
+    pub fn export_vmk_bytes_for_keychain(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        let vmk = self.stored_unlocked_vmk().ok_or(VaultError::VaultLocked)?;
+        Ok(Zeroizing::new(*vmk.as_bytes()))
+    }
+
+    /// Clone the unlocked VMK for a caller that needs an owned key handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::NotEncrypted`] for plaintext vaults and
+    /// [`VaultError::VaultLocked`] when this handle has not been unlocked.
+    pub fn vmk_clone(&self) -> Result<VaultMasterKey, VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        self.stored_unlocked_vmk().ok_or(VaultError::VaultLocked)
+    }
+
+    /// List enrolled team recipients and their public metadata.
+    ///
+    /// # Errors
+    ///
+    /// Requires an unlocked encrypted vault; returns
+    /// [`VaultError::NotEncrypted`] or [`VaultError::VaultLocked`] otherwise.
+    pub fn list_recipients(&self) -> Result<Vec<RecipientInfo>, VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        if !self.has_unlocked_vmk() {
+            return Err(VaultError::VaultLocked);
+        }
+        let keyring = self.keyring.as_ref().ok_or(VaultError::MissingKeyring)?;
+        let mut seen = BTreeSet::new();
+        let mut infos = Vec::new();
+        for wrapped in &keyring.recipient_wraps {
+            if !seen.insert(wrapped.recipient_id.clone()) {
+                continue;
+            }
+            let label = wrapped
+                .label
+                .clone()
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| wrapped.recipient_id.clone());
+            let key_fingerprint = if wrapped.key_fingerprint.is_empty() {
+                wrapped_recipient_fingerprint(wrapped)
+            } else {
+                wrapped.key_fingerprint.clone()
+            };
+            infos.push(RecipientInfo {
+                recipient_id: wrapped.recipient_id.clone(),
+                label,
+                key_fingerprint,
+                created_at: wrapped.created_at,
+            });
+        }
+        Ok(infos)
+    }
+
+    /// Enrol a team recipient by wrapping the current VMK for their hybrid
+    /// `ML-KEM-1024` + `X25519` public key, replacing any existing wrap with
+    /// the same recipient ID, and persist `vault.key.json` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Requires an unlocked encrypted vault and a recipient public key whose
+    /// `recipient_id` matches the supplied ID.
+    pub fn add_recipient(
+        &mut self,
+        recipient_id: impl Into<String>,
+        public_key: &HybridKemPublicKey,
+    ) -> Result<(), VaultError> {
+        let recipient_id = recipient_id.into();
+        if recipient_id.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "recipient id must not be empty",
+            ));
+        }
+        if public_key.recipient_id != recipient_id {
+            return Err(VaultError::InvalidKeyMaterial(
+                "recipient id does not match public key recipient_id",
+            ));
+        }
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        let vault_id = self.manifest.vault_id;
+        let (wrapped, verifier) = {
+            let vmk = self.stored_unlocked_vmk().ok_or(VaultError::VaultLocked)?;
+            (
+                wrap_vmk_for_recipient(&vmk, public_key, vault_id)?,
+                compute_vmk_verifier(&vmk, vault_id)?,
+            )
+        };
+        let mut keyring = self.keyring.clone().ok_or(VaultError::MissingKeyring)?;
+        keyring
+            .recipient_wraps
+            .retain(|existing| existing.recipient_id != recipient_id);
+        keyring.recipient_wraps.push(wrapped);
+        if keyring.vmk_verifier.is_none() {
+            keyring.vmk_verifier = Some(verifier);
+        }
+        self.persist_keyring(keyring)
+    }
+
+    /// Remove a team recipient from the keyring.
+    ///
+    /// Refuses to remove the last unlock mechanism (no password wrap and no
+    /// other recipients remain). When `rotate_vmk` is true and no password
+    /// wrap exists, a fresh VMK is generated, every entity is re-encrypted,
+    /// and the remaining recipients are re-wrapped under the new VMK. If a
+    /// password wrap exists, rotation requires the vault password: use
+    /// [`Self::remove_recipient_with_password`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::RecipientNotFound`] when no wrap matches,
+    /// [`VaultError::LastUnlockMechanism`] when removal would orphan the
+    /// vault, [`VaultError::RotationRequiresPassword`] when rotating a
+    /// password-wrapped vault through this method, and [`VaultError`] on
+    /// persistence or re-encryption failure.
+    pub fn remove_recipient(
+        &mut self,
+        recipient_id: &str,
+        rotate_vmk: bool,
+    ) -> Result<(), VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        let _ = self.vmk_clone()?;
+        let keyring = self.keyring.clone().ok_or(VaultError::MissingKeyring)?;
+        let mut remaining = keyring.recipient_wraps.clone();
+        let before = remaining.len();
+        remaining.retain(|wrapped| wrapped.recipient_id != recipient_id);
+        if remaining.len() == before {
+            return Err(VaultError::RecipientNotFound(recipient_id.to_owned()));
+        }
+        let has_password = keyring.password_wrap.is_some();
+        if !has_password && remaining.is_empty() {
+            return Err(VaultError::LastUnlockMechanism);
+        }
+        if !rotate_vmk {
+            let mut updated = keyring;
+            updated.recipient_wraps = remaining;
+            return self.persist_keyring(updated);
+        }
+        if has_password {
+            return Err(VaultError::RotationRequiresPassword);
+        }
+        let current_vmk = self.vmk_clone()?;
+        let new_vmk = VaultMasterKey::generate()?;
+        let vault_id = self.manifest.vault_id;
+        let mut new_wraps = Vec::with_capacity(remaining.len());
+        for wrapped in &remaining {
+            let public_key =
+                wrapped
+                    .recipient_public_key
+                    .as_ref()
+                    .ok_or(VaultError::InvalidKeyMaterial(
+                        "recipient wrap lacks stored public key for VMK rotation",
+                    ))?;
+            let mut rewrapped = wrap_vmk_for_recipient(&new_vmk, public_key, vault_id)?;
+            rewrapped.label = wrapped.label.clone();
+            new_wraps.push(rewrapped);
+        }
+        let new_keyring = VaultKeyring {
+            password_wrap: None,
+            recipient_wraps: new_wraps,
+            vmk_verifier: Some(compute_vmk_verifier(&new_vmk, vault_id)?),
+        };
+        self.rekey_with_keyring(&current_vmk, &new_vmk, new_keyring)?;
+        Ok(())
+    }
+
+    /// Remove a team recipient and rotate the VMK, re-wrapping the fresh VMK
+    /// under `password` (and any remaining recipients).
+    ///
+    /// # Errors
+    ///
+    /// Propagates recipient checks from [`Self::remove_recipient`] and fails on
+    /// an empty password or wrapping/sealing failure.
+    pub fn remove_recipient_with_password(
+        &mut self,
+        recipient_id: &str,
+        password: &SecretString,
+    ) -> Result<VaultMasterKey, VaultError> {
+        if !self.manifest.encrypted {
+            return Err(VaultError::NotEncrypted);
+        }
+        if password.expose_secret().is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
+        let _ = self.vmk_clone()?;
+        let keyring = self.keyring.clone().ok_or(VaultError::MissingKeyring)?;
+        let mut remaining = keyring.recipient_wraps.clone();
+        let before = remaining.len();
+        remaining.retain(|wrapped| wrapped.recipient_id != recipient_id);
+        if remaining.len() == before {
+            return Err(VaultError::RecipientNotFound(recipient_id.to_owned()));
+        }
+        let params = keyring
+            .password_wrap
+            .as_ref()
+            .map_or_else(Argon2Params::default, |wrapped| wrapped.params);
+        let current_vmk = self.vmk_clone()?;
+        let new_vmk = VaultMasterKey::generate()?;
+        let vault_id = self.manifest.vault_id;
+        let mut new_wraps = Vec::with_capacity(remaining.len());
+        for wrapped in &remaining {
+            let public_key =
+                wrapped
+                    .recipient_public_key
+                    .as_ref()
+                    .ok_or(VaultError::InvalidKeyMaterial(
+                        "recipient wrap lacks stored public key for VMK rotation",
+                    ))?;
+            let mut rewrapped = wrap_vmk_for_recipient(&new_vmk, public_key, vault_id)?;
+            rewrapped.label = wrapped.label.clone();
+            new_wraps.push(rewrapped);
+        }
+        let new_keyring = VaultKeyring {
+            password_wrap: Some(wrap_vmk_with_password(
+                &new_vmk, password, vault_id, params,
+            )?),
+            recipient_wraps: new_wraps,
+            vmk_verifier: Some(compute_vmk_verifier(&new_vmk, vault_id)?),
+        };
+        self.rekey_with_keyring(&current_vmk, &new_vmk, new_keyring)?;
+        Ok(new_vmk)
+    }
+
+    fn persist_keyring(&mut self, keyring: VaultKeyring) -> Result<(), VaultError> {
+        let contents = to_canonical_json(&keyring)?;
+        self.write_contents(KEYRING_FILE, &contents)?;
+        self.keyring = Some(keyring);
+        Ok(())
     }
 
     /// Persist a folder and return its canonical vault-relative path.
@@ -688,11 +1286,91 @@ impl VaultRepository {
                 restrict_entity_files(&path)?;
             }
         }
-        for file in [MANIFEST_FILE, KEYRING_FILE] {
+        for file in [MANIFEST_FILE, KEYRING_FILE, MANIFEST_SIGNATURE_FILE] {
             let path = self.root.join(file);
             reject_if_symlink(&path)?;
             if path.is_file() {
                 migrate_permissions(&path, 0o600)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn store_unlocked_vmk(&self, vmk: &VaultMasterKey) {
+        let mut guard = match self.unlocked_vmk.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(VaultMasterKey::from_bytes(*vmk.as_bytes()));
+    }
+
+    fn stored_unlocked_vmk(&self) -> Option<VaultMasterKey> {
+        let guard = match self.unlocked_vmk.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .as_ref()
+            .map(|vmk| VaultMasterKey::from_bytes(*vmk.as_bytes()))
+    }
+
+    fn has_unlocked_vmk(&self) -> bool {
+        let guard = match self.unlocked_vmk.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.is_some()
+    }
+
+    fn clear_unlocked_vmk(&self) {
+        let mut guard = match self.unlocked_vmk.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
+
+    /// Legacy keyrings without `vmk_verifier` are verified by decrypting an
+    /// existing encrypted entity; an empty encrypted vault is accepted.
+    fn verify_vmk_against_encrypted_entities(
+        &self,
+        vmk: &VaultMasterKey,
+    ) -> Result<(), VaultError> {
+        for dir in [FOLDERS_DIR, CONNECTIONS_DIR, IDENTITIES_DIR] {
+            let dir_path = self.root.join(dir);
+            reject_if_symlink(&dir_path)?;
+            let entries = match fs::read_dir(&dir_path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&dir_path, error)),
+            };
+            let mut rels = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error(&dir_path, error))?;
+                let path = entry.path();
+                reject_if_symlink(&path)?;
+                if path.is_file() && path.extension().and_then(OsStr::to_str) == Some(ENCRYPTED_EXT)
+                {
+                    let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| {
+                        VaultError::Io(format!("non-UTF-8 vault filename: {}", path.display()))
+                    })?;
+                    rels.push(format!("{dir}/{name}"));
+                }
+            }
+            rels.sort();
+            if let Some(rel) = rels.first() {
+                let path = self.root.join(rel);
+                reject_if_symlink(&path)?;
+                let contents = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+                let envelope: EncryptedFileEnvelope = serde_json::from_str(&contents)?;
+                open_file(
+                    vmk,
+                    self.manifest.vault_id,
+                    rel,
+                    self.manifest.schema_version,
+                    &envelope,
+                )?;
+                return Ok(());
             }
         }
         Ok(())
@@ -866,6 +1544,39 @@ impl VaultRepository {
 
 const PLAINTEXT_EXT: &str = "json";
 const ENCRYPTED_EXT: &str = "enc";
+
+fn validate_schema_version(found: u32) -> Result<(), VaultError> {
+    if found == 0 || found > SUPPORTED_SCHEMA_VERSION {
+        return Err(VaultError::UnsupportedSchemaVersion {
+            found,
+            supported: SUPPORTED_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn wrap_vmk_for_recipients(
+    vmk: &VaultMasterKey,
+    recipients: &[HybridKemPublicKey],
+    vault_id: Uuid,
+) -> Result<Vec<HybridWrappedVmk>, VaultError> {
+    let mut seen = BTreeSet::new();
+    let mut wraps = Vec::with_capacity(recipients.len());
+    for recipient in recipients {
+        if recipient.recipient_id.is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "recipient id must not be empty",
+            ));
+        }
+        if !seen.insert(recipient.recipient_id.clone()) {
+            return Err(VaultError::InvalidKeyMaterial(
+                "duplicate recipient id in recipient list",
+            ));
+        }
+        wraps.push(wrap_vmk_for_recipient(vmk, recipient, vault_id)?);
+    }
+    Ok(wraps)
+}
 
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<(), VaultError> {

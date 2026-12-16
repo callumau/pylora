@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 use pylora_core::{IdentityEntry, validate_identity_custom_field};
 
-use crate::overlay_store::{create_private_dir, io_error, reject_if_symlink, write_private_atomic};
+use crate::overlay_store::{
+    create_private_dir, io_error, normalize, reject_if_symlink, write_private_atomic,
+};
 use crate::{VaultError, to_canonical_json};
 
 const IDENTITIES_FILE: &str = "identities.json";
@@ -78,6 +80,37 @@ impl PersonalIdentityStore {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Reject a personal identity file path that sits inside `vault_root`.
+    ///
+    /// Both sides are canonicalised so symlinks and `..` segments cannot hide a
+    /// nested location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::OverlayInsideVault`] when `path` equals or is a
+    /// descendant of `vault_root`, and [`VaultError::Io`] when a path cannot
+    /// be resolved.
+    pub fn assert_outside_vault(path: &Path, vault_root: &Path) -> Result<(), VaultError> {
+        let vault_root = normalize(vault_root)?;
+        let path = normalize(path)?;
+        if path == vault_root || path.starts_with(&vault_root) {
+            return Err(VaultError::OverlayInsideVault(path));
+        }
+        Ok(())
+    }
+
+    /// Read every personal identity after enforcing that the identity store
+    /// path stays outside `vault_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::OverlayInsideVault`] when the store is inside
+    /// `vault_root`, plus the errors documented on [`Self::load`].
+    pub fn load_for_vault(&self, vault_root: &Path) -> Result<Vec<IdentityEntry>, VaultError> {
+        Self::assert_outside_vault(&self.path, vault_root)?;
+        self.load()
     }
 
     /// Read every personal identity, or an empty list before the first save.

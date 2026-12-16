@@ -5,11 +5,15 @@
 //! [`EncryptedFileEnvelope`] is the public, base64-armored on-disk form of a
 //! sealed vault file.
 
+use hkdf::SimpleHkdf;
 use serde::{Deserialize, Serialize};
+use sha3::Sha3_256;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::VaultError;
+
+const VMK_VERIFIER_PREFIX: &str = "pylora-vmk-verifier-v1";
 
 /// 256-bit vault master key, zeroized on drop.
 ///
@@ -44,6 +48,25 @@ impl VaultMasterKey {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.bytes
     }
+}
+
+/// Compute the public VMK verifier tag stored in `vault.key.json`.
+///
+/// `HKDF-SHA3-256(vmk, vault_id || "pylora-vmk-verifier-v1")` lets a cached
+/// VMK handle be checked against a vault before being accepted, without
+/// exposing the VMK itself. The tag is bound to the vault ID so it cannot be
+/// replayed across vaults.
+///
+/// # Errors
+///
+/// Returns [`VaultError::KeyDerivation`] when HKDF expansion fails.
+pub fn compute_vmk_verifier(vmk: &VaultMasterKey, vault_id: Uuid) -> Result<String, VaultError> {
+    let mut output = Zeroizing::new([0u8; 32]);
+    let info = format!("{vault_id}\0{VMK_VERIFIER_PREFIX}");
+    SimpleHkdf::<Sha3_256>::new(None, vmk.as_bytes())
+        .expand(info.as_bytes(), &mut *output)
+        .map_err(|_| VaultError::KeyDerivation)?;
+    Ok(crate::crypto::b64_encode(&*output))
 }
 
 /// Versioned, base64-armored envelope for one encrypted vault file.

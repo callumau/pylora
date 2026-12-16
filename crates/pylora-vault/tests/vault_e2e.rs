@@ -22,7 +22,10 @@ use pylora_core::{ConnectionEntry, FolderEntry, ProtocolKind, SecretRef, resolve
 use pylora_vault::crypto::{
     Argon2Params, DOMAIN_VAULT_MANIFEST, HybridSigningKeypair, sign_hybrid, verify_hybrid,
 };
-use pylora_vault::{LocalOverlay, OverlayStore, VaultError, VaultRepository, to_canonical_json};
+use pylora_vault::{
+    LocalOverlay, ManifestSignatureStatus, OverlayStore, VaultError, VaultRepository,
+    to_canonical_json,
+};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -328,6 +331,16 @@ fn encrypted_vault_overlay_resolution_and_manifest_signature_round_trip()
             &signature
         ),
         Err(VaultError::SignatureVerificationFailed)
+    ));
+
+    // 8. Persist the envelope and verify it automatically on the next cold open.
+    let envelope = reopened.sign_manifest("alice@example.com", &signing_key)?;
+    assert_eq!(envelope.vault_id, vault_id);
+    assert!(vault_root.join("vault.manifest.sig").is_file());
+    let signed_open = VaultRepository::open(&vault_root)?;
+    assert!(matches!(
+        signed_open.manifest_signature_status(),
+        ManifestSignatureStatus::Verified { signer_id, .. } if signer_id == "alice@example.com"
     ));
 
     Ok(())

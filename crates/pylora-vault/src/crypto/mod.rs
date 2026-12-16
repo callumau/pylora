@@ -22,17 +22,27 @@ pub use kdf::{
     MAX_ARGON2_PARALLELISM, MAX_ARGON2_TIME_COST, MIN_ARGON2_MEMORY_KIB, PasswordWrappedVmk,
     unwrap_vmk_with_password, wrap_vmk_with_password,
 };
+pub(crate) use kem::wrapped_recipient_fingerprint;
 pub use kem::{
-    HybridKemKeypair, HybridKemPublicKey, HybridWrappedVmk, unwrap_vmk_for_recipient,
-    wrap_vmk_for_recipient,
+    HybridKemKeypair, HybridKemPublicKey, HybridWrappedVmk, recipient_key_fingerprint,
+    unwrap_vmk_for_recipient, wrap_vmk_for_recipient,
 };
 pub use sign::{
     DOMAIN_TRUSTED_COMMAND, DOMAIN_VAULT_MANIFEST, HybridSignature, HybridSigningKeypair,
-    HybridVerifyingKey, sign_hybrid, verify_hybrid,
+    HybridSigningPublicKey, HybridVerifyingKey, MANIFEST_SIGNATURE_FORMAT_VERSION,
+    ManifestSignatureFile, sign_hybrid, sign_trusted_command, verify_hybrid,
+    verify_trusted_command, verifying_key_fingerprint,
 };
-pub use types::{EncryptedFileEnvelope, VaultMasterKey};
+pub use types::{EncryptedFileEnvelope, VaultMasterKey, compute_vmk_verifier};
 
 use crate::VaultError;
+
+/// Seconds since the Unix epoch, or `0` if the system clock is before it.
+pub(crate) fn unix_timestamp_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
 
 /// Fill a fresh fixed-size buffer from the operating system CSPRNG.
 pub(crate) fn random_array<const N: usize>() -> Result<[u8; N], VaultError> {
