@@ -6,12 +6,14 @@
 //! secrets are read over stdout pipes only.
 
 use std::io::ErrorKind;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, output_with_busy_retry, secret_from_stdout};
+use crate::{
+    COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, run_with_timeout, secret_from_stdout,
+};
 
 #[cfg(target_os = "linux")]
 const DEFAULT_BINARY: &str = "secret-tool";
@@ -76,8 +78,8 @@ impl KeychainProvider {
         }
 
         let mut cmd = Command::new(&self.binary);
-        cmd.args(status_args()).stdin(Stdio::null());
-        let output = match output_with_busy_retry(&mut cmd) {
+        cmd.args(status_args());
+        let output = match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return ProviderStatus::CliMissing {
@@ -171,13 +173,14 @@ impl SecretProvider for KeychainProvider {
         let args = keychain_args(service, account)?;
 
         let mut cmd = Command::new(&self.binary);
-        cmd.args(&args).stdin(Stdio::null());
-        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => {
-                CoreError::Adapter(format!("'{}' is not installed", self.binary))
-            }
-            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-        })?;
+        cmd.args(&args);
+        let output =
+            run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })?;
 
         if !output.status.success() {
             return Err(CoreError::SecretNotFound {

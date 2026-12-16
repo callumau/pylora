@@ -6,12 +6,12 @@
 //! hands back that public-key line, never key material to be decrypted here.
 
 use std::io::ErrorKind;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use pylora_core::{CoreError, SecretProvider, SecretRef};
 use secrecy::SecretString;
 
-use crate::{ProviderStatus, SecretCatalogItem, output_with_busy_retry};
+use crate::{COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout};
 
 const DEFAULT_BINARY: &str = "ssh-add";
 const AGENT_SOCKET_ENV: &str = "SSH_AUTH_SOCK";
@@ -59,8 +59,8 @@ impl SshAgentProvider {
         }
 
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("-L").stdin(Stdio::null());
-        match output_with_busy_retry(&mut cmd) {
+        cmd.arg("-L");
+        match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) if output.status.success() => {
                 let keys = String::from_utf8_lossy(&output.stdout)
                     .lines()
@@ -90,13 +90,14 @@ impl SshAgentProvider {
     /// only, never a private key).
     fn list_public_keys(&self) -> Result<String, CoreError> {
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("-L").stdin(Stdio::null());
-        let output = output_with_busy_retry(&mut cmd).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => {
-                CoreError::Adapter(format!("'{}' is not installed", self.binary))
-            }
-            _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
-        })?;
+        cmd.arg("-L");
+        let output =
+            run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => {
+                    CoreError::Adapter(format!("'{}' is not installed", self.binary))
+                }
+                _ => CoreError::Adapter(format!("failed to run '{}': {error}", self.binary)),
+            })?;
 
         if !output.status.success() {
             return Err(CoreError::Adapter(format!(
