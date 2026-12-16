@@ -26,6 +26,9 @@ local-vault/
 # Tauri generated capability schemas (recreated by tauri-build)
 /crates/pylora-gui/gen/schemas/
 
+# Staged Tauri externalBin sidecar binaries (created during bundle builds)
+/crates/pylora-gui/bin/
+
 # Frontend toolchain (Vite / Tauri)
 /crates/pylora-gui/ui/node_modules/
 /crates/pylora-gui/ui/dist/
