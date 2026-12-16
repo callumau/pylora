@@ -42,7 +42,7 @@ use pylora_secrets::{
     InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
     PassProvider, ProtonPassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
 };
-use pylora_vault::crypto::{Argon2Params, HybridKemPublicKey, VaultMasterKey};
+use pylora_vault::crypto::{Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey};
 use pylora_vault::{
     GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, ManifestSignatureStatus,
     OverlayStore, PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError,
@@ -5943,6 +5943,39 @@ impl AppState {
                 Err(error)
             }
         }
+    }
+
+    /// Unlock an encrypted vault with a team recipient secret key JSON file.
+    ///
+    /// The keypair is parsed from the zeroizing JSON string, used once against
+    /// the vault keyring, and dropped. On success the decrypted catalog, local
+    /// overlay and Git history are loaded and the vault is marked unlocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when the vault is already unlocked, the
+    /// key JSON is invalid, no wrap matches the recipient, or the decrypted
+    /// catalog cannot be loaded.
+    pub fn unlock_with_recipient_key_json(&mut self, secret_key_json: &str) -> Result<(), String> {
+        if !self.locked {
+            return Err("Vault is already unlocked".to_owned());
+        }
+        let keypair = HybridKemKeypair::from_secret_key_json(secret_key_json)
+            .map_err(|error| format!("Invalid recipient key file: {error}"))?;
+        let repository = VaultRepository::open(&self.vault_root)
+            .map_err(|error| format!("cannot open the vault: {error}"))?;
+        let vmk = repository
+            .unlock_with_recipient(&keypair)
+            .map_err(|error| match error {
+                VaultError::MissingKeyring => {
+                    "This vault has no key wrap for that recipient".to_owned()
+                }
+                VaultError::AuthenticationFailed => {
+                    "Recipient key does not unlock this vault".to_owned()
+                }
+                other => format!("cannot unlock the vault: {other}"),
+            })?;
+        self.apply_unlocked_vmk(vmk)
     }
 
     /// Unlock an encrypted vault with a cached master-key handle.
@@ -17391,6 +17424,91 @@ mod tests {
         let invalid = state.verify_vault_signature().expect("invalid status");
         assert_eq!(invalid.status, "invalid");
         assert_eq!(state.manifest_signature_status, "invalid");
+    }
+
+    #[test]
+    fn unlock_vault_with_recipient_loads_entities_from_exported_key_json() {
+        let temp = TempDir::new("recipient-unlock");
+        let vault_root = temp.join("vault");
+        std::fs::create_dir_all(&vault_root).expect("vault dir");
+        let git = GitRepo::init(&vault_root, Some("main")).expect("git init");
+        let _ = git.config_local("commit.gpgsign", "false");
+        let _ = git.config_local("tag.gpgsign", "false");
+        git.ensure_vault_gitignore().expect("gitignore");
+
+        let alice = HybridKemKeypair::generate("alice").expect("recipient keypair");
+        let (repository, vmk) = VaultRepository::init_encrypted_for_recipients(
+            &vault_root,
+            "team",
+            std::slice::from_ref(&alice.public_key()),
+        )
+        .expect("recipient vault");
+        repository
+            .save_connection(
+                &ConnectionEntry {
+                    id: Uuid::new_v4(),
+                    name: "team-gateway".to_owned(),
+                    folder_id: None,
+                    protocol: ProtocolKind::Ssh,
+                    host: "gateway.team.example.com".to_owned(),
+                    port: Some(22),
+                    username: Some("ops".to_owned()),
+                    secret_ref: None,
+                    jump_host: None,
+                    identity_file: None,
+                    auth_method: None,
+                    identity_id: None,
+                    tags: vec!["team".to_owned()],
+                    logging_enabled: true,
+                    serial: None,
+                    rdp_client: None,
+                    proxy_command: None,
+                    init_script: None,
+                    custom_command: None,
+                    command_signature: None,
+                    extra: BTreeMap::new(),
+                },
+                Some(&vmk),
+            )
+            .expect("sealed connection");
+        commit_vault(
+            &git,
+            &[
+                "vault.json",
+                "vault.key.json",
+                "connections",
+                "folders",
+                ".gitignore",
+            ],
+            "vault: initialize recipient-encrypted vault",
+        )
+        .expect("commit recipient vault");
+
+        let secret_key_json = alice.to_secret_key_json().expect("export recipient key");
+        let mut state =
+            AppState::load_from_paths(vault_root.clone(), OverlayStore::new(temp.join("overlays")));
+        assert!(state.locked);
+        assert!(state.vault_encrypted);
+        assert!(state.connections.is_empty());
+
+        // Invalid JSON and a keypair with no matching wrap keep the vault locked.
+        assert!(state.unlock_with_recipient_key_json("{").is_err());
+        assert!(state.locked);
+        let bob = HybridKemKeypair::generate("bob").expect("other keypair");
+        let bob_json = bob.to_secret_key_json().expect("export other key");
+        let error = state
+            .unlock_with_recipient_key_json(&bob_json)
+            .expect_err("unmatched recipient fails");
+        assert!(error.contains("no key wrap"), "{error}");
+        assert!(state.locked);
+
+        state
+            .unlock_with_recipient_key_json(&secret_key_json)
+            .expect("recipient key unlocks");
+        assert!(!state.locked);
+        assert_eq!(state.status.text, "Vault unlocked.");
+        assert_eq!(state.connections.len(), 1);
+        assert_eq!(state.connections[0].name, "team-gateway");
     }
 
     #[test]

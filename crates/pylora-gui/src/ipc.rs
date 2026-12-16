@@ -2037,17 +2037,15 @@ pub fn unlock_vault_with_recipient(
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err("Invalid key file JSON: expected a JSON object".to_owned());
     }
-    let state = lock(&state)?;
+    let mut state = lock(&state)?;
     if !state.vault_encrypted {
         return Err("This vault is not encrypted — nothing to unlock".to_owned());
     }
     if !state.locked {
         return Ok(snapshot(&state));
     }
-    Err(
-        "Unlocking with a recipient key file is not available in this build — unlock with your vault password instead"
-            .to_owned(),
-    )
+    state.unlock_with_recipient_key_json(trimmed)?;
+    Ok(snapshot(&state))
 }
 
 /// List enrolled team recipients of the active encrypted vault.

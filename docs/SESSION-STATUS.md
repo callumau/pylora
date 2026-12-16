@@ -13,7 +13,7 @@ created: 2026-12-06
 
 # Pylora — Session Handoff & Build Roadmap
 
-- **Last Updated:** 2026-12-12
+- **Last Updated:** 2026-12-16
 - **Visibility:** Private GitHub repo [`callumau/pylora`](https://github.com/callumau/pylora) (`main`) while preparing for the future GPLv3 open-source release.
 - **Map of Content:** [[docs/README|Docs Index]] · [AGENTS.md](../AGENTS.md)
 
@@ -64,6 +64,13 @@ created: 2026-12-06
   - **Persisted `AppSettings` (`src/settings.rs`):** canonical JSON at `$XDG_CONFIG_HOME/pylora/settings.json` (`%APPDATA%` on Windows), `0700` dir / `0600` file on Unix, storing the preferred terminal and `pylora_logging::LogSettings` (layout + `.cast`). Honors `preferred_terminal` on every SSH launch instead of always auto-detecting.
   - **Settings view:** header `Settings` button toggles a center-pane view with Terminal Emulator pills (`Auto-detect` + every terminal detected in `PATH`), the exact log directory in monospace plus **`Open Folder`**, `Year / Month (YYYY/MM)` vs `Flat` layout pills, `Raw (.raw)` / `Clean VT100 (.log)` always-on badges, an `Asciicast v2 (.cast): On/Off` toggle, and the `0700 dirs · 0600 files · strictly outside Git vaults` note.
   - **Logs folder UX:** the inspector Logs tab now shows `Log directory: …` (monospace), `Layout: YYYY/MM` or `Flat`, and an **`Open Logs Folder`** button that creates the directory `0700` and hands it to `xdg-open` / `open` / `explorer.exe` non-blocking.
+- **Milestone 7 — Foundation Hardening & Polish (`feat/foundation-hardening`):**
+  - **Logging overhaul:** streaming raw `.raw` + VT100-cleaned `.log` + optional asciicast `.cast` writers, `YYYY/MM` folder layout, OSC stripping, and streaming redaction through the ANSI-aware cleaner.
+  - **Secrets hardening:** per-provider timeouts and non-hanging probe behavior across all 11 external secret providers, keeping the UI responsive when a password manager CLI stalls.
+  - **Vault PQC completeness:** hybrid `ML-DSA-87` + `Ed25519` manifest signing and verification, multi-recipient `ML-KEM-1024` + `X25519` wrapping with recipient lifecycle/rotation, VMK keychain caching, and zeroizing JSON export/import for recipient and signing keypairs.
+  - **Platform & protocol coverage:** Serial/UART device discovery and launcher support with a dedicated Local sidebar, native Windows `mstsc` and Linux Remmina RDP adapters, and the host-focus test guard so tests never steal desktop focus.
+  - **Desktop UX & parity:** multi-select bulk connection actions (tag, move, launch, delete), launch-time runtime variable overrides, i18n foundation with de-jargon copy, and CLI parity for encrypted unlock, runtime vars, vault PQC, and serial launches.
+  - **Code health:** workspace lint allowances removed, dead-code cleanup completed, and recipient-key unlock wired end-to-end from key JSON to decrypted vault load.
 - **Completed full security audit & remediation:**
   - **Host-bound secret approval:** shared-vault `secret_ref` values only resolve for a `(vault_root, secret_ref, host)` triple the operator has locally approved; approvals persist owner-only outside every Git working tree.
   - **Target-bound `SSH_ASKPASS`:** one-shot askpass secrets are bound to the exact launch target, so a swapped or redirected launch cannot harvest a credential meant for another host.
@@ -72,35 +79,24 @@ created: 2026-12-06
   - **Streaming/ANSI-aware log redaction:** session-log redaction runs through the streaming VT100/ANSI-aware cleaner, so secrets split across PTY chunks or hidden behind escape sequences cannot leak into `.log` / `.cast` artifacts.
   - **Locked-vault IPC enforcement:** while an encrypted vault is locked, the Tauri IPC boundary masks usernames, secret references and local overrides in DTOs and refuses approvals, launches and other vault reads until unlock.
   - **Add Connection / Unlock / Welcome Tour dialogs:** in-app add/edit connection forms, encrypted-vault unlock prompts (password and keychain variants), and the first-launch welcome guide tour are implemented over the headless core.
-  - **Verified:** 636+ workspace tests passing (see Verified green below).
+  - **Verified:** 796 workspace tests passing (see Verified green below).
 - **Repository & hardened CI:**
   - Private GitHub repo [`callumau/pylora`](https://github.com/callumau/pylora) with `main` as the integration branch.
   - Hardened [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): every action pinned to a 40-character commit SHA, `permissions: contents: read`, `persist-credentials: false`, and a 3-OS matrix (Linux, Windows, macOS) running fmt, clippy, tests, build and `cargo-deny` — all green.
 - **Verified green:**
   - `cargo fmt --all -- --check` (pass)
   - `cargo clippy --workspace --all-targets -- -D warnings` (pass, 0 warnings)
-  - `cargo test --workspace` (636+ workspace tests passed, 0 failed; the parallel run can flake on `pylora-secrets` mock-CLI exec with `ETXTBSY` — a test-harness race, not product code)
+  - `cargo test --workspace` (796 workspace tests passed, 0 failed; the parallel run can flake on `pylora-secrets` mock-CLI exec with `ETXTBSY` — a test-harness race, not product code)
   - Frontend (`crates/pylora-gui/ui`): `typecheck` (`tsc --noEmit`), IPC parity test, and `build` (`tsc --noEmit && vite build`) — all pass
   - `cargo build -p pylora-cli -p pylora-gui` (pass)
 
 ---
 
-## 2. Next Session Priorities
+## 2. Foundation Status & Next Steps
 
-1. **Multi-recipient PQC team UI/CLI (`pylora-gui`, `pylora-cli`):**
-   - Surface hybrid `ML-KEM-1024` + `X25519` recipient wrapping end-to-end (invite/enrol recipients, wrap and rotate the VMK per-recipient, unlock via `VaultRepository::unlock_with_recipient`) instead of password-only vaults.
-2. **Signed manifests (`vault.manifest.sig`):**
-   - Persist hybrid `ML-DSA-87` + `Ed25519` dual signatures over the vault manifest and verify them on open, so a tampered or swapped `vault.json` is rejected before any entity loads.
-3. **VMK-handle keychain caching:**
-   - Cache the unwrapped VMK handle (rather than only the vault passphrase) in the OS keychain with explicit opt-in, so unlock-after-restart and auto-lock relock do not re-run Argon2id on every launch.
-4. **Multi-select bulk table actions (`pylora-gui`):**
-   - Wire the connection table's multi-select into bulk actions (tag, move to folder, launch many, delete) over `VaultRepository`, keeping locked-vault enforcement per entity.
-5. **Native `mstsc` / Remmina adapters (`pylora-launcher`):**
-   - Add native Windows `mstsc` and Linux Remmina RDP adapters behind the `ProtocolAdapter` trait alongside FreeRDP, reusing the no-secrets-in-`argv` handoff rules.
-6. **Serial/UART discovery (`pylora-launcher`, `pylora-core`):**
-   - Implement `DeviceDiscovery` for local and remote serial ports (including USB-serial device enumeration) and plug Serial/UART protocol support into the launcher without touching core vault or UI logic.
+The foundation is **complete and ready for feature growth**. All planned hardening work — logging overhaul, secrets timeouts, PQC vault signing and multi-recipient wrapping, VMK keychain caching, Serial/UART discovery and Local view, `mstsc`/Remmina RDP adapters, bulk actions, runtime overrides, i18n/de-jargon copy, CLI parity, host-focus test guard, and dead-code cleanup — has landed on `feat/foundation-hardening` with the workspace lint allowances removed.
 
----
+Next work should focus on user-facing feature expansion built on the headless core crates, such as richer team vault workflows, additional protocols behind the existing `ProtocolAdapter`/`DeviceDiscovery` traits, and deeper desktop UX polish.
 
 ## 3. Quick Verification Commands for Next Session
 

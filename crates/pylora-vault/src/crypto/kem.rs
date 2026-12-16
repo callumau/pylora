@@ -25,6 +25,20 @@ use crate::crypto::types::VaultMasterKey;
 use crate::crypto::{b64_decode, b64_encode, random_array};
 
 const KEM_CONTEXT_PREFIX: &str = "pylora-vmk-kem-v1";
+const KEM_SECRET_KEY_FORMAT_VERSION: u32 = 1;
+
+/// On-disk JSON shape for exporting a recipient secret keypair.
+///
+/// Secret seed fields are stored in [`Zeroizing`] buffers for the lifetime of
+/// serialization/deserialization so intermediate base64 strings are wiped.
+#[derive(Serialize, Deserialize)]
+struct HybridKemSecretKeyJson {
+    #[serde(default)]
+    format_version: u32,
+    recipient_id: String,
+    ml_kem_1024_seed_b64: Zeroizing<String>,
+    x25519_secret_b64: Zeroizing<String>,
+}
 
 /// Public recipient material for hybrid VMK wrapping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +83,76 @@ impl HybridKemKeypair {
     #[must_use]
     pub fn recipient_id(&self) -> &str {
         &self.recipient_id
+    }
+
+    /// Serialize the secret keypair as canonical JSON in a zeroizing buffer.
+    ///
+    /// The JSON contains both secret seeds and must be stored outside any Git
+    /// working tree with owner-only permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VaultError`] when the decapsulation key cannot be exported
+    /// from its seed or JSON serialization fails.
+    pub fn to_secret_key_json(&self) -> Result<Zeroizing<String>, VaultError> {
+        let ml_kem_seed =
+            self.ml_kem_decapsulation_key
+                .to_seed()
+                .ok_or(VaultError::InvalidKeyMaterial(
+                    "ML-KEM-1024 decapsulation key has no seed",
+                ))?;
+        let ml_kem_seed = Zeroizing::new(ml_kem_seed);
+        let x25519_seed = Zeroizing::new(self.x25519_static_secret.to_bytes());
+
+        let payload = HybridKemSecretKeyJson {
+            format_version: KEM_SECRET_KEY_FORMAT_VERSION,
+            recipient_id: self.recipient_id.clone(),
+            ml_kem_1024_seed_b64: Zeroizing::new(b64_encode(&ml_kem_seed[..])),
+            x25519_secret_b64: Zeroizing::new(b64_encode(&x25519_seed[..])),
+        };
+        let encoded = serde_json::to_string(&payload)?;
+        Ok(Zeroizing::new(encoded))
+    }
+
+    /// Reconstruct a keypair from JSON produced by [`Self::to_secret_key_json`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VaultError`] when the JSON is malformed, the format version
+    /// is unsupported, a recipient ID is missing, or either seed is not the
+    /// exact required base64 length.
+    pub fn from_secret_key_json(json: &str) -> Result<Self, VaultError> {
+        let payload: HybridKemSecretKeyJson = serde_json::from_str(json)?;
+        if payload.format_version != 0 && payload.format_version != KEM_SECRET_KEY_FORMAT_VERSION {
+            return Err(VaultError::InvalidKeyMaterial(
+                "unsupported recipient secret key format version",
+            ));
+        }
+        if payload.recipient_id.trim().is_empty() {
+            return Err(VaultError::InvalidKeyMaterial(
+                "recipient_id must not be empty",
+            ));
+        }
+
+        let ml_kem_bytes = Zeroizing::new(b64_decode(&payload.ml_kem_1024_seed_b64)?);
+        let ml_kem_seed: Zeroizing<[u8; 64]> =
+            Zeroizing::new(ml_kem_bytes.as_slice().try_into().map_err(|_| {
+                VaultError::InvalidKeyMaterial("ML-KEM-1024 decapsulation seed must be 64 bytes")
+            })?);
+        let ml_kem_decapsulation_key = DecapsulationKey::from_seed(Seed::from(*ml_kem_seed));
+
+        let x25519_bytes = Zeroizing::new(b64_decode(&payload.x25519_secret_b64)?);
+        let x25519_seed: Zeroizing<[u8; 32]> =
+            Zeroizing::new(x25519_bytes.as_slice().try_into().map_err(|_| {
+                VaultError::InvalidKeyMaterial("X25519 secret key must be 32 bytes")
+            })?);
+        let x25519_static_secret = StaticSecret::from(*x25519_seed);
+
+        Ok(Self {
+            recipient_id: payload.recipient_id,
+            ml_kem_decapsulation_key,
+            x25519_static_secret,
+        })
     }
 
     /// Export the public half for distribution to senders.
@@ -379,6 +463,34 @@ mod tests {
             unwrap_vmk_for_recipient(&wrapped, &keypair, Uuid::from_u128(1)),
             Err(VaultError::AuthenticationFailed)
         ));
+    }
+
+    #[test]
+    fn secret_key_json_round_trips_and_rejects_invalid_json() {
+        let keypair = HybridKemKeypair::generate("alice").expect("keygen");
+        let exported = keypair.to_secret_key_json().expect("export");
+        let imported = HybridKemKeypair::from_secret_key_json(&exported).expect("import");
+        assert_eq!(imported.recipient_id(), "alice");
+        assert_eq!(imported.public_key(), keypair.public_key());
+
+        let vmk = VaultMasterKey::from_bytes([0x42; 32]);
+        let wrapped = wrap_vmk_for_recipient(&vmk, &imported.public_key(), VAULT_ID)
+            .expect("wrap imported key");
+        let unwrapped = unwrap_vmk_for_recipient(&wrapped, &imported, VAULT_ID)
+            .expect("unwrap with imported key");
+        assert_eq!(unwrapped.as_bytes(), vmk.as_bytes());
+
+        assert!(HybridKemKeypair::from_secret_key_json("not json").is_err());
+        assert!(HybridKemKeypair::from_secret_key_json("{}").is_err());
+        let wrong_length = serde_json::json!({
+            "recipient_id": "alice",
+            "ml_kem_1024_seed_b64": b64_encode(&[0u8; 63]),
+            "x25519_secret_b64": b64_encode(&[0u8; 32]),
+        });
+        assert!(
+            HybridKemKeypair::from_secret_key_json(&wrong_length.to_string()).is_err(),
+            "wrong seed length must be rejected"
+        );
     }
 
     #[test]

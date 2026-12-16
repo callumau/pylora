@@ -28,6 +28,20 @@ pub const DOMAIN_VAULT_MANIFEST: &str = "pylora-manifest-v1";
 pub const DOMAIN_TRUSTED_COMMAND: &str = "pylora-trusted-cmd-v1";
 /// Format version of the persisted `vault.manifest.sig` envelope.
 pub const MANIFEST_SIGNATURE_FORMAT_VERSION: u32 = 1;
+const SIGNING_SECRET_KEY_FORMAT_VERSION: u32 = 1;
+
+/// On-disk JSON shape for exporting a signing keypair.
+///
+/// Secret seed fields are stored in [`Zeroizing`] buffers for the lifetime of
+/// serialization/deserialization so intermediate base64 strings are wiped.
+#[derive(Serialize, Deserialize)]
+struct HybridSigningSecretKeyJson {
+    #[serde(default)]
+    format_version: u32,
+    key_id: String,
+    ml_dsa_87_seed_b64: Zeroizing<String>,
+    ed25519_seed_b64: Zeroizing<String>,
+}
 
 /// Public verification material for one signer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +105,69 @@ impl HybridSigningKeypair {
     #[must_use]
     pub fn key_id(&self) -> &str {
         &self.key_id
+    }
+
+    /// Serialize the secret signing keypair as JSON in a zeroizing buffer.
+    ///
+    /// The JSON contains both secret seeds and must be stored outside any Git
+    /// working tree with owner-only permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VaultError`] when JSON serialization fails.
+    pub fn to_secret_key_json(&self) -> Result<Zeroizing<String>, VaultError> {
+        let ml_dsa_seed = Zeroizing::new(self.ml_dsa_signing_key.to_seed());
+        let ed25519_seed = Zeroizing::new(self.ed25519_signing_key.to_bytes());
+
+        let payload = HybridSigningSecretKeyJson {
+            format_version: SIGNING_SECRET_KEY_FORMAT_VERSION,
+            key_id: self.key_id.clone(),
+            ml_dsa_87_seed_b64: Zeroizing::new(b64_encode(&ml_dsa_seed[..])),
+            ed25519_seed_b64: Zeroizing::new(b64_encode(&ed25519_seed[..])),
+        };
+        let encoded = serde_json::to_string(&payload)?;
+        Ok(Zeroizing::new(encoded))
+    }
+
+    /// Reconstruct a signing keypair from JSON produced by
+    /// [`Self::to_secret_key_json`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VaultError`] when the JSON is malformed, the format version
+    /// is unsupported, a key ID is missing, or either seed is not the exact
+    /// required base64 length.
+    pub fn from_secret_key_json(json: &str) -> Result<Self, VaultError> {
+        let payload: HybridSigningSecretKeyJson = serde_json::from_str(json)?;
+        if payload.format_version != 0
+            && payload.format_version != SIGNING_SECRET_KEY_FORMAT_VERSION
+        {
+            return Err(VaultError::InvalidKeyMaterial(
+                "unsupported signing secret key format version",
+            ));
+        }
+        if payload.key_id.trim().is_empty() {
+            return Err(VaultError::InvalidKeyMaterial("key_id must not be empty"));
+        }
+
+        let ml_dsa_bytes = Zeroizing::new(b64_decode(&payload.ml_dsa_87_seed_b64)?);
+        let ml_dsa_seed: Zeroizing<[u8; 32]> =
+            Zeroizing::new(ml_dsa_bytes.as_slice().try_into().map_err(|_| {
+                VaultError::InvalidKeyMaterial("ML-DSA-87 signing seed must be 32 bytes")
+            })?);
+        let ed25519_bytes = Zeroizing::new(b64_decode(&payload.ed25519_seed_b64)?);
+        let ed25519_seed: Zeroizing<[u8; 32]> =
+            Zeroizing::new(ed25519_bytes.as_slice().try_into().map_err(|_| {
+                VaultError::InvalidKeyMaterial("Ed25519 signing seed must be 32 bytes")
+            })?);
+
+        let ml_dsa_seed = Zeroizing::new(ml_dsa::Seed::from(*ml_dsa_seed));
+
+        Ok(Self {
+            key_id: payload.key_id,
+            ml_dsa_signing_key: MlDsaSigningKey::<MlDsa87>::from_seed(&ml_dsa_seed),
+            ed25519_signing_key: Ed25519SigningKey::from_bytes(&ed25519_seed),
+        })
     }
 
     /// Export the public verification material.
@@ -303,6 +380,37 @@ mod tests {
         assert_eq!(
             fingerprint,
             verifying_key_fingerprint(&keypair.verifying_key()).expect("fingerprint")
+        );
+    }
+
+    #[test]
+    fn secret_key_json_round_trips_and_rejects_invalid_json() {
+        let keypair = HybridSigningKeypair::generate("alice").expect("keygen");
+        let exported = keypair.to_secret_key_json().expect("export");
+        let imported = HybridSigningKeypair::from_secret_key_json(&exported).expect("import");
+        assert_eq!(imported.key_id(), "alice");
+        assert_eq!(imported.verifying_key(), keypair.verifying_key());
+
+        let message = b"manifest payload";
+        let signature = sign_hybrid(&imported, DOMAIN_VAULT_MANIFEST, message).expect("sign");
+        verify_hybrid(
+            &keypair.verifying_key(),
+            DOMAIN_VAULT_MANIFEST,
+            message,
+            &signature,
+        )
+        .expect("verify imported signature");
+
+        assert!(HybridSigningKeypair::from_secret_key_json("not json").is_err());
+        assert!(HybridSigningKeypair::from_secret_key_json("{}").is_err());
+        let wrong_length = serde_json::json!({
+            "key_id": "alice",
+            "ml_dsa_87_seed_b64": b64_encode(&[0u8; 31]),
+            "ed25519_seed_b64": b64_encode(&[0u8; 32]),
+        });
+        assert!(
+            HybridSigningKeypair::from_secret_key_json(&wrong_length.to_string()).is_err(),
+            "wrong seed length must be rejected"
         );
     }
 

@@ -19,13 +19,6 @@ license = "GPL-3.0-only"
 [workspace.lints.rust]
 unsafe_code = "deny"
 
-[workspace.lints.cargo]
-# Scaffold-stage dependencies are declared up front by the workspace spec and
-# linked into the CLI before their commands land; remove these allowances once
-# every internal crate is wired up.
-unused_dependencies = "allow"
-unused_workspace_dependencies = "allow"
-
 [workspace.dependencies]
 pylora-core = { path = "crates/pylora-core" }
 pylora-git = { path = "crates/pylora-git" }
