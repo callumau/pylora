@@ -98,6 +98,12 @@ fn canary_connection(id: Uuid, folder_id: Uuid) -> ConnectionEntry {
         identity_id: None,
         tags: vec!["canary-tag".to_owned()],
         logging_enabled: true,
+        serial: None,
+        rdp_client: None,
+        proxy_command: None,
+        init_script: None,
+        custom_command: None,
+        command_signature: None,
         extra: BTreeMap::new(),
     }
 }

@@ -3,9 +3,10 @@
 //! Models are plain data: no I/O, no OS paths, no UI types. Connection fields
 //! carry [`SecretRef`] references only, never secret material.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::validation::ValidationError;
@@ -17,7 +18,292 @@ pub enum ProtocolKind {
     Ssh,
     Rdp,
     Vnc,
+    #[serde(rename = "serial")]
+    Serial,
     Custom(String),
+}
+
+/// Serial line parity setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SerialParity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+
+impl SerialParity {
+    /// Wire/CLI name used by serial terminal clients.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Odd => "odd",
+            Self::Even => "even",
+        }
+    }
+}
+
+/// Serial line flow-control mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SerialFlowControl {
+    #[default]
+    None,
+    Hardware,
+    Software,
+}
+
+impl SerialFlowControl {
+    /// Wire/CLI name used by serial terminal clients.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Hardware => "hardware",
+            Self::Software => "software",
+        }
+    }
+}
+
+fn default_serial_baud_rate() -> u32 {
+    115_200
+}
+
+fn default_serial_data_bits() -> u8 {
+    8
+}
+
+fn default_serial_stop_bits() -> u8 {
+    1
+}
+
+/// Serial/UART connection parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialConfig {
+    /// Device path (`/dev/ttyUSB0`, `/dev/cu.usbserial-...`) or Windows `COM3`.
+    pub device: String,
+    #[serde(default = "default_serial_baud_rate")]
+    pub baud_rate: u32,
+    #[serde(default = "default_serial_data_bits")]
+    pub data_bits: u8,
+    #[serde(default)]
+    pub parity: SerialParity,
+    #[serde(default = "default_serial_stop_bits")]
+    pub stop_bits: u8,
+    #[serde(default)]
+    pub flow_control: SerialFlowControl,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            device: String::new(),
+            baud_rate: default_serial_baud_rate(),
+            data_bits: default_serial_data_bits(),
+            parity: SerialParity::default(),
+            stop_bits: default_serial_stop_bits(),
+            flow_control: SerialFlowControl::default(),
+        }
+    }
+}
+
+/// Preferred native RDP client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RdpClientKind {
+    #[default]
+    Auto,
+    #[serde(rename = "freerdp", alias = "free-rdp")]
+    FreeRdp,
+    Mstsc,
+    Remmina,
+    #[serde(alias = "windowsapp")]
+    WindowsApp,
+}
+
+/// Kind of vault-defined command that requires explicit trust approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustedCommandKind {
+    ProxyCommand,
+    InitScript,
+    CustomCommand,
+}
+
+impl TrustedCommandKind {
+    /// Stable identifier bound into the canonical approval digest.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProxyCommand => "proxy-command",
+            Self::InitScript => "init-script",
+            Self::CustomCommand => "custom-command",
+        }
+    }
+}
+
+impl std::fmt::Display for TrustedCommandKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A vault-defined command awaiting explicit user trust.
+///
+/// The canonical digest binds the vault, connection, command kind and exact
+/// command payload so changing any of them requires fresh approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedCommandRequest {
+    pub vault_id: Uuid,
+    pub connection_id: Uuid,
+    pub command_kind: TrustedCommandKind,
+    pub command_payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_signature: Option<String>,
+}
+
+impl TrustedCommandRequest {
+    /// Construct a request from its canonical binding fields.
+    #[must_use]
+    pub fn new(
+        vault_id: Uuid,
+        connection_id: Uuid,
+        command_kind: TrustedCommandKind,
+        command_payload: impl Into<String>,
+    ) -> Self {
+        Self {
+            vault_id,
+            connection_id,
+            command_kind,
+            command_payload: command_payload.into(),
+            command_signature: None,
+        }
+    }
+
+    /// Build a request for one trusted-command field on `connection`.
+    #[must_use]
+    pub fn from_connection(
+        vault_id: Uuid,
+        connection: &ConnectionEntry,
+        command_kind: TrustedCommandKind,
+    ) -> Option<Self> {
+        let payload = canonical_command_payload(connection, command_kind)?;
+        let mut request = Self::new(vault_id, connection.id, command_kind, payload);
+        request.command_signature = connection.command_signature.clone();
+        Some(request)
+    }
+
+    /// Canonical SHA3-256 digest bound into approvals.
+    #[must_use]
+    pub fn canonical_digest(&self) -> String {
+        canonical_command_digest(
+            self.vault_id,
+            self.connection_id,
+            self.command_kind,
+            &self.command_payload,
+        )
+    }
+
+    /// Alias for [`Self::canonical_digest`].
+    #[must_use]
+    pub fn digest(&self) -> String {
+        self.canonical_digest()
+    }
+}
+
+/// Canonical text payload for a trusted-command field on `connection`.
+///
+/// Custom commands are encoded as canonical JSON argv arrays so argument
+/// boundaries remain unambiguous in the digest.
+#[must_use]
+pub fn canonical_command_payload(
+    connection: &ConnectionEntry,
+    command_kind: TrustedCommandKind,
+) -> Option<String> {
+    match command_kind {
+        TrustedCommandKind::ProxyCommand => connection.proxy_command.clone(),
+        TrustedCommandKind::InitScript => connection.init_script.clone(),
+        TrustedCommandKind::CustomCommand => connection
+            .custom_command
+            .as_ref()
+            .and_then(|argv| serde_json::to_string(argv).ok()),
+    }
+}
+
+/// Compute the canonical SHA3-256 approval digest for a vault command.
+#[must_use]
+pub fn canonical_command_digest(
+    vault_id: Uuid,
+    connection_id: Uuid,
+    command_kind: TrustedCommandKind,
+    command_payload: &str,
+) -> String {
+    fn hash_field(hasher: &mut Sha3_256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha3_256::new();
+    hash_field(&mut hasher, b"pylora.trusted-command.v1");
+    hash_field(&mut hasher, vault_id.as_bytes());
+    hash_field(&mut hasher, connection_id.as_bytes());
+    hash_field(&mut hasher, command_kind.as_str().as_bytes());
+    hash_field(&mut hasher, command_payload.as_bytes());
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+/// Local allow-list of explicitly approved trusted-command digests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandTrustPolicy {
+    #[serde(default)]
+    approved_digests: BTreeSet<String>,
+}
+
+/// Alias emphasizing the approval role of [`CommandTrustPolicy`].
+pub type CommandTrustApproval = CommandTrustPolicy;
+
+impl CommandTrustPolicy {
+    /// Empty policy: every vault-defined command is untrusted.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Approve the exact canonical request.
+    pub fn approve(&mut self, request: &TrustedCommandRequest) {
+        self.approved_digests.insert(request.canonical_digest());
+    }
+
+    /// Approve an already-computed canonical digest.
+    pub fn approve_digest(&mut self, digest: impl Into<String>) {
+        self.approved_digests.insert(digest.into());
+    }
+
+    /// Whether this exact request has been approved.
+    #[must_use]
+    pub fn is_approved(&self, request: &TrustedCommandRequest) -> bool {
+        self.approved_digests.contains(&request.canonical_digest())
+    }
+
+    /// Whether a canonical digest has been approved.
+    #[must_use]
+    pub fn is_digest_approved(&self, digest: &str) -> bool {
+        self.approved_digests.contains(digest)
+    }
+
+    /// Approved canonical digests (read-only view).
+    #[must_use]
+    pub fn approved_digests(&self) -> &BTreeSet<String> {
+        &self.approved_digests
+    }
 }
 
 /// URI reference to a secret held by an external provider.
@@ -264,6 +550,24 @@ pub struct ConnectionEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub logging_enabled: bool,
+    /// Serial/UART parameters when `protocol` is serial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialConfig>,
+    /// Preferred native RDP client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_client: Option<RdpClientKind>,
+    /// SSH `ProxyCommand` requiring explicit trust approval before launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_command: Option<String>,
+    /// Init script / remote command requiring explicit trust approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_script: Option<String>,
+    /// Custom protocol argv array (never a shell string), requiring approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_command: Option<Vec<String>>,
+    /// Optional hybrid signature reference for shared-vault approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_signature: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -588,6 +892,12 @@ mod tests {
             identity_id: None,
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
 
@@ -606,6 +916,7 @@ mod tests {
             ProtocolKind::Ssh,
             ProtocolKind::Rdp,
             ProtocolKind::Vnc,
+            ProtocolKind::Serial,
             ProtocolKind::Custom("serial".to_owned()),
         ] {
             let json = serde_json::to_string(&protocol).expect("serialize protocol");
@@ -752,6 +1063,12 @@ mod tests {
             identity_id: Some(identity.id),
             tags: Vec::new(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
 
@@ -776,5 +1093,104 @@ mod tests {
         assert_eq!(folder.sort_order, 0);
         assert_eq!(folder.parent_id, None);
         assert!(folder.defaults.is_empty());
+    }
+
+    #[test]
+    fn serial_config_defaults_and_round_trips() {
+        let config: SerialConfig =
+            serde_json::from_str(r#"{"device":"/dev/ttyUSB0"}"#).expect("minimal serial config");
+        assert_eq!(config.device, "/dev/ttyUSB0");
+        assert_eq!(config.baud_rate, 115_200);
+        assert_eq!(config.data_bits, 8);
+        assert_eq!(config.parity, SerialParity::None);
+        assert_eq!(config.stop_bits, 1);
+        assert_eq!(config.flow_control, SerialFlowControl::None);
+        assert_eq!(
+            serde_json::from_str::<RdpClientKind>("\"auto\"").expect("auto rdp"),
+            RdpClientKind::Auto
+        );
+        assert_eq!(RdpClientKind::default(), RdpClientKind::Auto);
+
+        let full = SerialConfig {
+            device: "COM3".to_owned(),
+            baud_rate: 57_600,
+            data_bits: 7,
+            parity: SerialParity::Even,
+            stop_bits: 2,
+            flow_control: SerialFlowControl::Software,
+        };
+        let json = serde_json::to_string(&full).expect("serialize serial config");
+        assert_eq!(
+            serde_json::from_str::<SerialConfig>(&json).expect("deserialize serial config"),
+            full
+        );
+    }
+
+    #[test]
+    fn trusted_command_digest_binds_vault_connection_kind_and_payload() {
+        let vault_id = Uuid::from_u128(1);
+        let connection_id = Uuid::from_u128(2);
+        let base = canonical_command_digest(
+            vault_id,
+            connection_id,
+            TrustedCommandKind::ProxyCommand,
+            "nc %h %p",
+        );
+        assert_eq!(base.len(), 64);
+        assert_ne!(
+            base,
+            canonical_command_digest(
+                Uuid::from_u128(9),
+                connection_id,
+                TrustedCommandKind::ProxyCommand,
+                "nc %h %p"
+            )
+        );
+        assert_ne!(
+            base,
+            canonical_command_digest(
+                vault_id,
+                Uuid::from_u128(9),
+                TrustedCommandKind::ProxyCommand,
+                "nc %h %p"
+            )
+        );
+        assert_ne!(
+            base,
+            canonical_command_digest(
+                vault_id,
+                connection_id,
+                TrustedCommandKind::InitScript,
+                "nc %h %p"
+            )
+        );
+        assert_ne!(
+            base,
+            canonical_command_digest(
+                vault_id,
+                connection_id,
+                TrustedCommandKind::ProxyCommand,
+                "nc %h %p "
+            )
+        );
+
+        let request = TrustedCommandRequest::new(
+            vault_id,
+            connection_id,
+            TrustedCommandKind::ProxyCommand,
+            "nc %h %p",
+        );
+        assert_eq!(request.canonical_digest(), base);
+        let mut policy = CommandTrustPolicy::new();
+        assert!(!policy.is_approved(&request));
+        policy.approve(&request);
+        assert!(policy.is_approved(&request));
+        let changed = TrustedCommandRequest::new(
+            vault_id,
+            connection_id,
+            TrustedCommandKind::ProxyCommand,
+            "nc evil %p",
+        );
+        assert!(!policy.is_approved(&changed));
     }
 }

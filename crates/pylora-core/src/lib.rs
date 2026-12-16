@@ -12,15 +12,17 @@ pub mod traits;
 pub mod validation;
 
 pub use model::{
-    AuthMethod, ConnectionEntry, FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod,
-    IdentityEntry, ProtocolKind, SecretRef, VaultManifest, default_git_auto_pull_mins,
+    AuthMethod, CommandTrustApproval, CommandTrustPolicy, ConnectionEntry, FieldValue, FolderEntry,
+    GitSyncMode, IdentityAuthMethod, IdentityEntry, ProtocolKind, RdpClientKind, SecretRef,
+    SerialConfig, SerialFlowControl, SerialParity, TrustedCommandKind, TrustedCommandRequest,
+    VaultManifest, canonical_command_digest, canonical_command_payload, default_git_auto_pull_mins,
 };
 pub use overlay::{OverlayError, VariableLayers, resolve_template};
 pub use traits::{
-    CoreError, DeviceDiscovery, DiscoveredDevice, LaunchSpec, ProtocolAdapter, SecretProvider,
-    TerminalAdapter,
+    CoreError, DeviceDiscovery, DiscoveredDevice, LaunchContext, LaunchSpec, ProtocolAdapter,
+    SecretProvider, TerminalAdapter,
 };
 pub use validation::{
     ValidationError, validate_hostname, validate_identity_custom_field, validate_identity_file,
-    validate_jump_host, validate_username,
+    validate_jump_host, validate_serial_config, validate_serial_device, validate_username,
 };

@@ -516,6 +516,7 @@ pub fn protocol_label(protocol: &ProtocolKind) -> &str {
         ProtocolKind::Ssh => "SSH",
         ProtocolKind::Rdp => "RDP",
         ProtocolKind::Vnc => "VNC",
+        ProtocolKind::Serial => "Serial",
         ProtocolKind::Custom(name) => name.as_str(),
     }
 }
@@ -533,6 +534,7 @@ fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
         ProtocolKind::Ssh => format!(
             "SSH client '{program}' not found — install Xcode Command Line Tools (xcode-select --install)"
         ),
+        ProtocolKind::Serial => format!("Serial client '{program}' not found on PATH"),
         ProtocolKind::Custom(_) => format!("client '{program}' not found on PATH"),
     }
 }
@@ -548,6 +550,7 @@ fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
             format!("VNC client '{program}' not found — install TigerVNC (vncviewer)")
         }
         ProtocolKind::Ssh => format!("SSH client '{program}' not found — install openssh-client"),
+        ProtocolKind::Serial => format!("Serial client '{program}' not found on PATH"),
         ProtocolKind::Custom(_) => format!("client '{program}' not found on PATH"),
     }
 }
@@ -565,6 +568,7 @@ fn missing_client_hint(protocol: ProtocolKind, program: &str) -> String {
         ProtocolKind::Ssh => format!(
             "SSH client '{program}' not found — enable OpenSSH Client in Windows Optional Features"
         ),
+        ProtocolKind::Serial => format!("Serial client '{program}' not found on PATH"),
         ProtocolKind::Custom(_) => format!("client '{program}' not found on PATH"),
     }
 }
@@ -2901,6 +2905,12 @@ impl AppState {
             identity_id: None,
             tags: vec!["ssh".to_owned(), "imported".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
 
@@ -7041,6 +7051,7 @@ impl AppState {
             ProtocolKind::Ssh => 22,
             ProtocolKind::Rdp => DEFAULT_RDP_PORT,
             ProtocolKind::Vnc => DEFAULT_VNC_PORT,
+            ProtocolKind::Serial => 0,
             ProtocolKind::Custom(_) => 0,
         })
     }
@@ -7059,6 +7070,9 @@ impl AppState {
                 .and_then(|inner| GhosttyAdapter.wrap_command(&inner, Some(&conn.name))),
             ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(conn, &layers),
             ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(conn, &layers),
+            ProtocolKind::Serial => Err(CoreError::Adapter(
+                "serial protocol launch is not wired into the GUI yet".to_owned(),
+            )),
             ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
                 "no launcher adapter for custom protocol '{name}'"
             ))),
@@ -7934,6 +7948,9 @@ impl AppState {
                 };
                 Ok(format!("Launched: {command}"))
             }
+            ProtocolKind::Serial => Err(CoreError::Adapter(
+                "serial protocol launch is not wired into the GUI yet".to_owned(),
+            )),
             ProtocolKind::Custom(name) => Err(CoreError::Adapter(format!(
                 "no launcher adapter for custom protocol '{name}'"
             ))),
@@ -7977,6 +7994,12 @@ impl AppState {
             identity_id: None,
             tags: Vec::new(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
 
@@ -8849,6 +8872,12 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             identity_id: None,
             tags: vec!["prod".to_owned(), "bastion".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -8866,6 +8895,12 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             identity_id: None,
             tags: vec!["prod".to_owned(), "db".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -8885,6 +8920,12 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             identity_id: None,
             tags: vec!["prod".to_owned(), "windows".to_owned()],
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -8902,6 +8943,12 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             identity_id: None,
             tags: vec!["staging".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -8919,6 +8966,12 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             identity_id: None,
             tags: vec!["staging".to_owned(), "windows".to_owned()],
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -8936,6 +8989,12 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             identity_id: None,
             tags: vec!["lab".to_owned(), "bastion".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         },
     ];
@@ -12106,6 +12165,12 @@ mod tests {
             identity_id: None,
             tags: vec!["team".to_owned()],
             logging_enabled: true,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
         repository
@@ -14820,6 +14885,12 @@ mod tests {
             identity_id: None,
             tags: Vec::new(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         };
         state.connections.push(conn.clone());

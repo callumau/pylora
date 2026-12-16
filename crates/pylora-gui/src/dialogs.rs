@@ -1159,7 +1159,9 @@ impl ConnectionFormState {
             (ProtocolKind::Vnc, true) => ProtocolKind::Ssh,
             (ProtocolKind::Ssh, false) => ProtocolKind::Vnc,
             (ProtocolKind::Rdp, false) => ProtocolKind::Ssh,
-            (ProtocolKind::Vnc, false) | (ProtocolKind::Custom(_), _) => ProtocolKind::Rdp,
+            (ProtocolKind::Vnc, false)
+            | (ProtocolKind::Serial, _)
+            | (ProtocolKind::Custom(_), _) => ProtocolKind::Rdp,
         };
         self.set_protocol(next);
     }
@@ -1575,6 +1577,12 @@ impl ConnectionFormState {
             identity_id: self.identity_id,
             tags: self.parsed_tags(),
             logging_enabled: self.logging_enabled,
+            serial: existing.and_then(|connection| connection.serial.clone()),
+            rdp_client: existing.and_then(|connection| connection.rdp_client),
+            proxy_command: existing.and_then(|connection| connection.proxy_command.clone()),
+            init_script: existing.and_then(|connection| connection.init_script.clone()),
+            custom_command: existing.and_then(|connection| connection.custom_command.clone()),
+            command_signature: existing.and_then(|connection| connection.command_signature.clone()),
             extra: existing.map_or_else(BTreeMap::new, |connection| connection.extra.clone()),
         })
     }
@@ -3086,6 +3094,12 @@ mod tests {
             identity_id: None,
             tags: vec!["prod".to_owned(), "bastion".to_owned()],
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         }
     }

@@ -366,7 +366,7 @@ impl AskpassServer {
             Some((token, prompt)) => (token, Some(prompt)),
             None => (line, None),
         };
-        if client_token != self.token.as_str() || !self.expectation.matches(client_prompt) {
+        if !ct_eq(client_token, self.token.as_str()) || !self.expectation.matches(client_prompt) {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(CoreError::Adapter(
                 "askpass request presented an invalid token or a prompt that does not match the expected prompt"
@@ -534,6 +534,21 @@ pub fn fetch_askpass_secret_for_prompt(
         ));
     }
     Ok(SecretString::from(value))
+}
+
+/// Constant-time byte comparison: XOR-fold over every byte plus the length,
+/// so no prefix match leaks through timing.
+fn ct_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut diff = left.len() ^ right.len();
+    let max = left.len().max(right.len());
+    for index in 0..max {
+        let left_byte = usize::from(*left.get(index).unwrap_or(&0));
+        let right_byte = usize::from(*right.get(index).unwrap_or(&0));
+        diff |= left_byte ^ right_byte;
+    }
+    diff == 0
 }
 
 /// Base directory for askpass sockets and handoff files.
@@ -964,5 +979,16 @@ mod tests {
             "handoff file must be reaped with the dir"
         );
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn ct_eq_matches_exact_bytes_only() {
+        assert!(ct_eq("abc123", "abc123"));
+        assert!(ct_eq("", ""));
+        assert!(!ct_eq("abc123", "abc124"));
+        assert!(!ct_eq("abc123", "abc12"));
+        assert!(!ct_eq("abc12", "abc123"));
+        assert!(!ct_eq("", "x"));
+        assert!(!ct_eq("abc123", "abc123\0"));
     }
 }

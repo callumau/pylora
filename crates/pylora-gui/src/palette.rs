@@ -253,6 +253,12 @@ mod tests {
             identity_id: None,
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
             extra: BTreeMap::new(),
         }
     }
