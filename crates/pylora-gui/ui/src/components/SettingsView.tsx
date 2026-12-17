@@ -14,7 +14,6 @@ import {
   Terminal,
   Trash2,
   UserPlus,
-  X,
 } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
@@ -32,7 +31,7 @@ import {
   Button,
   Field,
   FormError,
-  IconButton,
+  PaneHeader,
   inputClass,
   Select,
   Switch,
@@ -321,19 +320,7 @@ export default function SettingsView({
 
   return (
     <section className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-color)] px-5">
-        <div className="flex min-w-0 items-center gap-3">
-          <Button variant="ghost" size="xs" onClick={onClose}>
-            <ChevronLeft size={14} />
-            Back
-          </Button>
-          <span className="h-4 w-px shrink-0 bg-[var(--border-color)]" />
-          <h1 className="truncate text-[13px] font-semibold tracking-tight">Settings</h1>
-        </div>
-        <IconButton size="xs" label="Close settings" onClick={onClose}>
-          <X size={15} />
-        </IconButton>
-      </div>
+      <PaneHeader title="Settings" closeLabel="Close settings" onClose={onClose} />
 
       <div className="flex min-h-0 flex-1">
         <div className="flex w-[226px] shrink-0 flex-col border-r border-[var(--border-color)] bg-[var(--bg-panel)]">

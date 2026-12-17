@@ -11,6 +11,7 @@ import {
   Field,
   FormError,
   inputClass,
+  PaneHeader,
   Select,
   Switch,
 } from '@/components/ui'
@@ -72,7 +73,7 @@ function baudChoiceFor(rate: number): string {
 }
 
 export default function SerialPortsView() {
-  const { snapshot, run, notify } = useWorkspace()
+  const { snapshot, run, notify, showConnectionCatalog } = useWorkspace()
   const { t } = useI18n()
   const [includeInactive, setIncludeInactive] = useState(false)
   const [ports, setPorts] = useState<SerialPortDto[]>([])
@@ -242,31 +243,33 @@ export default function SerialPortsView() {
 
   return (
     <section className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-      <div className="flex h-11 shrink-0 items-center gap-3 border-b border-[var(--border-color)] px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <Usb size={15} className="text-[var(--accent)]" />
-          <h1 className="truncate text-[13px] font-semibold tracking-tight">
-            {t('serial.title')}
-          </h1>
+      <PaneHeader
+        title={t('serial.title')}
+        icon={<Usb size={15} className="shrink-0 text-[var(--accent)]" />}
+        badge={
           <span className="mono shrink-0 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1.5 py-px text-[10.5px] text-[var(--text-muted)]">
             {ports.length}
           </span>
-        </div>
-        <div className="ml-auto flex shrink-0 items-center gap-3">
-          <div className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
-            <Switch
-              checked={includeInactive}
-              onCheckedChange={setIncludeInactive}
-              label={t('serial.showAll')}
-            />
-            <span>{t('serial.showAll')}</span>
-          </div>
-          <Button variant="secondary" size="xs" onClick={refresh} disabled={loading}>
-            <RefreshCw size={12} className={loading ? 'animate-spin' : undefined} />
-            {t('serial.refresh')}
-          </Button>
-        </div>
-      </div>
+        }
+        onClose={showConnectionCatalog}
+        closeLabel={`Close ${t('serial.title')}`}
+        actions={
+          <>
+            <div className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
+              <Switch
+                checked={includeInactive}
+                onCheckedChange={setIncludeInactive}
+                label={t('serial.showAll')}
+              />
+              <span>{t('serial.showAll')}</span>
+            </div>
+            <Button variant="secondary" size="xs" onClick={refresh} disabled={loading}>
+              <RefreshCw size={12} className={loading ? 'animate-spin' : undefined} />
+              {t('serial.refresh')}
+            </Button>
+          </>
+        }
+      />
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="mx-auto max-w-[920px] space-y-3">
