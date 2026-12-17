@@ -115,8 +115,15 @@ impl GitRepo {
     /// has no `.git`, or its `.git` is a symlink.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, GitError> {
         let root = root.into();
-        if !root.is_dir() {
-            return Err(GitError::RepoPathMissing(root));
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(GitError::InvalidArgument(format!(
+                    "refusing symlinked repository root: {}",
+                    root.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return Err(GitError::RepoPathMissing(root)),
         }
         let git_path = root.join(".git");
         match fs::symlink_metadata(&git_path) {
@@ -141,6 +148,7 @@ impl GitRepo {
     /// [`GitError::CommandFailed`] when `git init` fails.
     pub fn init(root: impl Into<PathBuf>, initial_branch: Option<&str>) -> Result<Self, GitError> {
         let root = root.into();
+        reject_symlink(&root)?;
         if !root.is_dir() {
             create_private_dir(&root)?;
         }
@@ -172,6 +180,7 @@ impl GitRepo {
     /// be created, and [`GitError::CommandFailed`] when `git clone` fails.
     pub fn clone_repo(url: &str, dest: &Path) -> Result<Self, GitError> {
         let invocation = GitInvocation::new().clone_repo(url, dest)?;
+        reject_symlink(dest)?;
         let parent = match dest.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => std::env::current_dir()
@@ -453,6 +462,7 @@ impl GitRepo {
     pub fn restore_tree_to_commit(&self, sha: &str, message: &str) -> Result<bool, GitError> {
         validate_commit_sha(sha)?;
         let commit = GitInvocation::new().commit(message)?;
+        self.ensure_clean_worktree()?;
         self.run(&GitInvocation::new().verify_commit(sha)?)?;
         let result = (|| -> Result<bool, GitError> {
             self.run(&GitInvocation::new().read_tree_reset(sha)?)?;
@@ -495,6 +505,7 @@ impl GitRepo {
         validate_commit_sha(sha)?;
         validate_path(rel_path)?;
         let commit = GitInvocation::new().commit(message)?;
+        self.ensure_clean_worktree()?;
         self.run(&GitInvocation::new().verify_commit(sha)?)?;
         let exists = match self.run(&GitInvocation::new().cat_file_exists(sha, rel_path)?) {
             Ok(_) => true,
@@ -522,6 +533,17 @@ impl GitRepo {
                 Err(error)
             }
         }
+    }
+
+    /// Refuse to restore when the repository has uncommitted changes.
+    fn ensure_clean_worktree(&self) -> Result<(), GitError> {
+        if self.status()?.is_empty() {
+            return Ok(());
+        }
+        Err(GitError::InvalidArgument(
+            "cannot restore while repository has uncommitted changes; commit or discard them first"
+                .to_owned(),
+        ))
     }
 
     /// Whether the index differs from `HEAD` (`git diff --cached --quiet`).
@@ -1012,22 +1034,50 @@ fn is_missing_path_in_commit(error: &GitError) -> bool {
     )
 }
 
-/// Create a repository root that only its owner can traverse.
+/// Refuse a path that is a symlink (including a dangling one).
+fn reject_symlink(path: &Path) -> Result<(), GitError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(GitError::InvalidArgument(
+            format!("refusing symlinked path: {}", path.display()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Create `path` (and missing ancestors) with owner-only permissions.
+///
+/// Existing directories are left untouched so a pre-existing parent such as
+/// `/tmp` is never re-chmodded by cloning a vault beneath it.
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<(), GitError> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
+    reject_symlink(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(GitError::Io(format!(
+                "{}: path exists and is not a directory",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(GitError::Io(format!("{}: {error}", path.display()))),
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)
         .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))
+    restrict_private_dir(path)
 }
 
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> Result<(), GitError> {
+    reject_symlink(path)?;
+    if path.is_dir() {
+        return Ok(());
+    }
     fs::create_dir_all(path).map_err(|error| GitError::Io(format!("{}: {error}", path.display())))
 }
 
@@ -1567,6 +1617,63 @@ mod tests {
     }
 
     #[test]
+    fn restore_tree_refuses_uncommitted_changes_and_preserves_them() {
+        let temp = TempDir::new("restore-tree-dirty");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+
+        fs::write(root.join("vault.json"), "v1\n").expect("write v1");
+        repo.add(&["vault.json".to_owned()]).expect("add v1");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(root.join("vault.json"), "v2\n").expect("write v2");
+        repo.add(&["vault.json".to_owned()]).expect("add v2");
+        repo.commit("vault: second").expect("commit second");
+
+        fs::write(root.join("vault.json"), "uncommitted\n").expect("write dirty");
+        let error = repo
+            .restore_tree_to_commit(&first, "Restore vault to first")
+            .expect_err("dirty worktree must be refused");
+        assert!(error.to_string().contains("uncommitted changes"), "{error}");
+        assert_eq!(
+            fs::read_to_string(root.join("vault.json")).expect("read"),
+            "uncommitted\n"
+        );
+        assert!(!repo.status().expect("status").is_empty());
+        assert_eq!(repo.log(10).expect("log").len(), 2);
+    }
+
+    #[test]
+    fn restore_path_refuses_staged_changes_and_preserves_them() {
+        let temp = TempDir::new("restore-path-dirty");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+
+        fs::write(root.join("vault.json"), "v1\n").expect("write v1");
+        repo.add(&["vault.json".to_owned()]).expect("add v1");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(root.join("vault.json"), "v2\n").expect("write v2");
+        repo.add(&["vault.json".to_owned()]).expect("add v2");
+        repo.commit("vault: second").expect("commit second");
+
+        fs::write(root.join("vault.json"), "staged-dirty\n").expect("write dirty");
+        repo.add(&["vault.json".to_owned()]).expect("stage dirty");
+        let error = repo
+            .restore_path_to_commit(&first, "vault.json", "Restore vault")
+            .expect_err("dirty index must be refused");
+        assert!(error.to_string().contains("uncommitted changes"), "{error}");
+        assert_eq!(
+            fs::read_to_string(root.join("vault.json")).expect("read"),
+            "staged-dirty\n"
+        );
+        assert!(!repo.status().expect("status").is_empty());
+        assert_eq!(repo.log(10).expect("log").len(), 2);
+    }
+
+    #[test]
     fn restore_path_to_commit_only_touches_the_target_and_restores_deleted_files() {
         let temp = TempDir::new("restore-path");
         let repo = init_repo(&temp.path().join("vault"));
@@ -2039,6 +2146,74 @@ mod tests {
             git(&dest, &["config", "--local", "--get", AUTOCRLF_KEY]).trim(),
             "false"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_repo_does_not_chmod_an_existing_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("clone-parent-mode");
+        let bare_url = seeded_bare_remote(&temp);
+        let parent = temp.path().join("existing-parent");
+        fs::create_dir_all(&parent).expect("parent");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("chmod parent");
+        let dest = parent.join("clone");
+
+        GitRepo::clone_repo(&bare_url, &dest).expect("clone");
+        let parent_mode = fs::metadata(&parent)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o755);
+        let dest_mode = fs::metadata(&dest).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(dest_mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_init_and_clone_reject_symlinked_roots_and_destinations() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("symlink-guard");
+        let real = temp.path().join("real");
+        let repo = init_repo(&real);
+        let link = temp.path().join("link");
+        symlink(&real, &link).expect("symlink root");
+        assert!(
+            matches!(GitRepo::open(&link), Err(GitError::InvalidArgument(_))),
+            "open must reject a symlinked root"
+        );
+        assert!(
+            matches!(
+                GitRepo::init(&link, Some("main")),
+                Err(GitError::InvalidArgument(_))
+            ),
+            "init must reject a symlinked root"
+        );
+        assert_eq!(repo.root(), real.as_path());
+
+        let init_target = temp.path().join("init-target");
+        fs::create_dir_all(&init_target).expect("init target");
+        let init_link = temp.path().join("init-link");
+        symlink(&init_target, &init_link).expect("symlink init target");
+        assert!(matches!(
+            GitRepo::init(&init_link, Some("main")),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(!init_target.join(".git").exists());
+
+        let bare_url = seeded_bare_remote(&temp);
+        let clone_target = temp.path().join("clone-target");
+        fs::create_dir_all(&clone_target).expect("clone target");
+        let clone_link = temp.path().join("clone-link");
+        symlink(&clone_target, &clone_link).expect("symlink clone dest");
+        assert!(matches!(
+            GitRepo::clone_repo(&bare_url, &clone_link),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(!clone_target.join(".git").exists());
     }
 
     #[cfg(unix)]
