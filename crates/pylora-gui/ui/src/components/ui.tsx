@@ -2,7 +2,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import * as SelectPrimitive from '@radix-ui/react-select'
 import * as SwitchPrimitive from '@radix-ui/react-switch'
 import * as TooltipPrimitive from '@radix-ui/react-tooltip'
-import { AlertCircle, Check, ChevronDown, ChevronLeft, X } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ChevronRight, X } from 'lucide-react'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 
@@ -398,38 +398,35 @@ export function PaneHeader({
   badge,
   actions,
   onClose,
-  backLabel = 'Back',
-  closeLabel = 'Close',
+  parentLabel = 'Connections',
 }: {
   title: string
   icon?: ReactNode
   badge?: ReactNode
   actions?: ReactNode
   onClose: () => void
-  backLabel?: string
-  closeLabel?: string
+  parentLabel?: string
 }) {
   return (
     <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-color)] px-5">
-      <div className="flex min-w-0 items-center gap-3">
-        <Button variant="ghost" size="xs" onClick={onClose}>
-          <ChevronLeft size={14} />
-          {backLabel}
-        </Button>
-        <span className="h-4 w-px shrink-0 bg-[var(--border-color)]" />
-        <div className="flex min-w-0 items-center gap-2">
+      <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px]">
+        <button
+          type="button"
+          onClick={onClose}
+          className="focus-ring shrink-0 rounded px-1.5 py-0.5 font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          {parentLabel}
+        </button>
+        <ChevronRight size={13} className="shrink-0 text-[var(--text-muted)]/70" aria-hidden="true" />
+        <div className="flex min-w-0 items-center gap-2 pl-0.5">
           {icon}
-          <h1 className="truncate text-[13px] font-semibold tracking-tight">{title}</h1>
+          <h1 className="truncate font-semibold tracking-tight text-[var(--text-primary)]">
+            {title}
+          </h1>
           {badge}
         </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-3">
-        {actions}
-        {actions ? <span className="h-4 w-px shrink-0 bg-[var(--border-color)]" /> : null}
-        <IconButton size="xs" label={closeLabel} onClick={onClose}>
-          <X size={15} />
-        </IconButton>
-      </div>
+      </nav>
+      {actions ? <div className="flex shrink-0 items-center gap-3">{actions}</div> : null}
     </div>
   )
 }

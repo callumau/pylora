@@ -661,15 +661,16 @@ export default function App() {
     setSettingsOpen(true)
   }, [])
 
-  const modalOpen =
+  const overlayOpen =
     paletteOpen ||
     identitiesOpen ||
     connectionEditor !== null ||
     vaultModal !== null ||
     confirmState !== null ||
-    settingsOpen ||
     bulkSshProbeScope !== null ||
     Boolean(snapshot?.tour.open)
+
+  const modalOpen = overlayOpen || settingsOpen
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -693,6 +694,24 @@ export default function App() {
         event.preventDefault()
         void run(api.refreshDiscovered())
         return
+      }
+      if (event.key === 'Escape' && !overlayOpen && !inField) {
+        if (
+          typeof document !== 'undefined' &&
+          document.querySelector('[role="menu"], [role="listbox"]')
+        ) {
+          return
+        }
+        if (settingsOpen) {
+          event.preventDefault()
+          setSettingsOpen(false)
+          return
+        }
+        if (mainPane !== 'connections') {
+          event.preventDefault()
+          setMainPane('connections')
+          return
+        }
       }
       if (modalOpen || inField) return
       if (typeof document !== 'undefined' && document.querySelector('[role="menu"]')) return
@@ -755,7 +774,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [launchConnection, launchDiscovered, modalOpen, run])
+  }, [launchConnection, launchDiscovered, mainPane, modalOpen, overlayOpen, run, settingsOpen])
 
   const locale = snapshot?.settings.locale ?? 'en'
 

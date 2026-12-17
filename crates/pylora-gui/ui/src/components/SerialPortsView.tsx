@@ -252,7 +252,6 @@ export default function SerialPortsView() {
           </span>
         }
         onClose={showConnectionCatalog}
-        closeLabel={`Close ${t('serial.title')}`}
         actions={
           <>
             <div className="flex items-center gap-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
