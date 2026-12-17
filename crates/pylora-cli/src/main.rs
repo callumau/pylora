@@ -17,10 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use pylora_core::{AuthMethod, resolve_template};
 use pylora_core::{
-    AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, LaunchContext, LaunchSpec,
-    ProtocolAdapter, ProtocolKind, RdpClientKind, SecretProvider, SecretRef, TrustedCommandKind,
-    TrustedCommandRequest, VariableLayers, resolve_template, resolved_command_payload,
+    ConnectionEntry, CoreError, DeviceDiscovery, LaunchContext, LaunchSpec, ProtocolAdapter,
+    ProtocolKind, RdpClientKind, SecretProvider, SecretRef, TrustedCommandKind,
+    TrustedCommandRequest, VariableLayers, resolved_command_payload,
 };
 use pylora_launcher::{
     ASKPASS_HANDOFF_FLAG, AuthReply, CustomProtocolAdapter, RdpProtocolAdapter,
@@ -1130,7 +1132,7 @@ fn launch_prepared(args: &ConnectArgs, prepared: PreparedLaunch) -> Result<ExitC
 
     match connection.protocol {
         ProtocolKind::Ssh => {
-            let mut askpass = None;
+            let mut askpass: Option<pylora_launcher::AskpassHandle> = None;
             if let Some(secret) = secret {
                 #[cfg(unix)]
                 {
@@ -1147,11 +1149,12 @@ fn launch_prepared(args: &ConnectArgs, prepared: PreparedLaunch) -> Result<ExitC
                     let pylora_bin = std::env::current_exe().map_err(|error| {
                         format!("failed to locate the pylora helper binary: {error}")
                     })?;
-                    let _handle =
+                    let handle =
                         pylora_launcher::attach_ssh_askpass(&mut spec, secret, &pylora_bin)
                             .map_err(|error| {
                                 format!("failed to attach SSH askpass auto-login: {error}")
                             })?;
+                    askpass = Some(handle);
                 }
             }
             let result = spawn_and_wait(&spec);
