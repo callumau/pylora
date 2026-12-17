@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     GitError, GitInvocation, GitSshAuth, redact_arg_credentials, redact_credentials,
-    validate_commit_sha,
+    validate_commit_sha, validate_path,
 };
 
 /// Defence-in-depth `.gitignore` entries for a vault working tree.
@@ -43,6 +43,14 @@ const AUTOCRLF_KEY: &str = "core.autocrlf";
 
 /// `git remote get-url` stderr when the remote does not exist.
 const MISSING_REMOTE_MARKER: &str = "No such remote";
+
+/// `git cat-file -e <sha>:<path>` stderr markers meaning the path is absent
+/// from an already-verified commit.
+const MISSING_PATH_MARKERS: [&str; 3] = [
+    "does not exist",
+    "exists on disk, but not in",
+    "not a valid object name",
+];
 
 /// Field separator emitted by `git log --format` (`%x1f`).
 const LOG_FIELD_SEPARATOR: char = '\u{1f}';
@@ -427,6 +435,103 @@ impl GitRepo {
                     error => error,
                 })
             }
+        }
+    }
+
+    /// Restore the entire working tree and index to `sha` as a new commit.
+    ///
+    /// Returns `Ok(false)` when the index already matches `HEAD` after the
+    /// restore (for example when restoring to `HEAD` itself or to a tree with
+    /// identical content), otherwise commits the staged restore with `message`
+    /// and returns `Ok(true)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] for an invalid `sha`,
+    /// [`GitError::EmptyCommitMessage`] for a blank `message`, and propagates
+    /// Git failures from `read-tree`, `diff` or `commit`.
+    pub fn restore_tree_to_commit(&self, sha: &str, message: &str) -> Result<bool, GitError> {
+        validate_commit_sha(sha)?;
+        let commit = GitInvocation::new().commit(message)?;
+        self.run(&GitInvocation::new().verify_commit(sha)?)?;
+        let result = (|| -> Result<bool, GitError> {
+            self.run(&GitInvocation::new().read_tree_reset(sha)?)?;
+            if !self.has_staged_changes()? {
+                return Ok(false);
+            }
+            self.run(&commit)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                // Best effort: restore HEAD so a failed commit never leaves a
+                // dirty index or working tree behind.
+                let _ = self.run(&GitInvocation::new().read_tree_reset_head());
+                Err(error)
+            }
+        }
+    }
+
+    /// Restore one relative `rel_path` to its state at `sha` as a new commit.
+    ///
+    /// When `rel_path` exists in `sha` it is checked out and staged; when it
+    /// does not exist there, any current tracked copy is removed instead.
+    /// Returns `Ok(false)` when that leaves no staged change against `HEAD`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] for an invalid `sha`,
+    /// [`GitError::EmptyPath`] / [`GitError::InvalidArgument`] for an unsafe
+    /// path (including absolute and parent-traversing paths),
+    /// [`GitError::EmptyCommitMessage`] for a blank `message`, and propagates
+    /// Git failures from `cat-file`, `checkout`, `rm`, `diff` or `commit`.
+    pub fn restore_path_to_commit(
+        &self,
+        sha: &str,
+        rel_path: &str,
+        message: &str,
+    ) -> Result<bool, GitError> {
+        validate_commit_sha(sha)?;
+        validate_path(rel_path)?;
+        let commit = GitInvocation::new().commit(message)?;
+        self.run(&GitInvocation::new().verify_commit(sha)?)?;
+        let exists = match self.run(&GitInvocation::new().cat_file_exists(sha, rel_path)?) {
+            Ok(_) => true,
+            Err(error) if is_missing_path_in_commit(&error) => false,
+            Err(error) => return Err(error),
+        };
+        let result = (|| -> Result<bool, GitError> {
+            if exists {
+                self.run(&GitInvocation::new().checkout_commit_path(sha, rel_path)?)?;
+            } else {
+                self.run(&GitInvocation::new().remove_path(rel_path)?)?;
+            }
+            if !self.has_staged_changes()? {
+                return Ok(false);
+            }
+            self.run(&commit)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                // Best effort: restore HEAD so a failed commit never leaves a
+                // dirty index or working tree behind.
+                let _ = self.run(&GitInvocation::new().read_tree_reset_head());
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the index differs from `HEAD` (`git diff --cached --quiet`).
+    fn has_staged_changes(&self) -> Result<bool, GitError> {
+        match self.run(&GitInvocation::new().diff_cached_quiet()) {
+            Ok(_) => Ok(false),
+            Err(GitError::CommandFailed {
+                exit_code: Some(1), ..
+            }) => Ok(true),
+            Err(error) => Err(error),
         }
     }
 
@@ -892,6 +997,18 @@ fn is_missing_remote(error: &GitError) -> bool {
     matches!(
         error,
         GitError::CommandFailed { stderr, .. } if stderr.contains(MISSING_REMOTE_MARKER)
+    )
+}
+
+/// Whether `git cat-file -e <sha>:<path>` failed because the path is absent
+/// from the (already verified) commit, rather than for another reason.
+fn is_missing_path_in_commit(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::CommandFailed { stderr, .. }
+            if MISSING_PATH_MARKERS
+                .iter()
+                .any(|marker| stderr.contains(marker))
     )
 }
 
@@ -1387,6 +1504,258 @@ mod tests {
         repo.revert_commit(&newest)
             .expect("clean revert after abort");
         assert_eq!(fs::read_to_string(&file).expect("read"), "two\n");
+    }
+
+    #[test]
+    fn restore_tree_to_commit_restores_tree_and_commits_forward() {
+        let temp = TempDir::new("restore-tree");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+
+        fs::write(root.join("vault.json"), "v1\n").expect("write vault");
+        fs::write(root.join("removed.json"), "gone\n").expect("write removed");
+        repo.add(&["vault.json".to_owned(), "removed.json".to_owned()])
+            .expect("add first");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(root.join("vault.json"), "v2\n").expect("rewrite vault");
+        fs::remove_file(root.join("removed.json")).expect("delete removed");
+        fs::write(root.join("added.json"), "new\n").expect("write added");
+        repo.add(&[
+            "vault.json".to_owned(),
+            "removed.json".to_owned(),
+            "added.json".to_owned(),
+        ])
+        .expect("add second");
+        repo.commit("vault: second").expect("commit second");
+        let second = repo.log(1).expect("log")[0].hash.clone();
+
+        assert!(
+            repo.restore_tree_to_commit(&first, "Restore vault to first")
+                .expect("restore tree")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("vault.json")).expect("read vault"),
+            "v1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("removed.json")).expect("read removed"),
+            "gone\n"
+        );
+        assert!(
+            !root.join("added.json").exists(),
+            "files added after the target commit must be removed"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+
+        let history = repo.log(10).expect("log");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].subject, "Restore vault to first");
+        assert_eq!(history[1].hash, second);
+        assert_eq!(history[2].hash, first);
+
+        let head = history[0].hash.clone();
+        let history_before = history.len();
+        assert!(
+            !repo
+                .restore_tree_to_commit(&head, "Restore vault to head")
+                .expect("no-op restore")
+        );
+        assert_eq!(repo.log(10).expect("log").len(), history_before);
+        assert_eq!(repo.status().expect("status"), Vec::new());
+    }
+
+    #[test]
+    fn restore_path_to_commit_only_touches_the_target_and_restores_deleted_files() {
+        let temp = TempDir::new("restore-path");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        let other = root.join("connections/b.json");
+
+        fs::write(&target, "a1\n").expect("write target");
+        fs::write(&other, "b1\n").expect("write other");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/b.json".to_owned(),
+        ])
+        .expect("add first");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(&target, "a2\n").expect("rewrite target");
+        fs::write(&other, "b2\n").expect("rewrite other");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/b.json".to_owned(),
+        ])
+        .expect("add second");
+        repo.commit("vault: second").expect("commit second");
+
+        assert!(
+            repo.restore_path_to_commit(&first, "connections/a.json", "Restore connection a")
+                .expect("restore path")
+        );
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a1\n");
+        assert_eq!(
+            fs::read_to_string(&other).expect("read other"),
+            "b2\n",
+            "other files must stay untouched"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        let history = repo.log(10).expect("log");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].subject, "Restore connection a");
+
+        // A later commit deletes the target; restoring from `first` returns it.
+        git(root, &["rm", "--", "connections/a.json"]);
+        git(root, &["commit", "-m", "vault: remove a"]);
+        assert!(!target.exists());
+        assert!(
+            repo.restore_path_to_commit(
+                &first,
+                "connections/a.json",
+                "Restore connection a after removal"
+            )
+            .expect("restore deleted path")
+        );
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a1\n");
+        assert_eq!(fs::read_to_string(&other).expect("read other"), "b2\n");
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(10).expect("log").len(), 5);
+
+        // Restoring an identical target is a no-op and creates no commit.
+        let history_before = repo.log(10).expect("log").len();
+        assert!(
+            !repo
+                .restore_path_to_commit(&first, "connections/a.json", "Restore connection a")
+                .expect("no-op path restore")
+        );
+        assert_eq!(repo.log(10).expect("log").len(), history_before);
+        assert_eq!(repo.status().expect("status"), Vec::new());
+
+        // A path that does not exist in the target commit is removed.
+        fs::write(root.join("connections/new.json"), "new\n").expect("write new");
+        repo.add(&["connections/new.json".to_owned()])
+            .expect("add new");
+        repo.commit("vault: add new").expect("commit new");
+        assert!(
+            repo.restore_path_to_commit(&first, "connections/new.json", "Restore connection new")
+                .expect("remove path absent from target")
+        );
+        assert!(!root.join("connections/new.json").exists());
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(10).expect("log").len(), history_before + 2);
+    }
+
+    #[test]
+    fn restore_path_to_unknown_commit_fails_without_deleting_the_file() {
+        let temp = TempDir::new("restore-unknown-commit");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        fs::write(&target, "a1\n").expect("write target");
+        repo.add(&["connections/a.json".to_owned()]).expect("add");
+        repo.commit("vault: first").expect("commit");
+
+        let error = repo
+            .restore_path_to_commit("deadbeef", "connections/a.json", "Restore missing commit")
+            .expect_err("unknown commit must fail");
+        assert!(matches!(error, GitError::CommandFailed { .. }), "{error:?}");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a1\n");
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(10).expect("log").len(), 1);
+    }
+
+    #[test]
+    fn restore_path_rejects_globs_and_pathspec_magic_without_touching_files() {
+        let temp = TempDir::new("restore-pathspec-magic");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        fs::write(&target, "a1\n").expect("write target");
+        repo.add(&["connections/a.json".to_owned()]).expect("add");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(&target, "a2\n").expect("rewrite target");
+        fs::write(root.join("connections/b.json"), "b1\n").expect("write other");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/b.json".to_owned(),
+        ])
+        .expect("add second");
+        repo.commit("vault: second").expect("commit second");
+
+        for path in ["connections/*", ":(glob)**"] {
+            let error = repo
+                .restore_path_to_commit(&first, path, "Restore glob")
+                .expect_err("pathspec magic and globs must be rejected");
+            assert!(
+                matches!(error, GitError::InvalidArgument(_)),
+                "path {path:?}: {error:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a2\n");
+        assert_eq!(
+            fs::read_to_string(root.join("connections/b.json")).expect("read other"),
+            "b1\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(10).expect("log").len(), 2);
+    }
+
+    #[test]
+    fn restore_rolls_back_worktree_and_index_when_commit_fails() {
+        let temp = TempDir::new("restore-commit-failure");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        fs::write(&target, "a1\n").expect("write target");
+        repo.add(&["connections/a.json".to_owned()])
+            .expect("add first");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(&target, "a2\n").expect("rewrite target");
+        fs::write(root.join("connections/b.json"), "b1\n").expect("write other");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/b.json".to_owned(),
+        ])
+        .expect("add second");
+        repo.commit("vault: second").expect("commit second");
+        let second = repo.log(1).expect("log")[0].hash.clone();
+
+        // Empty local identity makes both restores fail at the commit step.
+        repo.config_local("user.name", "").expect("clear user.name");
+        repo.config_local("user.email", "")
+            .expect("clear user.email");
+
+        repo.restore_tree_to_commit(&first, "Restore vault to first")
+            .expect_err("tree restore commit must fail");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a2\n");
+        assert_eq!(
+            fs::read_to_string(root.join("connections/b.json")).expect("read other"),
+            "b1\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(1).expect("log")[0].hash, second);
+
+        repo.restore_path_to_commit(&first, "connections/a.json", "Restore connection a")
+            .expect_err("path restore commit must fail");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a2\n");
+        assert_eq!(
+            fs::read_to_string(root.join("connections/b.json")).expect("read other"),
+            "b1\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(1).expect("log")[0].hash, second);
     }
 
     #[test]

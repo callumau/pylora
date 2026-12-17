@@ -278,6 +278,12 @@ export const api = {
 
   gitRevertCommit: (hash: string) => mutation('git_revert_commit', { hash }),
 
+  gitRestoreVaultToCommit: (hash: string) =>
+    mutation('git_restore_vault_to_commit', { hash }),
+
+  gitRestoreConnectionToCommit: (id: string, hash: string) =>
+    mutation('git_restore_connection_to_commit', { id, hash }),
+
   setGitRemote: (url: string) => send('set_git_remote', { url }),
 
   updateVaultGitSync: (patch: { gitSyncMode?: GitSyncModeId; gitAutoPullMins?: number }) =>

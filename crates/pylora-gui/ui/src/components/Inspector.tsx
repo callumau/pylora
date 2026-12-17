@@ -20,6 +20,7 @@ import {
   Radar,
   RefreshCcw,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
@@ -587,26 +588,53 @@ export default function Inspector({ width }: { width: number }) {
                             <span className="mono text-[11.5px] text-[var(--text-muted)]">
                               {commit.shortHash} · changes to this connection
                             </span>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              className="text-[var(--red)] hover:bg-[var(--red-tint)]"
-                              onClick={() =>
-                                confirm({
-                                  title: 'Revert this commit?',
-                                  description:
-                                    'Pylora creates a new commit that inverts the patch. History is never rewritten, so the revert stays auditable.',
-                                  confirmLabel: 'Revert commit',
-                                  tone: 'danger',
-                                  action: async () => {
-                                    await run(api.gitRevertCommit(commit.hash))
-                                  },
-                                })
-                              }
-                            >
-                              <Undo2 size={12} />
-                              Revert
-                            </Button>
+                            <div className="flex items-center gap-1">
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                className="text-[var(--amber)] hover:bg-[var(--amber-tint)]"
+                                onClick={() =>
+                                  confirm({
+                                    title: `Restore ${selected.name} to ${commit.shortHash}?`,
+                                    description:
+                                      'Pylora creates a new commit that restores only this connection to its exact state at this commit without changing other vault entries. History is never rewritten.',
+                                    confirmLabel: 'Restore entry',
+                                    tone: 'danger',
+                                    action: async () => {
+                                      await run(
+                                        api.gitRestoreConnectionToCommit(
+                                          selected.id,
+                                          commit.hash,
+                                        ),
+                                      )
+                                    },
+                                  })
+                                }
+                              >
+                                <RotateCcw size={12} />
+                                Restore
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                className="text-[var(--red)] hover:bg-[var(--red-tint)]"
+                                onClick={() =>
+                                  confirm({
+                                    title: 'Revert this commit?',
+                                    description:
+                                      'Pylora creates a new commit that inverts the patch. History is never rewritten, so the revert stays auditable.',
+                                    confirmLabel: 'Revert commit',
+                                    tone: 'danger',
+                                    action: async () => {
+                                      await run(api.gitRevertCommit(commit.hash))
+                                    },
+                                  })
+                                }
+                              >
+                                <Undo2 size={12} />
+                                Revert
+                              </Button>
+                            </div>
                           </div>
                           {inspector.inspectedDiff.length > 0 ? (
                             <div className="max-h-[300px] overflow-auto">

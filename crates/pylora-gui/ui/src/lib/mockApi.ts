@@ -2986,6 +2986,43 @@ export async function mockInvoke(
       return snapshot()
     }
 
+    case 'git_restore_vault_to_commit': {
+      const hash = stringArg(args, 'hash')
+      const commit = vault.git.commits.find(row => row.hash === hash)
+      if (!commit) {
+        setNotice('Restore failed: commit not found', 'error')
+        return snapshot()
+      }
+      vault.git.inspectedHash = null
+      pushCommit(vault, `Restore vault to ${shortHash(hash)}`, ['*'], 'vault.json')
+      setNotice(`Restored vault to ${shortHash(hash)}`, 'success')
+      return snapshot()
+    }
+
+    case 'git_restore_connection_to_commit': {
+      const id = stringArg(args, 'id')
+      const hash = stringArg(args, 'hash')
+      const commit = vault.git.commits.find(row => row.hash === hash)
+      const connection = vault.connections.find(row => row.id === id)
+      if (!commit) {
+        setNotice('Restore failed: commit not found', 'error')
+        return snapshot()
+      }
+      if (!connection) {
+        setNotice('Restore failed: connection not found', 'error')
+        return snapshot()
+      }
+      vault.git.inspectedHash = null
+      pushCommit(
+        vault,
+        `Restore connection ${connection.name} to ${shortHash(hash)}`,
+        [id],
+        `connections/${id}.json`,
+      )
+      setNotice(`Restored ${connection.name} to ${shortHash(hash)}`, 'success')
+      return snapshot()
+    }
+
     case 'set_git_remote': {
       const url = stringArg(args, 'url').trim()
       if (url && !/^(https?:\/\/|ssh:\/\/|git@|\/|file:\/\/)/.test(url)) {

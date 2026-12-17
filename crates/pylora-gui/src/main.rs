@@ -119,6 +119,8 @@ fn main() {
             ipc::git_set_scope,
             ipc::git_inspect_commit,
             ipc::git_revert_commit,
+            ipc::git_restore_vault_to_commit,
+            ipc::git_restore_connection_to_commit,
             ipc::set_git_remote,
             ipc::update_vault_git_sync,
             ipc::set_vault_git_auth,

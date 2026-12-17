@@ -2414,6 +2414,30 @@ pub fn git_revert_commit(
     Ok(snapshot(&state))
 }
 
+/// Restore the entire vault to the tree of one commit as a new commit.
+#[tauri::command]
+pub fn git_restore_vault_to_commit(
+    state: State<'_, SharedState>,
+    hash: String,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.restore_vault_to_commit(&hash);
+    Ok(snapshot(&state))
+}
+
+/// Restore one connection entity to its state at a commit as a new commit.
+#[tauri::command]
+pub fn git_restore_connection_to_commit(
+    state: State<'_, SharedState>,
+    id: String,
+    hash: String,
+) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.restore_connection_to_commit(id, &hash);
+    Ok(snapshot(&state))
+}
+
 /// Point the vault's `origin` remote at a new URL.
 #[tauri::command]
 pub fn set_git_remote(state: State<'_, SharedState>, url: String) -> Result<AppSnapshot, String> {
