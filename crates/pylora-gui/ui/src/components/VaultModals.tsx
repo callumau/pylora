@@ -15,6 +15,7 @@ import {
   Lock,
   Plus,
   RefreshCcw,
+  RotateCcw,
   RefreshCw,
   ShieldCheck,
   TriangleAlert,
@@ -1754,26 +1755,48 @@ function VaultGitModal({ onClose }: { onClose: () => void }) {
                 {inspected ? inspected.shortHash : 'Diff'}
               </span>
               {inspected ? (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="text-[var(--red)] hover:bg-[var(--red-tint)]"
-                  onClick={() =>
-                    confirm({
-                      title: 'Revert this commit?',
-                      description:
-                        'Pylora creates a new commit that inverts the patch. History is never rewritten, so the revert stays auditable.',
-                      confirmLabel: 'Revert commit',
-                      tone: 'danger',
-                      action: async () => {
-                        await run(api.gitRevertCommit(inspected.hash))
-                      },
-                    })
-                  }
-                >
-                  <Undo2 size={12} />
-                  Revert
-                </Button>
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="text-[var(--amber)] hover:bg-[var(--amber-tint)]"
+                    onClick={() =>
+                      confirm({
+                        title: `Restore entire vault to ${inspected.shortHash}?`,
+                        description:
+                          'Pylora creates a new commit that restores the entire vault to its exact state at this commit. History is never rewritten, so the restore stays auditable.',
+                        confirmLabel: 'Restore vault',
+                        tone: 'danger',
+                        action: async () => {
+                          await run(api.gitRestoreVaultToCommit(inspected.hash))
+                        },
+                      })
+                    }
+                  >
+                    <RotateCcw size={12} />
+                    Restore vault
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="text-[var(--red)] hover:bg-[var(--red-tint)]"
+                    onClick={() =>
+                      confirm({
+                        title: 'Revert this commit?',
+                        description:
+                          'Pylora creates a new commit that inverts the patch. History is never rewritten, so the revert stays auditable.',
+                        confirmLabel: 'Revert commit',
+                        tone: 'danger',
+                        action: async () => {
+                          await run(api.gitRevertCommit(inspected.hash))
+                        },
+                      })
+                    }
+                  >
+                    <Undo2 size={12} />
+                    Revert
+                  </Button>
+                </div>
               ) : null}
             </div>
             <div className="min-h-0 flex-1 overflow-auto">
