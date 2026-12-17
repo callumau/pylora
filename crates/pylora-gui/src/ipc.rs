@@ -836,7 +836,7 @@ fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
         .collect()
 }
 
-fn snapshot(state: &AppState) -> AppSnapshot {
+pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
     AppSnapshot {
         vaults: state
             .vaults
@@ -1190,13 +1190,18 @@ fn session_matches_connection(session_id: &str, connection_name: &str) -> bool {
 }
 
 fn identities_dto(state: &AppState) -> IdentitiesDto {
-    IdentitiesDto {
-        summary: state.identities_summary(),
-        vault_identities: state
+    let vault_identities = if state.locked {
+        Vec::new()
+    } else {
+        state
             .identities
             .iter()
             .map(|identity| vault_identity_dto(state, identity))
-            .collect(),
+            .collect()
+    };
+    IdentitiesDto {
+        summary: state.identities_summary(),
+        vault_identities,
         personal_identities: state
             .personal_identities
             .iter()
