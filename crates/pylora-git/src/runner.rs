@@ -44,6 +44,14 @@ const AUTOCRLF_KEY: &str = "core.autocrlf";
 /// `git remote get-url` stderr when the remote does not exist.
 const MISSING_REMOTE_MARKER: &str = "No such remote";
 
+/// `git cat-file -e <sha>:<path>` stderr markers meaning the path is absent
+/// from an already-verified commit.
+const MISSING_PATH_MARKERS: [&str; 3] = [
+    "does not exist",
+    "exists on disk, but not in",
+    "not a valid object name",
+];
+
 /// Field separator emitted by `git log --format` (`%x1f`).
 const LOG_FIELD_SEPARATOR: char = '\u{1f}';
 
@@ -445,12 +453,24 @@ impl GitRepo {
     pub fn restore_tree_to_commit(&self, sha: &str, message: &str) -> Result<bool, GitError> {
         validate_commit_sha(sha)?;
         let commit = GitInvocation::new().commit(message)?;
-        self.run(&GitInvocation::new().read_tree_reset(sha)?)?;
-        if !self.has_staged_changes()? {
-            return Ok(false);
+        self.run(&GitInvocation::new().verify_commit(sha)?)?;
+        let result = (|| -> Result<bool, GitError> {
+            self.run(&GitInvocation::new().read_tree_reset(sha)?)?;
+            if !self.has_staged_changes()? {
+                return Ok(false);
+            }
+            self.run(&commit)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                // Best effort: restore HEAD so a failed commit never leaves a
+                // dirty index or working tree behind.
+                let _ = self.run(&GitInvocation::new().read_tree_reset_head());
+                Err(error)
+            }
         }
-        self.run(&commit)?;
-        Ok(true)
     }
 
     /// Restore one relative `rel_path` to its state at `sha` as a new commit.
@@ -475,21 +495,33 @@ impl GitRepo {
         validate_commit_sha(sha)?;
         validate_path(rel_path)?;
         let commit = GitInvocation::new().commit(message)?;
+        self.run(&GitInvocation::new().verify_commit(sha)?)?;
         let exists = match self.run(&GitInvocation::new().cat_file_exists(sha, rel_path)?) {
             Ok(_) => true,
-            Err(GitError::CommandFailed { .. }) => false,
+            Err(error) if is_missing_path_in_commit(&error) => false,
             Err(error) => return Err(error),
         };
-        if exists {
-            self.run(&GitInvocation::new().checkout_commit_path(sha, rel_path)?)?;
-        } else {
-            self.run(&GitInvocation::new().remove_path(rel_path)?)?;
+        let result = (|| -> Result<bool, GitError> {
+            if exists {
+                self.run(&GitInvocation::new().checkout_commit_path(sha, rel_path)?)?;
+            } else {
+                self.run(&GitInvocation::new().remove_path(rel_path)?)?;
+            }
+            if !self.has_staged_changes()? {
+                return Ok(false);
+            }
+            self.run(&commit)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                // Best effort: restore HEAD so a failed commit never leaves a
+                // dirty index or working tree behind.
+                let _ = self.run(&GitInvocation::new().read_tree_reset_head());
+                Err(error)
+            }
         }
-        if !self.has_staged_changes()? {
-            return Ok(false);
-        }
-        self.run(&commit)?;
-        Ok(true)
     }
 
     /// Whether the index differs from `HEAD` (`git diff --cached --quiet`).
@@ -965,6 +997,18 @@ fn is_missing_remote(error: &GitError) -> bool {
     matches!(
         error,
         GitError::CommandFailed { stderr, .. } if stderr.contains(MISSING_REMOTE_MARKER)
+    )
+}
+
+/// Whether `git cat-file -e <sha>:<path>` failed because the path is absent
+/// from the (already verified) commit, rather than for another reason.
+fn is_missing_path_in_commit(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::CommandFailed { stderr, .. }
+            if MISSING_PATH_MARKERS
+                .iter()
+                .any(|marker| stderr.contains(marker))
     )
 }
 
@@ -1604,6 +1648,114 @@ mod tests {
         assert!(!root.join("connections/new.json").exists());
         assert_eq!(repo.status().expect("status"), Vec::new());
         assert_eq!(repo.log(10).expect("log").len(), history_before + 2);
+    }
+
+    #[test]
+    fn restore_path_to_unknown_commit_fails_without_deleting_the_file() {
+        let temp = TempDir::new("restore-unknown-commit");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        fs::write(&target, "a1\n").expect("write target");
+        repo.add(&["connections/a.json".to_owned()]).expect("add");
+        repo.commit("vault: first").expect("commit");
+
+        let error = repo
+            .restore_path_to_commit("deadbeef", "connections/a.json", "Restore missing commit")
+            .expect_err("unknown commit must fail");
+        assert!(matches!(error, GitError::CommandFailed { .. }), "{error:?}");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a1\n");
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(10).expect("log").len(), 1);
+    }
+
+    #[test]
+    fn restore_path_rejects_globs_and_pathspec_magic_without_touching_files() {
+        let temp = TempDir::new("restore-pathspec-magic");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        fs::write(&target, "a1\n").expect("write target");
+        repo.add(&["connections/a.json".to_owned()]).expect("add");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(&target, "a2\n").expect("rewrite target");
+        fs::write(root.join("connections/b.json"), "b1\n").expect("write other");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/b.json".to_owned(),
+        ])
+        .expect("add second");
+        repo.commit("vault: second").expect("commit second");
+
+        for path in ["connections/*", ":(glob)**"] {
+            let error = repo
+                .restore_path_to_commit(&first, path, "Restore glob")
+                .expect_err("pathspec magic and globs must be rejected");
+            assert!(
+                matches!(error, GitError::InvalidArgument(_)),
+                "path {path:?}: {error:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a2\n");
+        assert_eq!(
+            fs::read_to_string(root.join("connections/b.json")).expect("read other"),
+            "b1\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(10).expect("log").len(), 2);
+    }
+
+    #[test]
+    fn restore_rolls_back_worktree_and_index_when_commit_fails() {
+        let temp = TempDir::new("restore-commit-failure");
+        let repo = init_repo(&temp.path().join("vault"));
+        let root = repo.root();
+        fs::create_dir_all(root.join("connections")).expect("connections dir");
+        let target = root.join("connections/a.json");
+        fs::write(&target, "a1\n").expect("write target");
+        repo.add(&["connections/a.json".to_owned()])
+            .expect("add first");
+        repo.commit("vault: first").expect("commit first");
+        let first = repo.log(1).expect("log")[0].hash.clone();
+
+        fs::write(&target, "a2\n").expect("rewrite target");
+        fs::write(root.join("connections/b.json"), "b1\n").expect("write other");
+        repo.add(&[
+            "connections/a.json".to_owned(),
+            "connections/b.json".to_owned(),
+        ])
+        .expect("add second");
+        repo.commit("vault: second").expect("commit second");
+        let second = repo.log(1).expect("log")[0].hash.clone();
+
+        // Empty local identity makes both restores fail at the commit step.
+        repo.config_local("user.name", "").expect("clear user.name");
+        repo.config_local("user.email", "")
+            .expect("clear user.email");
+
+        repo.restore_tree_to_commit(&first, "Restore vault to first")
+            .expect_err("tree restore commit must fail");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a2\n");
+        assert_eq!(
+            fs::read_to_string(root.join("connections/b.json")).expect("read other"),
+            "b1\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(1).expect("log")[0].hash, second);
+
+        repo.restore_path_to_commit(&first, "connections/a.json", "Restore connection a")
+            .expect_err("path restore commit must fail");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "a2\n");
+        assert_eq!(
+            fs::read_to_string(root.join("connections/b.json")).expect("read other"),
+            "b1\n"
+        );
+        assert_eq!(repo.status().expect("status"), Vec::new());
+        assert_eq!(repo.log(1).expect("log")[0].hash, second);
     }
 
     #[test]

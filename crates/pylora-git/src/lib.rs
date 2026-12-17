@@ -407,6 +407,22 @@ impl GitInvocation {
             .with_args(["revert".to_owned(), "--abort".to_owned()])
     }
 
+    /// `git rev-parse --verify --end-of-options <sha>^{commit}`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits.
+    pub fn verify_commit(&self, sha: &str) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        Ok(self.clone().with_args([
+            "rev-parse".to_owned(),
+            "--verify".to_owned(),
+            "--end-of-options".to_owned(),
+            format!("{sha}^{{commit}}"),
+        ]))
+    }
+
     /// `git read-tree --reset -u <sha>`
     ///
     /// # Errors
@@ -418,6 +434,13 @@ impl GitInvocation {
         Ok(self
             .clone()
             .with_args(["read-tree", "--reset", "-u", sha].map(str::to_owned)))
+    }
+
+    /// `git read-tree --reset -u HEAD`
+    #[must_use]
+    pub fn read_tree_reset_head(&self) -> Self {
+        self.clone()
+            .with_args(["read-tree", "--reset", "-u", "HEAD"].map(str::to_owned))
     }
 
     /// `git diff --cached --quiet`
@@ -938,8 +961,8 @@ fn validate_commit_sha(sha: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-/// Reject an unusable pathspec entry: blank, option-shaped, control-bearing or
-/// traversing out of the repository.
+/// Reject an unusable pathspec entry: blank, option-shaped, pathspec magic or
+/// glob-bearing, control-bearing, or traversing out of the repository.
 fn validate_path(path: &str) -> Result<(), GitError> {
     if path.is_empty() {
         return Err(GitError::EmptyPath);
@@ -947,6 +970,8 @@ fn validate_path(path: &str) -> Result<(), GitError> {
     let unsafe_path = path.starts_with('-')
         || path.starts_with('/')
         || path.starts_with('\\')
+        || path.starts_with(':')
+        || path.contains(['*', '?', '['])
         || path.contains("..")
         || path.chars().any(char::is_control);
     if unsafe_path {
@@ -1492,6 +1517,60 @@ mod tests {
             Err(GitError::InvalidCommitSha(
                 "DEADBEEF0123456789ABCDEF0123456789ABCDEF0".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn verify_commit_uses_end_of_options_and_rejects_unsafe_shas() {
+        let invocation = GitInvocation::new()
+            .verify_commit("deadbeef")
+            .expect("verify commit");
+        assert_eq!(
+            args(&invocation),
+            [
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                "deadbeef^{commit}",
+            ]
+        );
+        assert_eq!(
+            GitInvocation::new().verify_commit("HEAD~1"),
+            Err(GitError::InvalidCommitSha("HEAD~1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn pathspec_magic_and_globs_are_rejected() {
+        for path in [
+            "connections/*",
+            "connections/a?.json",
+            "connections/[ab].json",
+            ":(glob)**",
+        ] {
+            assert_eq!(
+                GitInvocation::new().cat_file_exists("deadbeef", path),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+            assert_eq!(
+                GitInvocation::new().checkout_commit_path("deadbeef", path),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+            assert_eq!(
+                GitInvocation::new().remove_path(path),
+                Err(GitError::InvalidArgument(path.to_owned())),
+                "path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_tree_reset_head_restores_the_index_and_worktree() {
+        assert_eq!(
+            args(&GitInvocation::new().read_tree_reset_head()),
+            ["read-tree", "--reset", "-u", "HEAD"]
         );
     }
 
