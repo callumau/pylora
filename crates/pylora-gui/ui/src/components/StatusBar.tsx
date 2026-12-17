@@ -11,7 +11,15 @@ function NoticeIcon({ tone }: { tone: NoticeDto['tone'] }) {
   return <Circle size={12} />
 }
 
-export default function StatusBar({ notice, busy }: { notice: NoticeDto; busy: boolean }) {
+export default function StatusBar({
+  notice,
+  busy,
+  onBack,
+}: {
+  notice: NoticeDto
+  busy: boolean
+  onBack?: () => void
+}) {
   const { snapshot, openPalette } = useWorkspace()
   const vault = snapshot.activeVault
 
@@ -47,15 +55,28 @@ export default function StatusBar({ notice, busy }: { notice: NoticeDto; busy: b
           <Kbd>Ctrl K</Kbd>
           Search
         </button>
-        <span className="flex items-center gap-1.5">
-          <Kbd>j</Kbd>
-          <Kbd>k</Kbd>
-          Navigate
-        </span>
-        <span className="flex items-center gap-1.5">
-          <Kbd>Enter</Kbd>
-          Launch
-        </span>
+        {onBack ? (
+          <button
+            type="button"
+            onClick={onBack}
+            className="flex items-center gap-1.5 rounded px-1 hover:text-[var(--text-primary)]"
+          >
+            <Kbd>Esc</Kbd>
+            Back
+          </button>
+        ) : (
+          <>
+            <span className="flex items-center gap-1.5">
+              <Kbd>j</Kbd>
+              <Kbd>k</Kbd>
+              Navigate
+            </span>
+            <span className="flex items-center gap-1.5">
+              <Kbd>Enter</Kbd>
+              Launch
+            </span>
+          </>
+        )}
       </div>
     </footer>
   )

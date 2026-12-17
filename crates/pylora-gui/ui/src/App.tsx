@@ -892,7 +892,17 @@ export default function App() {
               </>
             )}
           </div>
-          <StatusBar notice={notice} busy={pending > 0} />
+          <StatusBar
+            notice={notice}
+            busy={pending > 0}
+            onBack={
+              settingsOpen
+                ? () => setSettingsOpen(false)
+                : mainPane !== 'connections'
+                  ? () => setMainPane('connections')
+                  : undefined
+            }
+          />
           <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
           <ConnectionModal editor={connectionEditor} onClose={() => setConnectionEditor(null)} />
           <VaultModals modal={vaultModal} onClose={() => setVaultModal(null)} />
