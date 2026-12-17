@@ -1730,10 +1730,12 @@ impl AppState {
     /// Returns `true` only when the target vault actually became active.
     fn activate_vault(&mut self, vault_root: PathBuf, key: Option<VaultMasterKey>) -> bool {
         if vault_root.as_os_str().is_empty() {
+            self.wipe_decrypted_state();
             self.status = StatusMessage::error("Cannot switch vault: its root is unknown");
             return false;
         }
         if !vault_root.join("vault.json").is_file() {
+            self.wipe_decrypted_state();
             self.status = StatusMessage::error(format!(
                 "Cannot switch vault: {} has no vault.json manifest",
                 vault_root.display()
@@ -1742,20 +1744,15 @@ impl AppState {
             return false;
         }
         let Some(store) = self.overlay_store.clone() else {
+            self.wipe_decrypted_state();
             self.status =
                 StatusMessage::error("Cannot switch vault: no local overlay store is configured");
             return false;
         };
 
         // Drop the key first: the old VMK must never outlive the switch.
-        self.unlocked_key = None;
-        self.locked = false;
+        self.wipe_decrypted_state();
         self.keychain_passphrase = false;
-        self.folders.clear();
-        self.connections.clear();
-        self.identities.clear();
-        self.overlay = LocalOverlay::default();
-        self.notifications.clear();
         self.sessions.clear();
         self.sessions_error = None;
         self.git_history.clear();
@@ -1833,9 +1830,7 @@ impl AppState {
                         .and_then(|()| self.reload_overlay())
                         .and_then(|()| self.reload_notifications())
                     {
-                        self.unlocked_key = None;
-                        self.locked = true;
-                        self.notifications.clear();
+                        self.wipe_decrypted_state();
                         self.status =
                             StatusMessage::error(format!("Cannot read the new vault: {error}"));
                         return false;
@@ -1861,6 +1856,7 @@ impl AppState {
                 true
             }
             Err(error) => {
+                self.wipe_decrypted_state();
                 self.refresh_vaults();
                 self.status = StatusMessage::error(format!("Cannot switch vault: {error}"));
                 false
@@ -6032,8 +6028,7 @@ impl AppState {
                 Ok(())
             }
             Err(error) => {
-                self.unlocked_key = None;
-                self.locked = true;
+                self.wipe_decrypted_state();
                 Err(error)
             }
         }
@@ -6415,6 +6410,23 @@ impl AppState {
         }
     }
 
+    /// Drop the unwrapped VMK and every decrypted vault copy from memory.
+    ///
+    /// Leaves the vault locked, so a failed unlock or vault switch can never
+    /// expose a partially reloaded catalog, overlay or notification history.
+    fn wipe_decrypted_state(&mut self) {
+        self.unlocked_key = None;
+        self.locked = true;
+        self.connections.clear();
+        self.folders.clear();
+        self.identities.clear();
+        self.overlay = LocalOverlay {
+            vault_id: self.active_vault.id,
+            ..LocalOverlay::default()
+        };
+        self.notifications.clear();
+    }
+
     /// Lock the vault, wiping the unwrapped VMK and decrypted catalog.
     ///
     /// A plaintext vault cannot be locked: there is no key to drop, so locking
@@ -6433,23 +6445,14 @@ impl AppState {
             self.locked_folder_count = self.folders.len();
             self.locked_connection_count = self.connections.len();
         }
-        self.locked = true;
         // Drop the VMK (zeroizing on drop) and every decrypted copy with it;
         // `submit_unlock` reloads the catalog from disk after the wipe.
-        self.unlocked_key = None;
+        self.wipe_decrypted_state();
         self.unlock_dialog = None;
         self.connection_form = None;
         self.identity_form = None;
         self.identity_override = None;
         self.encryption.reset();
-        self.connections.clear();
-        self.folders.clear();
-        self.identities.clear();
-        self.overlay = LocalOverlay {
-            vault_id: self.active_vault.id,
-            ..LocalOverlay::default()
-        };
-        self.notifications.clear();
         self.sessions.clear();
         self.git_history.clear();
         self.git_scope = GitHistoryScope::default();
@@ -6738,6 +6741,58 @@ impl AppState {
     /// Git working-tree handle for the bound vault.
     fn git_repo(&self) -> Result<GitRepo, String> {
         GitRepo::open(&self.vault_root).map_err(|error| format!("Git unavailable: {error}"))
+    }
+
+    /// Reject a restore/revert whose target commit downgrades encryption or
+    /// belongs to a different vault, before the working tree is mutated.
+    ///
+    /// Only encrypted (locally pinned) vaults are checked: their target
+    /// `vault.json` must remain encrypted and carry the pinned `vault_id`.
+    fn validate_commit_manifest_not_downgrade(
+        &self,
+        git: &GitRepo,
+        hash: &str,
+    ) -> Result<(), String> {
+        let Some(pin) = self
+            .vault_registry
+            .as_ref()
+            .and_then(|registry| registry.pin_for(&self.vault_root))
+            .filter(|pin| pin.encrypted)
+        else {
+            return Ok(());
+        };
+        let valid_sha =
+            (7..=40).contains(&hash.len()) && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !valid_sha {
+            return Err(format!("invalid commit SHA: {hash}"));
+        }
+        let short = short_commit(hash);
+        let spec = format!("{hash}:vault.json");
+        let output = Command::new("git")
+            .current_dir(git.root())
+            .args(["--no-pager", "show", &spec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|error| format!("cannot inspect commit {short}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cannot inspect commit {short}: vault.json is missing or unreadable"
+            ));
+        }
+        let manifest: VaultManifest = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("cannot parse vault.json at {short}: {error}"))?;
+        if !manifest.encrypted {
+            return Err(format!(
+                "refusing encryption downgrade: commit {short} has an unencrypted vault.json"
+            ));
+        }
+        if manifest.vault_id != pin.vault_id {
+            return Err(format!(
+                "refusing vault mismatch: commit {short} belongs to vault {}, not {}",
+                manifest.vault_id, pin.vault_id
+            ));
+        }
+        Ok(())
     }
 
     /// Git handle carrying this vault's saved SSH auth (from the local
@@ -7446,6 +7501,7 @@ impl AppState {
         }
         let short = short_commit(hash);
         let result = self.git_repo().and_then(|git| {
+            self.validate_commit_manifest_not_downgrade(&git, hash)?;
             git.revert_commit(hash).map_err(|error| match error {
                 GitError::RevertFailed { stderr, .. } => format!(
                     "Cannot revert {short}: the revert conflicted and was aborted — {}",
@@ -7489,6 +7545,7 @@ impl AppState {
         }
         let short = short_commit(hash);
         let result = self.git_repo().and_then(|git| {
+            self.validate_commit_manifest_not_downgrade(&git, hash)?;
             git.restore_tree_to_commit(hash, &format!("Restore vault to {short}"))
                 .map_err(|error| error.to_string())
         });
@@ -18242,6 +18299,109 @@ mod tests {
             state.notifications[0].details.as_deref(),
             Some("persisted only on encrypted disk")
         );
+    }
+
+    #[test]
+    fn failed_unlock_wipes_decrypted_state_and_snapshot_exposes_no_vault_identities() {
+        let temp = TempDir::new("failed-unlock-wipe");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+
+        // Seed a sealed identity so reload_catalog decrypts it before the
+        // notification reload fails partway through the unlock.
+        let repository = VaultRepository::open(&vault_root).expect("open vault");
+        let vmk = repository
+            .unlock_with_password(&password)
+            .expect("unlock repository");
+        let identity = IdentityEntry {
+            id: Uuid::new_v4(),
+            name: "ops-identity".to_owned(),
+            auth_method: pylora_core::IdentityAuthMethod::SshAgent,
+            share_bindings: true,
+            username: Some(FieldValue::Text("ops".to_owned())),
+            secret_ref: Some(SecretRef::SshAgent("pylora/ops".to_owned())),
+            identity_file: None,
+            custom_fields: BTreeMap::new(),
+        };
+        repository
+            .save_identity(&identity, Some(&vmk))
+            .expect("save sealed identity");
+
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let vault_id = state.active_vault.id;
+        std::fs::create_dir_all(store.base_dir()).expect("notification dir");
+        std::fs::write(
+            NotificationStore::new(store.base_dir()).encrypted_path(vault_id),
+            "not a valid encrypted notification envelope",
+        )
+        .expect("corrupt notification history");
+
+        let error = state
+            .unlock_with_password(SecretString::from(password.expose_secret()))
+            .expect_err("corrupt notification history must fail the unlock");
+        assert!(error.contains("notification"), "{error}");
+        assert!(state.locked);
+        assert!(state.unlocked_key.is_none());
+        assert!(state.connections.is_empty());
+        assert!(state.folders.is_empty());
+        assert!(state.identities.is_empty());
+        assert!(state.notifications.is_empty());
+
+        let snapshot = crate::ipc::snapshot(&state);
+        assert!(snapshot.active_vault.locked);
+        assert!(snapshot.connections.is_empty());
+        assert!(snapshot.folders.is_empty());
+        assert!(snapshot.identities.vault_identities.is_empty());
+        assert!(snapshot.notifications.is_empty());
+
+        // Defense-in-depth: a manually re-filled locked state still never
+        // serializes vault identities through the IPC DTO.
+        state.identities.push(identity);
+        let snapshot = crate::ipc::snapshot(&state);
+        assert!(snapshot.identities.vault_identities.is_empty());
+    }
+
+    #[test]
+    fn restore_to_unencrypted_commit_is_rejected_without_downgrade() {
+        let temp = TempDir::new("restore-downgrade");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let unencrypted = state.git_history[0].hash.clone();
+
+        let password = "correct horse battery";
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(&mut state, EncryptionField::Confirm, password);
+        state.submit_vault_encryption();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.vault_encrypted);
+
+        let head = state.git_history[0].hash.clone();
+        let history_before = state.git_history.len();
+        let manifest_before =
+            std::fs::read_to_string(vault_root.join("vault.json")).expect("read manifest");
+        let connections_before = state.connections.len();
+        assert!(
+            manifest_before.contains("\"encrypted\": true"),
+            "{manifest_before}"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+
+        state.restore_vault_to_commit(&unencrypted);
+
+        assert_eq!(state.status.tone, Tone::Error, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("downgrade"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(state.git_history.len(), history_before);
+        assert_eq!(state.git_history[0].hash, head);
+        assert_eq!(state.connections.len(), connections_before);
+        assert_eq!(
+            std::fs::read_to_string(vault_root.join("vault.json")).expect("manifest"),
+            manifest_before
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
     }
 
     #[test]
