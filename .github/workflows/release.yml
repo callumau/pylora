@@ -27,6 +27,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   prepare:
@@ -154,6 +155,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: crates/pylora-gui/ui/package-lock.json
 
       - name: Install and build the Tauri v2 frontend
         run: |
@@ -191,6 +194,7 @@ jobs:
 
       - name: Build native Tauri v2 application bundles
         working-directory: crates/pylora-gui
+        shell: bash
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -199,6 +203,9 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
           npx --yes @tauri-apps/cli@^2 build --config tauri.bundle.conf.json --target ${{ matrix.rust_target }} -- --locked
 
       - name: Package portable archive & collect native bundles (Unix)
