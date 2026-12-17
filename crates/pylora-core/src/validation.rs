@@ -19,17 +19,21 @@ const SHELL_METACHARACTERS: &[char] =
 ///
 /// A plaintext [`FieldValue::Text`] under such a name would put a password or
 /// token into Git, so only a [`FieldValue::SecretRef`] may be used there.
-const SECRET_FIELD_KEYWORDS: [&str; 10] = [
+const SECRET_FIELD_KEYWORDS: [&str; 14] = [
+    "private_key",
+    "api_key",
+    "ssh_key",
+    "secret",
     "password",
     "passwd",
-    "secret",
-    "token",
     "passphrase",
-    "private_key",
-    "private key",
-    "api_key",
-    "apikey",
+    "token",
     "credential",
+    "pwd",
+    "pin",
+    "auth",
+    "bearer",
+    "apikey",
 ];
 
 /// Validation failure for a vault field.
@@ -279,10 +283,10 @@ pub fn validate_identity_custom_field(
         return Err(ValidationError::ControlCharacter { field });
     }
     if matches!(value, FieldValue::Text(_)) {
-        let lowered = name.to_ascii_lowercase();
+        let normalized = normalize_field_name(name);
         if SECRET_FIELD_KEYWORDS
             .iter()
-            .any(|keyword| lowered.contains(keyword))
+            .any(|keyword| normalized.contains(keyword))
         {
             return Err(ValidationError::PlaintextSecret {
                 name: name.to_owned(),
@@ -290,6 +294,19 @@ pub fn validate_identity_custom_field(
         }
     }
     Ok(())
+}
+
+/// Lowercase a field name and collapse separators to underscores.
+fn normalize_field_name(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character == '-' || character == '.' || character.is_whitespace() {
+                '_'
+            } else {
+                character.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 fn validate_jump_hop(hop: &str) -> Result<(), ValidationError> {
@@ -639,6 +656,34 @@ mod tests {
                 field: "custom_field"
             })
         );
+    }
+
+    #[test]
+    fn identity_custom_field_names_are_normalized_for_secret_checks() {
+        let plaintext = FieldValue::Text("hunter2".to_owned());
+        for name in [
+            "private-key",
+            "api-key",
+            "ssh-key",
+            "auth-token",
+            "private.key",
+            "api key",
+        ] {
+            assert_eq!(
+                validate_identity_custom_field(name, &plaintext),
+                Err(ValidationError::PlaintextSecret {
+                    name: name.to_owned()
+                }),
+                "field {name} must reject plaintext"
+            );
+        }
+        for name in ["region", "department"] {
+            assert_eq!(
+                validate_identity_custom_field(name, &plaintext),
+                Ok(()),
+                "field {name} must accept plaintext"
+            );
+        }
     }
 
     #[test]
