@@ -145,6 +145,14 @@ impl StatusMessage {
         }
     }
 
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Idle,
+            details: None,
+        }
+    }
+
     pub(crate) fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -7162,11 +7170,16 @@ impl AppState {
         }
     }
 
+    /// Relative entity path of one connection in this vault's at-rest format.
+    fn connection_rel_path(&self, id: Uuid) -> String {
+        let extension = if self.vault_encrypted { "enc" } else { "json" };
+        format!("connections/{id}.{extension}")
+    }
+
     /// Relative entity path of the selected connection, if one is selected.
     fn selected_connection_rel_path(&self) -> Option<String> {
         let id = self.selected?;
-        let extension = if self.vault_encrypted { "enc" } else { "json" };
-        Some(format!("connections/{id}.{extension}"))
+        Some(self.connection_rel_path(id))
     }
 
     /// Read the commits that touched the selected connection's entity file.
@@ -7463,6 +7476,92 @@ impl AppState {
             Err(message) => {
                 self.refresh_git();
                 self.report_git_sync(StatusMessage::error(message));
+            }
+        }
+    }
+
+    /// Restore the entire vault to the tree at `hash` as a new commit.
+    pub fn restore_vault_to_commit(&mut self, hash: &str) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Vault is locked — unlock it before restoring a commit");
+            return;
+        }
+        let short = short_commit(hash);
+        let result = self.git_repo().and_then(|git| {
+            git.restore_tree_to_commit(hash, &format!("Restore vault to {short}"))
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(true) => {
+                self.expanded_commit_hash = None;
+                self.expanded_commit_files.clear();
+                self.refresh_git();
+                match self.reload_catalog() {
+                    Ok(()) => self.report_git_sync(StatusMessage::success(format!(
+                        "Restored vault to {short}"
+                    ))),
+                    Err(error) => self.report_git_sync(StatusMessage::warning(format!(
+                        "Restored vault to {short} — unlock the vault to reload it: {error}"
+                    ))),
+                }
+            }
+            Ok(false) => {
+                self.report_git_sync(StatusMessage::info(format!(
+                    "Vault already matches {short}"
+                )));
+            }
+            Err(error) => {
+                self.refresh_git();
+                self.report_git_sync(StatusMessage::error(format!("Restore failed: {error}")));
+            }
+        }
+    }
+
+    /// Restore one connection entity to its state at `hash` as a new commit.
+    pub fn restore_connection_to_commit(&mut self, id: Uuid, hash: &str) {
+        if self.locked {
+            self.status =
+                StatusMessage::error("Vault is locked — unlock it before restoring a commit");
+            return;
+        }
+        let label = self
+            .connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .map_or_else(|| id.to_string(), |connection| connection.name.clone());
+        let short = short_commit(hash);
+        let rel_path = self.connection_rel_path(id);
+        let result = self.git_repo().and_then(|git| {
+            git.restore_path_to_commit(
+                hash,
+                &rel_path,
+                &format!("Restore connection {label} to {short}"),
+            )
+            .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(true) => {
+                self.expanded_commit_hash = None;
+                self.expanded_commit_files.clear();
+                self.refresh_git();
+                match self.reload_catalog() {
+                    Ok(()) => self.report_git_sync(StatusMessage::success(format!(
+                        "Restored {label} to {short}"
+                    ))),
+                    Err(error) => self.report_git_sync(StatusMessage::warning(format!(
+                        "Restored {label} to {short} — unlock the vault to reload it: {error}"
+                    ))),
+                }
+            }
+            Ok(false) => {
+                self.report_git_sync(StatusMessage::info(format!(
+                    "{label} already matches {short}"
+                )));
+            }
+            Err(error) => {
+                self.refresh_git();
+                self.report_git_sync(StatusMessage::error(format!("Restore failed: {error}")));
             }
         }
     }
@@ -14157,6 +14256,186 @@ mod tests {
         let reloaded = AppState::load_from_paths(vault_root, store);
         assert_eq!(reloaded.connections.len(), 6);
         assert!(reloaded.connections.iter().any(|conn| conn.id == target));
+    }
+
+    #[test]
+    fn restore_vault_to_commit_restores_the_whole_tree_and_noops_at_head() {
+        let temp = TempDir::new("restore-vault");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+        let initial = state.git_history[0].hash.clone();
+
+        let target = state
+            .connections
+            .iter()
+            .find(|conn| conn.name == "staging-web")
+            .expect("staging-web")
+            .id;
+        state.select_connection(target);
+        state.request_delete_selected_connection();
+        state.confirm_pending_action();
+        assert_eq!(state.connections.len(), 5);
+        assert!(!state.connections.iter().any(|conn| conn.id == target));
+
+        let short_initial = short_commit(&initial);
+        let history_before = state.git_history.len();
+        state.restore_vault_to_commit(&initial);
+
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(
+            state.status.text,
+            format!("Restored vault to {short_initial}")
+        );
+        assert_eq!(state.connections.len(), 6);
+        assert!(state.connections.iter().any(|conn| conn.id == target));
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+        assert_eq!(state.git_history.len(), history_before + 1);
+        assert_eq!(
+            state.git_history[0].subject,
+            format!("Restore vault to {short_initial}")
+        );
+
+        let head = state.git_history[0].hash.clone();
+        let history_before = state.git_history.len();
+        state.restore_vault_to_commit(&head);
+        assert_eq!(state.status.tone, Tone::Idle, "{}", state.status.text);
+        assert_eq!(
+            state.status.text,
+            format!("Vault already matches {}", short_commit(&head))
+        );
+        assert_eq!(state.git_history.len(), history_before);
+
+        state.restore_vault_to_commit("not-a-sha");
+        assert_eq!(state.status.tone, Tone::Error);
+        assert!(
+            state.status.text.starts_with("Restore failed:"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(
+            AppState::load_from_paths(vault_root, store)
+                .connections
+                .len(),
+            6
+        );
+    }
+
+    #[test]
+    fn restore_connection_to_commit_only_restores_that_entity() {
+        let temp = TempDir::new("restore-connection");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let initial = state.git_history[0].hash.clone();
+
+        let target = connection(&state, "staging-web").clone();
+        let other = connection(&state, "prod-bastion-1").clone();
+        let mut target_renamed = target.clone();
+        target_renamed.name = "staging-web-renamed".to_owned();
+        state
+            .persist_connection(&target_renamed, "vault: update staging-web")
+            .expect("update target");
+        let mut other_changed = other.clone();
+        other_changed.name = "prod-bastion-renamed".to_owned();
+        state
+            .persist_connection(&other_changed, "vault: update prod-bastion-1")
+            .expect("update other");
+
+        let short_initial = short_commit(&initial);
+        state.restore_connection_to_commit(target.id, &initial);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(
+            state.status.text,
+            format!("Restored staging-web-renamed to {short_initial}")
+        );
+        assert_eq!(
+            state
+                .connections
+                .iter()
+                .find(|conn| conn.id == target.id)
+                .map(|conn| conn.name.as_str()),
+            Some("staging-web")
+        );
+        assert!(
+            state
+                .connections
+                .iter()
+                .any(|conn| conn.id == other.id && conn.name == "prod-bastion-renamed"),
+            "other connections must be untouched"
+        );
+        assert_eq!(
+            state.git_history[0].subject,
+            format!("Restore connection staging-web-renamed to {short_initial}")
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+
+        let history_before = state.git_history.len();
+        state.restore_connection_to_commit(target.id, &initial);
+        assert_eq!(state.status.tone, Tone::Idle, "{}", state.status.text);
+        assert_eq!(
+            state.status.text,
+            format!("staging-web already matches {short_initial}")
+        );
+        assert_eq!(state.git_history.len(), history_before);
+
+        // A deleted connection restores by id and reloads into the catalog.
+        state.delete_connection(target.id);
+        assert!(!state.connections.iter().any(|conn| conn.id == target.id));
+        state.restore_connection_to_commit(target.id, &initial);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert_eq!(
+            state.status.text,
+            format!("Restored {} to {short_initial}", target.id)
+        );
+        assert!(
+            state
+                .connections
+                .iter()
+                .any(|conn| conn.id == target.id && conn.name == "staging-web")
+        );
+        assert!(
+            state
+                .connections
+                .iter()
+                .any(|conn| conn.id == other.id && conn.name == "prod-bastion-renamed")
+        );
+    }
+
+    #[test]
+    fn restore_connection_to_commit_uses_the_encrypted_entity_path() {
+        let temp = TempDir::new("restore-encrypted");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(vault_root.clone(), store);
+        state.open_unlock_dialog();
+        type_text(&mut state, password.expose_secret());
+        state.dialog_key("enter", None, false);
+        assert!(!state.locked, "{}", state.status.text);
+
+        let initial = state.git_history[0].hash.clone();
+        let sealed = connection(&state, "team-gateway").clone();
+        let mut updated = sealed.clone();
+        updated.host = "changed.team.example.com".to_owned();
+        state
+            .save_connection_entry(&updated)
+            .expect("update sealed connection");
+
+        state.restore_connection_to_commit(sealed.id, &initial);
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        let restored = connection(&state, "team-gateway");
+        assert_eq!(restored.host, "gateway.team.example.com");
+        assert!(
+            vault_root
+                .join("connections")
+                .join(format!("{}.enc", sealed.id))
+                .is_file()
+        );
+        assert!(
+            !vault_root
+                .join("connections")
+                .join(format!("{}.json", sealed.id))
+                .exists()
+        );
     }
 
     #[test]

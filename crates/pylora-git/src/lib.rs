@@ -407,6 +407,78 @@ impl GitInvocation {
             .with_args(["revert".to_owned(), "--abort".to_owned()])
     }
 
+    /// `git read-tree --reset -u <sha>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits.
+    pub fn read_tree_reset(&self, sha: &str) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        Ok(self
+            .clone()
+            .with_args(["read-tree", "--reset", "-u", sha].map(str::to_owned)))
+    }
+
+    /// `git diff --cached --quiet`
+    #[must_use]
+    pub fn diff_cached_quiet(&self) -> Self {
+        self.clone()
+            .with_args(["diff", "--cached", "--quiet"].map(str::to_owned))
+    }
+
+    /// `git cat-file -e <sha>:<path>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits, [`GitError::EmptyPath`] for an empty path and
+    /// [`GitError::InvalidArgument`] for an unsafe path.
+    pub fn cat_file_exists(&self, sha: &str, path: &str) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        validate_path(path)?;
+        Ok(self.clone().with_args([
+            "cat-file".to_owned(),
+            "-e".to_owned(),
+            format!("{sha}:{path}"),
+        ]))
+    }
+
+    /// `git checkout <sha> -- <path>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::InvalidCommitSha`] when `sha` is not 7–40 ASCII hex
+    /// digits, [`GitError::EmptyPath`] for an empty path and
+    /// [`GitError::InvalidArgument`] for an unsafe path.
+    pub fn checkout_commit_path(&self, sha: &str, path: &str) -> Result<Self, GitError> {
+        validate_commit_sha(sha)?;
+        validate_path(path)?;
+        Ok(self.clone().with_args([
+            "checkout".to_owned(),
+            sha.to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            path.to_owned(),
+        ]))
+    }
+
+    /// `git rm -f --ignore-unmatch -- <path>`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::EmptyPath`] for an empty path and
+    /// [`GitError::InvalidArgument`] for an unsafe path.
+    pub fn remove_path(&self, path: &str) -> Result<Self, GitError> {
+        validate_path(path)?;
+        Ok(self.clone().with_args([
+            "rm".to_owned(),
+            "-f".to_owned(),
+            "--ignore-unmatch".to_owned(),
+            PATHSPEC_SEPARATOR.to_owned(),
+            path.to_owned(),
+        ]))
+    }
+
     /// `git fetch -- <remote>`
     ///
     /// # Errors
@@ -872,8 +944,11 @@ fn validate_path(path: &str) -> Result<(), GitError> {
     if path.is_empty() {
         return Err(GitError::EmptyPath);
     }
-    let unsafe_path =
-        path.starts_with('-') || path.contains("..") || path.chars().any(char::is_control);
+    let unsafe_path = path.starts_with('-')
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains("..")
+        || path.chars().any(char::is_control);
     if unsafe_path {
         return Err(GitError::InvalidArgument(path.to_owned()));
     }
