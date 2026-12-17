@@ -327,7 +327,11 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
           }}
         >
           <LockKeyhole size={15} className="text-[var(--text-muted)]" />
-          {vault.encrypted ? 'Lock Vault' : 'Encrypt Vault'}
+          {vault.active && snapshot.activeVault.locked
+            ? 'Unlock Vault…'
+            : vault.encrypted
+              ? 'Lock Vault'
+              : 'Encrypt Vault'}
         </ContextMenu.Item>
       </ContextMenu.Content>
     </ContextMenu.Portal>

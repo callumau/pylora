@@ -840,7 +840,10 @@ export default function App() {
       setSettingsOpen(false)
       setMainPane('serial-ports')
     },
-    showConnectionCatalog: () => setMainPane('connections'),
+    showConnectionCatalog: () => {
+      setSettingsOpen(false)
+      setMainPane('connections')
+    },
     openVaultModal: kind => setVaultModal(kind),
     openBulkSshProbe: scope => setBulkSshProbeScope(scope),
     openTour: () => {
@@ -848,7 +851,11 @@ export default function App() {
     },
     confirm: options => setConfirmState(options),
     inspectorTab,
-    openInspectorTab: setInspectorTab,
+    openInspectorTab: tab => {
+      setSettingsOpen(false)
+      setMainPane('connections')
+      setInspectorTab(tab)
+    },
   }
 
   return (

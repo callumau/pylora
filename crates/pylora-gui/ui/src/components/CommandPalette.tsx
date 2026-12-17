@@ -42,6 +42,7 @@ export default function CommandPalette({
   const {
     snapshot,
     run,
+    notify,
     launchConnection,
     openConnectionEditor,
     openSettings,
@@ -49,6 +50,7 @@ export default function CommandPalette({
     openIdentities,
     openTour,
     openInspectorTab,
+    showConnectionCatalog,
   } = useWorkspace()
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
@@ -73,6 +75,18 @@ export default function CommandPalette({
       },
     }))
 
+    const runWithToast = (promise: Promise<typeof snapshot>) => {
+      void run(promise).then(result => {
+        if (result?.notice.message) {
+          notify(result.notice.message, result.notice.tone)
+        }
+      })
+    }
+
+    const hasSelectedConnection =
+      !snapshot.selection.showDiscoveredFolder &&
+      snapshot.connections.some(c => c.id === snapshot.selection.connectionId)
+
     const folderEntries: PaletteEntry[] = snapshot.folders.map(folder => ({
       id: `folder:${folder.id}`,
       group: 'Folders',
@@ -81,6 +95,7 @@ export default function CommandPalette({
       icon: <Folder size={15} />,
       haystack: folder.name,
       action: () => {
+        showConnectionCatalog()
         void run(api.selectFolder(folder.id))
       },
     }))
@@ -129,7 +144,7 @@ export default function CommandPalette({
             } else {
               openVaultModal('unlock')
             }
-          } else if (snapshot.activeVault.encrypted) void run(api.lockVault())
+          } else if (snapshot.activeVault.encrypted) runWithToast(api.lockVault())
           else openVaultModal('encrypt')
         },
       },
@@ -141,7 +156,7 @@ export default function CommandPalette({
         icon: <Download size={15} />,
         haystack: 'git pull fetch sync origin',
         action: () => {
-          void run(api.gitPull())
+          runWithToast(api.gitPull())
         },
       },
       {
@@ -152,7 +167,7 @@ export default function CommandPalette({
         icon: <GitBranch size={15} />,
         haystack: 'git push sync origin',
         action: () => {
-          void run(api.gitPush())
+          runWithToast(api.gitPush())
         },
       },
       {
@@ -163,17 +178,25 @@ export default function CommandPalette({
         icon: <RefreshCcw size={15} />,
         haystack: 'git sync now pull push origin refresh',
         action: () => {
-          void run(api.gitSyncNow())
+          runWithToast(api.gitSyncNow())
         },
       },
       {
         id: 'action:git-history',
         group: 'Actions',
         title: 'Git History',
-        subtitle: 'Open the inspector Git tab',
+        subtitle: hasSelectedConnection
+          ? 'Open the inspector Git tab for the selected connection'
+          : 'Open vault Git history',
         icon: <History size={15} />,
         haystack: 'git history commits diff revert',
-        action: () => openInspectorTab('git'),
+        action: () => {
+          if (hasSelectedConnection) {
+            openInspectorTab('git')
+          } else {
+            openVaultModal('vault-git')
+          }
+        },
       },
       {
         id: 'action:identities',
@@ -192,7 +215,7 @@ export default function CommandPalette({
         icon: <ShieldCheck size={15} />,
         haystack: 'probe providers secrets onepassword keychain ssh agent refresh',
         action: () => {
-          void run(api.probeProviders())
+          runWithToast(api.probeProviders())
         },
       },
       {
@@ -257,6 +280,7 @@ export default function CommandPalette({
         icon: <Radar size={15} />,
         haystack: 'discovered ssh config hosts import',
         action: () => {
+          showConnectionCatalog()
           void run(api.selectDiscoveredFolder())
         },
       },
@@ -276,6 +300,7 @@ export default function CommandPalette({
     snapshot,
     query,
     run,
+    notify,
     launchConnection,
     openConnectionEditor,
     openSettings,
@@ -283,6 +308,7 @@ export default function CommandPalette({
     openIdentities,
     openTour,
     openInspectorTab,
+    showConnectionCatalog,
   ])
 
   useEffect(() => {
@@ -297,7 +323,12 @@ export default function CommandPalette({
   const execute = (entry: PaletteEntry | undefined) => {
     if (!entry) return
     onOpenChange(false)
-    entry.action()
+    // Defer the action until after Radix Dialog finishes closing so opening
+    // another Dialog (e.g. Vault Git History, Settings, New Connection) does
+    // not race with the palette's focus/pointer-events cleanup.
+    window.setTimeout(() => {
+      entry.action()
+    }, 0)
   }
 
   let lastGroup: PaletteEntry['group'] | null = null
