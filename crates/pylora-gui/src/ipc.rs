@@ -985,7 +985,11 @@ fn snapshot(state: &AppState) -> AppSnapshot {
             tone: tone_id(state.status.tone).to_owned(),
             details: state.status.details.clone(),
         },
-        notifications: state.notifications.iter().map(notification_dto).collect(),
+        notifications: if state.vault_encrypted && (state.locked || state.unlocked_key.is_none()) {
+            Vec::new()
+        } else {
+            state.notifications.iter().map(notification_dto).collect()
+        },
         probing_connection_id: state.probing_connection_id.map(|id| id.to_string()),
         current_os_user: current_os_user(),
         tour: TourDto {

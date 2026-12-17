@@ -1037,7 +1037,7 @@ pub struct AppState {
     /// Open vault-password modal, if any.
     pub unlock_dialog: Option<UnlockDialogState>,
     /// Unwrapped VMK held while an encrypted vault is unlocked.
-    unlocked_key: Option<UnlockedKey>,
+    pub(crate) unlocked_key: Option<UnlockedKey>,
     pub status: StatusMessage,
     /// Connection whose SSH cipher probe is running off-thread, if any.
     pub probing_connection_id: Option<Uuid>,
@@ -6007,13 +6007,13 @@ impl AppState {
     /// overlay, Git state and sessions, and clear the lock flag only on success.
     fn apply_unlocked_vmk(&mut self, key: VaultMasterKey) -> Result<(), String> {
         self.unlocked_key = Some(UnlockedKey::new(key));
+        self.locked = false;
         match self
             .reload_catalog()
             .and_then(|()| self.reload_overlay())
             .and_then(|()| self.reload_notifications())
         {
             Ok(()) => {
-                self.locked = false;
                 self.locked_folder_count = 0;
                 self.locked_connection_count = 0;
                 self.unlock_dialog = None;
@@ -6025,6 +6025,7 @@ impl AppState {
             }
             Err(error) => {
                 self.unlocked_key = None;
+                self.locked = true;
                 Err(error)
             }
         }
@@ -7001,7 +7002,7 @@ impl AppState {
 
     /// Reload this vault's notification history from its local store.
     fn reload_notifications(&mut self) -> Result<(), String> {
-        if self.locked || (self.vault_encrypted && self.unlocked_key.is_none()) {
+        if self.vault_encrypted && self.unlocked_key.is_none() {
             self.notifications.clear();
             return Ok(());
         }
@@ -7061,6 +7062,9 @@ impl AppState {
         message: String,
         details: Option<String>,
     ) {
+        if self.vault_encrypted && (self.locked || self.unlocked_key.is_none()) {
+            return;
+        }
         let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -10095,6 +10099,7 @@ impl AppState {
         };
         if let Some(key) = rotated_key {
             self.unlocked_key = Some(UnlockedKey::new(key));
+            self.persist_notifications()?;
         }
         let message = if rotate_vmk {
             format!("vault: remove recipient {recipient_id} and rotate vault key")
@@ -17921,5 +17926,64 @@ mod tests {
             state.status.text
         );
         assert!(state.launch_runtime_overrides.is_empty());
+    }
+
+    #[test]
+    fn notifications_survive_lock_and_unlock_of_encrypted_vault() {
+        let temp = TempDir::new("notifications-unlock");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        let password = "correct horse battery";
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(&mut state, EncryptionField::Confirm, password);
+        state.submit_vault_encryption();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.vault_encrypted);
+
+        state.record_notification(
+            NotificationTone::Info,
+            "encrypted notification".to_owned(),
+            Some("persisted only on encrypted disk".to_owned()),
+        );
+        assert_eq!(state.notifications.len(), 1);
+
+        state.lock_vault();
+        assert!(state.locked);
+        assert!(state.notifications.is_empty());
+
+        state.open_unlock_dialog();
+        type_text(&mut state, password);
+        state.dialog_key("enter", None, false);
+        assert!(!state.locked, "{}", state.status.text);
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].message, "encrypted notification");
+        assert_eq!(
+            state.notifications[0].details.as_deref(),
+            Some("persisted only on encrypted disk")
+        );
+    }
+
+    #[test]
+    fn record_notification_is_noop_while_encrypted_vault_is_locked() {
+        let temp = TempDir::new("notifications-locked");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        assert!(state.locked);
+        assert!(state.vault_encrypted);
+        state.record_notification(
+            NotificationTone::Error,
+            "must not be recorded".to_owned(),
+            None,
+        );
+        assert!(state.notifications.is_empty());
+
+        state
+            .unlock_with_password(SecretString::from(password.expose_secret()))
+            .expect("unlock");
+        assert!(!state.locked);
+        assert!(state.notifications.is_empty());
     }
 }
