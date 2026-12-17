@@ -6748,10 +6748,15 @@ impl AppState {
     ///
     /// Only encrypted (locally pinned) vaults are checked: their target
     /// `vault.json` must remain encrypted and carry the pinned `vault_id`.
+    ///
+    /// When `parent_commit` is true, the manifest of `hash`'s parent is checked
+    /// instead, because reverting `hash` restores the parent's state. A root
+    /// commit has no parent and is therefore rejected on an encrypted vault.
     fn validate_commit_manifest_not_downgrade(
         &self,
         git: &GitRepo,
         hash: &str,
+        parent_commit: bool,
     ) -> Result<(), String> {
         let Some(pin) = self
             .vault_registry
@@ -6767,7 +6772,24 @@ impl AppState {
             return Err(format!("invalid commit SHA: {hash}"));
         }
         let short = short_commit(hash);
-        let spec = format!("{hash}:vault.json");
+        let revision = if parent_commit {
+            let parent = format!("{hash}^");
+            let output = Command::new("git")
+                .current_dir(git.root())
+                .args(["rev-parse", "--verify", "--quiet", &parent])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|error| format!("cannot inspect commit {short}: {error}"))?;
+            if !output.status.success() || output.stdout.trim_ascii().is_empty() {
+                return Err(format!(
+                    "refusing encryption downgrade: commit {short} has no parent commit"
+                ));
+            }
+            parent
+        } else {
+            hash.to_owned()
+        };
+        let spec = format!("{revision}:vault.json");
         let output = Command::new("git")
             .current_dir(git.root())
             .args(["--no-pager", "show", &spec])
@@ -7501,7 +7523,7 @@ impl AppState {
         }
         let short = short_commit(hash);
         let result = self.git_repo().and_then(|git| {
-            self.validate_commit_manifest_not_downgrade(&git, hash)?;
+            self.validate_commit_manifest_not_downgrade(&git, hash, true)?;
             git.revert_commit(hash).map_err(|error| match error {
                 GitError::RevertFailed { stderr, .. } => format!(
                     "Cannot revert {short}: the revert conflicted and was aborted — {}",
@@ -7545,7 +7567,7 @@ impl AppState {
         }
         let short = short_commit(hash);
         let result = self.git_repo().and_then(|git| {
-            self.validate_commit_manifest_not_downgrade(&git, hash)?;
+            self.validate_commit_manifest_not_downgrade(&git, hash, false)?;
             git.restore_tree_to_commit(hash, &format!("Restore vault to {short}"))
                 .map_err(|error| error.to_string())
         });
@@ -18396,6 +18418,50 @@ mod tests {
         );
         assert_eq!(state.git_history.len(), history_before);
         assert_eq!(state.git_history[0].hash, head);
+        assert_eq!(state.connections.len(), connections_before);
+        assert_eq!(
+            std::fs::read_to_string(vault_root.join("vault.json")).expect("manifest"),
+            manifest_before
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+    }
+
+    #[test]
+    fn reverting_encryption_commit_is_rejected_without_downgrade() {
+        let temp = TempDir::new("revert-downgrade");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+
+        let password = "correct horse battery";
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(&mut state, EncryptionField::Confirm, password);
+        state.submit_vault_encryption();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.vault_encrypted);
+
+        let encryption_commit = state.git_history[0].hash.clone();
+        let history_before = state.git_history.len();
+        let manifest_before =
+            std::fs::read_to_string(vault_root.join("vault.json")).expect("read manifest");
+        let connections_before = state.connections.len();
+        assert!(
+            manifest_before.contains("\"encrypted\": true"),
+            "{manifest_before}"
+        );
+        assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+
+        state.request_revert_commit(encryption_commit.clone());
+        state.confirm_pending_action();
+
+        assert_eq!(state.status.tone, Tone::Error, "{}", state.status.text);
+        assert!(
+            state.status.text.contains("downgrade"),
+            "{}",
+            state.status.text
+        );
+        assert_eq!(state.git_history.len(), history_before);
+        assert_eq!(state.git_history[0].hash, encryption_commit);
         assert_eq!(state.connections.len(), connections_before);
         assert_eq!(
             std::fs::read_to_string(vault_root.join("vault.json")).expect("manifest"),

@@ -19,22 +19,21 @@ const SHELL_METACHARACTERS: &[char] =
 ///
 /// A plaintext [`FieldValue::Text`] under such a name would put a password or
 /// token into Git, so only a [`FieldValue::SecretRef`] may be used there.
-const SECRET_FIELD_KEYWORDS: [&str; 14] = [
-    "private_key",
-    "api_key",
-    "ssh_key",
-    "secret",
+const SECRET_FIELD_KEYWORDS: [&str; 10] = [
     "password",
-    "passwd",
     "passphrase",
+    "passwd",
+    "privatekey",
+    "apikey",
+    "sshkey",
+    "secret",
     "token",
     "credential",
-    "pwd",
-    "pin",
-    "auth",
     "bearer",
-    "apikey",
 ];
+
+/// Short keywords matched only as whole tokens so `shipping` / `author` pass.
+const SHORT_SECRET_FIELD_TOKENS: [&str; 3] = ["pwd", "pin", "auth"];
 
 /// Validation failure for a vault field.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -283,11 +282,25 @@ pub fn validate_identity_custom_field(
         return Err(ValidationError::ControlCharacter { field });
     }
     if matches!(value, FieldValue::Text(_)) {
-        let normalized = normalize_field_name(name);
-        if SECRET_FIELD_KEYWORDS
+        let compact = compact_field_name(name);
+        let shares_keyword = SECRET_FIELD_KEYWORDS
             .iter()
-            .any(|keyword| normalized.contains(keyword))
-        {
+            .any(|keyword| compact.contains(keyword));
+        let has_short_token = name
+            .split(|character: char| {
+                character == '-'
+                    || character == '.'
+                    || character == '_'
+                    || character.is_whitespace()
+            })
+            .filter(|token| !token.is_empty())
+            .any(|token| {
+                let lowered = token.to_ascii_lowercase();
+                SHORT_SECRET_FIELD_TOKENS
+                    .iter()
+                    .any(|keyword| lowered == *keyword)
+            });
+        if shares_keyword || has_short_token {
             return Err(ValidationError::PlaintextSecret {
                 name: name.to_owned(),
             });
@@ -296,16 +309,16 @@ pub fn validate_identity_custom_field(
     Ok(())
 }
 
-/// Lowercase a field name and collapse separators to underscores.
-fn normalize_field_name(name: &str) -> String {
+/// Lowercase a field name and strip separators before keyword matching.
+fn compact_field_name(name: &str) -> String {
     name.chars()
-        .map(|character| {
-            if character == '-' || character == '.' || character.is_whitespace() {
-                '_'
-            } else {
-                character.to_ascii_lowercase()
-            }
+        .filter(|character| {
+            *character != '-'
+                && *character != '.'
+                && *character != '_'
+                && !character.is_whitespace()
         })
+        .map(|character| character.to_ascii_lowercase())
         .collect()
 }
 
@@ -621,6 +634,11 @@ mod tests {
             "apikey",
             "aws_credential",
             "API_TOKEN",
+            "pass-word",
+            "api--key",
+            "user-pin",
+            "auth-header",
+            "db.pwd",
         ] {
             assert_eq!(
                 validate_identity_custom_field(name, &plaintext),
@@ -677,7 +695,7 @@ mod tests {
                 "field {name} must reject plaintext"
             );
         }
-        for name in ["region", "department"] {
+        for name in ["region", "department", "shipping", "author"] {
             assert_eq!(
                 validate_identity_custom_field(name, &plaintext),
                 Ok(()),

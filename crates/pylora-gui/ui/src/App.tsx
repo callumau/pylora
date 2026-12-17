@@ -467,6 +467,7 @@ export default function App() {
       setPending(count => count + 1)
       try {
         const next = await promise
+        if (runSeq.current !== sequence) return null
         applySnapshot(next, sequence)
         setLocalNotice(null)
         if (noticeTimer.current !== null) {
