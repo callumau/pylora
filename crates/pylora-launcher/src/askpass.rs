@@ -587,7 +587,7 @@ fn validate_handoff_field(name: &str, value: &str) -> Result<(), CoreError> {
 pub(crate) fn validate_handoff_path(path: &Path) -> Result<fs::Metadata, CoreError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         CoreError::Adapter(format!(
-            "failed to inspect handoff file '{}': {error}",
+            "failed to inspect askpass handoff file '{}': {error}",
             path.display()
         ))
     })?;
