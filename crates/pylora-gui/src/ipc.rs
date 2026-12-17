@@ -1324,13 +1324,18 @@ pub fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String
 
 /// List local serial/UART ports, including inactive interfaces on request.
 #[tauri::command]
-pub fn list_serial_ports(include_inactive: Option<bool>) -> Result<Vec<SerialPortDto>, String> {
-    Ok(
-        pylora_launcher::discover_serial_ports(include_inactive.unwrap_or(false))
+pub async fn list_serial_ports(
+    include_inactive: Option<bool>,
+) -> Result<Vec<SerialPortDto>, String> {
+    let include_inactive = include_inactive.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::discover_serial_ports(include_inactive)
             .into_iter()
             .map(serial_port_dto)
-            .collect(),
-    )
+            .collect()
+    })
+    .await
+    .map_err(|error| format!("serial port scan failed: {error}"))
 }
 
 /// Probe every secret backend off the UI thread.

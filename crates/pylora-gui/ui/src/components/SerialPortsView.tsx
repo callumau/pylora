@@ -98,26 +98,58 @@ export default function SerialPortsView() {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setLoadError(null)
-    api
-      .listSerialPorts({ includeInactive })
-      .then(list => {
-        if (cancelled) return
-        setPorts(list)
-        setLoading(false)
-        setExpandedDevice(current =>
-          current && list.some(port => port.device === current) ? current : null,
-        )
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return
-        setLoadError(cause instanceof Error ? cause.message : String(cause))
-        setPorts([])
-        setLoading(false)
-      })
+    let inFlight = false
+
+    const fetchPorts = (silent: boolean) => {
+      if (inFlight) return
+      inFlight = true
+      if (!silent) {
+        setLoading(true)
+        setLoadError(null)
+      }
+      api
+        .listSerialPorts({ includeInactive })
+        .then(list => {
+          if (cancelled) return
+          setLoadError(null)
+          setPorts(current =>
+            JSON.stringify(current) === JSON.stringify(list) ? current : list,
+          )
+          setLoading(false)
+          setExpandedDevice(current =>
+            current && list.some(port => port.device === current) ? current : null,
+          )
+        })
+        .catch((cause: unknown) => {
+          if (cancelled) return
+          if (!silent) {
+            setLoadError(cause instanceof Error ? cause.message : String(cause))
+            setPorts([])
+            setLoading(false)
+          }
+        })
+        .finally(() => {
+          inFlight = false
+        })
+    }
+
+    fetchPorts(false)
+
+    const timer = window.setInterval(() => {
+      if (!document.hidden) fetchPorts(true)
+    }, 2000)
+
+    const onWake = () => {
+      if (!document.hidden) fetchPorts(true)
+    }
+    window.addEventListener('focus', onWake)
+    document.addEventListener('visibilitychange', onWake)
+
     return () => {
       cancelled = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', onWake)
+      document.removeEventListener('visibilitychange', onWake)
     }
   }, [includeInactive, refreshKey])
 
