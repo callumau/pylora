@@ -1015,6 +1015,13 @@ const GIT_AUTO_PULL_OPTIONS: { mins: number; label: string }[] = [
 ]
 
 function VaultSettingsDialog({ onClose }: { onClose: () => void }) {
+  const { snapshot } = useWorkspace()
+  // Remount when the active vault changes so form state from vault A can
+  // never be saved into vault B.
+  return <VaultSettingsDialogForm key={snapshot.activeVault.root} onClose={onClose} />
+}
+
+function VaultSettingsDialogForm({ onClose }: { onClose: () => void }) {
   const { snapshot, run, runCaptured, openVaultModal, confirm } = useWorkspace()
   const vault = snapshot.activeVault
   const hasRemote = vault.gitRemote !== '' && vault.gitRemote !== 'No remote configured'

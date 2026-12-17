@@ -253,7 +253,9 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
           onSelect={() => {
             setTreeExpanded(true)
             if (!vault.active) {
-              void run(api.selectVault(vault.root)).then(() => startNewFolder(null))
+              void run(api.selectVault(vault.root)).then(result => {
+                if (result) startNewFolder(null)
+              })
             } else {
               startNewFolder(null)
             }
@@ -274,8 +276,13 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
         <ContextMenu.Item
           className={menuItemClass}
           onSelect={() => {
-            if (!vault.active) void run(api.selectVault(vault.root))
-            openVaultModal('vault-settings')
+            if (!vault.active) {
+              void run(api.selectVault(vault.root)).then(result => {
+                if (result) openVaultModal('vault-settings')
+              })
+            } else {
+              openVaultModal('vault-settings')
+            }
           }}
         >
           <ShieldCheck size={15} className="text-[var(--text-muted)]" />
@@ -284,8 +291,13 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
         <ContextMenu.Item
           className={menuItemClass}
           onSelect={() => {
-            if (!vault.active) void run(api.selectVault(vault.root))
-            openVaultModal('vault-git')
+            if (!vault.active) {
+              void run(api.selectVault(vault.root)).then(result => {
+                if (result) openVaultModal('vault-git')
+              })
+            } else {
+              openVaultModal('vault-git')
+            }
           }}
         >
           <History size={15} className="text-[var(--text-muted)]" />
@@ -294,8 +306,13 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
         <ContextMenu.Item
           className={menuItemClass}
           onSelect={() => {
-            if (!vault.active) void run(api.selectVault(vault.root))
-            openVaultModal('vault-logs')
+            if (!vault.active) {
+              void run(api.selectVault(vault.root)).then(result => {
+                if (result) openVaultModal('vault-logs')
+              })
+            } else {
+              openVaultModal('vault-logs')
+            }
           }}
         >
           <FileTerminal size={15} className="text-[var(--text-muted)]" />

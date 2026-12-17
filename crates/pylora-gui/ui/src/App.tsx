@@ -275,6 +275,15 @@ export default function App() {
   snapshotRef.current = snapshot
   toastsRef.current = toasts
 
+  /**
+   * Applies a snapshot only if no newer action started since `sequence` was
+   * captured, preventing out-of-order async responses from overwriting state.
+   */
+  const applySnapshot = useCallback((next: AppSnapshot, sequence: number) => {
+    if (runSeq.current !== sequence) return
+    setSnapshot(next)
+  }, [])
+
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth)
     window.addEventListener('resize', onResize)
@@ -299,17 +308,19 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false
+    const sequence = runSeq.current
     api
       .getSnapshot()
       .then(next => {
         if (cancelled) return
-        setSnapshot(next)
+        applySnapshot(next, sequence)
         // Probe the secret backends in the background: an absent or locked
         // provider must never block the first render or raise an error toast.
+        const probeSequence = runSeq.current
         api
           .probeProviders()
           .then(probed => {
-            if (!cancelled) setSnapshot(probed)
+            if (!cancelled) applySnapshot(probed, probeSequence)
           })
           .catch(() => undefined)
       })
@@ -319,7 +330,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applySnapshot])
 
   useEffect(() => {
     if (!snapshot) return
@@ -374,14 +385,15 @@ export default function App() {
       setToasts(current => [toast, ...current].slice(0, 4))
       scheduleToastDismiss(id, tone, loading)
       if (!loading) {
+        const sequence = runSeq.current
         void api
           .recordNotification(tone, message, details)
-          .then(next => setSnapshot(next))
+          .then(next => applySnapshot(next, sequence))
           .catch(() => undefined)
       }
       return id
     },
-    [scheduleToastDismiss],
+    [applySnapshot, scheduleToastDismiss],
   )
 
   const updateToast = useCallback(
@@ -393,17 +405,18 @@ export default function App() {
       const tone = patch.tone ?? existing?.tone ?? 'info'
       scheduleToastDismiss(id, tone, patch.loading ?? existing?.loading)
       if (patch.loading === false && existing) {
+        const sequence = runSeq.current
         void api
           .recordNotification(
             tone,
             patch.message ?? existing.message,
             patch.details ?? existing.details,
           )
-          .then(next => setSnapshot(next))
+          .then(next => applySnapshot(next, sequence))
           .catch(() => undefined)
       }
     },
-    [scheduleToastDismiss],
+    [applySnapshot, scheduleToastDismiss],
   )
 
   const toggleToastExpand = useCallback(
@@ -445,13 +458,16 @@ export default function App() {
   )
 
   const run = useCallback(
-    async (promise: Promise<AppSnapshot>): Promise<AppSnapshot | null> => {
+    async (
+      promise: Promise<AppSnapshot>,
+      options?: { silent?: boolean },
+    ): Promise<AppSnapshot | null> => {
       const mutatesVault = isVaultMutation(promise)
       const sequence = ++runSeq.current
       setPending(count => count + 1)
       try {
         const next = await promise
-        setSnapshot(next)
+        applySnapshot(next, sequence)
         setLocalNotice(null)
         if (noticeTimer.current !== null) {
           window.clearTimeout(noticeTimer.current)
@@ -465,21 +481,19 @@ export default function App() {
         if (mutatesVault && next.activeVault.gitSyncMode === 'instant' && hasGitRemote(next)) {
           void api
             .gitSyncNow()
-            .then(synced => {
-              if (runSeq.current === sequence) setSnapshot(synced)
-            })
+            .then(synced => applySnapshot(synced, sequence))
             .catch(() => undefined)
         }
         return next
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        notify(message, 'error')
+        if (!options?.silent) notify(message, 'error')
         return null
       } finally {
         setPending(count => Math.max(0, count - 1))
       }
     },
-    [notify],
+    [applySnapshot, notify],
   )
 
   // Periodic background pull: refreshes the catalog when a teammate pushed, and
@@ -492,13 +506,11 @@ export default function App() {
       const sequence = runSeq.current
       void api
         .gitPull()
-        .then(next => {
-          if (runSeq.current === sequence) setSnapshot(next)
-        })
+        .then(next => applySnapshot(next, sequence))
         .catch(() => undefined)
     }, autoPullMins * 60_000)
     return () => window.clearInterval(timer)
-  }, [autoPullMins, canAutoPull])
+  }, [applySnapshot, autoPullMins, canAutoPull])
 
   // Auto-lock: while an encrypted vault is unlocked, count down idle time
   // and lock it once the configured inactivity window elapses.
@@ -597,12 +609,15 @@ export default function App() {
    * text inline, next to the field that caused it.
    */
   const runCaptured = useCallback(
-    async (promise: Promise<AppSnapshot>): Promise<RunOutcome> => {
+    async (
+      promise: Promise<AppSnapshot>,
+      options?: { silent?: boolean },
+    ): Promise<RunOutcome> => {
       const settled = promise.then(
         () => null,
         (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
       )
-      const next = await run(promise)
+      const next = await run(promise, options)
       const rejection = await settled
       const noticeError = next && next.notice.tone === 'error' ? next.notice.message : null
       return { snapshot: next, error: rejection ?? noticeError }
@@ -620,6 +635,7 @@ export default function App() {
       const toastId = pushToast(`Launching ${name}…`, 'info', true)
       const outcome = await runCaptured(
         api.launchConnection(id, forceNew, runtimeOverrides),
+        { silent: true },
       )
       if (outcome.error !== null) {
         updateToast(toastId, {
@@ -663,7 +679,7 @@ export default function App() {
       const name =
         snapshotRef.current?.discovered.find(d => d.index === index)?.name ?? 'host'
       const toastId = pushToast(`Launching ${name}…`, 'info', true)
-      const outcome = await runCaptured(api.launchDiscovered(index))
+      const outcome = await runCaptured(api.launchDiscovered(index), { silent: true })
       if (outcome.error !== null) {
         updateToast(toastId, {
           tone: 'error',
