@@ -446,35 +446,6 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
-        <div className="mb-0.5 mt-0.5 flex h-7 items-center gap-1.5 pl-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-          {t('nav.local')}
-        </div>
-        <div className="mb-1 space-y-0.5">
-          <button
-            type="button"
-            aria-label={t('nav.serialPorts')}
-            aria-current={mainPane === 'serial-ports' ? 'page' : undefined}
-            onClick={openSerialPorts}
-            className={cn(
-              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors focus-ring',
-              mainPane === 'serial-ports'
-                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
-                : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
-            )}
-          >
-            <Usb
-              size={14}
-              className={
-                mainPane === 'serial-ports'
-                  ? 'text-[var(--accent)]'
-                  : 'text-[var(--text-muted)]'
-              }
-            />
-            <span className="min-w-0 flex-1 truncate">{t('nav.serialPorts')}</span>
-          </button>
-        </div>
-        <div className="my-2 h-px bg-[var(--border-color)]" />
-
         <div className="mb-0.5 flex h-7 items-center justify-between pl-1 pr-0.5">
           <button
             type="button"
@@ -907,6 +878,36 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
             <p className="px-2 py-1 text-[11px] text-[var(--text-muted)]">No tags in this vault.</p>
           )
         ) : null}
+      </div>
+
+      <div className="shrink-0 border-t border-[var(--border-color)] px-1.5 py-2">
+        <div className="mb-0.5 flex h-6 items-center gap-1.5 pl-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+          {t('nav.local')}
+        </div>
+        <div className="space-y-0.5">
+          <button
+            type="button"
+            aria-label={t('nav.serialPorts')}
+            aria-current={mainPane === 'serial-ports' ? 'page' : undefined}
+            onClick={openSerialPorts}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors focus-ring',
+              mainPane === 'serial-ports'
+                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <Usb
+              size={14}
+              className={
+                mainPane === 'serial-ports'
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--text-muted)]'
+              }
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.serialPorts')}</span>
+          </button>
+        </div>
       </div>
     </aside>
   )

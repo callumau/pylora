@@ -328,7 +328,7 @@ pub fn discover_serial_ports_in(
         }
 
         if name.starts_with("ttyS") {
-            is_active = sys_tty_dir.is_some_and(|root| root.join(name).join("device").exists());
+            is_active = is_tty_s_active(sys_tty_dir, name);
         }
 
         let (manufacturer, product) = match sys_tty_dir {
@@ -432,6 +432,23 @@ fn classify_serial_port(name: &str) -> Option<(bool, bool)> {
     }
 
     None
+}
+
+fn is_tty_s_active(sys_tty_dir: Option<&Path>, name: &str) -> bool {
+    let Some(root) = sys_tty_dir else {
+        return false;
+    };
+    let port_dir = root.join(name);
+    if !port_dir.join("device").exists() {
+        return false;
+    }
+    // Linux's serial8250 platform driver creates `device` symlinks for all
+    // 32 default ttyS0..ttyS31 slots even when no UART hardware is present;
+    // `/sys/class/tty/<name>/type` is "0" (PORT_UNKNOWN) for those dummy slots.
+    if let Some(port_type) = read_trimmed_bounded(&port_dir.join("type"), 16) {
+        return port_type != "0";
+    }
+    true
 }
 
 fn read_trimmed_bounded(path: &Path, max_chars: usize) -> Option<String> {
@@ -1307,6 +1324,35 @@ mod tests {
                 .iter()
                 .any(|device| device.ends_with("cu.debug-console"))
         );
+    }
+
+    #[test]
+    fn tty_s_port_unknown_type_is_inactive_even_with_device_link() {
+        let temp = TempDir::new();
+        let dev = temp.0.join("dev");
+        let sys = temp.0.join("sys");
+        fs::create_dir_all(&dev).expect("create dev dir");
+        for name in ["ttyS0", "ttyS1"] {
+            fs::write(dev.join(name), b"").expect("create device fixture");
+            fs::create_dir_all(sys.join(name).join("device")).expect("create sysfs device");
+        }
+        // PORT_UNKNOWN (0) = dummy serial8250 slot without hardware.
+        fs::write(sys.join("ttyS0").join("type"), "0\n").expect("write ttyS0 type");
+        // PORT_16550A (4) = real UART hardware.
+        fs::write(sys.join("ttyS1").join("type"), "4\n").expect("write ttyS1 type");
+
+        let active = discover_serial_ports_in(&dev, Some(&sys), false, false);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].device.ends_with("ttyS1"));
+        assert!(active[0].is_active);
+
+        let all = discover_serial_ports_in(&dev, Some(&sys), true, false);
+        assert_eq!(all.len(), 2);
+        let dummy = all
+            .iter()
+            .find(|port| port.device.ends_with("ttyS0"))
+            .expect("ttyS0 in all");
+        assert!(!dummy.is_active);
     }
 
     #[test]
