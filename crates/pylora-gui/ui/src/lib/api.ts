@@ -19,6 +19,7 @@ import type {
   GitSyncModeId,
   LaunchSerialPortInput,
   ManifestSignatureStatusDto,
+  NotificationTone,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
@@ -99,6 +100,13 @@ function trackUnlock<T>(promise: Promise<T>): Promise<T> {
 
 export const api = {
   getSnapshot: () => send('get_snapshot'),
+
+  recordNotification: (tone: NotificationTone, message: string, details?: string) =>
+    send('record_notification', { tone, message, details: details ?? null }),
+
+  markNotificationsRead: () => send('mark_notifications_read'),
+
+  clearNotifications: () => send('clear_notifications'),
 
   probeProviders: () => send('probe_providers'),
 

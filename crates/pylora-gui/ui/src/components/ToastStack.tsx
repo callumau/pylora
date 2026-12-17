@@ -1,4 +1,5 @@
-import { CheckCircle2, Info, Loader2, TriangleAlert, X, XCircle } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ChevronUp, Info, Loader2, TriangleAlert, X, XCircle } from 'lucide-react'
+import { useState } from 'react'
 import { cn } from '@/lib/utils'
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'error'
@@ -8,6 +9,7 @@ export interface ToastItem {
   tone: ToastTone
   message: string
   loading?: boolean
+  details?: string
 }
 
 const TONE_CLASSES: Record<ToastTone, { card: string; pill: string; icon: string }> = {
@@ -54,15 +56,33 @@ function ToastIcon({ toast }: { toast: ToastItem }) {
 export default function ToastStack({
   toasts,
   onDismiss,
+  onToggleExpand,
 }: {
   toasts: ToastItem[]
   onDismiss: (id: string) => void
+  onToggleExpand?: (id: string, expanded: boolean) => void
 }) {
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
   if (toasts.length === 0) return null
+
+  const toggleExpanded = (id: string) => {
+    const nextExpanded = !expandedIds.has(id)
+    setExpandedIds(current => {
+      const next = new Set(current)
+      if (nextExpanded) {
+        next.add(id)
+      } else {
+        next.delete(id)
+      }
+      return next
+    })
+    onToggleExpand?.(id, nextExpanded)
+  }
   return (
     <div className="fixed top-12 right-4 z-[90] flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 pointer-events-none">
       {toasts.map(toast => {
         const classes = TONE_CLASSES[toast.tone]
+        const expanded = expandedIds.has(toast.id)
         return (
           <div
             key={toast.id}
@@ -81,9 +101,29 @@ export default function ToastStack({
             >
               <ToastIcon toast={toast} />
             </span>
-            <p className="min-w-0 flex-1 text-[12.5px] leading-snug text-[var(--text-primary)]">
-              {toast.message}
-            </p>
+            <div className="min-w-0 flex-1">
+              <p className="text-[12.5px] leading-snug text-[var(--text-primary)]">
+                {toast.message}
+              </p>
+              {toast.details ? (
+                <>
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => toggleExpanded(toast.id)}
+                    className="focus-ring mt-1 inline-flex items-center gap-1 rounded text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                  >
+                    {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    {expanded ? 'Hide details' : 'Details'}
+                  </button>
+                  {expanded ? (
+                    <div className="mt-2 whitespace-pre-wrap break-words rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)]/70 px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                      {toast.details}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
             <button
               type="button"
               aria-label="Dismiss notification"

@@ -361,12 +361,24 @@ export default function App() {
   )
 
   const pushToast = useCallback(
-    (message: string, tone: ToastTone = 'info', loading?: boolean): string => {
+    (message: string, tone: ToastTone = 'info', loading?: boolean, details?: string): string => {
       const id = `toast-${++toastSeqRef.current}`
-      const toast: ToastItem = loading ? { id, tone, message, loading } : { id, tone, message }
+      const toast: ToastItem = {
+        id,
+        tone,
+        message,
+        ...(loading ? { loading } : {}),
+        ...(details !== undefined ? { details } : {}),
+      }
       // Newest on top, at most four visible.
       setToasts(current => [toast, ...current].slice(0, 4))
       scheduleToastDismiss(id, tone, loading)
+      if (!loading) {
+        void api
+          .recordNotification(tone, message, details)
+          .then(next => setSnapshot(next))
+          .catch(() => undefined)
+      }
       return id
     },
     [scheduleToastDismiss],
@@ -378,18 +390,45 @@ export default function App() {
       setToasts(current =>
         current.map(toast => (toast.id === id ? { ...toast, ...patch } : toast)),
       )
-      scheduleToastDismiss(
-        id,
-        patch.tone ?? existing?.tone ?? 'info',
-        patch.loading ?? existing?.loading,
-      )
+      const tone = patch.tone ?? existing?.tone ?? 'info'
+      scheduleToastDismiss(id, tone, patch.loading ?? existing?.loading)
+      if (patch.loading === false && existing) {
+        void api
+          .recordNotification(
+            tone,
+            patch.message ?? existing.message,
+            patch.details ?? existing.details,
+          )
+          .then(next => setSnapshot(next))
+          .catch(() => undefined)
+      }
+    },
+    [scheduleToastDismiss],
+  )
+
+  const toggleToastExpand = useCallback(
+    (id: string, expanded: boolean) => {
+      if (expanded) {
+        const timer = toastTimersRef.current.get(id)
+        if (timer !== undefined) {
+          window.clearTimeout(timer)
+          toastTimersRef.current.delete(id)
+        }
+        return
+      }
+      const toast = toastsRef.current.find(item => item.id === id)
+      if (toast) scheduleToastDismiss(id, toast.tone, toast.loading)
     },
     [scheduleToastDismiss],
   )
 
   const notify = useCallback(
-    (message: string, tone: ToneId = 'idle') => {
-      setLocalNotice({ message, tone })
+    (message: string, tone: ToneId = 'idle', details?: string) => {
+      setLocalNotice({
+        message,
+        tone,
+        ...(details !== undefined ? { details } : {}),
+      })
       if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current)
       noticeTimer.current = window.setTimeout(() => setLocalNotice(null), 6000)
       const toastTone: ToastTone =
@@ -400,7 +439,7 @@ export default function App() {
             : tone === 'error'
               ? 'error'
               : 'info'
-      pushToast(message, toastTone)
+      pushToast(message, toastTone, undefined, details)
     },
     [pushToast],
   )
@@ -583,7 +622,12 @@ export default function App() {
         api.launchConnection(id, forceNew, runtimeOverrides),
       )
       if (outcome.error !== null) {
-        updateToast(toastId, { tone: 'error', message: outcome.error, loading: false })
+        updateToast(toastId, {
+          tone: 'error',
+          message: outcome.error,
+          loading: false,
+          details: outcome.snapshot?.notice.details,
+        })
       } else if (outcome.snapshot) {
         const noticeTone = outcome.snapshot.notice.tone
         if (noticeTone === 'error') {
@@ -591,18 +635,21 @@ export default function App() {
             tone: 'error',
             message: outcome.snapshot.notice.message,
             loading: false,
+            details: outcome.snapshot.notice.details,
           })
         } else if (noticeTone === 'warning') {
           updateToast(toastId, {
             tone: 'warning',
             message: outcome.snapshot.notice.message,
             loading: false,
+            details: outcome.snapshot.notice.details,
           })
         } else {
           updateToast(toastId, {
             tone: 'success',
             message: outcome.snapshot.notice.message,
             loading: false,
+            details: outcome.snapshot.notice.details,
           })
         }
       }
@@ -618,7 +665,12 @@ export default function App() {
       const toastId = pushToast(`Launching ${name}…`, 'info', true)
       const outcome = await runCaptured(api.launchDiscovered(index))
       if (outcome.error !== null) {
-        updateToast(toastId, { tone: 'error', message: outcome.error, loading: false })
+        updateToast(toastId, {
+          tone: 'error',
+          message: outcome.error,
+          loading: false,
+          details: outcome.snapshot?.notice.details,
+        })
       } else if (outcome.snapshot) {
         const noticeTone = outcome.snapshot.notice.tone
         if (noticeTone === 'error') {
@@ -626,18 +678,21 @@ export default function App() {
             tone: 'error',
             message: outcome.snapshot.notice.message,
             loading: false,
+            details: outcome.snapshot.notice.details,
           })
         } else if (noticeTone === 'warning') {
           updateToast(toastId, {
             tone: 'warning',
             message: outcome.snapshot.notice.message,
             loading: false,
+            details: outcome.snapshot.notice.details,
           })
         } else {
           updateToast(toastId, {
             tone: 'success',
             message: outcome.snapshot.notice.message,
             loading: false,
+            details: outcome.snapshot.notice.details,
           })
         }
       }
@@ -917,7 +972,7 @@ export default function App() {
           <IdentitiesModal open={identitiesOpen} onOpenChange={setIdentitiesOpen} />
           <BulkSshProbeModal scope={bulkSshProbeScope} onClose={() => setBulkSshProbeScope(null)} />
           <TourModal />
-          <ToastStack toasts={toasts} onDismiss={dismissToast} />
+          <ToastStack toasts={toasts} onDismiss={dismissToast} onToggleExpand={toggleToastExpand} />
           {unlockingVault ? (
             <div
               role="status"

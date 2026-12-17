@@ -42,15 +42,17 @@ use pylora_secrets::{
     BitwardenProvider, CompositeSecretProvider, DashlaneProvider, DopplerProvider,
     InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
     PassProvider, ProtonPassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
+    format_secret_resolution_error,
 };
 use pylora_vault::crypto::{
     Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey, recipient_key_fingerprint,
 };
 use pylora_vault::{
-    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, ManifestSignatureStatus,
-    OverlayStore, PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError,
-    VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
-    parse_import_csv, parse_import_json, resolve_identity, resolve_identity_with_personal,
+    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, MAX_NOTIFICATIONS,
+    ManifestSignatureStatus, NotificationEntry, NotificationStore, NotificationTone, OverlayStore,
+    PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError, VaultRegistry,
+    VaultRepository, export_to_csv, export_to_json, import_into_vault, parse_import_csv,
+    parse_import_json, resolve_identity, resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -115,6 +117,7 @@ pub enum Tone {
 pub struct StatusMessage {
     pub text: String,
     pub tone: Tone,
+    pub details: Option<String>,
 }
 
 impl StatusMessage {
@@ -122,6 +125,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Idle,
+            details: None,
         }
     }
 
@@ -129,6 +133,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Success,
+            details: None,
         }
     }
 
@@ -136,6 +141,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Warning,
+            details: None,
         }
     }
 
@@ -143,7 +149,48 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Error,
+            details: None,
         }
+    }
+
+    /// Attach a fuller error breakdown to this status message.
+    #[must_use]
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
+}
+
+/// User-facing failure from launch-time secret resolution.
+///
+/// `summary` is the concise status-bar line; `details` carries the provider
+/// breakdown when a secret backend failed. No secret value ever appears here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecretResolutionFailure {
+    summary: String,
+    details: Option<String>,
+}
+
+impl From<String> for SecretResolutionFailure {
+    fn from(summary: String) -> Self {
+        Self {
+            summary,
+            details: None,
+        }
+    }
+}
+
+impl std::fmt::Display for SecretResolutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.summary)
+    }
+}
+
+impl std::ops::Deref for SecretResolutionFailure {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.summary
     }
 }
 
@@ -908,6 +955,8 @@ pub struct AppState {
     /// Owner-only personal identity store (never inside a vault working tree).
     pub personal_identity_store: Option<PersonalIdentityStore>,
     pub overlay: LocalOverlay,
+    /// Local newest-first notification history for the active vault.
+    pub notifications: Vec<NotificationEntry>,
     pub discovered: Vec<DiscoveredDevice>,
     pub discovery_error: Option<String>,
     pub protocol_filter: ProtocolFilter,
@@ -988,7 +1037,7 @@ pub struct AppState {
     /// Open vault-password modal, if any.
     pub unlock_dialog: Option<UnlockDialogState>,
     /// Unwrapped VMK held while an encrypted vault is unlocked.
-    unlocked_key: Option<UnlockedKey>,
+    pub(crate) unlocked_key: Option<UnlockedKey>,
     pub status: StatusMessage,
     /// Connection whose SSH cipher probe is running off-thread, if any.
     pub probing_connection_id: Option<Uuid>,
@@ -1312,6 +1361,14 @@ impl AppState {
             .and_then(|store| store.load().ok())
             .unwrap_or_default();
 
+        let notifications = if locked {
+            Vec::new()
+        } else {
+            NotificationStore::new(overlay_store.base_dir())
+                .load(vault_root, repository.manifest().vault_id, None)
+                .map_err(|error| format!("cannot read local notification history: {error}"))?
+        };
+
         let manifest = repository.manifest().clone();
         let mut state = Self {
             manifest,
@@ -1323,6 +1380,7 @@ impl AppState {
             personal_identities,
             personal_identity_store,
             overlay,
+            notifications,
             discovered: Vec::new(),
             discovery_error: None,
             protocol_filter: ProtocolFilter::All,
@@ -1485,6 +1543,7 @@ impl AppState {
             personal_identities: Vec::new(),
             personal_identity_store: None,
             overlay,
+            notifications: Vec::new(),
             discovered,
             discovery_error,
             protocol_filter: ProtocolFilter::All,
@@ -1688,6 +1747,7 @@ impl AppState {
         self.connections.clear();
         self.identities.clear();
         self.overlay = LocalOverlay::default();
+        self.notifications.clear();
         self.sessions.clear();
         self.sessions_error = None;
         self.git_history.clear();
@@ -1760,9 +1820,14 @@ impl AppState {
                 if let Some(key) = key {
                     self.unlocked_key = Some(UnlockedKey::new(key));
                     self.locked = false;
-                    if let Err(error) = self.reload_catalog().and_then(|()| self.reload_overlay()) {
+                    if let Err(error) = self
+                        .reload_catalog()
+                        .and_then(|()| self.reload_overlay())
+                        .and_then(|()| self.reload_notifications())
+                    {
                         self.unlocked_key = None;
                         self.locked = true;
+                        self.notifications.clear();
                         self.status =
                             StatusMessage::error(format!("Cannot read the new vault: {error}"));
                         return false;
@@ -5841,6 +5906,7 @@ impl AppState {
             self.vault_encrypted = true;
             self.locked_folder_count = 0;
             self.locked_connection_count = 0;
+            self.persist_notifications()?;
             // Pin the encryption upgrade locally before committing it.
             self.verify_vault_registry(self.active_vault.id, true)?;
             let git = self.git_repo()?;
@@ -5941,9 +6007,13 @@ impl AppState {
     /// overlay, Git state and sessions, and clear the lock flag only on success.
     fn apply_unlocked_vmk(&mut self, key: VaultMasterKey) -> Result<(), String> {
         self.unlocked_key = Some(UnlockedKey::new(key));
-        match self.reload_catalog().and_then(|()| self.reload_overlay()) {
+        self.locked = false;
+        match self
+            .reload_catalog()
+            .and_then(|()| self.reload_overlay())
+            .and_then(|()| self.reload_notifications())
+        {
             Ok(()) => {
-                self.locked = false;
                 self.locked_folder_count = 0;
                 self.locked_connection_count = 0;
                 self.unlock_dialog = None;
@@ -5955,6 +6025,7 @@ impl AppState {
             }
             Err(error) => {
                 self.unlocked_key = None;
+                self.locked = true;
                 Err(error)
             }
         }
@@ -6370,6 +6441,7 @@ impl AppState {
             vault_id: self.active_vault.id,
             ..LocalOverlay::default()
         };
+        self.notifications.clear();
         self.sessions.clear();
         self.git_history.clear();
         self.git_scope = GitHistoryScope::default();
@@ -6926,6 +6998,114 @@ impl AppState {
             });
         self.overlay = overlay;
         Ok(())
+    }
+
+    /// Reload this vault's notification history from its local store.
+    fn reload_notifications(&mut self) -> Result<(), String> {
+        if self.vault_encrypted && self.unlocked_key.is_none() {
+            self.notifications.clear();
+            return Ok(());
+        }
+        let Some(store) = self.overlay_store.as_ref() else {
+            self.notifications.clear();
+            return Ok(());
+        };
+        if self.vault_root.as_os_str().is_empty() {
+            self.notifications.clear();
+            return Ok(());
+        }
+        let notifications = NotificationStore::new(store.base_dir())
+            .load(
+                &self.vault_root,
+                self.active_vault.id,
+                self.unlocked_key.as_ref().map(UnlockedKey::key),
+            )
+            .map_err(|error| format!("cannot read local notification history: {error}"))?;
+        self.notifications = notifications;
+        Ok(())
+    }
+
+    /// Persist the notification history only while its at-rest format is safe.
+    ///
+    /// Plaintext vaults store canonical JSON; encrypted vaults only write the
+    /// sealed form while unlocked with a VMK. A locked encrypted vault never
+    /// writes a plaintext notification file.
+    fn persist_notifications(&mut self) -> Result<(), String> {
+        if self.vault_encrypted && (self.locked || self.unlocked_key.is_none()) {
+            return Ok(());
+        }
+        let Some(store) = self.overlay_store.as_ref() else {
+            return Ok(());
+        };
+        if self.vault_root.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let vmk = if self.vault_encrypted {
+            self.unlocked_key.as_ref().map(UnlockedKey::key)
+        } else {
+            None
+        };
+        NotificationStore::new(store.base_dir())
+            .save(
+                &self.vault_root,
+                self.active_vault.id,
+                &self.notifications,
+                vmk,
+            )
+            .map_err(|error| format!("cannot write local notification history: {error}"))
+    }
+
+    /// Record one local notification at the top of the history and persist it.
+    pub fn record_notification(
+        &mut self,
+        tone: NotificationTone,
+        message: String,
+        details: Option<String>,
+    ) {
+        if self.vault_encrypted && (self.locked || self.unlocked_key.is_none()) {
+            return;
+        }
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        self.notifications.insert(
+            0,
+            NotificationEntry {
+                id: Uuid::new_v4().to_string(),
+                tone,
+                message,
+                details,
+                timestamp_ms,
+                read: false,
+            },
+        );
+        self.notifications.truncate(MAX_NOTIFICATIONS);
+        if let Err(error) = self.persist_notifications() {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
+    }
+
+    /// Mark every notification in the active vault as read and persist it.
+    pub fn mark_notifications_read(&mut self) {
+        for notification in &mut self.notifications {
+            notification.read = true;
+        }
+        if let Err(error) = self.persist_notifications() {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
+    }
+
+    /// Clear the active vault's notification history and persist it.
+    pub fn clear_notifications(&mut self) {
+        self.notifications.clear();
+        if let Err(error) = self.persist_notifications() {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
     }
 
     /// Refresh commit history and working-tree status from Git.
@@ -7659,11 +7839,12 @@ impl AppState {
     fn prepare_connection_auth(
         &self,
         connection_id: Uuid,
-    ) -> Result<(ConnectionEntry, Option<SecretString>), String> {
+    ) -> Result<(ConnectionEntry, Option<SecretString>), SecretResolutionFailure> {
         if self.locked {
             return Err(
                 "Launch blocked: vault is locked — unlock it before launching a connection"
-                    .to_owned(),
+                    .to_owned()
+                    .into(),
             );
         }
 
@@ -7697,7 +7878,8 @@ impl AppState {
             {
                 return Err(format!(
                     "Shared vault secret '{secret_uri}' is not approved for host '{resolved_host}'; approve it before launching"
-                ));
+                )
+                .into());
             }
         }
 
@@ -7750,7 +7932,9 @@ impl AppState {
         if self.vault_root != target.vault_root {
             return Err("active vault changed".to_owned());
         }
-        let (conn, secret) = self.prepare_connection_auth(target.connection_id)?;
+        let (conn, secret) = self
+            .prepare_connection_auth(target.connection_id)
+            .map_err(|failure| failure.summary)?;
         let layers = self.variable_layers(&conn);
         let (host, username) = Self::resolved_target_host_username(&conn, &layers)
             .map_err(|_| "connection host or user changed since launch".to_owned())?;
@@ -7865,12 +8049,17 @@ impl AppState {
         let prepared = self.prepare_connection_auth(connection_id);
         let (conn, secret) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => {
+            Err(failure) => {
                 self.launch_runtime_overrides.clear();
-                self.status = if error.starts_with("Shared vault secret") {
-                    StatusMessage::error(error)
+                let SecretResolutionFailure { summary, details } = failure;
+                let status = if summary.starts_with("Shared vault secret") {
+                    StatusMessage::error(summary)
                 } else {
-                    StatusMessage::error(format!("Launch failed: {error}"))
+                    StatusMessage::error(format!("Launch failed: {summary}"))
+                };
+                self.status = match details {
+                    Some(details) => status.with_details(details),
+                    None => status,
                 };
                 return;
             }
@@ -8015,21 +8204,25 @@ impl AppState {
     fn resolve_launch_secret(
         &self,
         conn: &ConnectionEntry,
-    ) -> Result<Option<SecretString>, String> {
+    ) -> Result<Option<SecretString>, SecretResolutionFailure> {
         match conn.secret_ref.as_ref() {
             // An agent-held key is key-based auth: never feed the agent's public
             // key (or a placeholder) to SSH_ASKPASS as a password.
             Some(SecretRef::SshAgent(_)) => Ok(None),
-            Some(SecretRef::Variable(name)) => self.resolve_variable_secret(conn, name),
-            Some(secret_ref) => secret_provider()
-                .resolve(secret_ref)
-                .map(Some)
-                .map_err(|error| {
-                    format!(
-                        "cannot resolve the {} secret reference: {error}",
-                        secret_ref.scheme()
-                    )
-                }),
+            Some(SecretRef::Variable(name)) => self.resolve_variable_secret_detailed(conn, name),
+            Some(secret_ref) => {
+                let scheme = secret_ref.scheme();
+                secret_provider()
+                    .resolve(secret_ref)
+                    .map(Some)
+                    .map_err(|error| {
+                        let formatted = format_secret_resolution_error(scheme, &error);
+                        SecretResolutionFailure {
+                            summary: formatted.summary,
+                            details: Some(formatted.details),
+                        }
+                    })
+            }
             None => Ok(None),
         }
     }
@@ -8224,12 +8417,27 @@ impl AppState {
     ///
     /// The bound value must itself be a provider URI; it is then resolved with
     /// the same dispatcher as every other reference.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn resolve_variable_secret(
         &self,
         conn: &ConnectionEntry,
         name: &str,
     ) -> Result<Option<SecretString>, String> {
-        let reference = self.resolve_variable_secret_ref(conn, name)?;
+        self.resolve_variable_secret_detailed(conn, name)
+            .map_err(|failure| failure.summary)
+    }
+
+    /// Detailed form of `resolve_variable_secret`: preserves the existing
+    /// `var://` summary text and attaches the provider breakdown when the
+    /// bound provider reference fails.
+    fn resolve_variable_secret_detailed(
+        &self,
+        conn: &ConnectionEntry,
+        name: &str,
+    ) -> Result<Option<SecretString>, SecretResolutionFailure> {
+        let reference = self
+            .resolve_variable_secret_ref(conn, name)
+            .map_err(SecretResolutionFailure::from)?;
         // An `ssh-agent://` binding is key-based auth, never an askpass
         // password — exactly like a direct `SecretRef::SshAgent(_)`.
         if matches!(reference, SecretRef::SshAgent(_)) {
@@ -8239,10 +8447,12 @@ impl AppState {
             .resolve(&reference)
             .map(Some)
             .map_err(|error| {
-                format!(
-                    "cannot resolve the var secret '{name}' ({}): {error}",
-                    reference.scheme()
-                )
+                let scheme = reference.scheme();
+                let formatted = format_secret_resolution_error(scheme, &error);
+                SecretResolutionFailure {
+                    summary: format!("cannot resolve the var secret '{name}' ({scheme}): {error}"),
+                    details: Some(formatted.details),
+                }
             })
     }
 
@@ -9889,6 +10099,7 @@ impl AppState {
         };
         if let Some(key) = rotated_key {
             self.unlocked_key = Some(UnlockedKey::new(key));
+            self.persist_notifications()?;
         }
         let message = if rotate_vmk {
             format!("vault: remove recipient {recipient_id} and rotate vault key")
@@ -17715,5 +17926,64 @@ mod tests {
             state.status.text
         );
         assert!(state.launch_runtime_overrides.is_empty());
+    }
+
+    #[test]
+    fn notifications_survive_lock_and_unlock_of_encrypted_vault() {
+        let temp = TempDir::new("notifications-unlock");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        let password = "correct horse battery";
+        type_encryption(&mut state, EncryptionField::Password, password);
+        type_encryption(&mut state, EncryptionField::Confirm, password);
+        state.submit_vault_encryption();
+        assert_eq!(state.status.tone, Tone::Success, "{}", state.status.text);
+        assert!(state.vault_encrypted);
+
+        state.record_notification(
+            NotificationTone::Info,
+            "encrypted notification".to_owned(),
+            Some("persisted only on encrypted disk".to_owned()),
+        );
+        assert_eq!(state.notifications.len(), 1);
+
+        state.lock_vault();
+        assert!(state.locked);
+        assert!(state.notifications.is_empty());
+
+        state.open_unlock_dialog();
+        type_text(&mut state, password);
+        state.dialog_key("enter", None, false);
+        assert!(!state.locked, "{}", state.status.text);
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].message, "encrypted notification");
+        assert_eq!(
+            state.notifications[0].details.as_deref(),
+            Some("persisted only on encrypted disk")
+        );
+    }
+
+    #[test]
+    fn record_notification_is_noop_while_encrypted_vault_is_locked() {
+        let temp = TempDir::new("notifications-locked");
+        let (vault_root, store, password) = encrypted_vault(&temp);
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        assert!(state.locked);
+        assert!(state.vault_encrypted);
+        state.record_notification(
+            NotificationTone::Error,
+            "must not be recorded".to_owned(),
+            None,
+        );
+        assert!(state.notifications.is_empty());
+
+        state
+            .unlock_with_password(SecretString::from(password.expose_secret()))
+            .expect("unlock");
+        assert!(!state.locked);
+        assert!(state.notifications.is_empty());
     }
 }

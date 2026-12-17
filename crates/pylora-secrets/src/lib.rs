@@ -66,6 +66,114 @@ pub struct SecretCatalogItem {
     pub reference_base: String,
 }
 
+/// Structured, user-facing explanation for a failed secret resolution.
+///
+/// The summary is short enough for a status bar; the details carry the
+/// provider, scheme, underlying error and an actionable suggestion. Neither
+/// field ever includes a secret value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretResolutionError {
+    pub provider_name: &'static str,
+    pub summary: String,
+    pub details: String,
+    pub suggestion: &'static str,
+}
+
+/// Human-readable name for a secret-reference URI scheme.
+#[must_use]
+pub fn provider_display_name(scheme: &str) -> &'static str {
+    match scheme {
+        "op" => "1Password",
+        "bw" => "Bitwarden",
+        "keychain" => "OS Keychain",
+        "keepassxc" => "KeePassXC",
+        "dashlane" => "Dashlane",
+        "doppler" => "Doppler",
+        "infisical" => "Infisical",
+        "keeper" => "Keeper",
+        "pass" => "pass",
+        "protonpass" => "Proton Pass",
+        "ssh-agent" => "SSH Agent",
+        _ => "Secret provider",
+    }
+}
+
+/// Concise, actionable hint for fixing a failed resolution with `scheme`.
+#[must_use]
+pub fn provider_suggestion(scheme: &str) -> &'static str {
+    match scheme {
+        "op" => {
+            "Make sure you are signed in to 1Password (unlock the 1Password app with CLI integration enabled, or run 'op signin') and verify the vault and item path."
+        }
+        "bw" => {
+            "Make sure the Bitwarden CLI is installed and unlocked (run 'bw login' or 'bw unlock') and verify the vault and item path."
+        }
+        "keychain" => {
+            "Make sure the OS keychain is unlocked and the entry exists in your login keychain or Secret Service."
+        }
+        "keepassxc" => {
+            "Make sure KeePassXC is installed and its database is unlocked (or configure keepassxc-cli) and verify the entry path."
+        }
+        "dashlane" => {
+            "Make sure the Dashlane CLI is installed and signed in (run 'dcli sync') and verify the vault and item path."
+        }
+        "doppler" => {
+            "Make sure the Doppler CLI is installed and signed in (run 'doppler login') and verify the project, config and secret name."
+        }
+        "infisical" => {
+            "Make sure the Infisical CLI is installed and signed in (run 'infisical login') and verify the project, environment, path and secret name."
+        }
+        "keeper" => {
+            "Make sure the Keeper CLI is installed and signed in and verify the record path."
+        }
+        "pass" => {
+            "Make sure 'pass' is installed and the password store is initialized and contains the requested entry."
+        }
+        "protonpass" => {
+            "Make sure the Proton Pass CLI is installed and signed in and verify the vault and item path."
+        }
+        "ssh-agent" => {
+            "Make sure 'ssh-agent' is running with your key loaded (run 'ssh-add -l') and verify the key reference."
+        }
+        _ => {
+            "Make sure the secret provider for this scheme is installed, configured and unlocked, and verify the secret reference."
+        }
+    }
+}
+
+/// Turn a provider resolution failure into a concise summary and full detail
+/// breakdown suitable for UI notifications.
+#[must_use]
+pub fn format_secret_resolution_error(scheme: &str, error: &CoreError) -> SecretResolutionError {
+    let provider_name = provider_display_name(scheme);
+    let suggestion = provider_suggestion(scheme);
+    let summary = match error {
+        CoreError::SecretNotFound { .. } => {
+            format!("{provider_name} couldn't find the secret (are you signed in?)")
+        }
+        CoreError::Adapter(message) => {
+            let lowercase = message.to_ascii_lowercase();
+            if lowercase.contains("not installed") {
+                format!("{provider_name} CLI is not installed")
+            } else if lowercase.contains("locked") || lowercase.contains("signed in") {
+                format!("{provider_name} is locked or not signed in")
+            } else {
+                format!("{provider_name} couldn't resolve secret")
+            }
+        }
+        _ => format!("{provider_name} couldn't resolve secret"),
+    };
+    let details = format!(
+        "Provider: {provider_name} ({scheme}://)\nError: cannot resolve the {scheme} secret reference: {error}\nSuggestion: {suggestion}"
+    );
+    SecretResolutionError {
+        provider_name,
+        summary,
+        details,
+        suggestion,
+    }
+}
+
 /// Health of an external secret-provider backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStatus {
@@ -328,6 +436,80 @@ mod tests {
             .resolve(&reference)
             .expect_err("missing secret");
         assert!(matches!(error, CoreError::SecretNotFound { .. }));
+    }
+
+    #[test]
+    fn maps_provider_display_names_and_suggestions() {
+        for (scheme, expected) in [
+            ("op", "1Password"),
+            ("bw", "Bitwarden"),
+            ("keychain", "OS Keychain"),
+            ("keepassxc", "KeePassXC"),
+            ("dashlane", "Dashlane"),
+            ("doppler", "Doppler"),
+            ("infisical", "Infisical"),
+            ("keeper", "Keeper"),
+            ("pass", "pass"),
+            ("protonpass", "Proton Pass"),
+            ("ssh-agent", "SSH Agent"),
+            ("unknown", "Secret provider"),
+        ] {
+            assert_eq!(provider_display_name(scheme), expected);
+            assert!(!provider_suggestion(scheme).is_empty());
+        }
+    }
+
+    #[test]
+    fn formats_secret_resolution_errors_by_failure_kind() {
+        let missing = CoreError::SecretNotFound {
+            reference: "op://vault/item".to_owned(),
+        };
+        let formatted = format_secret_resolution_error("op", &missing);
+        assert_eq!(formatted.provider_name, "1Password");
+        assert_eq!(
+            formatted.summary,
+            "1Password couldn't find the secret (are you signed in?)"
+        );
+        assert_eq!(formatted.suggestion, provider_suggestion("op"));
+        assert_eq!(
+            formatted.details,
+            format!(
+                "Provider: 1Password (op://)\nError: cannot resolve the op secret reference: {missing}\nSuggestion: {}",
+                provider_suggestion("op")
+            )
+        );
+        assert!(!formatted.details.contains("hunter2"));
+
+        let missing_cli = CoreError::Adapter("'bw' CLI is not installed".to_owned());
+        assert_eq!(
+            format_secret_resolution_error("bw", &missing_cli).summary,
+            "Bitwarden CLI is not installed"
+        );
+
+        let locked = CoreError::Adapter("Keyring is Locked".to_owned());
+        assert_eq!(
+            format_secret_resolution_error("keychain", &locked).summary,
+            "OS Keychain is locked or not signed in"
+        );
+
+        let signed_out = CoreError::Adapter("You are not Signed In".to_owned());
+        assert_eq!(
+            format_secret_resolution_error("doppler", &signed_out).summary,
+            "Doppler is locked or not signed in"
+        );
+
+        let generic = CoreError::Adapter("unexpected cli failure".to_owned());
+        assert_eq!(
+            format_secret_resolution_error("pass", &generic).summary,
+            "pass couldn't resolve secret"
+        );
+
+        let unsupported = CoreError::UnsupportedSecretScheme {
+            scheme: "mystery".to_owned(),
+        };
+        let fallback = format_secret_resolution_error("mystery", &unsupported);
+        assert_eq!(fallback.provider_name, "Secret provider");
+        assert_eq!(fallback.summary, "Secret provider couldn't resolve secret");
     }
 
     #[test]
