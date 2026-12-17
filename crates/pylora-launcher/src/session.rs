@@ -279,7 +279,10 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn wipe_handoff_file(path: &Path) {
     use crate::askpass::wipe_and_unlink_handoff;
 
-    if let Ok(metadata) = std::fs::metadata(path) {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return;
+        }
         let len = usize::try_from(metadata.len()).unwrap_or(0);
         let _ = wipe_and_unlink_handoff(path, len);
     }
@@ -875,6 +878,7 @@ impl SessionClient {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
+        crate::askpass::validate_handoff_path(path)?;
         let contents = Zeroizing::new(std::fs::read(path).map_err(|error| {
             CoreError::Adapter(format!(
                 "failed to read session broker handoff '{}': {error}",
@@ -1574,6 +1578,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("h-bad");
         std::fs::write(&path, "only-one-line\n").expect("write malformed handoff");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         let error = SessionClient::connect_from_handoff(&path).expect_err("malformed handoff");
         assert!(matches!(error, CoreError::Adapter(_)));
         assert!(
@@ -1581,6 +1586,35 @@ mod tests {
             "malformed handoff must still be wiped and unlinked"
         );
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_session_handoff_is_rejected_and_target_untouched() {
+        let dir =
+            std::env::temp_dir().join(format!("pylora-session-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("target");
+        std::fs::write(&target, "untouched\n").expect("target fixture");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let link = dir.join("h-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        assert!(
+            SessionClient::connect_from_handoff(&link).is_err(),
+            "symlinked handoff must be rejected"
+        );
+        assert!(link.is_symlink(), "symlink itself must remain");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target"),
+            "untouched\n"
+        );
+        wipe_handoff_file(&link);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target"),
+            "untouched\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

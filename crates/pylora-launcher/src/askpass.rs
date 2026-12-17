@@ -414,6 +414,7 @@ impl Drop for AskpassServer {
 /// is not UTF-8, does not contain exactly four non-empty lines, or a line
 /// carries control characters.
 pub fn read_and_unlink_handoff_file(path: &Path) -> Result<BTreeMap<String, String>, CoreError> {
+    validate_handoff_path(path)?;
     let contents = Zeroizing::new(fs::read(path).map_err(|error| {
         CoreError::Adapter(format!(
             "failed to read askpass handoff file '{}': {error}",
@@ -579,8 +580,36 @@ fn validate_handoff_field(name: &str, value: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Verify `path` is a regular, non-symlink `0600` handoff file.
+///
+/// Symlinked handoffs are refused so reading or zero-filling a handoff can
+/// never follow a link into an unrelated target file.
+pub(crate) fn validate_handoff_path(path: &Path) -> Result<fs::Metadata, CoreError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        CoreError::Adapter(format!(
+            "failed to inspect handoff file '{}': {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(CoreError::Adapter(format!(
+            "refusing handoff path '{}': not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(CoreError::Adapter(format!(
+            "refusing handoff path '{}': permissions are not 0600",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
 /// Overwrite `path` with zeros (best effort), then unlink it.
 pub(crate) fn wipe_and_unlink_handoff(path: &Path, len: usize) -> Result<(), CoreError> {
+    validate_handoff_path(path)?;
     if len > 0 {
         let zeros = Zeroizing::new(vec![0_u8; len]);
         if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
@@ -958,10 +987,43 @@ mod tests {
         let server = AskpassServer::new(secret("hunter2")).expect("server");
         let path = server.dir.join(HANDOFF_FILE);
         fs::write(&path, "only-one-line\n").expect("write malformed handoff");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
 
         let error = read_and_unlink_handoff_file(&path).expect_err("malformed handoff");
         assert!(matches!(error, CoreError::Adapter(_)));
         assert!(!path.exists(), "rejected handoff must still be unlinked");
+    }
+
+    #[test]
+    fn symlinked_handoff_is_rejected_and_target_untouched() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let target = server.dir.join("target");
+        fs::write(&target, "untouched\n").expect("target fixture");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let link = server.dir.join(HANDOFF_FILE);
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        assert!(
+            read_and_unlink_handoff_file(&link).is_err(),
+            "symlinked handoff must be rejected"
+        );
+        assert!(link.is_symlink(), "symlink itself must not be consumed");
+        assert_eq!(fs::read_to_string(&target).expect("target"), "untouched\n");
+        assert!(
+            wipe_and_unlink_handoff(&link, 10).is_err(),
+            "wiping a symlink must be refused"
+        );
+        assert_eq!(fs::read_to_string(&target).expect("target"), "untouched\n");
+    }
+
+    #[test]
+    fn non_owner_only_handoff_is_rejected() {
+        let server = AskpassServer::new(secret("hunter2")).expect("server");
+        let path = server.dir.join(HANDOFF_FILE);
+        fs::write(&path, "a\nb\nc\n1\n").expect("write handoff");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(read_and_unlink_handoff_file(&path).is_err());
+        assert!(path.exists(), "refused handoff must be left untouched");
     }
 
     #[test]
