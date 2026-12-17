@@ -1271,7 +1271,12 @@ mod tests {
         let ports = discover_serial_ports_in(&dev, Some(&sys), false, false);
         let names: Vec<&str> = ports
             .iter()
-            .map(|port| port.device.rsplit('/').next().expect("device basename"))
+            .map(|port| {
+                Path::new(&port.device)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("device basename")
+            })
             .collect();
         assert_eq!(names, ["cu.usbserial-1234", "ttyACM0", "ttyUSB1", "ttyS0"]);
         let usb = ports

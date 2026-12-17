@@ -480,7 +480,7 @@ mod tests {
     fn detect_rdp_clients_in_finds_remmina_and_freerdp() {
         let dir = TempDir::new();
         create_executable(&dir.0.join("remmina"));
-        create_executable(&dir.0.join("xfreerdp3"));
+        create_executable(&dir.0.join(DETECT_CANDIDATES[0]));
 
         let detected = detect_rdp_clients_in(std::slice::from_ref(&dir.0));
         assert!(detected.contains(&RdpClientKind::Remmina));
@@ -682,7 +682,7 @@ mod tests {
     fn auto_prefers_installed_freerdp_over_remmina() {
         let dir = TempDir::new();
         create_executable(&dir.0.join("remmina"));
-        create_executable(&dir.0.join("xfreerdp3"));
+        create_executable(&dir.0.join(DETECT_CANDIDATES[0]));
         let selected =
             RdpProtocolAdapter::default().resolve_auto_in_dirs(std::slice::from_ref(&dir.0));
         assert!(
