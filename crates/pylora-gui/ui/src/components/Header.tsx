@@ -1,9 +1,11 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import * as Popover from '@radix-ui/react-popover'
 import {
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Download,
   FileTerminal,
   GitBranch,
@@ -34,11 +36,37 @@ import {
   menuSeparatorClass,
 } from '@/components/ui'
 
+function formatNotificationTime(timestampMs: number): string {
+  const date = new Date(timestampMs)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+}
+
 export default function Header({ autoLockCountdown }: { autoLockCountdown?: string }) {
   const { snapshot, run, openPalette, openConnectionEditor, openVaultModal, openSettings } =
     useWorkspace()
   const vault = snapshot.activeVault
   const providers = snapshot.providers
+  const notifications = snapshot.notifications
+  const unreadCount = notifications.filter(item => !item.read).length
+  const notificationsSubtitle =
+    vault.encrypted && !vault.locked
+      ? 'Encrypted locally with your vault key'
+      : vault.encrypted && vault.locked
+        ? 'Unlock vault to view encrypted history'
+        : 'Stored locally for this vault'
+  const [expandedNotifications, setExpandedNotifications] = useState<Set<string>>(() => new Set())
+  const toggleNotificationExpanded = (id: string) => {
+    setExpandedNotifications(current => {
+      const next = new Set(current)
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
+      return next
+    })
+  }
   const activeProviders = providers.items.filter(
     provider => provider.tone === 'success' || provider.tone === 'warning',
   )
@@ -272,6 +300,129 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
             </>
           )}
         </button>
+
+        <Popover.Root>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              aria-label="Notifications"
+              title="Notifications"
+              className="focus-ring relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--surface-button)] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] data-[state=open]:bg-[var(--bg-hover)]"
+            >
+              <Bell size={15} />
+              {unreadCount > 0 ? (
+                <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[9px] font-semibold leading-none text-[var(--accent-fg)]">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              ) : null}
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              align="end"
+              sideOffset={8}
+              className="animate-content z-[80] w-[380px] max-w-[calc(100vw-2rem)] rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-4 shadow-[var(--shadow-panel)] outline-none"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-semibold">Notifications</p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                    {notificationsSubtitle}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {unreadCount > 0 ? (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => void run(api.markNotificationsRead())}
+                    >
+                      Mark read
+                    </Button>
+                  ) : null}
+                  {notifications.length > 0 ? (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => void run(api.clearNotifications())}
+                    >
+                      Clear
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              <div className="mt-3 max-h-[380px] space-y-2 overflow-y-auto">
+                {vault.encrypted && vault.locked ? (
+                  <p className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]/50 px-3 py-4 text-center text-[12px] leading-snug text-[var(--text-muted)]">
+                    Unlock the vault to view its notification history.
+                  </p>
+                ) : notifications.length === 0 ? (
+                  <p className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]/50 px-3 py-4 text-center text-[12px] leading-snug text-[var(--text-muted)]">
+                    No notifications yet.
+                  </p>
+                ) : (
+                  notifications.map(item => {
+                    const expanded = expandedNotifications.has(item.id)
+                    return (
+                      <div
+                        key={item.id}
+                        className={cn(
+                          'rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]/50 px-3 py-2.5',
+                          !item.read && 'border-[var(--accent-border)]',
+                        )}
+                      >
+                        <div className="flex items-start gap-2">
+                          <span
+                            className={cn(
+                              'mt-1.5 h-[7px] w-[7px] shrink-0 rounded-full',
+                              item.tone === 'info'
+                                ? 'bg-[var(--text-muted)]'
+                                : toneDotClass(item.tone),
+                            )}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="min-w-0 flex-1 break-words text-[12px] leading-snug text-[var(--text-primary)]">
+                                {item.message}
+                              </p>
+                              {!item.read ? (
+                                <span
+                                  aria-label="Unread"
+                                  className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                                />
+                              ) : null}
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2">
+                              <span className="mono text-[10.5px] text-[var(--text-muted)]">
+                                {formatNotificationTime(item.timestampMs)}
+                              </span>
+                              {item.details ? (
+                                <button
+                                  type="button"
+                                  aria-expanded={expanded}
+                                  onClick={() => toggleNotificationExpanded(item.id)}
+                                  className="focus-ring inline-flex items-center gap-1 rounded text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                                >
+                                  {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                                  {expanded ? 'Hide details' : 'Details'}
+                                </button>
+                              ) : null}
+                            </div>
+                            {expanded && item.details ? (
+                              <div className="mt-2 whitespace-pre-wrap break-words rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)]/70 px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                                {item.details}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
 
         <Popover.Root
           onOpenChange={open => {

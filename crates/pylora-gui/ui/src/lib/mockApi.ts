@@ -1790,6 +1790,7 @@ function snapshot(): AppSnapshot {
     providers: providersDto(),
     settings: settingsDto(),
     notice: { ...db.notice },
+    notifications: [],
     probingConnectionId: db.probingConnectionId,
     currentOsUser: 'alice',
     tour: { open: db.tour.open, step: db.tour.step, steps: TOUR_STEPS.map(step => ({ ...step })) },
@@ -1896,6 +1897,15 @@ export async function mockInvoke(
 
   switch (command) {
     case 'get_snapshot':
+      return snapshot()
+
+    case 'record_notification':
+      return snapshot()
+
+    case 'mark_notifications_read':
+      return snapshot()
+
+    case 'clear_notifications':
       return snapshot()
 
     case 'probe_providers': {

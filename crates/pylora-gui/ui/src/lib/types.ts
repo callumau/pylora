@@ -371,6 +371,18 @@ export interface SettingsDto {
 export interface NoticeDto {
   message: string
   tone: ToneId
+  details?: string
+}
+
+export type NotificationTone = 'info' | 'success' | 'warning' | 'error'
+
+export interface NotificationItem {
+  id: string
+  tone: NotificationTone
+  message: string
+  details?: string
+  timestampMs: number
+  read: boolean
 }
 
 export interface TourStepDto {
@@ -399,6 +411,7 @@ export interface AppSnapshot {
   providers: ProvidersDto
   settings: SettingsDto
   notice: NoticeDto
+  notifications: NotificationItem[]
   probingConnectionId: string | null
   /** Login name of the user running the shell, for prefilled usernames. */
   currentOsUser: string | null
