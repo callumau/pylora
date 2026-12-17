@@ -57,8 +57,11 @@ wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
     { name = "pylora-cli" },
+    { name = "pylora-core" },
+    { name = "pylora-git" },
     { name = "pylora-gui" },
     { name = "pylora-launcher" },
+    { name = "pylora-logging" },
     { name = "pylora-secrets" },
     { name = "pylora-vault" },
 ]
