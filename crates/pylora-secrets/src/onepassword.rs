@@ -182,6 +182,12 @@ impl SecretProvider for OnePasswordProvider {
         // `op` reports a missing item/session on stderr; only the exit status
         // and reference are echoed, never the CLI output.
         if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            if LOCKED_HINTS.iter().any(|hint| message.contains(hint)) {
+                return Err(CoreError::Adapter(
+                    "1Password CLI is locked or not signed in".to_owned(),
+                ));
+            }
             return Err(CoreError::SecretNotFound { reference });
         }
 
@@ -348,6 +354,29 @@ mod tests {
 
         let argv = fs::read_to_string(&args_file).expect("read argv");
         assert_eq!(argv, "read\n--no-newline\n--\nop://vault/item/password\n");
+    }
+
+    #[test]
+    fn locked_or_signed_out_failure_reports_adapter_error_without_leaking_output() {
+        let temp = TempDir::new("locked");
+        let script = mock_op(
+            temp.path(),
+            "op-locked-read",
+            "echo 'You are not currently signed in (hunter2)' >&2\nexit 1\n",
+        );
+        let provider = OnePasswordProvider::with_binary(as_str(&script));
+        let reference = SecretRef::parse("op://vault/item").expect("parse ref");
+
+        let error = provider.resolve(&reference).expect_err("must fail");
+        assert!(
+            matches!(
+                &error,
+                CoreError::Adapter(message)
+                    if message == "1Password CLI is locked or not signed in"
+            ),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("hunter2"));
     }
 
     #[test]

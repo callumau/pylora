@@ -42,6 +42,7 @@ use pylora_secrets::{
     BitwardenProvider, CompositeSecretProvider, DashlaneProvider, DopplerProvider,
     InfisicalProvider, KeePassXcProvider, KeeperProvider, KeychainProvider, OnePasswordProvider,
     PassProvider, ProtonPassProvider, ProviderStatus, SecretCatalogItem, SshAgentProvider,
+    format_secret_resolution_error,
 };
 use pylora_vault::crypto::{
     Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey, recipient_key_fingerprint,
@@ -115,6 +116,7 @@ pub enum Tone {
 pub struct StatusMessage {
     pub text: String,
     pub tone: Tone,
+    pub details: Option<String>,
 }
 
 impl StatusMessage {
@@ -122,6 +124,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Idle,
+            details: None,
         }
     }
 
@@ -129,6 +132,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Success,
+            details: None,
         }
     }
 
@@ -136,6 +140,7 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Warning,
+            details: None,
         }
     }
 
@@ -143,7 +148,48 @@ impl StatusMessage {
         Self {
             text: text.into(),
             tone: Tone::Error,
+            details: None,
         }
+    }
+
+    /// Attach a fuller error breakdown to this status message.
+    #[must_use]
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
+}
+
+/// User-facing failure from launch-time secret resolution.
+///
+/// `summary` is the concise status-bar line; `details` carries the provider
+/// breakdown when a secret backend failed. No secret value ever appears here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecretResolutionFailure {
+    summary: String,
+    details: Option<String>,
+}
+
+impl From<String> for SecretResolutionFailure {
+    fn from(summary: String) -> Self {
+        Self {
+            summary,
+            details: None,
+        }
+    }
+}
+
+impl std::fmt::Display for SecretResolutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.summary)
+    }
+}
+
+impl std::ops::Deref for SecretResolutionFailure {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.summary
     }
 }
 
@@ -7659,11 +7705,12 @@ impl AppState {
     fn prepare_connection_auth(
         &self,
         connection_id: Uuid,
-    ) -> Result<(ConnectionEntry, Option<SecretString>), String> {
+    ) -> Result<(ConnectionEntry, Option<SecretString>), SecretResolutionFailure> {
         if self.locked {
             return Err(
                 "Launch blocked: vault is locked — unlock it before launching a connection"
-                    .to_owned(),
+                    .to_owned()
+                    .into(),
             );
         }
 
@@ -7697,7 +7744,8 @@ impl AppState {
             {
                 return Err(format!(
                     "Shared vault secret '{secret_uri}' is not approved for host '{resolved_host}'; approve it before launching"
-                ));
+                )
+                .into());
             }
         }
 
@@ -7750,7 +7798,9 @@ impl AppState {
         if self.vault_root != target.vault_root {
             return Err("active vault changed".to_owned());
         }
-        let (conn, secret) = self.prepare_connection_auth(target.connection_id)?;
+        let (conn, secret) = self
+            .prepare_connection_auth(target.connection_id)
+            .map_err(|failure| failure.summary)?;
         let layers = self.variable_layers(&conn);
         let (host, username) = Self::resolved_target_host_username(&conn, &layers)
             .map_err(|_| "connection host or user changed since launch".to_owned())?;
@@ -7865,12 +7915,17 @@ impl AppState {
         let prepared = self.prepare_connection_auth(connection_id);
         let (conn, secret) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => {
+            Err(failure) => {
                 self.launch_runtime_overrides.clear();
-                self.status = if error.starts_with("Shared vault secret") {
-                    StatusMessage::error(error)
+                let SecretResolutionFailure { summary, details } = failure;
+                let status = if summary.starts_with("Shared vault secret") {
+                    StatusMessage::error(summary)
                 } else {
-                    StatusMessage::error(format!("Launch failed: {error}"))
+                    StatusMessage::error(format!("Launch failed: {summary}"))
+                };
+                self.status = match details {
+                    Some(details) => status.with_details(details),
+                    None => status,
                 };
                 return;
             }
@@ -8015,21 +8070,25 @@ impl AppState {
     fn resolve_launch_secret(
         &self,
         conn: &ConnectionEntry,
-    ) -> Result<Option<SecretString>, String> {
+    ) -> Result<Option<SecretString>, SecretResolutionFailure> {
         match conn.secret_ref.as_ref() {
             // An agent-held key is key-based auth: never feed the agent's public
             // key (or a placeholder) to SSH_ASKPASS as a password.
             Some(SecretRef::SshAgent(_)) => Ok(None),
-            Some(SecretRef::Variable(name)) => self.resolve_variable_secret(conn, name),
-            Some(secret_ref) => secret_provider()
-                .resolve(secret_ref)
-                .map(Some)
-                .map_err(|error| {
-                    format!(
-                        "cannot resolve the {} secret reference: {error}",
-                        secret_ref.scheme()
-                    )
-                }),
+            Some(SecretRef::Variable(name)) => self.resolve_variable_secret_detailed(conn, name),
+            Some(secret_ref) => {
+                let scheme = secret_ref.scheme();
+                secret_provider()
+                    .resolve(secret_ref)
+                    .map(Some)
+                    .map_err(|error| {
+                        let formatted = format_secret_resolution_error(scheme, &error);
+                        SecretResolutionFailure {
+                            summary: formatted.summary,
+                            details: Some(formatted.details),
+                        }
+                    })
+            }
             None => Ok(None),
         }
     }
@@ -8224,12 +8283,27 @@ impl AppState {
     ///
     /// The bound value must itself be a provider URI; it is then resolved with
     /// the same dispatcher as every other reference.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn resolve_variable_secret(
         &self,
         conn: &ConnectionEntry,
         name: &str,
     ) -> Result<Option<SecretString>, String> {
-        let reference = self.resolve_variable_secret_ref(conn, name)?;
+        self.resolve_variable_secret_detailed(conn, name)
+            .map_err(|failure| failure.summary)
+    }
+
+    /// Detailed form of `resolve_variable_secret`: preserves the existing
+    /// `var://` summary text and attaches the provider breakdown when the
+    /// bound provider reference fails.
+    fn resolve_variable_secret_detailed(
+        &self,
+        conn: &ConnectionEntry,
+        name: &str,
+    ) -> Result<Option<SecretString>, SecretResolutionFailure> {
+        let reference = self
+            .resolve_variable_secret_ref(conn, name)
+            .map_err(SecretResolutionFailure::from)?;
         // An `ssh-agent://` binding is key-based auth, never an askpass
         // password — exactly like a direct `SecretRef::SshAgent(_)`.
         if matches!(reference, SecretRef::SshAgent(_)) {
@@ -8239,10 +8313,12 @@ impl AppState {
             .resolve(&reference)
             .map(Some)
             .map_err(|error| {
-                format!(
-                    "cannot resolve the var secret '{name}' ({}): {error}",
-                    reference.scheme()
-                )
+                let scheme = reference.scheme();
+                let formatted = format_secret_resolution_error(scheme, &error);
+                SecretResolutionFailure {
+                    summary: format!("cannot resolve the var secret '{name}' ({scheme}): {error}"),
+                    details: Some(formatted.details),
+                }
             })
     }
 

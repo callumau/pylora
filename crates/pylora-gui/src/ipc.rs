@@ -521,6 +521,8 @@ pub struct SettingsDto {
 pub struct NoticeDto {
     pub message: String,
     pub tone: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 /// One welcome-guide step.
@@ -964,6 +966,7 @@ fn snapshot(state: &AppState) -> AppSnapshot {
         notice: NoticeDto {
             message: state.status.text.clone(),
             tone: tone_id(state.status.tone).to_owned(),
+            details: state.status.details.clone(),
         },
         probing_connection_id: state.probing_connection_id.map(|id| id.to_string()),
         current_os_user: current_os_user(),
@@ -2155,12 +2158,14 @@ pub fn forget_vault_passphrase(state: State<'_, SharedState>) -> Result<AppSnaps
             state.status = StatusMessage {
                 text: format!("Removed the saved key for '{vault_name}' from the system keychain"),
                 tone: Tone::Success,
+                details: None,
             };
         }
         Err(error) => {
             state.status = StatusMessage {
                 text: format!("Cannot remove the saved key: {error}"),
                 tone: Tone::Error,
+                details: None,
             };
         }
     }
@@ -2181,6 +2186,7 @@ fn remember_vmk(state: &mut AppState) {
             state.status = StatusMessage {
                 text: format!("The system keychain was not updated: {error}"),
                 tone: Tone::Warning,
+                details: None,
             };
             return;
         }
@@ -2191,6 +2197,7 @@ fn remember_vmk(state: &mut AppState) {
             state.status = StatusMessage {
                 text: format!("The system keychain was not updated: {error}"),
                 tone: Tone::Warning,
+                details: None,
             };
         }
     }
@@ -2962,10 +2969,12 @@ fn persist_settings_patch(state: &mut AppState, message: String) {
         Some(error) => StatusMessage {
             text: format!("Cannot save settings: {error}"),
             tone: Tone::Error,
+            details: None,
         },
         None => StatusMessage {
             text: message,
             tone: Tone::Success,
+            details: None,
         },
     };
 }
