@@ -7,6 +7,7 @@
 pub mod aad;
 pub mod canonical;
 pub mod crypto;
+pub mod notifications;
 pub mod overlay_store;
 pub mod personal_identities;
 pub mod repo;
@@ -99,6 +100,9 @@ pub use aad::build_file_aad;
 pub use canonical::to_canonical_json;
 pub use crypto::{
     HybridSigningPublicKey, ManifestSignatureFile, sign_trusted_command, verify_trusted_command,
+};
+pub use notifications::{
+    MAX_NOTIFICATIONS, NotificationEntry, NotificationStore, NotificationTone,
 };
 pub use overlay_store::{
     GitAuthConfig, IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, VaultPin,

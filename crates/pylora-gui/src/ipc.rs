@@ -34,7 +34,9 @@ use pylora_core::{
 use pylora_git::GitRepo;
 use pylora_logging::{LogFolderLayout, SessionLogSummary, utc_datetime};
 use pylora_secrets::SecretCatalogItem;
-use pylora_vault::{GitAuthConfig, RecipientInfo, VaultRepository};
+use pylora_vault::{
+    GitAuthConfig, NotificationEntry, NotificationTone, RecipientInfo, VaultRepository,
+};
 
 use crate::dialogs::{
     ConnectionFormState, IdentityFormState, auth_method_label, identity_auth_label,
@@ -525,6 +527,20 @@ pub struct NoticeDto {
     pub details: Option<String>,
 }
 
+/// One local notification-history row for the active vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationDto {
+    pub id: String,
+    /// `info`, `success`, `warning` or `error`.
+    pub tone: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    pub timestamp_ms: u64,
+    pub read: bool,
+}
+
 /// One welcome-guide step.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -560,6 +576,7 @@ pub struct AppSnapshot {
     pub providers: ProvidersDto,
     pub settings: SettingsDto,
     pub notice: NoticeDto,
+    pub notifications: Vec<NotificationDto>,
     pub probing_connection_id: Option<String>,
     /// Login name of the user running the shell, for prefilled usernames.
     pub current_os_user: Option<String>,
@@ -968,6 +985,7 @@ fn snapshot(state: &AppState) -> AppSnapshot {
             tone: tone_id(state.status.tone).to_owned(),
             details: state.status.details.clone(),
         },
+        notifications: state.notifications.iter().map(notification_dto).collect(),
         probing_connection_id: state.probing_connection_id.map(|id| id.to_string()),
         current_os_user: current_os_user(),
         tour: TourDto {
@@ -2127,6 +2145,36 @@ pub fn lock_vault(state: State<'_, SharedState>) -> Result<AppSnapshot, String> 
     Ok(snapshot(&state))
 }
 
+/// Append a local notification to the active vault's history.
+#[tauri::command]
+pub fn record_notification(
+    state: State<'_, SharedState>,
+    tone: String,
+    message: String,
+    details: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let tone = parse_notification_tone(&tone)?;
+    let mut state = lock(&state)?;
+    state.record_notification(tone, message, details);
+    Ok(snapshot(&state))
+}
+
+/// Mark every local notification in the active vault as read.
+#[tauri::command]
+pub fn mark_notifications_read(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.mark_notifications_read();
+    Ok(snapshot(&state))
+}
+
+/// Clear the active vault's local notification history.
+#[tauri::command]
+pub fn clear_notifications(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.clear_notifications();
+    Ok(snapshot(&state))
+}
+
 /// Seal every entity of a plaintext vault with a new password.
 #[tauri::command]
 pub async fn encrypt_vault(
@@ -3133,6 +3181,36 @@ fn tone_id(tone: Tone) -> &'static str {
         Tone::Success => "success",
         Tone::Warning => "warning",
         Tone::Error => "error",
+    }
+}
+
+fn notification_tone_id(tone: NotificationTone) -> &'static str {
+    match tone {
+        NotificationTone::Info => "info",
+        NotificationTone::Success => "success",
+        NotificationTone::Warning => "warning",
+        NotificationTone::Error => "error",
+    }
+}
+
+fn parse_notification_tone(raw: &str) -> Result<NotificationTone, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "info" => Ok(NotificationTone::Info),
+        "success" => Ok(NotificationTone::Success),
+        "warning" => Ok(NotificationTone::Warning),
+        "error" => Ok(NotificationTone::Error),
+        other => Err(format!("unknown notification tone: {other}")),
+    }
+}
+
+fn notification_dto(entry: &NotificationEntry) -> NotificationDto {
+    NotificationDto {
+        id: entry.id.clone(),
+        tone: notification_tone_id(entry.tone).to_owned(),
+        message: entry.message.clone(),
+        details: entry.details.clone(),
+        timestamp_ms: entry.timestamp_ms,
+        read: entry.read,
     }
 }
 

@@ -48,10 +48,11 @@ use pylora_vault::crypto::{
     Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey, recipient_key_fingerprint,
 };
 use pylora_vault::{
-    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, ManifestSignatureStatus,
-    OverlayStore, PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError,
-    VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
-    parse_import_csv, parse_import_json, resolve_identity, resolve_identity_with_personal,
+    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, MAX_NOTIFICATIONS,
+    ManifestSignatureStatus, NotificationEntry, NotificationStore, NotificationTone, OverlayStore,
+    PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError, VaultRegistry,
+    VaultRepository, export_to_csv, export_to_json, import_into_vault, parse_import_csv,
+    parse_import_json, resolve_identity, resolve_identity_with_personal,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -954,6 +955,8 @@ pub struct AppState {
     /// Owner-only personal identity store (never inside a vault working tree).
     pub personal_identity_store: Option<PersonalIdentityStore>,
     pub overlay: LocalOverlay,
+    /// Local newest-first notification history for the active vault.
+    pub notifications: Vec<NotificationEntry>,
     pub discovered: Vec<DiscoveredDevice>,
     pub discovery_error: Option<String>,
     pub protocol_filter: ProtocolFilter,
@@ -1358,6 +1361,14 @@ impl AppState {
             .and_then(|store| store.load().ok())
             .unwrap_or_default();
 
+        let notifications = if locked {
+            Vec::new()
+        } else {
+            NotificationStore::new(overlay_store.base_dir())
+                .load(vault_root, repository.manifest().vault_id, None)
+                .map_err(|error| format!("cannot read local notification history: {error}"))?
+        };
+
         let manifest = repository.manifest().clone();
         let mut state = Self {
             manifest,
@@ -1369,6 +1380,7 @@ impl AppState {
             personal_identities,
             personal_identity_store,
             overlay,
+            notifications,
             discovered: Vec::new(),
             discovery_error: None,
             protocol_filter: ProtocolFilter::All,
@@ -1531,6 +1543,7 @@ impl AppState {
             personal_identities: Vec::new(),
             personal_identity_store: None,
             overlay,
+            notifications: Vec::new(),
             discovered,
             discovery_error,
             protocol_filter: ProtocolFilter::All,
@@ -1734,6 +1747,7 @@ impl AppState {
         self.connections.clear();
         self.identities.clear();
         self.overlay = LocalOverlay::default();
+        self.notifications.clear();
         self.sessions.clear();
         self.sessions_error = None;
         self.git_history.clear();
@@ -1806,9 +1820,14 @@ impl AppState {
                 if let Some(key) = key {
                     self.unlocked_key = Some(UnlockedKey::new(key));
                     self.locked = false;
-                    if let Err(error) = self.reload_catalog().and_then(|()| self.reload_overlay()) {
+                    if let Err(error) = self
+                        .reload_catalog()
+                        .and_then(|()| self.reload_overlay())
+                        .and_then(|()| self.reload_notifications())
+                    {
                         self.unlocked_key = None;
                         self.locked = true;
+                        self.notifications.clear();
                         self.status =
                             StatusMessage::error(format!("Cannot read the new vault: {error}"));
                         return false;
@@ -5887,6 +5906,7 @@ impl AppState {
             self.vault_encrypted = true;
             self.locked_folder_count = 0;
             self.locked_connection_count = 0;
+            self.persist_notifications()?;
             // Pin the encryption upgrade locally before committing it.
             self.verify_vault_registry(self.active_vault.id, true)?;
             let git = self.git_repo()?;
@@ -5987,7 +6007,11 @@ impl AppState {
     /// overlay, Git state and sessions, and clear the lock flag only on success.
     fn apply_unlocked_vmk(&mut self, key: VaultMasterKey) -> Result<(), String> {
         self.unlocked_key = Some(UnlockedKey::new(key));
-        match self.reload_catalog().and_then(|()| self.reload_overlay()) {
+        match self
+            .reload_catalog()
+            .and_then(|()| self.reload_overlay())
+            .and_then(|()| self.reload_notifications())
+        {
             Ok(()) => {
                 self.locked = false;
                 self.locked_folder_count = 0;
@@ -6416,6 +6440,7 @@ impl AppState {
             vault_id: self.active_vault.id,
             ..LocalOverlay::default()
         };
+        self.notifications.clear();
         self.sessions.clear();
         self.git_history.clear();
         self.git_scope = GitHistoryScope::default();
@@ -6972,6 +6997,111 @@ impl AppState {
             });
         self.overlay = overlay;
         Ok(())
+    }
+
+    /// Reload this vault's notification history from its local store.
+    fn reload_notifications(&mut self) -> Result<(), String> {
+        if self.locked || (self.vault_encrypted && self.unlocked_key.is_none()) {
+            self.notifications.clear();
+            return Ok(());
+        }
+        let Some(store) = self.overlay_store.as_ref() else {
+            self.notifications.clear();
+            return Ok(());
+        };
+        if self.vault_root.as_os_str().is_empty() {
+            self.notifications.clear();
+            return Ok(());
+        }
+        let notifications = NotificationStore::new(store.base_dir())
+            .load(
+                &self.vault_root,
+                self.active_vault.id,
+                self.unlocked_key.as_ref().map(UnlockedKey::key),
+            )
+            .map_err(|error| format!("cannot read local notification history: {error}"))?;
+        self.notifications = notifications;
+        Ok(())
+    }
+
+    /// Persist the notification history only while its at-rest format is safe.
+    ///
+    /// Plaintext vaults store canonical JSON; encrypted vaults only write the
+    /// sealed form while unlocked with a VMK. A locked encrypted vault never
+    /// writes a plaintext notification file.
+    fn persist_notifications(&mut self) -> Result<(), String> {
+        if self.vault_encrypted && (self.locked || self.unlocked_key.is_none()) {
+            return Ok(());
+        }
+        let Some(store) = self.overlay_store.as_ref() else {
+            return Ok(());
+        };
+        if self.vault_root.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let vmk = if self.vault_encrypted {
+            self.unlocked_key.as_ref().map(UnlockedKey::key)
+        } else {
+            None
+        };
+        NotificationStore::new(store.base_dir())
+            .save(
+                &self.vault_root,
+                self.active_vault.id,
+                &self.notifications,
+                vmk,
+            )
+            .map_err(|error| format!("cannot write local notification history: {error}"))
+    }
+
+    /// Record one local notification at the top of the history and persist it.
+    pub fn record_notification(
+        &mut self,
+        tone: NotificationTone,
+        message: String,
+        details: Option<String>,
+    ) {
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        self.notifications.insert(
+            0,
+            NotificationEntry {
+                id: Uuid::new_v4().to_string(),
+                tone,
+                message,
+                details,
+                timestamp_ms,
+                read: false,
+            },
+        );
+        self.notifications.truncate(MAX_NOTIFICATIONS);
+        if let Err(error) = self.persist_notifications() {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
+    }
+
+    /// Mark every notification in the active vault as read and persist it.
+    pub fn mark_notifications_read(&mut self) {
+        for notification in &mut self.notifications {
+            notification.read = true;
+        }
+        if let Err(error) = self.persist_notifications() {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
+    }
+
+    /// Clear the active vault's notification history and persist it.
+    pub fn clear_notifications(&mut self) {
+        self.notifications.clear();
+        if let Err(error) = self.persist_notifications() {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
     }
 
     /// Refresh commit history and working-tree status from Git.
