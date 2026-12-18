@@ -30,11 +30,13 @@ env:
 jobs:
   test-cross-platform:
     name: CI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, pylora-linux]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        # windows-latest and macos-15 temporarily disabled until Actions quota / runner solution is sorted out
+        os: [ubuntu-latest]
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -42,7 +44,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux GUI build libraries (Tauri v2)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
