@@ -260,7 +260,8 @@ for idx in "${!ARTIFACT_PATHS[@]}"; do
   path="${ARTIFACT_PATHS[$idx]}"
   target="${TARGETS[$idx]}"
   printf 'Signing updater artifact (%s): %s\n' "$target" "$(basename "$path")"
-  npx --yes @tauri-apps/cli@^2 signer sign -f "$WORK/tauri-updater.key" --app-version "$VER" "$path"
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
+    npx --yes @tauri-apps/cli@^2 signer sign -f "$WORK/tauri-updater.key" --app-version "$VER" "$path"
   [[ -f "${path}.sig" ]] || die "expected signature file was not created: ${path}.sig"
   MINISIGN_ARGS+=("--minisign-sig" "${target}=${path}.sig")
 done
