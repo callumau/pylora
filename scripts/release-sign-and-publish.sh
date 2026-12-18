@@ -220,10 +220,15 @@ fi
 
 # Step 3: verify SLSA build provenance on every discovered updater artifact.
 if [[ "$SKIP_ATTESTATION" -eq 0 ]]; then
-  for path in "${ARTIFACT_PATHS[@]}"; do
-    printf 'Verifying SLSA provenance: %s\n' "$(basename "$path")"
-    gh attestation verify "$path" --repo "$REPO"
-  done
+  IS_PRIVATE="$(gh repo view "$REPO" --json isPrivate --jq '.isPrivate' 2>/dev/null || printf 'false')"
+  if [[ "$IS_PRIVATE" == "true" ]]; then
+    printf 'Repository %s is private; skipping GitHub Artifact Attestation check (auto-enables when public)\n' "$REPO"
+  else
+    for path in "${ARTIFACT_PATHS[@]}"; do
+      printf 'Verifying SLSA provenance: %s\n' "$(basename "$path")"
+      gh attestation verify "$path" --repo "$REPO"
+    done
+  fi
 else
   printf 'Skipping SLSA provenance verification (--skip-attestation)\n'
 fi
