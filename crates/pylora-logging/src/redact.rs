@@ -787,10 +787,13 @@ fn strip_escape_view(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
                 && matches!(
                     character,
                     '\u{0080}'..='\u{009f}'
+                        | '\u{00ad}'
+                        | '\u{180e}'
                         | '\u{200b}'..='\u{200f}'
                         | '\u{061c}'
                         | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{fe00}'..='\u{fe0f}'
                         | '\u{feff}'
                 )
             {
@@ -1120,6 +1123,17 @@ mod tests {
         assert_eq!(output, "jwt [REDACTED] done");
 
         let token = "ghp_0123456789\u{200b}abcdef";
+        let output = redact(&format!("gh {token} done"));
+        assert_eq!(output, "gh [REDACTED] done");
+    }
+
+    #[test]
+    fn format_characters_do_not_evade_redaction() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9\u{2060}.eyJzdWIiOiIxMjM0NTY3ODkwIn0\u{2060}.dBjftJe-ever";
+        let output = redact(&format!("jwt {jwt} done"));
+        assert_eq!(output, "jwt [REDACTED] done");
+
+        let token = "ghp_0123456789\u{2060}abcdef";
         let output = redact(&format!("gh {token} done"));
         assert_eq!(output, "gh [REDACTED] done");
     }

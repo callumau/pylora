@@ -6,6 +6,7 @@ umask 077
 REPO="callumau/pylora"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OP_ITEM="${PYLORA_OP_SIGNING_ITEM:-pylora (signing keys)}"
+TAURI_CLI_VERSION="${TAURI_CLI_VERSION:-2.13.1}"
 BUMP=""
 TAG=""
 BUILD=0
@@ -140,6 +141,9 @@ resolve_tauri_cli() {
 }
 
 TAURI_CLI="$(resolve_tauri_cli)"
+TAURI_CLI_ACTUAL_VERSION="$("$TAURI_CLI" --version 2>/dev/null || true)"
+[[ "$TAURI_CLI_ACTUAL_VERSION" == *"$TAURI_CLI_VERSION"* ]] \
+  || die "unexpected Tauri CLI version: expected $TAURI_CLI_VERSION, got '${TAURI_CLI_ACTUAL_VERSION:-unknown}'"
 
 TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
@@ -288,7 +292,7 @@ for idx in "${!ARTIFACT_PATHS[@]}"; do
   MINISIGN_ARGS+=("--minisign-sig" "${target}=${path}.sig")
 done
 
-cargo run --quiet -p pylora-cli -- release sign \
+cargo run --quiet --locked -p pylora-cli -- release sign \
   --version "$VER" \
   --key "$WORK/pqc-signing-key.json" \
   --artifacts-dir "$WORK/artifacts" \
@@ -303,7 +307,7 @@ jq '.pqcKeys' crates/pylora-gui/release-keys.json > "$WORK/pqc-pubkeys.json" \
 [[ -s "$WORK/pqc-pubkeys.json" ]] \
   || die "pinned pqcKeys in crates/pylora-gui/release-keys.json are empty"
 
-cargo run --quiet -p pylora-cli -- release verify \
+cargo run --quiet --locked -p pylora-cli -- release verify \
   --manifest "$WORK/signed/update-manifest.json" \
   --sig "$WORK/signed/update-manifest.sig" \
   --pubkey "$WORK/pqc-pubkeys.json" \

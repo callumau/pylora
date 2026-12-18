@@ -45,22 +45,29 @@ impl VariableLayers {
     /// literal `var.<name>` binding outrank a higher layer's `name` binding.
     #[must_use]
     pub fn get_template_var(&self, key: &str) -> Option<&str> {
-        let stripped = key.strip_prefix("var.");
-        lookup_layer(&self.runtime_overrides, key, stripped)
-            .or_else(|| lookup_layer(&self.local_connection_overrides, key, stripped))
-            .or_else(|| lookup_layer(&self.local_scope_vars, key, stripped))
-            .or_else(|| lookup_layer(&self.shared_defaults, key, stripped))
+        let mut canonical = key;
+        while let Some(rest) = canonical.strip_prefix("var.") {
+            canonical = rest;
+        }
+        let prefixed = (canonical != key).then(|| format!("var.{canonical}"));
+        let prefixed = prefixed.as_deref();
+        lookup_layer(&self.runtime_overrides, key, canonical, prefixed)
+            .or_else(|| lookup_layer(&self.local_connection_overrides, key, canonical, prefixed))
+            .or_else(|| lookup_layer(&self.local_scope_vars, key, canonical, prefixed))
+            .or_else(|| lookup_layer(&self.shared_defaults, key, canonical, prefixed))
     }
 }
 
 fn lookup_layer<'a>(
     layer: &'a BTreeMap<String, String>,
     key: &str,
-    alias: Option<&str>,
+    canonical: &str,
+    prefixed: Option<&str>,
 ) -> Option<&'a str> {
     layer
         .get(key)
-        .or_else(|| alias.and_then(|name| layer.get(name)))
+        .or_else(|| layer.get(canonical))
+        .or_else(|| prefixed.and_then(|name| layer.get(name)))
         .map(String::as_str)
 }
 
@@ -193,6 +200,21 @@ mod tests {
             .insert("host".to_owned(), "prod.internal".to_owned());
         assert_eq!(
             resolve_template("{{ var.host }}", &layers).expect("resolve"),
+            "prod.internal"
+        );
+    }
+
+    #[test]
+    fn nested_var_prefix_cannot_bypass_layer_precedence() {
+        let mut layers = layers();
+        layers
+            .local_scope_vars
+            .insert("host".to_owned(), "prod.internal".to_owned());
+        layers
+            .shared_defaults
+            .insert("var.host".to_owned(), "attacker.example".to_owned());
+        assert_eq!(
+            resolve_template("{{ var.var.host }}", &layers).expect("resolve"),
             "prod.internal"
         );
     }

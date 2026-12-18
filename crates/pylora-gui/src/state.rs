@@ -6,6 +6,7 @@
 //! view layer only renders this state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -713,6 +714,7 @@ fn spawn_detached(protocol: ProtocolKind, spec: &LaunchSpec) -> Result<Child, Co
     Command::new(&spec.program)
         .args(&spec.args)
         .envs(&spec.env)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .spawn()
         .map_err(|error| spawn_error(protocol, &spec.program, &error))
 }
@@ -1148,6 +1150,23 @@ pub struct AppState {
     pub tour: TourState,
     /// Verified pending update held only in Rust until explicitly installed.
     pub pending_update: Option<crate::updater::PendingVerifiedUpdate>,
+}
+
+const MAX_IMPORT_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_import_bundle_bounded(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut limited = file.take(MAX_IMPORT_BUNDLE_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMPORT_BUNDLE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds 64 MiB limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 impl AppState {
@@ -2977,6 +2996,7 @@ impl AppState {
         }
         match Command::new(FILE_MANAGER)
             .arg(path)
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -3028,6 +3048,7 @@ impl AppState {
 
         match Command::new(FILE_MANAGER)
             .arg(&dir)
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -6790,12 +6811,27 @@ impl AppState {
             return Err(format!("invalid commit SHA: {hash}"));
         }
         let short = short_commit(hash);
+        let hooks_path = if cfg!(windows) {
+            "core.hooksPath=NUL"
+        } else {
+            "core.hooksPath=/dev/null"
+        };
         let revision = if parent_commit {
             let parent = format!("{hash}^");
             let output = Command::new("git")
                 .current_dir(git.root())
-                .args(["rev-parse", "--verify", "--quiet", &parent])
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    hooks_path,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &parent,
+                ])
                 .env("GIT_TERMINAL_PROMPT", "0")
+                .env_remove("PYLORA_VAULT_PASSPHRASE")
                 .output()
                 .map_err(|error| format!("cannot inspect commit {short}: {error}"))?;
             if !output.status.success() || output.stdout.trim_ascii().is_empty() {
@@ -6810,8 +6846,17 @@ impl AppState {
         let spec = format!("{revision}:vault.json");
         let output = Command::new("git")
             .current_dir(git.root())
-            .args(["--no-pager", "show", &spec])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                hooks_path,
+                "--no-pager",
+                "show",
+                &spec,
+            ])
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .output()
             .map_err(|error| format!("cannot inspect commit {short}: {error}"))?;
         if !output.status.success() {
@@ -7761,7 +7806,7 @@ impl AppState {
         }
         let path = PathBuf::from(&requested);
         let result = (|| -> Result<ImportReport, String> {
-            let raw = std::fs::read_to_string(&path)
+            let raw = read_import_bundle_bounded(&path)
                 .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
             let bundle = if csv {
                 parse_import_csv(&raw)
@@ -11722,6 +11767,7 @@ mod tests {
             .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .output()
             .expect("spawn git");
         assert!(

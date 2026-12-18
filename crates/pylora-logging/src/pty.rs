@@ -118,12 +118,13 @@ pub fn run_pty_recorded(
     // argv only: a program plus arguments, never a shell command line.
     let mut command = CommandBuilder::new(&config.program);
     command.args(&config.args);
-    // Never leak the vault passphrase into recorded child processes.
-    command.env_remove("PYLORA_VAULT_PASSPHRASE");
     // Applied to the recorded child only, never to this process.
     for (key, value) in &config.extra_env {
         command.env(key, value);
     }
+    // Never leak the vault passphrase into recorded child processes, and
+    // scrub it after `extra_env` so extra_env cannot re-introduce it.
+    command.env_remove("PYLORA_VAULT_PASSPHRASE");
     // Ghostty's single-instance daemon sets `TERM=xterm-ghostty` on spawned
     // tabs, which remote servers often lack terminfo for. Normalize to the
     // portable `xterm-256color` inside the recorded PTY.
@@ -386,6 +387,7 @@ impl RawModeGuard {
     fn enter_with_stty_args(args: &[&str]) -> Option<Self> {
         let saved = Command::new("stty")
             .arg("-g")
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::inherit())
             .output()
             .ok()?;
@@ -400,6 +402,7 @@ impl RawModeGuard {
 
         let switched = Command::new("stty")
             .args(args)
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::inherit())
             .status()
             .is_ok_and(|status| status.success());
@@ -412,6 +415,7 @@ impl Drop for RawModeGuard {
     fn drop(&mut self) {
         let _ = Command::new("stty")
             .arg(&self.saved)
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::inherit())
             .status();
     }
@@ -422,6 +426,7 @@ impl Drop for RawModeGuard {
 pub fn query_terminal_size() -> Option<(u16, u16)> {
     let output = Command::new("stty")
         .arg("size")
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::inherit())
         .output()
         .ok()?;
