@@ -1,9 +1,35 @@
-import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
 import type { ToneId } from './types'
 
+export type ClassValue =
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | ClassValue[]
+  | Record<string, unknown>
+
+function joinClasses(inputs: ClassValue[]): string {
+  const parts: string[] = []
+  for (const input of inputs) {
+    if (!input) continue
+    if (typeof input === 'string' || typeof input === 'number') {
+      parts.push(String(input))
+    } else if (Array.isArray(input)) {
+      const nested = joinClasses(input)
+      if (nested) parts.push(nested)
+    } else if (typeof input === 'object') {
+      for (const [key, value] of Object.entries(input)) {
+        if (value) parts.push(key)
+      }
+    }
+  }
+  return parts.join(' ')
+}
+
 export function cn(...inputs: ClassValue[]): string {
-  return twMerge(clsx(inputs))
+  return twMerge(joinClasses(inputs))
 }
 
 /** Relative luminance of a `#rrggbb` colour (WCAG coefficients). */
