@@ -84,6 +84,7 @@ fn local_ssh_kex_algorithms() -> Option<&'static Vec<String>> {
             let output = Command::new("ssh")
                 .arg("-Q")
                 .arg("kex")
+                .env_remove("PYLORA_VAULT_PASSPHRASE")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
@@ -148,6 +149,9 @@ impl SshProtocolAdapter {
     ) -> Result<LaunchSpec, CoreError> {
         let host = resolve_template(&conn.host, layers)?;
         validate_hostname(&host)?;
+        if conn.port == Some(0) {
+            return Err(pylora_core::ValidationError::InvalidPort { field: "port" }.into());
+        }
 
         let kex = match ssh_algorithm_override(conn, "ssh_kex")? {
             Some(value) => value,
@@ -552,6 +556,7 @@ pub fn spawn_launch_spec(spec: &LaunchSpec) -> Result<Child, CoreError> {
     Command::new(&spec.program)
         .args(&spec.args)
         .envs(&spec.env)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .spawn()
         .map_err(|error| CoreError::Adapter(format!("failed to spawn '{}': {error}", spec.program)))
 }
@@ -638,6 +643,19 @@ mod tests {
             Some("xterm-256color")
         );
         assert_eq!(SshProtocolAdapter.protocol(), ProtocolKind::Ssh);
+    }
+
+    #[test]
+    fn rejects_zero_ssh_port() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.port = Some(0);
+        let error = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("zero port must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(pylora_core::ValidationError::InvalidPort { field: "port" })
+        ));
     }
 
     #[test]

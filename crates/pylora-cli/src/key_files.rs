@@ -30,7 +30,7 @@ pub(crate) struct RecipientSecretKey {
 impl RecipientSecretKey {
     /// Read and validate one recipient key file.
     pub(crate) fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = read_key_file(path)?;
+        let raw = read_secret_key_file(path)?;
         if let Ok(inner) = HybridKemKeypair::from_secret_key_json(raw.as_str()) {
             return Ok(Self { inner });
         }
@@ -128,7 +128,7 @@ impl SigningSecretKey {
     /// directly to `pylora-vault`. Legacy field names and opaque key blobs are
     /// normalized into canonical JSON using zeroizing buffers first.
     pub(crate) fn from_file(path: &Path, default_key_id: &str) -> Result<Self, String> {
-        let raw = read_key_file(path)?;
+        let raw = read_secret_key_file(path)?;
         if let Ok(inner) = HybridSigningKeypair::from_secret_key_json(raw.as_str()) {
             return Ok(Self { inner });
         }
@@ -169,7 +169,12 @@ impl SigningSecretKey {
                     path.display()
                 )
             })?,
-            None => derive_seed(raw.as_bytes(), b"pylora-cli-signing-ml-dsa-87-v1"),
+            None => {
+                return Err(format!(
+                    "invalid signing key '{}': missing secret key seed field; refusing to derive a key from non-secret file content",
+                    path.display()
+                ));
+            }
         };
 
         let ed25519_value = find_material_field(
@@ -196,7 +201,12 @@ impl SigningSecretKey {
                     path.display()
                 )
             })?,
-            None => derive_seed(raw.as_bytes(), b"pylora-cli-signing-ed25519-v1"),
+            None => {
+                return Err(format!(
+                    "invalid signing key '{}': missing secret key seed field; refusing to derive a key from non-secret file content",
+                    path.display()
+                ));
+            }
         };
 
         let ml_dsa_b64 = Zeroizing::new(b64_encode(&ml_dsa_seed[..]));
@@ -267,17 +277,18 @@ impl Drop for ZeroizingJsonValue {
     }
 }
 
-fn derive_seed(bytes: &[u8], label: &[u8]) -> Zeroizing<[u8; 32]> {
-    use sha3::{Digest, Sha3_256};
-
-    let mut hasher = Sha3_256::new();
-    hasher.update(label);
-    hasher.update(b"\0");
-    hasher.update(bytes);
-    Zeroizing::new(hasher.finalize().into())
+fn read_key_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    read_key_file_checked(path, false)
 }
 
-fn read_key_file(path: &Path) -> Result<Zeroizing<String>, String> {
+fn read_secret_key_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    read_key_file_checked(path, true)
+}
+
+fn read_key_file_checked(
+    path: &Path,
+    require_owner_only: bool,
+) -> Result<Zeroizing<String>, String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("cannot read key file '{}': {error}", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -288,6 +299,18 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<String>, String> {
             "key file '{}' is not a regular file",
             path.display()
         ));
+    }
+    if require_owner_only {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(format!(
+                    "refusing secret key file '{}' with group/world permissions; chmod 600 required",
+                    path.display()
+                ));
+            }
+        }
     }
     let contents = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read key file '{}': {error}", path.display()))?;
@@ -435,15 +458,17 @@ fn decode_key_material(raw: &str, expected_len: usize) -> Result<Zeroizing<Vec<u
     }
     let cleaned: Zeroizing<String> =
         Zeroizing::new(trimmed.chars().filter(|ch| !ch.is_whitespace()).collect());
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes())
-        && bytes.len() == expected_len
-    {
-        return Ok(Zeroizing::new(bytes));
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes()) {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.len() == expected_len {
+            return Ok(bytes);
+        }
     }
-    if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned.as_bytes())
-        && bytes.len() == expected_len
-    {
-        return Ok(Zeroizing::new(bytes));
+    if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned.as_bytes()) {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.len() == expected_len {
+            return Ok(bytes);
+        }
     }
     if cleaned.len() == expected_len * 2 && cleaned.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let bytes = decode_hex(&cleaned)?;
@@ -556,6 +581,16 @@ mod tests {
         }
     }
 
+    fn write_secret_file(path: &Path, contents: &str) {
+        std::fs::write(path, contents).expect("write secret key file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod secret key file");
+        }
+    }
+
     fn material(seed: u8, len: usize) -> Zeroizing<Vec<u8>> {
         let mut bytes = Zeroizing::new(vec![0u8; len]);
         for (index, byte) in bytes.iter_mut().enumerate() {
@@ -573,7 +608,7 @@ mod tests {
             "ml_kem_1024_seed_b64": b64_encode(&ml_kem_seed),
             "x25519_secret_b64": b64_encode(&x25519_secret),
         });
-        std::fs::write(&path, json.to_string()).expect("write recipient key");
+        write_secret_file(&path, &json.to_string());
         path
     }
 
@@ -628,16 +663,15 @@ mod tests {
         let key_path = dir.0.join("signer.json");
         let ml_dsa_seed = material(31, 32);
         let ed25519_seed = material(41, 32);
-        std::fs::write(
+        write_secret_file(
             &key_path,
-            serde_json::json!({
+            &serde_json::json!({
                 "key_id": "alice",
                 "ml_dsa_87_seed_b64": b64_encode(&ml_dsa_seed[..]),
                 "ed25519_seed_b64": b64_encode(&ed25519_seed[..]),
             })
             .to_string(),
-        )
-        .expect("write signing key");
+        );
         let key = SigningSecretKey::from_file(&key_path, "alice").expect("load signing key");
         let manifest_bytes = std::fs::read(root.join("vault.json")).expect("read manifest");
         let (public_key, signature) = key.sign_manifest(&manifest_bytes).expect("sign");
@@ -677,10 +711,43 @@ mod tests {
         }
 
         let malformed = dir.0.join("bad.json");
-        std::fs::write(&malformed, "{").expect("write malformed");
+        write_secret_file(&malformed, "{");
         let error = RecipientSecretKey::from_file(&malformed)
             .err()
             .expect("malformed rejected");
         assert!(error.contains("invalid key file"), "{error}");
+    }
+    #[test]
+    fn signing_key_file_rejects_empty_and_public_key_json() {
+        let dir = TempDir::new("reject-public");
+        let empty = dir.0.join("empty.json");
+        write_secret_file(&empty, "{}");
+        let error = SigningSecretKey::from_file(&empty, "alice")
+            .err()
+            .expect("empty signing key JSON rejected");
+        assert!(error.contains("missing secret key seed field"), "{error}");
+
+        let keypair = HybridSigningKeypair::generate("alice").expect("generate signing key");
+        let public_json =
+            pylora_vault::to_canonical_json(&keypair.verifying_key()).expect("public json");
+        let public = dir.0.join("public.json");
+        write_secret_file(&public, &public_json);
+        let error = SigningSecretKey::from_file(&public, "alice")
+            .err()
+            .expect("public key JSON rejected");
+        assert!(error.contains("missing secret key seed field"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_key_files_reject_group_or_world_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("permissions");
+        let key_path = recipient_key_file(&dir, "alice", 5);
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let error = RecipientSecretKey::from_file(&key_path)
+            .err()
+            .expect("world-readable key rejected");
+        assert!(error.contains("chmod 600"), "{error}");
     }
 }

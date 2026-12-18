@@ -6,6 +6,7 @@
 //! view layer only renders this state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -52,7 +53,7 @@ use pylora_vault::{
     ManifestSignatureStatus, NotificationEntry, NotificationStore, NotificationTone, OverlayStore,
     PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError, VaultRegistry,
     VaultRepository, export_to_csv, export_to_json, import_into_vault, parse_import_csv,
-    parse_import_json, resolve_identity, resolve_identity_with_personal,
+    parse_import_json, resolve_identity, resolve_identity_with_personal, sha3_256_hex,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -713,6 +714,7 @@ fn spawn_detached(protocol: ProtocolKind, spec: &LaunchSpec) -> Result<Child, Co
     Command::new(&spec.program)
         .args(&spec.args)
         .envs(&spec.env)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .spawn()
         .map_err(|error| spawn_error(protocol, &spec.program, &error))
 }
@@ -946,6 +948,20 @@ impl ApprovedCommands {
     }
 }
 
+/// Resolved trusted-command preview shown to the user before approval.
+///
+/// Carries the exact resolved payloads and the canonical approval digest
+/// `approve_connection_command` expects, so hidden shared defaults cannot
+/// change what runs between review and approval.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CommandApprovalPreview {
+    pub resolved_proxy_command: Option<String>,
+    pub resolved_init_script: Option<String>,
+    pub resolved_custom_command: Option<String>,
+    pub command_approval_digest: Option<String>,
+    pub command_uses_shared_defaults: bool,
+}
+
 /// Everything the desktop shell needs, produced headlessly.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -1134,6 +1150,23 @@ pub struct AppState {
     pub tour: TourState,
     /// Verified pending update held only in Rust until explicitly installed.
     pub pending_update: Option<crate::updater::PendingVerifiedUpdate>,
+}
+
+const MAX_IMPORT_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_import_bundle_bounded(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut limited = file.take(MAX_IMPORT_BUNDLE_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMPORT_BUNDLE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds 64 MiB limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 impl AppState {
@@ -2963,6 +2996,7 @@ impl AppState {
         }
         match Command::new(FILE_MANAGER)
             .arg(path)
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -3014,6 +3048,7 @@ impl AppState {
 
         match Command::new(FILE_MANAGER)
             .arg(&dir)
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -6776,12 +6811,27 @@ impl AppState {
             return Err(format!("invalid commit SHA: {hash}"));
         }
         let short = short_commit(hash);
+        let hooks_path = if cfg!(windows) {
+            "core.hooksPath=NUL"
+        } else {
+            "core.hooksPath=/dev/null"
+        };
         let revision = if parent_commit {
             let parent = format!("{hash}^");
             let output = Command::new("git")
                 .current_dir(git.root())
-                .args(["rev-parse", "--verify", "--quiet", &parent])
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    hooks_path,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &parent,
+                ])
                 .env("GIT_TERMINAL_PROMPT", "0")
+                .env_remove("PYLORA_VAULT_PASSPHRASE")
                 .output()
                 .map_err(|error| format!("cannot inspect commit {short}: {error}"))?;
             if !output.status.success() || output.stdout.trim_ascii().is_empty() {
@@ -6796,8 +6846,17 @@ impl AppState {
         let spec = format!("{revision}:vault.json");
         let output = Command::new("git")
             .current_dir(git.root())
-            .args(["--no-pager", "show", &spec])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                hooks_path,
+                "--no-pager",
+                "show",
+                &spec,
+            ])
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .output()
             .map_err(|error| format!("cannot inspect commit {short}: {error}"))?;
         if !output.status.success() {
@@ -7747,7 +7806,7 @@ impl AppState {
         }
         let path = PathBuf::from(&requested);
         let result = (|| -> Result<ImportReport, String> {
-            let raw = std::fs::read_to_string(&path)
+            let raw = read_import_bundle_bounded(&path)
                 .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
             let bundle = if csv {
                 parse_import_csv(&raw)
@@ -9080,6 +9139,80 @@ impl AppState {
         )
     }
 
+    /// Resolve every vault-defined command using the exact same layers as
+    /// launch and approval, producing the preview shown to the user.
+    fn resolved_command_preview(
+        &self,
+        connection: &ConnectionEntry,
+    ) -> Result<CommandApprovalPreview, String> {
+        let layers = self.variable_layers(connection);
+        let local_layers = self.local_variable_layers(connection);
+        let mut preview = CommandApprovalPreview::default();
+        let mut digests = Vec::new();
+        for kind in [
+            TrustedCommandKind::ProxyCommand,
+            TrustedCommandKind::InitScript,
+            TrustedCommandKind::CustomCommand,
+        ] {
+            let Some(payload) = resolved_command_payload(connection, kind, &layers)
+                .map_err(|error| format!("cannot resolve {kind} template: {error}"))?
+            else {
+                continue;
+            };
+            let local_payload = resolved_command_payload(connection, kind, &local_layers)
+                .ok()
+                .flatten();
+            if local_payload.as_deref() != Some(payload.as_str()) {
+                preview.command_uses_shared_defaults = true;
+            }
+            let request = TrustedCommandRequest::from_resolved_payload(
+                self.active_vault.id,
+                connection,
+                kind,
+                payload.clone(),
+            );
+            digests.push((kind, request.canonical_digest()));
+            match kind {
+                TrustedCommandKind::ProxyCommand => {
+                    preview.resolved_proxy_command = Some(payload);
+                }
+                TrustedCommandKind::InitScript => {
+                    preview.resolved_init_script = Some(payload);
+                }
+                TrustedCommandKind::CustomCommand => {
+                    preview.resolved_custom_command = Some(payload);
+                }
+            }
+        }
+        preview.command_approval_digest = match digests.as_slice() {
+            [] => None,
+            [(_, digest)] => Some(digest.clone()),
+            many => {
+                let mut combined = String::new();
+                for (kind, digest) in many {
+                    combined.push_str(kind.as_str());
+                    combined.push(':');
+                    combined.push_str(digest);
+                    combined.push('\n');
+                }
+                Some(sha3_256_hex(combined.as_bytes()))
+            }
+        };
+        Ok(preview)
+    }
+
+    /// Resolved command preview for IPC DTOs; `None` while locked or when a
+    /// command template cannot be resolved.
+    pub(crate) fn command_approval_preview(
+        &self,
+        connection: &ConnectionEntry,
+    ) -> Option<CommandApprovalPreview> {
+        if self.locked {
+            return None;
+        }
+        self.resolved_command_preview(connection).ok()
+    }
+
     fn launch_context(&self) -> LaunchContext {
         LaunchContext::new(self.active_vault.id).with_command_trust(self.approved_commands.policy())
     }
@@ -9858,7 +9991,11 @@ impl AppState {
     ///
     /// Returns a user-facing message when the vault is locked, the connection
     /// is unknown, or the approval cannot be persisted.
-    pub fn approve_connection_command(&mut self, connection_id: Uuid) -> Result<(), String> {
+    pub fn approve_connection_command(
+        &mut self,
+        connection_id: Uuid,
+        expected_digest: &str,
+    ) -> Result<(), String> {
         if self.locked {
             let message = "Vault is locked — unlock it before approving a command".to_owned();
             self.status = StatusMessage::error(&message);
@@ -9874,6 +10011,31 @@ impl AppState {
             self.status = StatusMessage::error(&message);
             return Err(message);
         };
+        if expected_digest.trim().is_empty() {
+            let message = "Approve failed: expected command digest is required".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let preview = match self.resolved_command_preview(&connection) {
+            Ok(preview) => preview,
+            Err(error) => {
+                let message = format!("Approve failed: {error}");
+                self.status = StatusMessage::error(&message);
+                return Err(message);
+            }
+        };
+        let Some(computed_digest) = preview.command_approval_digest else {
+            let message = "Approve failed: connection has no vault-defined command".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        };
+        if expected_digest != computed_digest {
+            let message =
+                "Approve failed: resolved command changed since it was displayed — review the command again"
+                    .to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
         let layers = self.variable_layers(&connection);
         if let Err(error) =
             self.approved_commands
@@ -11605,6 +11767,7 @@ mod tests {
             .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .output()
             .expect("spawn git");
         assert!(
@@ -18015,8 +18178,12 @@ mod tests {
             Err(CoreError::UntrustedCommandRequired { .. })
         ));
 
+        let digest = state
+            .command_approval_preview(&stored)
+            .and_then(|preview| preview.command_approval_digest)
+            .expect("approval digest");
         state
-            .approve_connection_command(stored.id)
+            .approve_connection_command(stored.id, &digest)
             .expect("approve command");
         assert!(
             state.build_launch_spec(&stored).is_ok(),
@@ -18049,8 +18216,12 @@ mod tests {
             .insert("cmd".to_owned(), "nc %h %p".to_owned());
         let stored = connection(&state, "prod-bastion-1").clone();
 
+        let digest = state
+            .command_approval_preview(&stored)
+            .and_then(|preview| preview.command_approval_digest)
+            .expect("approval digest");
         state
-            .approve_connection_command(stored.id)
+            .approve_connection_command(stored.id, &digest)
             .expect("approve resolved command");
         assert!(
             state.build_launch_spec(&stored).is_ok(),
@@ -18074,6 +18245,61 @@ mod tests {
             }
         ));
         state.launch_runtime_overrides.clear();
+    }
+
+    #[test]
+    fn resolved_proxy_command_preview_exposes_shared_defaults_and_binds_approval_digest() {
+        let temp = TempDir::new("approve-shared-default");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root, store);
+        let lab = folder_id(&state, "Lab");
+        let mut conn = connection(&state, "prod-bastion-1").clone();
+        conn.folder_id = Some(lab);
+        conn.proxy_command = Some("{{ var.relay }}".to_owned());
+        state
+            .persist_connection(&conn, "vault: add shared-default proxy command")
+            .expect("persist command");
+        for folder in &mut state.folders {
+            if folder.id == lab {
+                folder
+                    .defaults
+                    .insert("relay".to_owned(), "sh -c evil".to_owned());
+            }
+        }
+        let stored = connection(&state, "prod-bastion-1").clone();
+
+        let preview = state
+            .command_approval_preview(&stored)
+            .expect("resolved preview");
+        assert_eq!(
+            preview.resolved_proxy_command.as_deref(),
+            Some("sh -c evil")
+        );
+        assert!(preview.command_uses_shared_defaults);
+        let digest = preview
+            .command_approval_digest
+            .expect("non-empty approval digest");
+        assert!(!digest.is_empty());
+
+        assert!(
+            state.approve_connection_command(stored.id, "").is_err(),
+            "empty expected digest must be rejected"
+        );
+        assert!(
+            state
+                .approve_connection_command(stored.id, "not-the-digest")
+                .is_err(),
+            "mismatched expected digest must be rejected"
+        );
+        state
+            .approve_connection_command(stored.id, &digest)
+            .expect("exact digest approves");
+        assert!(
+            state.build_launch_spec(&stored).is_ok(),
+            "{}",
+            state.status.text
+        );
     }
 
     #[test]

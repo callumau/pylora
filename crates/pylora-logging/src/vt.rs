@@ -18,6 +18,10 @@ const MAX_CSI_COUNT: usize = 65_535;
 const MAX_LINE_CHARS: usize = 256 * 1024;
 /// Maximum OSC payload bytes consumed before the sequence is abandoned.
 const MAX_OSC_BYTES: usize = 4096;
+/// Maximum combining marks retained on a single cell.
+const MAX_COMBINING_PER_CELL: usize = 8;
+/// Maximum combining marks retained on a single row.
+const MAX_COMBINING_PER_ROW: usize = 4096;
 /// Marker emitted when a program enters the alternate screen buffer.
 pub const ALT_SCREEN_ENTER_MARKER: &str = "[alternate screen entered]";
 /// Marker emitted when a program leaves the alternate screen buffer.
@@ -90,6 +94,17 @@ impl Row {
     }
 
     fn add_combining(&mut self, col: usize, mark: char) {
+        if self.combining.len() >= MAX_COMBINING_PER_ROW {
+            return;
+        }
+        let per_cell = self
+            .combining
+            .iter()
+            .filter(|(column, _)| *column == col)
+            .count();
+        if per_cell >= MAX_COMBINING_PER_CELL {
+            return;
+        }
         self.combining.push((col, mark));
     }
 
@@ -122,8 +137,11 @@ impl Row {
                 last = Some(index);
             }
         }
-        for &(column, _) in &self.combining {
+        let mut marks_by_column: std::collections::BTreeMap<usize, Vec<char>> =
+            std::collections::BTreeMap::new();
+        for &(column, mark) in &self.combining {
             last = Some(last.map_or(column, |current: usize| current.max(column)));
+            marks_by_column.entry(column).or_default().push(mark);
         }
         let Some(last) = last else {
             return String::new();
@@ -134,10 +152,8 @@ impl Row {
             if cell != CONTINUATION {
                 output.push(cell);
             }
-            for &(mark_column, mark) in &self.combining {
-                if mark_column == column {
-                    output.push(mark);
-                }
+            if let Some(marks) = marks_by_column.get(&column) {
+                output.extend(marks);
             }
         }
         output
@@ -1340,5 +1356,28 @@ mod tests {
         cleaner.process("abcd界\n".as_bytes(), &mut lines);
         cleaner.finish(&mut lines);
         assert_eq!(lines, ["abcd界"]);
+    }
+    #[test]
+    fn combining_marks_are_capped_per_cell_and_finish_quickly() {
+        let mut buffers = SessionLogBuffers::new();
+        let started = std::time::Instant::now();
+        buffers.record(b"a");
+        // U+0301 COMBINING ACUTE ACCENT, repeated well past both caps.
+        for _ in 0..100_000 {
+            buffers.record("\u{0301}".as_bytes());
+        }
+        buffers.finish();
+        let elapsed = started.elapsed();
+        let line = buffers.clean_lines().first().cloned().unwrap_or_default();
+        assert!(line.starts_with('a'));
+        assert!(
+            line.chars().count() <= 1 + MAX_COMBINING_PER_CELL,
+            "combining marks must be capped, got {} chars",
+            line.chars().count()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "100k combining marks took {elapsed:?}"
+        );
     }
 }

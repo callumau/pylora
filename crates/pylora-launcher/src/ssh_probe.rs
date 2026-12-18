@@ -280,6 +280,7 @@ fn query_local_ssh_algorithms(kind: &str) -> Option<BTreeSet<String>> {
     let output = Command::new("ssh")
         .arg("-F")
         .arg("/dev/null")
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .arg("-Q")
         .arg(kind)
         .stdin(Stdio::null())
@@ -374,6 +375,11 @@ fn probe_ssh_algorithms_inner(
     include_legacy: bool,
 ) -> Result<SshProbeResult, CoreError> {
     validate_hostname(host)?;
+    if port == Some(0) {
+        return Err(CoreError::Validation(ValidationError::InvalidPort {
+            field: "port",
+        }));
+    }
     let port = port.unwrap_or(DEFAULT_SSH_PORT);
 
     let kex_supported = query_local_ssh_algorithms("kex");
@@ -428,6 +434,7 @@ fn probe_ssh_algorithms_inner(
             .arg(format!("KexAlgorithms={kex}"))
             .arg("-o")
             .arg(format!("Ciphers={ciphers}"))
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .env_remove("SSH_AUTH_SOCK");
 
         if let Some(host_key) = host_key {
@@ -624,6 +631,16 @@ mod tests {
         assert_eq!(legacy_tiers[0], SshSecurityTier::PostQuantum);
         assert_eq!(legacy_tiers[3], SshSecurityTier::Legacy);
         assert_eq!(legacy_tiers[4], SshSecurityTier::AncientLegacy);
+    }
+
+    #[test]
+    fn rejects_zero_probe_port() {
+        let error =
+            probe_ssh_algorithms("example.com", Some(0)).expect_err("zero port must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(ValidationError::InvalidPort { field: "port" })
+        ));
     }
 
     #[test]

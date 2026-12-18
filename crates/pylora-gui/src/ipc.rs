@@ -204,6 +204,21 @@ pub struct ConnectionDto {
     pub rdp_client: Option<String>,
     pub proxy_command: Option<String>,
     pub init_script: Option<String>,
+    /// Exact resolved proxy command (`None` while locked).
+    #[serde(rename = "resolvedProxyCommand")]
+    pub resolved_proxy_command: Option<String>,
+    /// Exact resolved init script (`None` while locked).
+    #[serde(rename = "resolvedInitScript")]
+    pub resolved_init_script: Option<String>,
+    /// Exact resolved custom argv payload (`None` while locked).
+    #[serde(rename = "resolvedCustomCommand")]
+    pub resolved_custom_command: Option<String>,
+    /// Canonical digest `approve_connection_command` requires (`None` while locked).
+    #[serde(rename = "commandApprovalDigest")]
+    pub command_approval_digest: Option<String>,
+    /// Whether any command template expanded from shared folder defaults.
+    #[serde(rename = "commandUsesSharedDefaults")]
+    pub command_uses_shared_defaults: bool,
 }
 
 /// Serial/UART configuration sent to and rendered by the UI.
@@ -1022,6 +1037,11 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
 fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionDto {
     let locked = state.locked;
     let pending_secret = state.pending_secret_approval(connection);
+    let command_preview = if locked {
+        None
+    } else {
+        state.command_approval_preview(connection)
+    };
     let (local_override_username, local_override_identity_id) = if locked {
         (None, None)
     } else {
@@ -1084,6 +1104,21 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
         rdp_client: connection.rdp_client.map(rdp_client_id).map(str::to_owned),
         proxy_command: mask_when_locked(locked, connection.proxy_command.as_deref()),
         init_script: mask_when_locked(locked, connection.init_script.as_deref()),
+        resolved_proxy_command: command_preview
+            .as_ref()
+            .and_then(|preview| preview.resolved_proxy_command.clone()),
+        resolved_init_script: command_preview
+            .as_ref()
+            .and_then(|preview| preview.resolved_init_script.clone()),
+        resolved_custom_command: command_preview
+            .as_ref()
+            .and_then(|preview| preview.resolved_custom_command.clone()),
+        command_approval_digest: command_preview
+            .as_ref()
+            .and_then(|preview| preview.command_approval_digest.clone()),
+        command_uses_shared_defaults: command_preview
+            .as_ref()
+            .is_some_and(|preview| preview.command_uses_shared_defaults),
     }
 }
 
@@ -1890,10 +1925,11 @@ pub fn bulk_tag_connections(
 pub fn approve_connection_command(
     state: State<'_, SharedState>,
     connection_id: String,
+    expected_digest: String,
 ) -> Result<AppSnapshot, String> {
     let connection_id = parse_uuid(&connection_id)?;
     let mut state = lock(&state)?;
-    state.approve_connection_command(connection_id)?;
+    state.approve_connection_command(connection_id, &expected_digest)?;
     Ok(snapshot(&state))
 }
 
@@ -4372,6 +4408,18 @@ mod tests {
             Some("ssh -W %h:%p bastion")
         );
         assert_eq!(rdp_dto.init_script.as_deref(), Some("tmux attach"));
+        assert_eq!(
+            rdp_dto.resolved_proxy_command.as_deref(),
+            Some("ssh -W %h:%p bastion")
+        );
+        assert_eq!(rdp_dto.resolved_init_script.as_deref(), Some("tmux attach"));
+        assert!(
+            rdp_dto
+                .command_approval_digest
+                .as_deref()
+                .is_some_and(|digest| !digest.is_empty())
+        );
+        assert!(!rdp_dto.command_uses_shared_defaults);
         let serial_dto = snap
             .connections
             .iter()
@@ -4424,6 +4472,11 @@ mod tests {
             .expect("masked rdp dto");
         assert_eq!(masked_rdp.proxy_command.as_deref(), Some("[locked]"));
         assert_eq!(masked_rdp.init_script.as_deref(), Some("[locked]"));
+        assert_eq!(masked_rdp.resolved_proxy_command, None);
+        assert_eq!(masked_rdp.resolved_init_script, None);
+        assert_eq!(masked_rdp.resolved_custom_command, None);
+        assert_eq!(masked_rdp.command_approval_digest, None);
+        assert!(!masked_rdp.command_uses_shared_defaults);
     }
 
     #[test]

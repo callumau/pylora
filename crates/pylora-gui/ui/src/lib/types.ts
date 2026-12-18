@@ -191,6 +191,16 @@ export interface ConnectionDto {
   rdpClient?: string | null
   proxyCommand?: string | null
   initScript?: string | null
+  /** Exact resolved proxy command (`null` while locked). */
+  resolvedProxyCommand: string | null
+  /** Exact resolved init script (`null` while locked). */
+  resolvedInitScript: string | null
+  /** Exact resolved custom command payload (`null` while locked). */
+  resolvedCustomCommand: string | null
+  /** Canonical digest required to approve this connection's resolved commands. */
+  commandApprovalDigest: string | null
+  /** Whether a command template expanded from shared folder defaults. */
+  commandUsesSharedDefaults: boolean
 }
 
 export interface DiscoveredDto {

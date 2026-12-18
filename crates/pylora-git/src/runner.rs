@@ -843,6 +843,7 @@ fn run_git_bounded(
         .current_dir(current_dir)
         .args(invocation.args())
         .envs(invocation.env())
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

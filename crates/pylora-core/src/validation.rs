@@ -19,10 +19,11 @@ const SHELL_METACHARACTERS: &[char] =
 ///
 /// A plaintext [`FieldValue::Text`] under such a name would put a password or
 /// token into Git, so only a [`FieldValue::SecretRef`] may be used there.
-const SECRET_FIELD_KEYWORDS: [&str; 10] = [
+const SECRET_FIELD_KEYWORDS: [&str; 17] = [
     "password",
     "passphrase",
     "passwd",
+    "passcode",
     "privatekey",
     "apikey",
     "sshkey",
@@ -30,10 +31,17 @@ const SECRET_FIELD_KEYWORDS: [&str; 10] = [
     "token",
     "credential",
     "bearer",
+    "authorization",
+    "clientsecret",
+    "refreshtoken",
+    "accesstoken",
+    "cookie",
+    "pincode",
 ];
 
 /// Short keywords matched only as whole tokens so `shipping` / `author` pass.
-const SHORT_SECRET_FIELD_TOKENS: [&str; 3] = ["pwd", "pin", "auth"];
+const SHORT_SECRET_FIELD_TOKENS: [&str; 8] =
+    ["pwd", "pin", "auth", "pass", "otp", "totp", "cookie", "jwt"];
 
 /// Validation failure for a vault field.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -286,20 +294,11 @@ pub fn validate_identity_custom_field(
         let shares_keyword = SECRET_FIELD_KEYWORDS
             .iter()
             .any(|keyword| compact.contains(keyword));
-        let has_short_token = name
-            .split(|character: char| {
-                character == '-'
-                    || character == '.'
-                    || character == '_'
-                    || character.is_whitespace()
-            })
-            .filter(|token| !token.is_empty())
-            .any(|token| {
-                let lowered = token.to_ascii_lowercase();
-                SHORT_SECRET_FIELD_TOKENS
-                    .iter()
-                    .any(|keyword| lowered == *keyword)
-            });
+        let has_short_token = field_name_tokens(name).iter().any(|token| {
+            SHORT_SECRET_FIELD_TOKENS
+                .iter()
+                .any(|keyword| token == keyword)
+        });
         if shares_keyword || has_short_token {
             return Err(ValidationError::PlaintextSecret {
                 name: name.to_owned(),
@@ -320,6 +319,39 @@ fn compact_field_name(name: &str) -> String {
         })
         .map(|character| character.to_ascii_lowercase())
         .collect()
+}
+
+/// Split a field name on separators and camelCase/PascalCase boundaries into
+/// lowercase tokens (e.g. `pinCode` -> `["pin", "code"]`).
+fn field_name_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for segment in name.split(|character: char| {
+        character == '-' || character == '.' || character == '_' || character.is_whitespace()
+    }) {
+        if segment.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = segment.chars().collect();
+        let mut current = String::new();
+        for (index, &character) in chars.iter().enumerate() {
+            let previous = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+            let next = chars.get(index + 1).copied();
+            let boundary = !current.is_empty()
+                && character.is_uppercase()
+                && (previous.is_some_and(|prev| prev.is_lowercase() || prev.is_ascii_digit())
+                    || (previous.is_some_and(char::is_uppercase)
+                        && next.is_some_and(char::is_lowercase)));
+            if boundary {
+                tokens.push(current.to_ascii_lowercase());
+                current.clear();
+            }
+            current.push(character);
+        }
+        if !current.is_empty() {
+            tokens.push(current.to_ascii_lowercase());
+        }
+    }
+    tokens
 }
 
 fn validate_jump_hop(hop: &str) -> Result<(), ValidationError> {
@@ -700,6 +732,37 @@ mod tests {
                 validate_identity_custom_field(name, &plaintext),
                 Ok(()),
                 "field {name} must accept plaintext"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_secret_field_names_reject_plaintext_and_accept_references() {
+        let plaintext = FieldValue::Text("hunter2".to_owned());
+        let secret_ref =
+            FieldValue::SecretRef(crate::SecretRef::OnePassword("Team/Prod/secret".to_owned()));
+        for name in [
+            "authorization",
+            "pinCode",
+            "passcode",
+            "pass",
+            "otp",
+            "cookie",
+            "jwt",
+            "apiKey",
+            "authHeader",
+        ] {
+            assert_eq!(
+                validate_identity_custom_field(name, &plaintext),
+                Err(ValidationError::PlaintextSecret {
+                    name: name.to_owned()
+                }),
+                "field {name} must reject plaintext"
+            );
+            assert_eq!(
+                validate_identity_custom_field(name, &secret_ref),
+                Ok(()),
+                "field {name} must accept a secret reference"
             );
         }
     }

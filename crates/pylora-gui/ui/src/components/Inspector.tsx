@@ -407,17 +407,41 @@ export default function Inspector({ width }: { width: number }) {
               onLaunchOverrides={() => {
                 void launchConnection(selected.id, false, overridePayload())
               }}
-              onApproveCommand={() =>
+              onApproveCommand={() => {
+                const resolvedCommands = [
+                  selected.resolvedProxyCommand
+                    ? `Resolved proxy command: ${selected.resolvedProxyCommand}`
+                    : null,
+                  selected.resolvedInitScript
+                    ? `Resolved init script: ${selected.resolvedInitScript}`
+                    : null,
+                  selected.resolvedCustomCommand
+                    ? `Resolved custom command: ${selected.resolvedCustomCommand}`
+                    : null,
+                ].filter((line): line is string => line !== null)
+                const description = [
+                  'This vault stores a custom proxy command, init script or custom command. Approve it once on this machine so Pylora may run it when launching this connection.',
+                  selected.commandUsesSharedDefaults
+                    ? 'Expanded using shared folder defaults — review the resolved command carefully.'
+                    : null,
+                  ...resolvedCommands,
+                  selected.commandApprovalDigest
+                    ? `Approval digest: ${selected.commandApprovalDigest}`
+                    : null,
+                ]
+                  .filter((line): line is string => line !== null)
+                  .join('\n')
                 confirm({
                   title: 'Approve custom command for this connection?',
-                  description:
-                    'This vault stores a custom proxy command or init script. Approve it once on this machine so Pylora may run it when launching this connection.',
+                  description,
                   confirmLabel: 'Approve',
                   action: async () => {
-                    await run(api.approveConnectionCommand(selected.id))
+                    await run(
+                      api.approveConnectionCommand(selected.id, selected.commandApprovalDigest ?? ''),
+                    )
                   },
                 })
-              }
+              }}
               onApproveSecret={() => {
                 const pendingRef = selected.pendingSecretRef
                 const pendingHost = selected.pendingSecretHost
@@ -739,7 +763,23 @@ function DetailsTab({
   const security = sshSecurityLabel(connection.sshCipherTier)
   const serial = serialSummary(connection)
   const rdpClient = rdpClientLabel(connection.rdpClient)
-  const hasCustomCommand = Boolean(connection.proxyCommand || connection.initScript)
+  const hasCustomCommand = Boolean(
+    connection.proxyCommand ||
+      connection.initScript ||
+      connection.resolvedProxyCommand ||
+      connection.resolvedInitScript ||
+      connection.resolvedCustomCommand,
+  )
+  const resolvedCommands: [string, string][] = []
+  if (connection.resolvedProxyCommand) {
+    resolvedCommands.push(['Resolved proxy command', connection.resolvedProxyCommand])
+  }
+  if (connection.resolvedInitScript) {
+    resolvedCommands.push(['Resolved init script', connection.resolvedInitScript])
+  }
+  if (connection.resolvedCustomCommand) {
+    resolvedCommands.push(['Resolved custom command', connection.resolvedCustomCommand])
+  }
   return (
     <>
       {locked ? (
@@ -781,6 +821,35 @@ function DetailsTab({
               runs it on launch.
             </span>
           </div>
+          {resolvedCommands.length > 0 || connection.commandApprovalDigest ? (
+            <div className="mt-2 space-y-2 rounded-md border border-[var(--amber-border)]/60 bg-[var(--bg-panel)]/50 p-2.5">
+              {connection.commandUsesSharedDefaults ? (
+                <p className="font-medium">
+                  Expanded using shared folder defaults — review the resolved command carefully.
+                </p>
+              ) : null}
+              {resolvedCommands.map(([label, value]) => (
+                <div key={label}>
+                  <p className="text-[10.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                    {label}
+                  </p>
+                  <pre className="mono mt-0.5 whitespace-pre-wrap break-all text-[11px] text-[var(--text-primary)]">
+                    {value}
+                  </pre>
+                </div>
+              ))}
+              {connection.commandApprovalDigest ? (
+                <div>
+                  <p className="text-[10.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                    Approval digest
+                  </p>
+                  <p className="mono mt-0.5 break-all text-[10.5px] text-[var(--text-secondary)]">
+                    {connection.commandApprovalDigest}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           <Button variant="secondary" size="xs" className="mt-2" onClick={onApproveCommand}>
             Approve custom command
           </Button>

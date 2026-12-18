@@ -171,9 +171,10 @@ impl SecretRedactor {
             self.redact_line_bytes(&line[..line.len() - 1], true, &mut output);
         }
         if self.pending.len() > MAX_STREAM_PENDING_BYTES {
-            // Flush all but a tail overlap window so a secret straddling
-            // the cap is retained whole for the next chunk instead of
-            // being emitted (and leaked) in two halves.
+            // Flush all but a tail overlap window. Detection runs over the
+            // whole pending line first, so a secret straddling the split
+            // boundary is replaced as one span (advancing past its end)
+            // instead of leaking in either half.
             let max_known_secret_len = self
                 .known_secrets
                 .iter()
@@ -182,9 +183,10 @@ impl SecretRedactor {
                 .unwrap_or(0);
             let retain =
                 std::cmp::max(256, max_known_secret_len).min(self.pending.len().saturating_sub(1));
-            let flush_len = self.pending.len() - retain;
-            let fragment: Vec<u8> = self.pending.drain(..flush_len).collect();
-            self.redact_line_bytes(&fragment, false, &mut output);
+            let cut = self.pending.len() - retain;
+            let line = std::mem::take(&mut self.pending);
+            let consumed = self.redact_partial_line(&line, cut, &mut output);
+            self.pending.extend_from_slice(&line[consumed..]);
         }
         output
     }
@@ -265,6 +267,58 @@ impl SecretRedactor {
         if newline {
             output.push(b'\n');
         }
+    }
+
+    /// Redact an oversized unterminated line, emitting a safe prefix.
+    ///
+    /// `cut` is the desired raw split point. Spans involving bytes before it
+    /// are emitted redacted; if a span crosses `cut`, the whole span is
+    /// consumed into the redacted prefix so it is never retained or emitted
+    /// in halves. Returns the number of raw bytes consumed from `line`.
+    fn redact_partial_line(&mut self, line: &[u8], cut: usize, output: &mut Vec<u8>) -> usize {
+        let (stripped, map) = strip_escape_view(line);
+        if self.in_pem_block {
+            if is_pem_end(&stripped) {
+                self.in_pem_block = false;
+                self.pem_suppressed_bytes = 0;
+                return line.len();
+            }
+            self.pem_suppressed_bytes = self.pem_suppressed_bytes.saturating_add(line.len());
+            if self.pem_suppressed_bytes > MAX_PEM_BLOCK_BYTES {
+                self.in_pem_block = false;
+                self.pem_suppressed_bytes = 0;
+                output.extend_from_slice(REDACTED_PRIVATE_KEY.as_bytes());
+                output.push(b'\n');
+            }
+            return line.len();
+        }
+        if is_pem_begin(&stripped) {
+            self.in_pem_block = true;
+            self.pem_suppressed_bytes = 0;
+            output.extend_from_slice(REDACTED_PRIVATE_KEY.as_bytes());
+            return line.len();
+        }
+        let spans = self.redacted_spans(&stripped);
+        let mut copy_from = 0;
+        let mut consumed = cut;
+        for (start, end) in spans {
+            let (raw_start, raw_end) = (map[start].0, map[end - 1].1);
+            if raw_start >= cut {
+                break;
+            }
+            if raw_start > copy_from {
+                output.extend_from_slice(&line[copy_from..raw_start]);
+            }
+            output.extend_from_slice(REDACTED.as_bytes());
+            copy_from = raw_end;
+            if raw_end > consumed {
+                consumed = raw_end;
+            }
+        }
+        if copy_from < consumed {
+            output.extend_from_slice(&line[copy_from..consumed]);
+        }
+        consumed
     }
 
     /// Matched secret spans in stripped-view coordinates, left to right.
@@ -733,11 +787,14 @@ fn strip_escape_view(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
                 && matches!(
                     character,
                     '\u{0080}'..='\u{009f}'
-                        | '\u{200e}'
-                        | '\u{200f}'
+                        | '\u{00ad}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
                         | '\u{061c}'
                         | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}'
                 )
             {
                 index += width;
@@ -1058,5 +1115,60 @@ mod tests {
         assert_eq!(redactor.redact_bytes(input), input);
         let streamed = redactor.redact_stream_chunk(b"stream \xff\x80\n");
         assert_eq!(streamed, b"stream \xff\x80\n");
+    }
+    #[test]
+    fn zero_width_characters_do_not_evade_redaction() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9\u{200b}.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJe-ever";
+        let output = redact(&format!("jwt {jwt} done"));
+        assert_eq!(output, "jwt [REDACTED] done");
+
+        let token = "ghp_0123456789\u{200b}abcdef";
+        let output = redact(&format!("gh {token} done"));
+        assert_eq!(output, "gh [REDACTED] done");
+    }
+
+    #[test]
+    fn format_characters_do_not_evade_redaction() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9\u{2060}.eyJzdWIiOiIxMjM0NTY3ODkwIn0\u{2060}.dBjftJe-ever";
+        let output = redact(&format!("jwt {jwt} done"));
+        assert_eq!(output, "jwt [REDACTED] done");
+
+        let token = "ghp_0123456789\u{2060}abcdef";
+        let output = redact(&format!("gh {token} done"));
+        assert_eq!(output, "gh [REDACTED] done");
+    }
+
+    #[test]
+    fn oversized_stream_flush_redacts_secrets_crossing_boundary() {
+        // An unterminated chunk longer than the cap flushes everything but a
+        // 256-byte tail. Place each secret so the cut falls inside it.
+        let flush_cut_offset = MAX_STREAM_PENDING_BYTES - 70;
+        let total_len = MAX_STREAM_PENDING_BYTES + 200;
+        for secret in [
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJe-ever-tail",
+            "password=hunter2-secret-tail",
+        ] {
+            let prefix = format!("{} ", "A".repeat(flush_cut_offset - 1));
+            let suffix_len = total_len - flush_cut_offset - secret.len();
+            let suffix = "B".repeat(suffix_len);
+            let chunk = format!("{prefix}{secret}{suffix}");
+            assert!(chunk.len() > MAX_STREAM_PENDING_BYTES);
+            assert!(flush_cut_offset < total_len - 256);
+            assert!(flush_cut_offset + secret.len() > total_len - 256);
+
+            let mut redactor = SecretRedactor::new();
+            let mut output = redactor.redact_stream_chunk(chunk.as_bytes());
+            output.extend_from_slice(&redactor.redact_stream_chunk(b"\n"));
+            output.extend_from_slice(&redactor.flush_stream());
+            let text = String::from_utf8_lossy(&output);
+            assert!(text.contains(REDACTED), "{text}");
+            assert!(!text.contains(secret), "secret leaked: {text}");
+            if let Some((_, value)) = secret.split_once('=') {
+                assert!(!text.contains(value), "secret value leaked: {text}");
+            }
+            if let Some(middle) = secret.split('.').nth(1) {
+                assert!(!text.contains(middle), "JWT body leaked: {text}");
+            }
+        }
     }
 }

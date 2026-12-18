@@ -86,7 +86,7 @@ jobs:
 
       - name: Run Clippy (deny warnings, Linux)
         if: runner.os == 'Linux'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Supply-chain & license audit (cargo-deny, Linux)
         if: runner.os == 'Linux'
@@ -97,8 +97,8 @@ jobs:
 
       - name: Test workspace & build binaries
         run: |
-          cargo test --workspace
-          cargo build -p pylora-cli -p pylora-gui
+          cargo test --workspace --locked
+          cargo build --locked -p pylora-cli -p pylora-gui
 
       - name: Smoke-test pylora CLI
         shell: bash

@@ -84,6 +84,7 @@ pub fn spawn_with_stdin_secret(
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
         .envs(&spec.env)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|error| {
@@ -263,6 +264,17 @@ fn ssh_auth_hardening_options(expectation: &crate::askpass::AskpassExpectation) 
     options
 }
 
+/// Whether `args` already carries `-o <option>` (or `-o<option>`) as an
+/// actual `ssh` option pair. Never matches a value that merely follows another
+/// flag (e.g. `-i KbdInteractiveAuthentication=no`).
+#[cfg(unix)]
+fn has_ssh_option(args: &[String], option: &str) -> bool {
+    let attached = format!("-o{option}");
+    args.windows(2)
+        .any(|pair| pair[0] == "-o" && pair[1] == option)
+        || args.iter().any(|arg| arg == &attached)
+}
+
 /// Insert [`ssh_auth_hardening_options`] into the `ssh` invocation inside
 /// `spec`, before its `--` terminator or (without one) before the
 /// destination argument, which is the last argv entry.
@@ -276,11 +288,32 @@ fn insert_ssh_auth_hardening(
     spec: &mut LaunchSpec,
     expectation: &crate::askpass::AskpassExpectation,
 ) {
-    if spec
-        .args
-        .iter()
-        .any(|arg| arg == "KbdInteractiveAuthentication=no")
-    {
+    let ssh_args_end = if is_pylora_wrapper(spec) {
+        let Some(terminator) = spec.args.iter().position(|arg| arg == "--") else {
+            return;
+        };
+        let ssh_pos = terminator + 1;
+        let is_ssh = spec.args.get(ssh_pos).is_some_and(|arg| {
+            Path::new(arg).file_stem().and_then(|stem| stem.to_str()) == Some("ssh")
+        });
+        if !is_ssh {
+            return;
+        }
+        let ssh_args_start = ssh_pos + 1;
+        spec.args[ssh_args_start..]
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(spec.args.len(), |relative| ssh_args_start + relative)
+    } else {
+        spec.args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(spec.args.len())
+    };
+    if has_ssh_option(
+        &spec.args[..ssh_args_end],
+        "KbdInteractiveAuthentication=no",
+    ) {
         return;
     }
     let options = ssh_auth_hardening_options(expectation);
@@ -421,6 +454,7 @@ pub fn obfuscate_vnc_password(
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     let mut child = Command::new(vncpasswd_bin)
         .arg("-f")
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -518,6 +552,7 @@ pub fn spawn_vnc_with_secret(spec: &LaunchSpec, secret: &SecretString) -> Result
     match Command::new(&spec.program)
         .args(&args)
         .envs(&spec.env)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .spawn()
     {
         Ok(child) => {
@@ -1028,6 +1063,54 @@ mod tests {
             vnc_temp_base_from(None),
             std::env::temp_dir(),
             "without LOCALAPPDATA the system temp dir is the fallback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_file_named_like_hardening_option_does_not_bypass_it() {
+        let raw = spec(
+            "ssh",
+            &[
+                "-i",
+                "KbdInteractiveAuthentication=no",
+                "--",
+                "alice@example.com",
+            ],
+        );
+        let (attached, _handle) = attach_ssh_askpass_with_expectation(
+            raw,
+            secret("hunter2"),
+            crate::askpass::AskpassExpectation::TargetPassword {
+                host: "example.com".to_owned(),
+                username: Some("alice".to_owned()),
+            },
+        )
+        .expect("attach askpass");
+
+        let ssh_pos = attached
+            .args
+            .iter()
+            .position(|arg| arg == "ssh")
+            .expect("inner ssh token");
+        let ssh_args = &attached.args[ssh_pos + 1..];
+        assert!(
+            ssh_args
+                .windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "KbdInteractiveAuthentication=no"),
+            "keyboard-interactive auth must still be disabled: {ssh_args:?}"
+        );
+        assert!(
+            ssh_args
+                .windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "PreferredAuthentications=password"),
+            "password auth must still be pinned: {ssh_args:?}"
+        );
+        assert!(
+            ssh_args
+                .windows(2)
+                .any(|pair| pair[0] == "-i" && pair[1] == "KbdInteractiveAuthentication=no"),
+            "the original identity argument must be preserved: {ssh_args:?}"
         );
     }
 

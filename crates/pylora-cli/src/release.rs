@@ -6,6 +6,7 @@
 //! published manifest and its artifacts against pinned public keys.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -421,11 +422,29 @@ fn execute_sign(args: &SignArgs) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_SIGNED_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read '{}': {error}", path.display()))?;
+    let mut limited = file.take(max_bytes + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read '{}': {error}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "cannot read '{}': {label} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
 fn execute_verify(args: &VerifyArgs) -> Result<(), String> {
     reject_symlink(&args.manifest)
         .map_err(|error| format!("cannot read '{}': {error}", args.manifest.display()))?;
-    let manifest_bytes = std::fs::read(&args.manifest)
-        .map_err(|error| format!("cannot read '{}': {error}", args.manifest.display()))?;
+    let manifest_bytes = read_bounded(&args.manifest, MAX_SIGNED_INPUT_BYTES, "manifest")?;
 
     let sig_raw = read_regular_text(&args.sig)?;
     let signature_file: UpdateManifestSignatureFile = serde_json::from_str(sig_raw.as_str())
@@ -446,20 +465,13 @@ fn execute_verify(args: &VerifyArgs) -> Result<(), String> {
     let mut verified_artifacts = 0;
     if let Some(artifacts_dir) = &args.artifacts_dir {
         for (platform, artifact) in &manifest.platforms {
-            let filename = artifact
-                .url
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
-                    format!(
-                        "artifact URL for '{platform}' has no filename: {}",
-                        artifact.url
-                    )
-                })?;
+            let filename = artifact_filename(platform, &artifact.url)?;
             let path = artifacts_dir.join(filename);
-            let bytes = std::fs::read(&path)
-                .map_err(|error| format!("cannot read artifact '{}': {error}", path.display()))?;
+            let bytes = read_bounded(
+                &path,
+                pylora_vault::update_manifest::MAX_ARTIFACT_SIZE_BYTES,
+                "artifact",
+            )?;
             verify_artifact_bytes(&bytes, artifact).map_err(|error| {
                 format!("artifact verification failed for '{platform}': {error}")
             })?;
@@ -477,9 +489,25 @@ fn execute_verify(args: &VerifyArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn artifact_filename<'a>(platform: &str, url: &'a str) -> Result<&'a str, String> {
+    let filename = url.rsplit('/').next().unwrap_or_default();
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return Err(format!(
+            "artifact URL for '{platform}' has invalid filename: {url}"
+        ));
+    }
+    Ok(filename)
+}
+
 fn read_regular_text(path: &Path) -> Result<Zeroizing<String>, String> {
     reject_symlink(path).map_err(|error| format!("cannot read '{}': {error}", path.display()))?;
-    let contents = std::fs::read_to_string(path)
+    let bytes = read_bounded(path, MAX_SIGNED_INPUT_BYTES, "file")?;
+    let contents = String::from_utf8(bytes)
         .map_err(|error| format!("cannot read '{}': {error}", path.display()))?;
     Ok(Zeroizing::new(contents))
 }
@@ -745,5 +773,24 @@ mod tests {
         )
         .expect("write changelog");
         path
+    }
+    #[test]
+    fn artifact_filename_accepts_only_single_safe_component() {
+        assert_eq!(
+            artifact_filename("linux-x86_64", "https://example.com/v1/Pylora.AppImage")
+                .expect("valid"),
+            "Pylora.AppImage"
+        );
+        for url in [
+            "https://example.com/",
+            "https://example.com/.",
+            "https://example.com/..",
+            "https://example.com/..\\evil.exe",
+        ] {
+            assert!(
+                artifact_filename("linux-x86_64", url).is_err(),
+                "must reject {url}"
+            );
+        }
     }
 }

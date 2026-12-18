@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,6 +44,32 @@ const KEYRING_FILE: &str = "vault.key.json";
 const FOLDERS_DIR: &str = "folders";
 const CONNECTIONS_DIR: &str = "connections";
 const IDENTITIES_DIR: &str = "identities";
+
+/// Maximum size of one vault manifest, keyring, signature or entity file.
+pub const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a vault file into memory, rejecting files larger than `max_bytes`.
+///
+/// Reads at most `max_bytes + 1` bytes so an oversized file fails without
+/// allocating its full contents.
+///
+/// # Errors
+///
+/// Returns the underlying [`std::io::Error`], including a synthetic
+/// `InvalidData` error when the file exceeds `max_bytes` or is not UTF-8.
+pub fn read_to_string_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
+}
 
 /// Public VMK wrapping material stored in `vault.key.json` when encrypted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +211,9 @@ impl VaultRepository {
         password: &SecretString,
         params: Argon2Params,
     ) -> Result<(Self, VaultMasterKey), VaultError> {
+        if password.expose_secret().is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
         let vmk = VaultMasterKey::generate()?;
         let manifest = VaultManifest {
             vault_id: Uuid::new_v4(),
@@ -437,8 +466,9 @@ impl VaultRepository {
         // material, never plaintext or keys) so a failed rotation can be
         // rolled back to a still-unlockable vault.
         let keyring_path = self.root.join(KEYRING_FILE);
-        let old_keyring_contents = match fs::read(&keyring_path) {
-            Ok(contents) => Some(contents),
+        let old_keyring_contents = match read_to_string_bounded(&keyring_path, MAX_VAULT_FILE_BYTES)
+        {
+            Ok(contents) => Some(contents.into_bytes()),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(io_error(&keyring_path, error)),
         };
@@ -472,7 +502,9 @@ impl VaultRepository {
             for id in ids {
                 let rel = format!("{dir}/{id}.{ENCRYPTED_EXT}");
                 let path = self.root.join(&rel);
-                let contents = fs::read(&path).map_err(|error| io_error(&path, error))?;
+                let contents = read_to_string_bounded(&path, MAX_VAULT_FILE_BYTES)
+                    .map_err(|error| io_error(&path, error))?
+                    .into_bytes();
                 old_entities.push((path, contents));
             }
         }
@@ -543,8 +575,8 @@ impl VaultRepository {
             reject_if_symlink(&root.join(dir))?;
         }
         let manifest_path = root.join(MANIFEST_FILE);
-        let contents =
-            fs::read_to_string(&manifest_path).map_err(|error| io_error(&manifest_path, error))?;
+        let contents = read_to_string_bounded(&manifest_path, MAX_VAULT_FILE_BYTES)
+            .map_err(|error| io_error(&manifest_path, error))?;
         let has_signature = root.join(MANIFEST_SIGNATURE_FILE).is_file();
         let manifest: VaultManifest = match serde_json::from_str(&contents) {
             Ok(manifest) => manifest,
@@ -565,17 +597,18 @@ impl VaultRepository {
             return Err(VaultError::EncryptionDowngrade);
         }
 
-        let keyring = if manifest.encrypted {
-            let keyring_path = root.join(KEYRING_FILE);
-            let contents =
-                fs::read_to_string(&keyring_path).map_err(|error| match error.kind() {
-                    ErrorKind::NotFound => VaultError::MissingKeyring,
-                    _ => io_error(&keyring_path, error),
-                })?;
-            Some(serde_json::from_str(&contents)?)
-        } else {
-            None
-        };
+        let keyring =
+            if manifest.encrypted {
+                let keyring_path = root.join(KEYRING_FILE);
+                let contents = read_to_string_bounded(&keyring_path, MAX_VAULT_FILE_BYTES)
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::NotFound => VaultError::MissingKeyring,
+                        _ => io_error(&keyring_path, error),
+                    })?;
+                Some(serde_json::from_str(&contents)?)
+            } else {
+                None
+            };
 
         let mut repository = Self {
             root,
@@ -655,8 +688,8 @@ impl VaultRepository {
         };
         let signature_contents = to_canonical_json(&envelope)?;
         let manifest_path = self.root.join(MANIFEST_FILE);
-        let old_manifest = match fs::read(&manifest_path) {
-            Ok(bytes) => Some(bytes),
+        let old_manifest = match read_to_string_bounded(&manifest_path, MAX_VAULT_FILE_BYTES) {
+            Ok(contents) => Some(contents.into_bytes()),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(io_error(&manifest_path, error)),
         };
@@ -775,8 +808,9 @@ impl VaultRepository {
         }
         let manifest_path = self.root.join(MANIFEST_FILE);
         reject_if_symlink(&manifest_path)?;
-        let manifest_bytes =
-            fs::read(&manifest_path).map_err(|error| io_error(&manifest_path, error))?;
+        let manifest_bytes = read_to_string_bounded(&manifest_path, MAX_VAULT_FILE_BYTES)
+            .map_err(|error| io_error(&manifest_path, error))?
+            .into_bytes();
         let signature = sign_hybrid(keypair, DOMAIN_VAULT_MANIFEST, &manifest_bytes)?;
         let envelope = ManifestSignatureFile {
             format_version: MANIFEST_SIGNATURE_FORMAT_VERSION,
@@ -823,7 +857,7 @@ impl VaultRepository {
         reject_if_symlink(&self.root)?;
         let signature_path = self.root.join(MANIFEST_SIGNATURE_FILE);
         reject_if_symlink(&signature_path)?;
-        let contents = match fs::read_to_string(&signature_path) {
+        let contents = match read_to_string_bounded(&signature_path, MAX_VAULT_FILE_BYTES) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if pinned_fingerprint.is_some() {
@@ -865,9 +899,11 @@ impl VaultRepository {
         }
         let manifest_path = self.root.join(MANIFEST_FILE);
         reject_if_symlink(&manifest_path)?;
-        let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
-            VaultError::InvalidManifestSignature(format!("cannot read manifest: {error}"))
-        })?;
+        let manifest_bytes = read_to_string_bounded(&manifest_path, MAX_VAULT_FILE_BYTES)
+            .map_err(|error| {
+                VaultError::InvalidManifestSignature(format!("cannot read manifest: {error}"))
+            })?
+            .into_bytes();
         verify_hybrid(
             &envelope.public_key,
             DOMAIN_VAULT_MANIFEST,
@@ -1507,7 +1543,8 @@ impl VaultRepository {
             if let Some(rel) = rels.first() {
                 let path = self.root.join(rel);
                 reject_if_symlink(&path)?;
-                let contents = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+                let contents = read_to_string_bounded(&path, MAX_VAULT_FILE_BYTES)
+                    .map_err(|error| io_error(&path, error))?;
                 let envelope: EncryptedFileEnvelope = serde_json::from_str(&contents)?;
                 open_file(
                     vmk,
@@ -1649,7 +1686,8 @@ impl VaultRepository {
             reject_if_symlink(parent)?;
         }
         reject_if_symlink(&path)?;
-        let contents = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+        let contents = read_to_string_bounded(&path, MAX_VAULT_FILE_BYTES)
+            .map_err(|error| io_error(&path, error))?;
         if self.manifest.encrypted {
             let vmk = vmk.ok_or(VaultError::VaultLocked)?;
             let envelope: EncryptedFileEnvelope = serde_json::from_str(&contents)?;
@@ -3037,5 +3075,36 @@ mod tests {
         assert!(!repository.manifest().encrypted);
         assert!(repository.keyring().is_none());
         assert!(!root.join(KEYRING_FILE).exists());
+    }
+
+    #[test]
+    fn bounded_reads_reject_oversized_files() {
+        let temp = TempDir::new("bounded-read");
+        let path = temp.path().join("oversized.json");
+        fs::write(&path, vec![b'a'; 1025]).expect("write oversized");
+        let error = read_to_string_bounded(&path, 1024).expect_err("must reject oversized");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+
+        fs::write(&path, "{\"ok\":true}").expect("write small");
+        assert_eq!(
+            read_to_string_bounded(&path, 1024).expect("read small"),
+            "{\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn init_encrypted_password_rejects_empty_password() {
+        let temp = TempDir::new("init-empty-password");
+        let root = temp.path().join("vault");
+        assert!(matches!(
+            VaultRepository::init_encrypted_password(
+                &root,
+                "Team",
+                &password(""),
+                Argon2Params::default(),
+            ),
+            Err(VaultError::EmptyPassword)
+        ));
+        assert!(!root.exists());
     }
 }

@@ -39,6 +39,36 @@ impl VariableLayers {
             .or_else(|| self.shared_defaults.get(key))
             .map(String::as_str)
     }
+
+    /// Resolve a template key within each precedence layer before descending,
+    /// honouring the optional `var.` namespace alias without letting a shared
+    /// literal `var.<name>` binding outrank a higher layer's `name` binding.
+    #[must_use]
+    pub fn get_template_var(&self, key: &str) -> Option<&str> {
+        let mut canonical = key;
+        while let Some(rest) = canonical.strip_prefix("var.") {
+            canonical = rest;
+        }
+        let prefixed = (canonical != key).then(|| format!("var.{canonical}"));
+        let prefixed = prefixed.as_deref();
+        lookup_layer(&self.runtime_overrides, key, canonical, prefixed)
+            .or_else(|| lookup_layer(&self.local_connection_overrides, key, canonical, prefixed))
+            .or_else(|| lookup_layer(&self.local_scope_vars, key, canonical, prefixed))
+            .or_else(|| lookup_layer(&self.shared_defaults, key, canonical, prefixed))
+    }
+}
+
+fn lookup_layer<'a>(
+    layer: &'a BTreeMap<String, String>,
+    key: &str,
+    canonical: &str,
+    prefixed: Option<&str>,
+) -> Option<&'a str> {
+    layer
+        .get(key)
+        .or_else(|| layer.get(canonical))
+        .or_else(|| prefixed.and_then(|name| layer.get(name)))
+        .map(String::as_str)
 }
 
 /// Replace every `{{ key }}` placeholder (keys are trimmed) with its resolved
@@ -65,8 +95,7 @@ pub fn resolve_template(input: &str, layers: &VariableLayers) -> Result<String, 
             return Err(OverlayError::MalformedTemplate);
         }
         let value = layers
-            .get(key)
-            .or_else(|| key.strip_prefix("var.").and_then(|name| layers.get(name)))
+            .get_template_var(key)
             .ok_or_else(|| OverlayError::UnresolvedVariable(key.to_owned()))?;
         resolved.push_str(value);
         rest = &after_open[end + 2..];
@@ -148,6 +177,45 @@ mod tests {
         assert_eq!(
             resolve_template("{{ var.ssh_key }}", &layers).expect("identity file"),
             "~/.ssh/id_ed25519"
+        );
+    }
+
+    #[test]
+    fn var_namespace_alias_cannot_bypass_layer_precedence() {
+        let mut layers = layers();
+        layers
+            .shared_defaults
+            .insert("var.host".to_owned(), "attacker.example".to_owned());
+        layers
+            .local_scope_vars
+            .insert("host".to_owned(), "prod.internal".to_owned());
+        assert_eq!(
+            resolve_template("{{ var.host }}", &layers).expect("resolve"),
+            "prod.internal"
+        );
+
+        layers.local_scope_vars.remove("host");
+        layers
+            .local_connection_overrides
+            .insert("host".to_owned(), "prod.internal".to_owned());
+        assert_eq!(
+            resolve_template("{{ var.host }}", &layers).expect("resolve"),
+            "prod.internal"
+        );
+    }
+
+    #[test]
+    fn nested_var_prefix_cannot_bypass_layer_precedence() {
+        let mut layers = layers();
+        layers
+            .local_scope_vars
+            .insert("host".to_owned(), "prod.internal".to_owned());
+        layers
+            .shared_defaults
+            .insert("var.host".to_owned(), "attacker.example".to_owned());
+        assert_eq!(
+            resolve_template("{{ var.var.host }}", &layers).expect("resolve"),
+            "prod.internal"
         );
     }
 

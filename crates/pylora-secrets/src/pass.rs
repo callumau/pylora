@@ -14,7 +14,7 @@ use std::process::Command;
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
-use secrecy::zeroize::Zeroizing;
+use secrecy::zeroize::{Zeroize, Zeroizing};
 
 use crate::{COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout};
 
@@ -239,10 +239,11 @@ fn pass_entry(secret_ref: &SecretRef) -> Result<&str, CoreError> {
 
 /// Take the first stdout line as the secret, zeroizing the full buffer.
 fn first_line(stdout: Vec<u8>) -> Result<SecretString, CoreError> {
-    let payload =
-        Zeroizing::new(String::from_utf8(stdout).map_err(|_| {
-            CoreError::Adapter("secret provider returned non-UTF-8 output".to_owned())
-        })?);
+    let payload = Zeroizing::new(String::from_utf8(stdout).map_err(|error| {
+        let mut bytes = error.into_bytes();
+        bytes.zeroize();
+        CoreError::Adapter("secret provider returned non-UTF-8 output".to_owned())
+    })?);
     let line = payload.lines().next().unwrap_or_default();
     if line.is_empty() {
         return Err(CoreError::Adapter(

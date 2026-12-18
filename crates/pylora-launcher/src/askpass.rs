@@ -115,37 +115,47 @@ impl AskpassExpectation {
             Self::Any => true,
             Self::TargetPassword { host, username } => {
                 let Some(prompt) = prompt else { return false };
-                let lowered = prompt.to_ascii_lowercase();
-                let trimmed = lowered.trim_end();
+                let trimmed = prompt.trim_end();
+                let lowered = trimmed.to_ascii_lowercase();
                 // Anchor strictly to OpenSSH's exact password prompt shape:
-                // `<prefix>'s password:` or `<prefix>password:` at the end.
-                let Some(prefix) = trimmed
-                    .strip_suffix("'s password:")
-                    .or_else(|| trimmed.strip_suffix("password:"))
-                else {
+                // `<prefix>'s password:` or `<prefix> password:` at the end.
+                let suffix_len = if lowered.ends_with("'s password:") {
+                    "'s password:".len()
+                } else if lowered.ends_with(" password:") {
+                    " password:".len()
+                } else {
                     return false;
                 };
-                let prefix = prefix.trim_end();
+                let prefix = &trimmed[..trimmed.len() - suffix_len];
                 let host_lowered = host.to_ascii_lowercase();
                 if host_lowered.is_empty() {
                     return false;
                 }
-                // The prefix must *end* with the expected host (or
-                // `user@host`), preceded by `@`, a space, or the start of
-                // the prompt — never a mere substring, so
-                // `evil-target.internal` and `target.internal.evil.com`
-                // cannot collide with `target.internal`.
-                let ends_with_delimited = |needle: &str| -> bool {
-                    prefix.strip_suffix(needle).is_some_and(|rest| {
-                        rest.is_empty() || rest.ends_with('@') || rest.ends_with(' ')
-                    })
-                };
                 match username {
                     Some(user) => {
-                        let user_host = format!("{}@{}", user.to_ascii_lowercase(), host_lowered);
-                        ends_with_delimited(&user_host)
+                        // Exact canonical `user@host` prefix: no arbitrary
+                        // leading jump-host context can spoof the prompt.
+                        let Some(host_part) = prefix.strip_prefix(&format!("{user}@")) else {
+                            return false;
+                        };
+                        host_part.eq_ignore_ascii_case(&host_lowered)
                     }
-                    None => ends_with_delimited(&host_lowered),
+                    None => {
+                        // Either the bare host, or `<valid_username>@host`.
+                        if prefix.eq_ignore_ascii_case(&host_lowered) {
+                            return true;
+                        }
+                        let Some((user, host_part)) = prefix.rsplit_once('@') else {
+                            return false;
+                        };
+                        !user.is_empty()
+                            && !user.chars().any(|character| {
+                                character.is_whitespace()
+                                    || character.is_control()
+                                    || matches!(character, '(' | ')' | ':' | '@')
+                            })
+                            && host_part.eq_ignore_ascii_case(&host_lowered)
+                    }
                 }
             }
             Self::KeyPassphrase { key_path } => {
@@ -778,7 +788,8 @@ mod tests {
         assert!(!expectation.matches(Some("alice@prod.example.com.evil.com's password: ")));
         assert!(!expectation.matches(Some("bob@prod.example.com's password: ")));
         assert!(!expectation.matches(Some("prod.example.com's password: extra")));
-        assert!(expectation.matches(Some("ALICE@PROD.EXAMPLE.COM'S PASSWORD:")));
+        assert!(expectation.matches(Some("alice@PROD.EXAMPLE.COM'S PASSWORD:")));
+        assert!(!expectation.matches(Some("ALICE@PROD.EXAMPLE.COM'S PASSWORD:")));
         assert!(!expectation.matches(None));
 
         // Socket-level: a jump-host prompt is refused without the secret.
@@ -828,6 +839,37 @@ mod tests {
         assert!(!expectation.matches(Some(
             "Enter passphrase for key '/home/alice/.ssh/id_ed25519': "
         )));
+    }
+
+    #[test]
+    fn target_password_rejects_jump_host_prefixed_prompts() {
+        for username in [Some("alice".to_owned()), None] {
+            let expectation = AskpassExpectation::TargetPassword {
+                host: "target.example.com".to_owned(),
+                username,
+            };
+            assert!(!expectation.matches(Some(
+                "(jumpuser@bastion) alice@target.example.com's password: "
+            )));
+            assert!(
+                !expectation.matches(Some("(jumpuser@bastion) target.example.com's password: "))
+            );
+            assert!(!expectation.matches(Some(
+                "jumpuser@bastion alice@target.example.com's password: "
+            )));
+        }
+        // The canonical prompt still matches for each username form.
+        let with_user = AskpassExpectation::TargetPassword {
+            host: "target.example.com".to_owned(),
+            username: Some("alice".to_owned()),
+        };
+        assert!(with_user.matches(Some("alice@target.example.com's password: ")));
+        let without_user = AskpassExpectation::TargetPassword {
+            host: "target.example.com".to_owned(),
+            username: None,
+        };
+        assert!(without_user.matches(Some("alice@target.example.com's password: ")));
+        assert!(without_user.matches(Some("target.example.com's password: ")));
     }
 
     #[test]

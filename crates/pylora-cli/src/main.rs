@@ -552,6 +552,8 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
         }
         // Inherited stdio, no shell and no pipes: the child owns the real TTY.
         let mut command = Command::new(program);
+        // Never leak the vault passphrase into spawned child processes.
+        command.env_remove("PYLORA_VAULT_PASSPHRASE");
         let mut attempt_args = child_args.clone();
         if first_attempt {
             command.envs(&askpass_env);
@@ -1596,7 +1598,7 @@ fn export_vault(args: &ExportArgs) -> Result<(), String> {
 /// Import a JSON or CSV bundle into the selected vault.
 fn import_vault(args: &ImportArgs) -> Result<ImportReport, String> {
     let (repository, vmk) = open_transfer_vault(args.vault.as_deref(), &args.unlock)?;
-    let raw = std::fs::read_to_string(&args.file)
+    let raw = read_import_file_bounded(&args.file)
         .map_err(|error| format!("failed to read '{}': {error}", args.file.display()))?;
     let bundle = match args.format {
         TransferFormat::Json => parse_import_json(&raw),
@@ -1605,6 +1607,23 @@ fn import_vault(args: &ImportArgs) -> Result<ImportReport, String> {
     .map_err(|error| error.to_string())?;
 
     import_into_vault(&repository, vmk.as_ref(), &bundle).map_err(|error| error.to_string())
+}
+
+const MAX_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_import_file_bounded(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut limited = file.take(MAX_IMPORT_FILE_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds 64 MiB limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// Print the secret-free one-line import summary.

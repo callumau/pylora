@@ -119,6 +119,9 @@ impl ProtocolAdapter for VncProtocolAdapter {
         validate_hostname(&host)?;
 
         let port = conn.port.unwrap_or(DEFAULT_VNC_PORT);
+        if port == 0 {
+            return Err(pylora_core::ValidationError::InvalidPort { field: "port" }.into());
+        }
 
         // Only certificate-authenticated security types are ever offered:
         // `TLSVnc`/`TLSPlain` use anonymous DH and are unauthenticated, and
@@ -244,6 +247,20 @@ mod tests {
             ["-SecurityTypes", "X509Vnc,X509Plain", "--", "10.0.0.5:5907"].map(str::to_owned)
         );
         assert_eq!(DEFAULT_VNC_PORT, 5900);
+    }
+
+    #[test]
+    fn rejects_zero_port() {
+        let error = VncProtocolAdapter::default()
+            .build_launch_spec(
+                &connection("example.com", Some(0)),
+                &VariableLayers::default(),
+            )
+            .expect_err("zero port must be rejected");
+        assert!(matches!(
+            error,
+            CoreError::Validation(ValidationError::InvalidPort { field: "port" })
+        ));
     }
 
     #[test]

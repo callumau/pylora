@@ -229,6 +229,7 @@ pub fn has_stored_vault_vmk(vault_id: Uuid) -> bool {
         };
         Command::new(binary)
             .args(lookup_args(vault_id))
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -241,6 +242,7 @@ pub fn has_stored_vault_vmk(vault_id: Uuid) -> bool {
         Command::new(security_binary())
             .args(["find-generic-password", "-s", SERVICE, "-a"])
             .arg(vault_id.to_string())
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -301,6 +303,7 @@ fn store_linux(vault_id: Uuid, vault_name: &str, secret: &SecretString) -> Resul
         .arg(SERVICE)
         .arg("account")
         .arg(&account)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -332,6 +335,7 @@ fn store_linux(vault_id: Uuid, vault_name: &str, secret: &SecretString) -> Resul
 fn load_linux(vault_id: Uuid) -> Option<SecretString> {
     let output = Command::new(secret_tool_binary().ok()?)
         .args(lookup_args(vault_id))
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -350,6 +354,7 @@ fn delete_linux(vault_id: Uuid) -> Result<(), String> {
         .arg(SERVICE)
         .arg("account")
         .arg(vault_id.to_string())
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -446,6 +451,7 @@ fn store_macos(vault_id: Uuid, secret: &SecretString) -> Result<(), String> {
     }
     let mut child = Command::new(security_binary())
         .arg("-i")
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -484,6 +490,7 @@ fn load_macos(vault_id: Uuid) -> Option<SecretString> {
             &vault_id.to_string(),
             "-w",
         ])
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -499,6 +506,7 @@ fn delete_macos(vault_id: Uuid) -> Result<(), String> {
     let status = Command::new(security_binary())
         .args(["delete-generic-password", "-s", SERVICE, "-a"])
         .arg(vault_id.to_string())
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -555,6 +563,7 @@ fn powershell_binary() -> std::path::PathBuf {
 fn run_powershell(script: &str, stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut child = Command::new(powershell_binary())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
