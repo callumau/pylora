@@ -7,16 +7,15 @@
 //! yields no key material, so a future quantum break of X25519 alone cannot
 //! recover the VMK.
 
-use getrandom::{SysRng, rand_core::UnwrapErr};
 use hkdf::SimpleHkdf;
 use ml_kem::{
-    Ciphertext, Decapsulate, Encapsulate, Key, KeyExport, MlKem1024, Seed,
+    B32, Ciphertext, Decapsulate, Key, KeyExport, MlKem1024, Seed,
     ml_kem_1024::{DecapsulationKey, EncapsulationKey},
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
-use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::VaultError;
@@ -215,9 +214,11 @@ pub fn wrap_vmk_for_recipient(
         "X25519 recipient public key",
     )?);
 
-    let (ml_kem_ct, ml_kem_shared) = ml_kem_ek.encapsulate_with_rng(&mut UnwrapErr(SysRng));
+    let ml_kem_randomness = Zeroizing::new(B32::from(random_array::<32>()?));
+    let (ml_kem_ct, ml_kem_shared) = ml_kem_ek.encapsulate_deterministic(&ml_kem_randomness);
     let ml_kem_shared = Zeroizing::new(ml_kem_shared);
-    let ephemeral_secret = EphemeralSecret::random_from_rng(&mut UnwrapErr(SysRng));
+    let ephemeral_seed = Zeroizing::new(random_array::<32>()?);
+    let ephemeral_secret = StaticSecret::from(*ephemeral_seed);
     let ephemeral_pk = PublicKey::from(&ephemeral_secret);
     let x25519_shared = ephemeral_secret.diffie_hellman(&recipient_x25519_pk);
 

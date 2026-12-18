@@ -40,6 +40,9 @@ use crate::{VaultError, to_canonical_json};
 /// Export/import schema version understood by this module.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Maximum size of one imported JSON or CSV transfer bundle (64 MiB).
+pub const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Column order of the CSV format.
 const CSV_HEADER: [&str; 10] = [
     "name",
@@ -197,6 +200,11 @@ pub fn export_to_csv(folders: &[FolderEntry], connections: &[ConnectionEntry]) -
 /// Returns [`VaultError::Serialize`] for malformed JSON and
 /// [`VaultError::Transfer`] for an unsupported `schema_version`.
 pub fn parse_import_json(raw: &str) -> Result<ExportBundle, VaultError> {
+    if raw.len() > MAX_IMPORT_BYTES {
+        return Err(VaultError::Transfer(format!(
+            "JSON import exceeds maximum size of {MAX_IMPORT_BYTES} bytes"
+        )));
+    }
     let bundle: ExportBundle = serde_json::from_str(raw)?;
     validate_schema_version(bundle.schema_version)?;
     Ok(bundle)
@@ -215,6 +223,11 @@ pub fn parse_import_json(raw: &str) -> Result<ExportBundle, VaultError> {
 /// an invalid header, a missing required cell, or a connection that fails
 /// injection validation.
 pub fn parse_import_csv(raw: &str) -> Result<ExportBundle, VaultError> {
+    if raw.len() > MAX_IMPORT_BYTES {
+        return Err(VaultError::Transfer(format!(
+            "CSV import exceeds maximum size of {MAX_IMPORT_BYTES} bytes"
+        )));
+    }
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut records = parse_csv_records(raw)?;
 
