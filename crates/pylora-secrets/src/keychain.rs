@@ -296,7 +296,22 @@ mod tests {
             "keychain://pylora-anything/x",
             "keychain://PYLORA-Vault/x",
         ] {
-            let reference = SecretRef::parse(raw).expect("parse ref");
+            let parse_error =
+                SecretRef::parse(raw).expect_err("parser must reject reserved service");
+            assert!(
+                matches!(
+                    parse_error,
+                    ValidationError::ReservedKeychainService { prefix: "pylora-" }
+                ),
+                "{raw}: {parse_error}"
+            );
+
+            // Defense-in-depth: even a directly constructed SecretRef cannot
+            // reach the app's reserved keychain entries.
+            let path = raw
+                .strip_prefix("keychain://")
+                .expect("keychain test URI has scheme");
+            let reference = SecretRef::Keychain(path.to_owned());
             let error = KeychainProvider::default()
                 .resolve(&reference)
                 .expect_err("reserved service");

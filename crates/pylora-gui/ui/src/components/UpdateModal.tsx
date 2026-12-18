@@ -108,8 +108,9 @@ export default function UpdateModal({
                   Verified Hybrid PQC signature (ML-DSA-87 + Ed25519)
                 </p>
                 <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
-                  Manifest signature and artifact digest were verified in Rust before this dialog
-                  opened.
+                  The signed update manifest (ML-DSA-87 + Ed25519) was verified in Rust before
+                  this dialog opened. The installer artifact&apos;s SHA3-256 digest and size will be
+                  verified after download before installation.
                 </p>
               </div>
             </div>

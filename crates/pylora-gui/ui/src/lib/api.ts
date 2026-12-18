@@ -180,8 +180,8 @@ export const api = {
   bulkTagConnections: (connectionIds: string[], addTags: string[], removeTags: string[]) =>
     mutation('bulk_tag_connections', { connectionIds, addTags, removeTags }),
 
-  approveConnectionCommand: (connectionId: string) =>
-    mutation('approve_connection_command', { connectionId }),
+  approveConnectionCommand: (connectionId: string, expectedDigest: string) =>
+    mutation('approve_connection_command', { connectionId, expectedDigest }),
 
   listSerialPorts: (args: { includeInactive?: boolean } = {}) =>
     send<SerialPortDto[]>('list_serial_ports', {

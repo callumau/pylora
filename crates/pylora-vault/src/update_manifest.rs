@@ -29,6 +29,8 @@ pub const UPDATE_MANIFEST_SIG_FORMAT_VERSION: u32 = 1;
 /// Default allowlist prefix for release artifact download URLs.
 pub const DEFAULT_ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/callumau/pylora/releases/download/";
+/// Sanity ceiling for any artifact declared by a signed update manifest (512 MiB).
+pub const MAX_ARTIFACT_SIZE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Semantic version with optional dot-separated prerelease identifiers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +267,14 @@ pub enum UpdateManifestError {
     InvalidDigest(String),
     #[error("artifact for platform '{0}' has zero size")]
     EmptyArtifact(String),
+    #[error(
+        "artifact for platform '{platform}' is too large: {size_bytes} bytes exceeds maximum {max_bytes} bytes"
+    )]
+    ArtifactTooLarge {
+        platform: String,
+        size_bytes: u64,
+        max_bytes: u64,
+    },
     #[error("artifact size mismatch: expected {expected} bytes, got {actual}")]
     SizeMismatch { expected: u64, actual: u64 },
     #[error("artifact digest mismatch: expected {expected}, got {actual}")]
@@ -317,7 +327,7 @@ pub fn sign_update_manifest(
 /// Returns the first [`UpdateManifestError`] violated in verification order:
 /// key pinning, signature format, signer lookup, signature, canonical bytes,
 /// schema version, timestamps/expiry, SemVer anti-rollback, URL allowlist,
-/// digest shape, and non-zero artifact size.
+/// digest shape, non-zero artifact size, and the 512 MiB artifact size ceiling.
 pub fn verify_update_manifest(
     manifest_bytes: &[u8],
     sig_file: &UpdateManifestSignatureFile,
@@ -404,6 +414,13 @@ pub fn verify_update_manifest(
         }
         if artifact.size_bytes == 0 {
             return Err(UpdateManifestError::EmptyArtifact(platform.clone()));
+        }
+        if artifact.size_bytes > MAX_ARTIFACT_SIZE_BYTES {
+            return Err(UpdateManifestError::ArtifactTooLarge {
+                platform: platform.clone(),
+                size_bytes: artifact.size_bytes,
+                max_bytes: MAX_ARTIFACT_SIZE_BYTES,
+            });
         }
     }
 
@@ -860,6 +877,28 @@ mod tests {
         assert!(matches!(
             verify(&bytes, &sig, &[keypair.verifying_key()]),
             Err(UpdateManifestError::EmptyArtifact(platform)) if platform == "darwin-aarch64"
+        ));
+    }
+
+    #[test]
+    fn oversized_artifact_declaration_is_rejected() {
+        let keypair = HybridSigningKeypair::generate("release-2026").expect("keygen");
+        let mut oversized = sample_manifest();
+        oversized
+            .platforms
+            .get_mut("darwin-aarch64")
+            .expect("artifact")
+            .size_bytes = MAX_ARTIFACT_SIZE_BYTES + 1;
+        let (bytes, sig) = sign_update_manifest(&oversized, &keypair, 1).expect("sign");
+        assert!(matches!(
+            verify(&bytes, &sig, &[keypair.verifying_key()]),
+            Err(UpdateManifestError::ArtifactTooLarge {
+                platform,
+                size_bytes,
+                max_bytes,
+            }) if platform == "darwin-aarch64"
+                && size_bytes == MAX_ARTIFACT_SIZE_BYTES + 1
+                && max_bytes == MAX_ARTIFACT_SIZE_BYTES
         ));
     }
 

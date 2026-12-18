@@ -1307,6 +1307,55 @@ function localVariableMap(vault: VaultState, conn: ConnRow): Map<string, string>
   return map
 }
 
+function mockCommandDigest(value: string): string {
+  const lanes = [
+    0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35, 0x27d4eb2f, 0x165667b1, 0xd3a2646c,
+    0xfd7046c5,
+  ]
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    for (let lane = 0; lane < lanes.length; lane += 1) {
+      lanes[lane] = Math.imul(lanes[lane] ^ (code + lane), 16777619) >>> 0
+    }
+  }
+  return lanes.map(lane => lane.toString(16).padStart(8, '0')).join('')
+}
+
+function commandApprovalPreview(vault: VaultState, conn: ConnRow) {
+  const fullMap = variableMap(vault, conn)
+  const localMap = localVariableMap(vault, conn)
+  const commands: { kind: string; payload: string }[] = []
+  let commandUsesSharedDefaults = false
+  const resolveField = (kind: string, template: string): string | null => {
+    const payload = tryResolveTemplate(template, fullMap)
+    if (payload === null) return null
+    const localPayload = tryResolveTemplate(template, localMap)
+    if (localPayload !== payload) commandUsesSharedDefaults = true
+    commands.push({ kind, payload })
+    return payload
+  }
+  const resolvedProxyCommand = conn.proxyCommand
+    ? resolveField('proxy-command', conn.proxyCommand)
+    : null
+  const resolvedInitScript = conn.initScript ? resolveField('init-script', conn.initScript) : null
+  const resolvedCustomCommand: string | null = null
+  let commandApprovalDigest: string | null = null
+  if (commands.length === 1) {
+    commandApprovalDigest = mockCommandDigest(`${commands[0].kind}:${commands[0].payload}`)
+  } else if (commands.length > 1) {
+    commandApprovalDigest = mockCommandDigest(
+      commands.map(command => `${command.kind}:${command.payload}`).join('\n'),
+    )
+  }
+  return {
+    resolvedProxyCommand,
+    resolvedInitScript,
+    resolvedCustomCommand,
+    commandApprovalDigest,
+    commandUsesSharedDefaults,
+  }
+}
+
 function tryResolveTemplate(template: string, variables: Map<string, string>): string | null {
   let unresolved = false
   const resolved = template.replace(/\{\{\s*(?:var\.)?([\w.-]+)\s*\}\}/g, (_match, key: string) => {
@@ -1344,6 +1393,7 @@ function pendingSecretApproval(
 function connectionDto(vault: VaultState, conn: ConnRow): ConnectionDto {
   const username = resolvedUsername(vault, conn)
   const pendingSecret = pendingSecretApproval(vault, conn)
+  const resolvedCommands = vault.locked ? null : commandApprovalPreview(vault, conn)
   const identity =
     vault.identities.find(row => row.id === conn.identityId) ??
     personalIdentities.find(row => row.id === conn.identityId)
@@ -1386,6 +1436,11 @@ function connectionDto(vault: VaultState, conn: ConnRow): ConnectionDto {
     rdpClient: conn.rdpClient ?? null,
     proxyCommand: conn.proxyCommand ? (vault.locked ? '[locked]' : conn.proxyCommand) : null,
     initScript: conn.initScript ? (vault.locked ? '[locked]' : conn.initScript) : null,
+    resolvedProxyCommand: resolvedCommands?.resolvedProxyCommand ?? null,
+    resolvedInitScript: resolvedCommands?.resolvedInitScript ?? null,
+    resolvedCustomCommand: resolvedCommands?.resolvedCustomCommand ?? null,
+    commandApprovalDigest: resolvedCommands?.commandApprovalDigest ?? null,
+    commandUsesSharedDefaults: resolvedCommands?.commandUsesSharedDefaults ?? false,
   }
 }
 
@@ -2520,6 +2575,23 @@ export async function mockInvoke(
       }
       if (vault.locked) {
         setNotice('Vault is locked — unlock it before approving a command', 'error')
+        return snapshot()
+      }
+      const expectedDigest = optionalStringArg(args, 'expectedDigest') ?? ''
+      const preview = commandApprovalPreview(vault, connection)
+      if (!preview.commandApprovalDigest) {
+        setNotice('Approve failed: connection has no vault-defined command', 'error')
+        return snapshot()
+      }
+      if (expectedDigest === '') {
+        setNotice('Approve failed: expected command digest is required', 'error')
+        return snapshot()
+      }
+      if (expectedDigest !== preview.commandApprovalDigest) {
+        setNotice(
+          'Approve failed: resolved command changed since it was displayed — review the command again',
+          'error',
+        )
         return snapshot()
       }
       setNotice(`Approved custom command for '${connection.name}'`, 'success')
