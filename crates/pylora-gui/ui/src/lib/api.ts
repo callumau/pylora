@@ -351,7 +351,8 @@ export const api = {
 
   checkForUpdates: () => send<UpdateCheckDto>('check_for_updates'),
 
-  installVerifiedUpdate: () => send<void>('install_verified_update'),
+  installVerifiedUpdate: (expectedVersion: string) =>
+    send<void>('install_verified_update', { expectedVersion }),
 
   skipUpdateVersion: (version: string | null) =>
     send<AppSnapshot>('skip_update_version', { version }),

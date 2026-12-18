@@ -2729,6 +2729,7 @@ pub async fn check_for_updates(state: State<'_, SharedState>) -> Result<UpdateCh
 pub async fn install_verified_update(
     app: tauri::AppHandle,
     state: State<'_, SharedState>,
+    expected_version: String,
 ) -> Result<(), String> {
     let pending = {
         let state = lock(&state)?;
@@ -2737,6 +2738,13 @@ pub async fn install_verified_update(
             .clone()
             .ok_or_else(|| "no verified update is pending".to_owned())?
     };
+    let expected = expected_version.trim().trim_start_matches('v');
+    let actual = pending.manifest.version.trim().trim_start_matches('v');
+    if expected != actual {
+        return Err(format!(
+            "requested update version {expected:?} does not match pending verified version {actual:?}"
+        ));
+    }
     crate::updater::install_verified_update(app, pending).await
 }
 

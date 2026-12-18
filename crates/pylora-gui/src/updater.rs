@@ -190,12 +190,10 @@ pub fn build_http_client() -> Result<Client, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if redirect_allowed(attempt.url()) {
-            attempt.follow()
+        if let Err(reason) = redirect_attempt(attempt.previous().len(), attempt.url()) {
+            attempt.error(reason)
         } else {
-            attempt.error("redirect to disallowed host or insecure scheme")
+            attempt.follow()
         }
     });
     Client::builder()
@@ -212,6 +210,25 @@ fn redirect_allowed(url: &reqwest::Url) -> bool {
         && url
             .host_str()
             .is_some_and(|host| ALLOWED_REDIRECT_HOSTS.contains(&host))
+}
+
+fn redirect_attempt(previous: usize, url: &reqwest::Url) -> Result<(), &'static str> {
+    if previous >= MAX_REDIRECTS {
+        Err("too many redirects")
+    } else if redirect_allowed(url) {
+        Ok(())
+    } else {
+        Err("redirect to disallowed host or insecure scheme")
+    }
+}
+
+fn channel_accepts_manifest(requested: UpdateChannel, served: UpdateChannel) -> bool {
+    match requested {
+        UpdateChannel::Stable => served == UpdateChannel::Stable,
+        UpdateChannel::Prerelease => {
+            matches!(served, UpdateChannel::Stable | UpdateChannel::Prerelease)
+        }
+    }
 }
 
 async fn fetch_bounded(client: &Client, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -441,6 +458,22 @@ pub async fn check_for_updates(
         }
     };
 
+    if !channel_accepts_manifest(channel, manifest.channel) {
+        return (
+            check_dto(
+                "error",
+                install_mode,
+                format!(
+                    "update channel mismatch: requested {} but manifest is {}",
+                    channel_str(channel),
+                    channel_str(manifest.channel)
+                ),
+                None,
+            ),
+            None,
+        );
+    }
+
     let Some(target_key) = current_platform_target().map(str::to_owned) else {
         return (
             check_dto(
@@ -500,8 +533,14 @@ pub async fn check_for_updates(
         .collect();
     let skipped = skipped_version.is_some_and(|skipped| versions_equal(skipped, &manifest.version));
     let can_install_in_app = install_mode == UpdateInstallMode::InApp
-        && config.tauri_minisign_pubkey.is_some()
-        && artifact.minisign_signature.is_some();
+        && config
+            .tauri_minisign_pubkey
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+        && artifact
+            .minisign_signature
+            .as_deref()
+            .is_some_and(|signature| !signature.trim().is_empty());
 
     let dto = UpdateAvailableDto {
         version: manifest.version.clone(),
@@ -542,6 +581,30 @@ fn changelog_entry_dto(entry: ChangelogEntry) -> ChangelogEntryDto {
     }
 }
 
+fn validate_pending_at_install(
+    pending: &PendingVerifiedUpdate,
+    now: u64,
+    current_version: &str,
+) -> Result<(), String> {
+    if now > pending.manifest.expires_at {
+        return Err(format!(
+            "verified update manifest expired at {} (now {now})",
+            pending.manifest.expires_at
+        ));
+    }
+    let target = SemVer::parse(&pending.manifest.version)
+        .map_err(|error| format!("verified manifest version is invalid: {error}"))?;
+    let current = SemVer::parse(current_version)
+        .map_err(|error| format!("current version is invalid: {error}"))?;
+    if target <= current {
+        return Err(format!(
+            "update rollback rejected at install time: target {} is not newer than current {}",
+            pending.manifest.version, current_version
+        ));
+    }
+    Ok(())
+}
+
 /// Download, verify and install a previously verified pending update.
 ///
 /// # Errors
@@ -556,6 +619,7 @@ pub async fn install_verified_update(
     if detect_install_mode() != UpdateInstallMode::InApp {
         return Err("in-app updates are unavailable for this installation".to_owned());
     }
+    validate_pending_at_install(&pending, now_unix(), CURRENT_VERSION)?;
     let config = ReleaseKeyConfig::load()?;
     let minisign_pubkey = config
         .tauri_minisign_pubkey
@@ -587,6 +651,27 @@ pub async fn install_verified_update(
             "updater returned version {} instead of the verified version {version}",
             update.version
         ));
+    }
+    if update.download_url.as_str() != pending.artifact.url {
+        return Err(
+            "updater download URL does not match the verified manifest artifact URL".to_owned(),
+        );
+    }
+    if update.download_url.scheme() != "https"
+        || !pending
+            .artifact
+            .url
+            .starts_with(DEFAULT_ALLOWED_DOWNLOAD_PREFIX)
+    {
+        return Err("updater download URL is not an allowlisted HTTPS URL".to_owned());
+    }
+    if !pending
+        .artifact
+        .minisign_signature
+        .as_deref()
+        .is_some_and(|signature| !signature.trim().is_empty())
+    {
+        return Err("verified manifest is missing the artifact minisign signature".to_owned());
     }
 
     let bytes = update
@@ -654,6 +739,75 @@ mod tests {
             let url = reqwest::Url::parse(rejected).expect("parse rejected url");
             assert!(!redirect_allowed(&url), "expected rejected: {rejected}");
         }
+    }
+
+    #[test]
+    fn redirect_limit_rejects_exact_boundary() {
+        let url = reqwest::Url::parse(
+            "https://github.com/callumau/pylora/releases/download/v0.1.6/latest.json",
+        )
+        .expect("parse url");
+        assert!(redirect_attempt(0, &url).is_ok());
+        assert!(redirect_attempt(MAX_REDIRECTS - 1, &url).is_ok());
+        assert_eq!(
+            redirect_attempt(MAX_REDIRECTS, &url),
+            Err("too many redirects")
+        );
+        assert_eq!(
+            redirect_attempt(MAX_REDIRECTS + 1, &url),
+            Err("too many redirects")
+        );
+    }
+
+    #[test]
+    fn stable_channel_rejects_prerelease_manifest() {
+        assert!(channel_accepts_manifest(
+            UpdateChannel::Stable,
+            UpdateChannel::Stable
+        ));
+        assert!(!channel_accepts_manifest(
+            UpdateChannel::Stable,
+            UpdateChannel::Prerelease
+        ));
+        assert!(channel_accepts_manifest(
+            UpdateChannel::Prerelease,
+            UpdateChannel::Stable
+        ));
+        assert!(channel_accepts_manifest(
+            UpdateChannel::Prerelease,
+            UpdateChannel::Prerelease
+        ));
+    }
+
+    #[test]
+    fn install_time_recheck_rejects_expired_and_rollback() {
+        let artifact = PlatformArtifact {
+            url: "https://github.com/callumau/pylora/releases/download/v0.2.0/Pylora.tar.gz"
+                .to_owned(),
+            sha3_256: "abc".to_owned(),
+            size_bytes: 1,
+            minisign_signature: Some("sig".to_owned()),
+        };
+        let manifest = UpdateManifest {
+            schema_version: 1,
+            version: "0.2.0".to_owned(),
+            channel: UpdateChannel::Stable,
+            published_at: 100,
+            expires_at: 1000,
+            platforms: std::collections::BTreeMap::new(),
+            changelog: Vec::new(),
+        };
+        let pending = PendingVerifiedUpdate {
+            manifest,
+            target_key: "linux-x86_64".to_owned(),
+            artifact,
+            signer_id: "release".to_owned(),
+            signer_fingerprint: "fp".to_owned(),
+        };
+        assert!(validate_pending_at_install(&pending, 1000, "0.1.0").is_ok());
+        assert!(validate_pending_at_install(&pending, 1001, "0.1.0").is_err());
+        assert!(validate_pending_at_install(&pending, 500, "0.2.0").is_err());
+        assert!(validate_pending_at_install(&pending, 500, "0.3.0").is_err());
     }
 
     #[test]

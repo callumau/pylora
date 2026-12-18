@@ -36,8 +36,11 @@ or distribution channel is compromised. The updater must resist:
   release onto a user.
 - **Freeze attacks** — an attacker must not pin users to an old release by
   serving a stale manifest forever.
-- **Frontend XSS** — injected webview JavaScript must never be able to trigger
-  an update installation.
+- **Frontend XSS** — injected webview JavaScript must never be able to forge
+  update URLs, hashes, or downgrades, or install unverified code. (A
+  legitimate verified upgrade still requires normal user confirmation in the
+  UI; future OS-native confirmation can be layered on if defending against XSS
+  triggering confirmation for an already-verified upgrade.)
 
 ## Decision
 
@@ -70,7 +73,10 @@ The verifier enforces strict SemVer anti-rollback
 
 `tauri-plugin-updater` is configured with `rustls-tls` and is **never exposed
 in webview capabilities** (`crates/pylora-gui/capabilities/default.json` keeps
-zero updater permissions). All update logic stays in Rust.
+zero updater permissions). All update logic and cryptographic verification
+stay in Rust, so the webview cannot forge URLs/hashes/downgrades or install
+unverified code; the IPC install command only accepts the version of the
+Rust-verified pending update.
 
 Rust downloads the update bytes into memory and verifies BOTH:
 
@@ -119,14 +125,17 @@ release artifacts to hash and sign them, uploads `update-manifest.json`,
 Pylora never installs an update silently. The GUI shows an update notification
 and confirmation modal displaying all intermediate release notes between
 `current_version` and `latest_version`, rendered strictly as safe React
-elements (no raw HTML).
+elements (no raw HTML). This confirmation is enforced in the UI; future
+OS-native confirmation can be layered on if defending against webview XSS
+triggering a legitimate verified upgrade.
 
 ## Consequences
 
 - A compromised GitHub Actions runner or GitHub Releases account cannot publish
   an update that existing installations accept without offline signing keys.
 - Network attackers cannot forge, downgrade, or freeze updates, and frontend
-  XSS cannot invoke update installation.
+  XSS cannot forge URLs/hashes/downgrades or install unverified code; normal
+  user confirmation is enforced in the UI.
 - Releases gain a manual offline signing/publishing step and require maintainer
   custody of two long-lived signing keys.
 - Code signing credentials for macOS and Windows remain sensitive CI secrets,

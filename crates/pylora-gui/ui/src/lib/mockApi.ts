@@ -3595,6 +3595,11 @@ export async function mockInvoke(
     }
 
     case 'install_verified_update': {
+      const expectedVersion = stringArg(args, 'expectedVersion')
+      if (!expectedVersion.trim()) {
+        setNotice('Requested update version is required', 'error')
+        return undefined
+      }
       await delay(700)
       setNotice(`Update installed — restarting Pylora`, 'success')
       return undefined

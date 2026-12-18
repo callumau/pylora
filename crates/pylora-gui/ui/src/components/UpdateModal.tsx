@@ -42,10 +42,11 @@ export default function UpdateModal({
   }, [open, available?.version])
 
   const handleInstall = async () => {
+    if (!available) return
     setInstalling(true)
     setError(null)
     try {
-      await api.installVerifiedUpdate()
+      await api.installVerifiedUpdate(available.version)
       onOpenChange(false)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
