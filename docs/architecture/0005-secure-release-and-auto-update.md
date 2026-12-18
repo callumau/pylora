@@ -97,6 +97,22 @@ The maintainer then runs `pylora release sign` locally against the downloaded
 release artifacts to hash and sign them, uploads `update-manifest.json`,
 `update-manifest.sig`, and `latest.json`, and publishes the release.
 
+#### Automated Release & Offline Signing Command
+
+`scripts/release-sign-and-publish.sh` orchestrates the build trigger, draft
+asset download, SLSA provenance verification, 1Password key retrieval, minisign
++ hybrid PQC manifest signing, pinned-key self-verification, upload, and draft
+publication in one command. Signing keys are read from the 1Password item
+`pylora (signing keys)` into ephemeral `0600` files and shredded on exit.
+
+```bash
+# Trigger the patch build, sign, self-verify, and publish
+./scripts/release-sign-and-publish.sh --bump patch
+
+# Sign and self-verify an existing draft release without uploading/publishing
+./scripts/release-sign-and-publish.sh --tag v0.1.0 --dry-run
+```
+
 ### 4. OS-Native Code Signing & Notarization Checklist
 
 - **macOS:** Requires the Apple Developer Program ($99 USD/yr; no free OSS
