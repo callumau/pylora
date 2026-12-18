@@ -694,8 +694,14 @@ mod tests {
     #[test]
     fn release_keys_parse_cleanly_and_empty_keys_fail_closed() {
         let config = ReleaseKeyConfig::load().expect("release keys parse");
-        assert!(config.pqc_keys.is_empty());
-        assert!(config.tauri_minisign_pubkey.is_none());
+        assert!(!config.pqc_keys.is_empty());
+        assert_eq!(config.pqc_keys[0].key_id, "pylora-release-2026");
+        assert!(
+            config
+                .tauri_minisign_pubkey
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        );
 
         let signature_file = UpdateManifestSignatureFile {
             format_version: 1,
@@ -711,7 +717,7 @@ mod tests {
         let result = verify_update_manifest(
             b"{}",
             &signature_file,
-            &config.pqc_keys,
+            &[],
             0,
             "0.1.0",
             &[DEFAULT_ALLOWED_DOWNLOAD_PREFIX],
