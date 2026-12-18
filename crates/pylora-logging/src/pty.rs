@@ -118,6 +118,8 @@ pub fn run_pty_recorded(
     // argv only: a program plus arguments, never a shell command line.
     let mut command = CommandBuilder::new(&config.program);
     command.args(&config.args);
+    // Never leak the vault passphrase into recorded child processes.
+    command.env_remove("PYLORA_VAULT_PASSPHRASE");
     // Applied to the recorded child only, never to this process.
     for (key, value) in &config.extra_env {
         command.env(key, value);

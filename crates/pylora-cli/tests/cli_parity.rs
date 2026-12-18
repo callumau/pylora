@@ -223,6 +223,8 @@ fn encrypted_vault_passphrase_and_recipient_unlock_round_trip() {
     let secret_key_path = temp.path("bob.json");
     let public_key_path = temp.path("bob.pub.json");
     std::fs::write(&secret_key_path, secret_key_json).expect("write secret key");
+    std::fs::set_permissions(&secret_key_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod secret key");
     std::fs::write(&public_key_path, public_key_json).expect("write public key");
 
     let output = run_cli(
@@ -491,6 +493,8 @@ fn plaintext_vault_verify_and_sign_round_trip() {
         .to_string(),
     )
     .expect("write signer key");
+    std::fs::set_permissions(&signer_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod signer key");
 
     let output = run_cli(
         &temp,

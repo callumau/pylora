@@ -446,17 +446,7 @@ fn execute_verify(args: &VerifyArgs) -> Result<(), String> {
     let mut verified_artifacts = 0;
     if let Some(artifacts_dir) = &args.artifacts_dir {
         for (platform, artifact) in &manifest.platforms {
-            let filename = artifact
-                .url
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
-                    format!(
-                        "artifact URL for '{platform}' has no filename: {}",
-                        artifact.url
-                    )
-                })?;
+            let filename = artifact_filename(platform, &artifact.url)?;
             let path = artifacts_dir.join(filename);
             let bytes = std::fs::read(&path)
                 .map_err(|error| format!("cannot read artifact '{}': {error}", path.display()))?;
@@ -475,6 +465,21 @@ fn execute_verify(args: &VerifyArgs) -> Result<(), String> {
         verified_artifacts
     );
     Ok(())
+}
+
+fn artifact_filename<'a>(platform: &str, url: &'a str) -> Result<&'a str, String> {
+    let filename = url.rsplit('/').next().unwrap_or_default();
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return Err(format!(
+            "artifact URL for '{platform}' has invalid filename: {url}"
+        ));
+    }
+    Ok(filename)
 }
 
 fn read_regular_text(path: &Path) -> Result<Zeroizing<String>, String> {
@@ -745,5 +750,24 @@ mod tests {
         )
         .expect("write changelog");
         path
+    }
+    #[test]
+    fn artifact_filename_accepts_only_single_safe_component() {
+        assert_eq!(
+            artifact_filename("linux-x86_64", "https://example.com/v1/Pylora.AppImage")
+                .expect("valid"),
+            "Pylora.AppImage"
+        );
+        for url in [
+            "https://example.com/",
+            "https://example.com/.",
+            "https://example.com/..",
+            "https://example.com/..\\evil.exe",
+        ] {
+            assert!(
+                artifact_filename("linux-x86_64", url).is_err(),
+                "must reject {url}"
+            );
+        }
     }
 }
