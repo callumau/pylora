@@ -1132,6 +1132,8 @@ pub struct AppState {
     pub session_broker: Option<Arc<SessionBroker>>,
     /// First-launch welcome guide overlay.
     pub tour: TourState,
+    /// Verified pending update held only in Rust until explicitly installed.
+    pub pending_update: Option<crate::updater::PendingVerifiedUpdate>,
 }
 
 impl AppState {
@@ -1498,6 +1500,7 @@ impl AppState {
             pylora_bin: sibling_pylora_binary(),
             session_broker: None,
             tour,
+            pending_update: None,
         };
         state.refresh_vaults();
         if !state.locked {
@@ -1645,6 +1648,7 @@ impl AppState {
             pylora_bin: sibling_pylora_binary(),
             session_broker: None,
             tour: TourState::new(false),
+            pending_update: None,
         }
     }
 

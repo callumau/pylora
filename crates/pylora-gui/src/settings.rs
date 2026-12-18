@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use pylora_logging::LogSettings;
-use pylora_vault::to_canonical_json;
+use pylora_vault::{UpdateChannel, to_canonical_json};
 
 use crate::theme::ThemePreset;
 
@@ -40,6 +40,10 @@ fn default_auto_lock_mins() -> u32 {
 
 fn default_locale() -> String {
     "en".to_owned()
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 /// How a vault is kept in sync with its Git remote.
@@ -204,6 +208,15 @@ pub struct AppSettings {
     /// UI language code (defaults to `en`).
     #[serde(default = "default_locale")]
     pub locale: String,
+    /// Whether to check for updates automatically on startup.
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// Release channel checked for updates (`stable` by default).
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
+    /// Version the user chose to skip, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -218,6 +231,9 @@ impl Default for AppSettings {
             git_auto_pull_mins: default_git_auto_pull_mins(),
             auto_lock_mins: default_auto_lock_mins(),
             locale: default_locale(),
+            auto_check_updates: default_auto_check_updates(),
+            update_channel: UpdateChannel::default(),
+            skipped_update_version: None,
         }
     }
 }
@@ -442,6 +458,9 @@ mod tests {
             git_auto_pull_mins: 15,
             auto_lock_mins: 30,
             locale: "fr".to_owned(),
+            auto_check_updates: false,
+            update_channel: UpdateChannel::Prerelease,
+            skipped_update_version: Some("0.1.5".to_owned()),
             appearance: AppearanceSettings {
                 theme: ThemePreset::Nord,
                 font_family: Some("JetBrains Mono".to_owned()),
