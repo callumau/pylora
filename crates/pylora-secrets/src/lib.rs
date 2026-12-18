@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
-use secrecy::zeroize::Zeroizing;
+use secrecy::zeroize::{Zeroize, Zeroizing};
 
 pub use bitwarden::BitwardenProvider;
 pub use composite::CompositeSecretProvider;
@@ -285,7 +285,8 @@ fn retry_executable_busy<T>(mut operation: impl FnMut() -> io::Result<T>) -> io:
 /// open cannot hang the launch or GUI provider probe): provider CLIs that
 /// block on an interactive sign-in prompt are reported rather than hanging.
 pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, io::Error> {
-    cmd.stdin(Stdio::null())
+    cmd.env_remove("PYLORA_VAULT_PASSPHRASE")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = retry_executable_busy(|| cmd.spawn())?;
@@ -393,10 +394,11 @@ pub(crate) fn split_validated_path(path: &str) -> Result<Vec<&str>, CoreError> {
 /// without echoing any of the captured bytes, and an empty value is an error
 /// rather than a silent empty password.
 pub(crate) fn secret_from_stdout(stdout: Vec<u8>) -> Result<SecretString, CoreError> {
-    let mut payload =
-        Zeroizing::new(String::from_utf8(stdout).map_err(|_| {
-            CoreError::Adapter("secret provider returned non-UTF-8 output".to_owned())
-        })?);
+    let mut payload = Zeroizing::new(String::from_utf8(stdout).map_err(|error| {
+        let mut bytes = error.into_bytes();
+        bytes.zeroize();
+        CoreError::Adapter("secret provider returned non-UTF-8 output".to_owned())
+    })?);
     let trimmed = payload.trim_end_matches(['\r', '\n']).len();
     payload.truncate(trimmed);
     if payload.is_empty() {

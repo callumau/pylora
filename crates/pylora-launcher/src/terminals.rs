@@ -208,6 +208,19 @@ impl TerminalKind {
     }
 }
 
+/// Strip control characters and neutralize `;`, which `wt.exe` treats as a
+/// command delimiter even inside an argument.
+fn sanitize_windows_terminal_title(title: &str) -> String {
+    let mut sanitized = String::with_capacity(title.len());
+    for character in title.chars() {
+        if character.is_control() {
+            continue;
+        }
+        sanitized.push(if character == ';' { '-' } else { character });
+    }
+    sanitized
+}
+
 impl TerminalAdapter for TerminalKind {
     fn name(&self) -> &'static str {
         self.binary()
@@ -249,7 +262,7 @@ impl TerminalAdapter for TerminalKind {
             Self::WindowsTerminal => {
                 args.extend(["-w".to_owned(), "0".to_owned(), "new-tab".to_owned()]);
                 if let Some(title) = title {
-                    args.extend(["--title".to_owned(), title.to_owned()]);
+                    args.extend(["--title".to_owned(), sanitize_windows_terminal_title(title)]);
                 }
                 args.push("--".to_owned());
             }
@@ -466,6 +479,7 @@ fn focus_window_by_windows_class(class: &str) {
 fn run_quietly(program: &str, args: &[&str]) {
     let _ = Command::new(program)
         .args(args)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -572,6 +586,7 @@ fn hyprctl_stdout_is_ok(stdout: &str) -> bool {
 fn run_hyprctl_ok(args: &[&str]) -> bool {
     let Ok(output) = Command::new("hyprctl")
         .args(args)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -608,6 +623,7 @@ fn focus_hyprland_window(class: &str) {
     let selected = (|| -> Option<HyprlandClient> {
         let output = Command::new("hyprctl")
             .args(["clients", "-j"])
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -628,6 +644,7 @@ fn focus_hyprland_window(class: &str) {
     let active_workspace_id = if client.workspace.id < 0 {
         Command::new("hyprctl")
             .args(["activeworkspace", "-j"])
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -666,6 +683,7 @@ fn ran_successfully(spec: &LaunchSpec) -> bool {
     Command::new(&spec.program)
         .args(&spec.args)
         .envs(&spec.env)
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .status()
         .is_ok_and(|status| status.success())
 }
@@ -775,6 +793,7 @@ pub fn launch_in_terminal_with_info(
                 if let Ok(output) = Command::new(&spec.program)
                     .args(&spec.args)
                     .envs(&spec.env)
+                    .env_remove("PYLORA_VAULT_PASSPHRASE")
                     .output()
                     && output.status.success()
                 {
@@ -1014,6 +1033,25 @@ mod tests {
             args,
             ["-w", "0", "new-tab", "--", "ssh", "--", "alice@example.com"].map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn windows_terminal_sanitizes_command_delimiters_in_title() {
+        let (_, args) = argv(
+            TerminalKind::WindowsTerminal,
+            Some("prod; new-tab cmd /c calc\n\u{7}"),
+        );
+        let title_index = args
+            .iter()
+            .position(|arg| arg == "--title")
+            .expect("--title flag");
+        let title = &args[title_index + 1];
+        assert!(
+            !title.contains(';'),
+            "title still carries delimiter: {title:?}"
+        );
+        assert!(!title.chars().any(char::is_control));
+        assert_eq!(title, "prod- new-tab cmd /c calc");
     }
 
     #[test]
