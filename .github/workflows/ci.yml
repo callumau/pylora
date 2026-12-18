@@ -92,10 +92,9 @@ jobs:
 
       - name: Supply-chain & license audit (cargo-deny, Linux)
         if: runner.os == 'Linux'
-        # v2.1.5
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
+        run: |
+          command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
+          cargo deny check
 
       - name: Test workspace & build binaries
         run: |
