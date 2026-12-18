@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 
 REPO="callumau/pylora"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OP_ITEM="${PYLORA_OP_SIGNING_ITEM:-pylora (signing keys)}"
 BUMP=""
 TAG=""
@@ -115,9 +116,30 @@ if [[ -n "$CHANNEL" && "$CHANNEL" != "stable" && "$CHANNEL" != "prerelease" ]]; 
   die "--channel must be 'stable' or 'prerelease'"
 fi
 
-for tool in gh op jq cargo npx; do
+for tool in gh op jq cargo; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool not found on PATH: $tool"
 done
+
+resolve_tauri_cli() {
+  local candidate
+  if [[ -n "${TAURI_CLI_BIN:-}" ]]; then
+    [[ -x "$TAURI_CLI_BIN" ]] || die "TAURI_CLI_BIN is not executable: $TAURI_CLI_BIN"
+    printf '%s\n' "$TAURI_CLI_BIN"
+    return 0
+  fi
+  for candidate in \
+    "${REPO_ROOT}/crates/pylora-gui/ui/node_modules/.bin/tauri" \
+    "$(command -v cargo-tauri 2>/dev/null || true)" \
+    "$(command -v tauri 2>/dev/null || true)"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  die "pinned Tauri CLI not found; install it first (e.g. npm --prefix crates/pylora-gui/ui ci --ignore-scripts with @tauri-apps/cli pinned, or cargo install tauri-cli --version '=2.13.1' --locked), or set TAURI_CLI_BIN"
+}
+
+TAURI_CLI="$(resolve_tauri_cli)"
 
 TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
@@ -261,7 +283,7 @@ for idx in "${!ARTIFACT_PATHS[@]}"; do
   target="${TARGETS[$idx]}"
   printf 'Signing updater artifact (%s): %s\n' "$target" "$(basename "$path")"
   TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
-    npx --yes @tauri-apps/cli@^2 signer sign -f "$WORK/tauri-updater.key" --app-version "$VER" "$path"
+    "$TAURI_CLI" signer sign -f "$WORK/tauri-updater.key" --app-version "$VER" "$path"
   [[ -f "${path}.sig" ]] || die "expected signature file was not created: ${path}.sig"
   MINISIGN_ARGS+=("--minisign-sig" "${target}=${path}.sig")
 done
