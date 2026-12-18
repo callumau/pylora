@@ -12,6 +12,9 @@ export type ProtocolId = 'ssh' | 'rdp' | 'vnc' | 'serial'
 export type GitScopeId = 'selected-connection' | 'entire-vault'
 export type GitSyncModeId = 'instant' | 'manual'
 export type GitAuthMode = 'system-default' | 'ssh-key'
+export type UpdateChannelId = 'stable' | 'prerelease'
+export type UpdateInstallModeId = 'in-app' | 'package-manager'
+export type UpdateCheckStatusId = 'up-to-date' | 'available' | 'unconfigured' | 'error'
 
 /** This user's Git SSH auth for the active vault (local overlay only). */
 export interface GitAuthSnapshot {
@@ -337,6 +340,37 @@ export interface PasswordManagerDto {
   label: string
 }
 
+/** One verified changelog release entry shown in the update dialog. */
+export interface ChangelogEntryDto {
+  version: string
+  date: string | null
+  notes: string[]
+}
+
+/** Verified update details safe to send to the frontend. */
+export interface UpdateAvailableDto {
+  version: string
+  channel: UpdateChannelId
+  publishedAt: number
+  signerId: string
+  signerFingerprint: string
+  downloadUrl: string
+  sizeBytes: number
+  sha3256: string
+  skipped: boolean
+  canInstallInApp: boolean
+  changelog: ChangelogEntryDto[]
+}
+
+/** Result of an update check, safe to send to the frontend. */
+export interface UpdateCheckDto {
+  status: UpdateCheckStatusId
+  currentVersion: string
+  installMode: UpdateInstallModeId
+  message: string
+  available: UpdateAvailableDto | null
+}
+
 export interface SettingsDto {
   themePreset: string
   activePalette: ThemePaletteDto
@@ -366,6 +400,14 @@ export interface SettingsDto {
   autoLockMins: number
   /** UI language code; defaults to `en`. */
   locale?: string
+  /** Version string of the running desktop shell. */
+  appVersion: string
+  /** Whether startup update checks are enabled. */
+  autoCheckUpdates: boolean
+  /** `stable` or `prerelease`. */
+  updateChannel: UpdateChannelId
+  /** Version the user chose to skip, if any. */
+  skippedUpdateVersion: string | null
 }
 
 export interface NoticeDto {
@@ -505,4 +547,7 @@ export interface SettingsPatchInput {
   gitAutoPullMins?: number
   autoLockMins?: number
   locale?: string
+  autoCheckUpdates?: boolean
+  updateChannel?: UpdateChannelId
+  skippedUpdateVersion?: string | null
 }

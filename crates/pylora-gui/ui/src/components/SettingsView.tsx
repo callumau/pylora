@@ -1,6 +1,7 @@
 import {
   Check,
   ChevronLeft,
+  Download,
   ExternalLink,
   FileTerminal,
   Folder,
@@ -21,6 +22,7 @@ import type {
   ManifestSignatureStatusDto,
   SettingsPatchInput,
   ThemePresetDto,
+  UpdateChannelId,
   VaultRecipientDto,
 } from '@/lib/types'
 import { cn, formatIsoTimestamp, toneClass, toneDotClass } from '@/lib/utils'
@@ -47,6 +49,7 @@ const SECTIONS: {
   { id: 'terminal', label: 'Terminal', description: 'Where SSH sessions open', icon: SquareTerminal },
   { id: 'logging', label: 'Logging', description: 'Recorded session logs', icon: FileTerminal },
   { id: 'security', label: 'Vault Security', description: 'Encryption, team access and signatures', icon: ShieldCheck },
+  { id: 'updates', label: 'Updates', description: 'Signed release checks and channels', icon: Download },
   { id: 'providers', label: 'Secrets & Providers', description: 'Resolved at launch', icon: ShieldCheck },
 ]
 
@@ -66,6 +69,10 @@ const SECTION_COPY: Record<SettingsSectionId, { title: string; description: stri
   security: {
     title: 'Vault Security',
     description: 'Encryption, team access and manifest signature for the active vault.',
+  },
+  updates: {
+    title: 'Updates',
+    description: 'Signed release checks, update channels and cumulative changelog.',
   },
   providers: {
     title: 'Secrets & Providers',
@@ -182,7 +189,19 @@ export default function SettingsView({
   onSectionChange: (section: SettingsSectionId) => void
   onClose: () => void
 }) {
-  const { snapshot, run, runCaptured, openTour, openVaultModal, notify, confirm } = useWorkspace()
+  const {
+    snapshot,
+    run,
+    runCaptured,
+    openTour,
+    openVaultModal,
+    notify,
+    confirm,
+    updateState,
+    checkingUpdates,
+    checkForUpdates,
+    openUpdateModal,
+  } = useWorkspace()
   const { t } = useI18n()
   const settings = snapshot.settings
   const [customBg, setCustomBg] = useState(settings.customBg ?? '')
@@ -317,6 +336,17 @@ export default function SettingsView({
   const patchSettings = (patch: SettingsPatchInput) => {
     void run(api.updateSettings(patch))
   }
+
+  const appVersionLabel = `v${settings.appVersion.replace(/^v/, '')}`
+  const installModeLabel =
+    updateState?.installMode === 'package-manager'
+      ? 'System package manager'
+      : updateState?.installMode === 'in-app'
+        ? 'In-app auto-update'
+        : 'Detected on check'
+  const skippedVersionLabel = settings.skippedUpdateVersion
+    ? `v${settings.skippedUpdateVersion.replace(/^v/, '')}`
+    : null
 
   return (
     <section className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
@@ -999,6 +1029,138 @@ export default function SettingsView({
                       </Button>
                     </div>
                   </div>
+                </Card>
+              </>
+            ) : null}
+
+            {section === 'updates' ? (
+              <>
+                <Card>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="flex items-center gap-1.5 text-[13px] font-semibold">
+                        <Download size={14} className="text-[var(--accent)]" />
+                        Pylora {appVersionLabel}
+                      </h3>
+                      <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                        Install mode: <span className="font-medium">{installModeLabel}</span>
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={checkingUpdates}
+                      onClick={() => void checkForUpdates()}
+                    >
+                      {checkingUpdates ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <RefreshCw size={13} />
+                      )}
+                      Check for Updates
+                    </Button>
+                  </div>
+
+                  <div className="mt-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5">
+                    {updateState ? (
+                      updateState.status === 'available' && updateState.available ? (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge tone="accent">
+                                Update v{updateState.available.version.replace(/^v/, '')} available
+                              </Badge>
+                              {updateState.available.skipped ? (
+                                <Badge tone="amber">Skipped</Badge>
+                              ) : null}
+                            </div>
+                            <p className="mt-1 text-[11.5px] leading-snug text-[var(--text-muted)]">
+                              {updateState.message}
+                            </p>
+                          </div>
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            className="shrink-0"
+                            onClick={openUpdateModal}
+                          >
+                            View Changelog &amp; Install
+                          </Button>
+                        </div>
+                      ) : updateState.status === 'up-to-date' ? (
+                        <div>
+                          <Badge tone="green">Up to date</Badge>
+                          <p className="mt-1 text-[11.5px] leading-snug text-[var(--text-muted)]">
+                            {updateState.message}
+                          </p>
+                        </div>
+                      ) : updateState.status === 'unconfigured' ? (
+                        <div>
+                          <Badge tone="amber">Signing keys not configured</Badge>
+                          <p className="mt-1 text-[11.5px] leading-snug text-[var(--text-muted)]">
+                            {updateState.message}
+                          </p>
+                        </div>
+                      ) : (
+                        <div>
+                          <Badge tone="red">Update check failed</Badge>
+                          <div className="mt-1.5">
+                            <FormError message={updateState.message} />
+                          </div>
+                        </div>
+                      )
+                    ) : (
+                      <p className="text-[11.5px] leading-snug text-[var(--text-muted)]">
+                        Check the {settings.updateChannel === 'prerelease' ? 'pre-release' : 'stable'} channel for a cryptographically verified release.
+                      </p>
+                    )}
+                  </div>
+                </Card>
+
+                <Card>
+                  <SettingRow
+                    title="Check for updates automatically"
+                    description="Run a silent verified release check once at startup. Updates are never installed without confirmation."
+                  >
+                    <Switch
+                      checked={settings.autoCheckUpdates}
+                      onCheckedChange={value => patchSettings({ autoCheckUpdates: value })}
+                      label="Check for updates automatically"
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    title="Update channel"
+                    description="Stable follows production releases; Pre-release includes release candidates."
+                  >
+                    <Select
+                      value={settings.updateChannel}
+                      onValueChange={value =>
+                        patchSettings({ updateChannel: value as UpdateChannelId })
+                      }
+                      ariaLabel="Update channel"
+                      className="w-[150px]"
+                      options={[
+                        { value: 'stable', label: 'Stable' },
+                        { value: 'prerelease', label: 'Pre-release' },
+                      ]}
+                    />
+                  </SettingRow>
+                  {skippedVersionLabel ? (
+                    <SettingRow
+                      title={`Skipped version ${skippedVersionLabel}`}
+                      description="Skipped releases stay hidden in the header until you clear this, but remain installable from this page."
+                    >
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => {
+                          void run(api.skipUpdateVersion(null))
+                        }}
+                      >
+                        Clear skipped version ({skippedVersionLabel})
+                      </Button>
+                    </SettingRow>
+                  ) : null}
                 </Card>
               </>
             ) : null}

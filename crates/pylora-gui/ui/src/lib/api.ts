@@ -27,6 +27,7 @@ import type {
   SecretCatalogItemDto,
   SerialPortDto,
   SettingsPatchInput,
+  UpdateCheckDto,
   VaultRecipientDto,
 } from './types'
 
@@ -347,6 +348,13 @@ export const api = {
   refreshSessions: () => send('refresh_sessions'),
 
   updateSettings: (patch: SettingsPatchInput) => send('update_settings', { patch }),
+
+  checkForUpdates: () => send<UpdateCheckDto>('check_for_updates'),
+
+  installVerifiedUpdate: () => send<void>('install_verified_update'),
+
+  skipUpdateVersion: (version: string | null) =>
+    send<AppSnapshot>('skip_update_version', { version }),
 
   tourAction: (action: 'open' | 'next' | 'prev' | 'dismiss') => send('tour_action', { action }),
 

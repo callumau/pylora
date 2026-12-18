@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
-import type { AppSnapshot, BulkSshProbeScope, ConnectionDto, ToneId } from './types'
+import type { AppSnapshot, BulkSshProbeScope, ConnectionDto, ToneId, UpdateCheckDto } from './types'
 
-export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'providers'
+export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'updates' | 'providers'
 
 export type InspectorTabId = 'details' | 'git' | 'logs'
 
@@ -57,6 +57,10 @@ export interface WorkspaceValue {
   confirm: (options: ConfirmOptions) => void
   inspectorTab: InspectorTabId
   openInspectorTab: (tab: InspectorTabId) => void
+  updateState: UpdateCheckDto | null
+  checkingUpdates: boolean
+  checkForUpdates: (opts?: { silent?: boolean }) => Promise<UpdateCheckDto | null>
+  openUpdateModal: () => void
 }
 
 export const WorkspaceContext = createContext<WorkspaceValue | null>(null)

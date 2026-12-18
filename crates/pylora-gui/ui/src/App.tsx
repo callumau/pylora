@@ -9,6 +9,7 @@ import type {
   SettingsDto,
   ThemePaletteDto,
   ToneId,
+  UpdateCheckDto,
 } from '@/lib/types'
 import { cn, contrastForeground, contrastRatio, ensureContrast, isLightColor, luminance } from '@/lib/utils'
 import { I18nProvider } from '@/i18n'
@@ -35,6 +36,7 @@ import BulkSshProbeModal from '@/components/BulkSshProbeModal'
 import SettingsView from '@/components/SettingsView'
 import SerialPortsView from '@/components/SerialPortsView'
 import TourModal from '@/components/TourModal'
+import UpdateModal from '@/components/UpdateModal'
 import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
 
 const DEFAULT_NAV_WIDTH = 260
@@ -257,6 +259,9 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('appearance')
+  const [updateState, setUpdateState] = useState<UpdateCheckDto | null>(null)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
   const [mainPane, setMainPane] = useState<'connections' | 'serial-ports'>('connections')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
@@ -269,6 +274,7 @@ export default function App() {
   const lastActivityRef = useRef(Date.now())
   const autoLockFiredRef = useRef(false)
   const lockedByTimeoutVaultIdRef = useRef<string | null>(null)
+  const autoUpdateCheckedRef = useRef(false)
   /** Bumped by every action so a late background sync cannot overwrite it. */
   const runSeq = useRef(0)
 
@@ -372,7 +378,13 @@ export default function App() {
   )
 
   const pushToast = useCallback(
-    (message: string, tone: ToastTone = 'info', loading?: boolean, details?: string): string => {
+    (
+      message: string,
+      tone: ToastTone = 'info',
+      loading?: boolean,
+      details?: string,
+      recordNotification = true,
+    ): string => {
       const id = `toast-${++toastSeqRef.current}`
       const toast: ToastItem = {
         id,
@@ -384,7 +396,7 @@ export default function App() {
       // Newest on top, at most four visible.
       setToasts(current => [toast, ...current].slice(0, 4))
       scheduleToastDismiss(id, tone, loading)
-      if (!loading) {
+      if (!loading && recordNotification) {
         const sequence = runSeq.current
         void api
           .recordNotification(tone, message, details)
@@ -457,6 +469,58 @@ export default function App() {
     [pushToast],
   )
 
+  const checkForUpdates = useCallback(
+    async (opts?: { silent?: boolean }): Promise<UpdateCheckDto | null> => {
+      setCheckingUpdates(true)
+      try {
+        const result = await api.checkForUpdates()
+        setUpdateState(result)
+        return result
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        const currentVersion = snapshotRef.current?.settings.appVersion ?? ''
+        const failed: UpdateCheckDto = {
+          status: 'error',
+          currentVersion,
+          installMode: 'in-app',
+          message,
+          available: null,
+        }
+        setUpdateState(current => ({
+          ...failed,
+          installMode: current?.installMode ?? failed.installMode,
+        }))
+        if (!opts?.silent) notify(message, 'error')
+        return failed
+      } finally {
+        setCheckingUpdates(false)
+      }
+    },
+    [notify],
+  )
+
+  // One silent signed-release check per app launch, never installing on its own.
+  useEffect(() => {
+    if (!snapshot) return
+    if (autoUpdateCheckedRef.current) return
+    autoUpdateCheckedRef.current = true
+    if (!snapshot.settings.autoCheckUpdates) return
+    void checkForUpdates({ silent: true }).then(result => {
+      if (!result || result.status !== 'available' || !result.available) return
+      if (result.available.skipped) return
+      const available = result.available
+      const count = available.changelog.length
+      const message = `Update v${available.version.replace(/^v/, '')} available`
+      const details = `${count} changelog ${count === 1 ? 'entry' : 'entries'} · signer ${available.signerId}`
+      const sequence = runSeq.current
+      void api
+        .recordNotification('info', message, details)
+        .then(next => applySnapshot(next, sequence))
+        .catch(() => undefined)
+      pushToast(message, 'info', undefined, details, false)
+    })
+  }, [snapshot, checkForUpdates, applySnapshot, pushToast])
+
   const run = useCallback(
     async (
       promise: Promise<AppSnapshot>,
@@ -495,6 +559,27 @@ export default function App() {
       }
     },
     [applySnapshot, notify],
+  )
+
+  const handleSkipUpdate = useCallback(
+    async (version: string | null) => {
+      const next = await run(api.skipUpdateVersion(version))
+      if (!next) return
+      setUpdateState(current => {
+        if (!current?.available) return current
+        const skipped = next.settings.skippedUpdateVersion
+        return {
+          ...current,
+          available: {
+            ...current.available,
+            skipped:
+              skipped !== null &&
+              skipped.replace(/^v/, '') === current.available.version.replace(/^v/, ''),
+          },
+        }
+      })
+    },
+    [run],
   )
 
   // Periodic background pull: refreshes the catalog when a teammate pushed, and
@@ -740,6 +825,7 @@ export default function App() {
     vaultModal !== null ||
     confirmState !== null ||
     bulkSshProbeScope !== null ||
+    updateModalOpen ||
     Boolean(snapshot?.tour.open)
 
   const modalOpen = overlayOpen || settingsOpen
@@ -928,6 +1014,10 @@ export default function App() {
       setMainPane('connections')
       setInspectorTab(tab)
     },
+    updateState,
+    checkingUpdates,
+    checkForUpdates,
+    openUpdateModal: () => setUpdateModalOpen(true),
   }
 
   return (
@@ -989,6 +1079,12 @@ export default function App() {
           <IdentitiesModal open={identitiesOpen} onOpenChange={setIdentitiesOpen} />
           <BulkSshProbeModal scope={bulkSshProbeScope} onClose={() => setBulkSshProbeScope(null)} />
           <TourModal />
+          <UpdateModal
+            open={updateModalOpen}
+            onOpenChange={setUpdateModalOpen}
+            updateState={updateState}
+            onSkip={handleSkipUpdate}
+          />
           <ToastStack toasts={toasts} onDismiss={dismissToast} onToggleExpand={toggleToastExpand} />
           {unlockingVault ? (
             <div
