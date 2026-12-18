@@ -1,6 +1,5 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import * as SelectPrimitive from '@radix-ui/react-select'
-import * as SwitchPrimitive from '@radix-ui/react-switch'
 import * as TooltipPrimitive from '@radix-ui/react-tooltip'
 import { AlertCircle, Check, ChevronDown, ChevronRight, X } from 'lucide-react'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
@@ -271,16 +270,23 @@ export function Switch({
   disabled?: boolean
   label?: string
 }) {
+  const state = checked ? 'checked' : 'unchecked'
   return (
-    <SwitchPrimitive.Root
-      checked={checked}
-      onCheckedChange={onCheckedChange}
-      disabled={disabled}
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
       aria-label={label}
+      data-state={state}
+      disabled={disabled}
+      onClick={() => onCheckedChange(!checked)}
       className="relative h-5 w-9 shrink-0 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] transition-colors focus-ring data-[state=checked]:border-transparent data-[state=checked]:bg-[var(--accent)] disabled:opacity-50"
     >
-      <SwitchPrimitive.Thumb className="block h-3.5 w-3.5 translate-x-[2px] rounded-full bg-[var(--text-muted)] shadow-sm transition-transform data-[state=checked]:translate-x-[18px] data-[state=checked]:bg-[var(--accent-fg)]" />
-    </SwitchPrimitive.Root>
+      <span
+        data-state={state}
+        className="block h-3.5 w-3.5 translate-x-[2px] rounded-full bg-[var(--text-muted)] shadow-sm transition-transform data-[state=checked]:translate-x-[18px] data-[state=checked]:bg-[var(--accent-fg)]"
+      />
+    </button>
   )
 }
 

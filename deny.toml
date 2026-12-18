@@ -27,8 +27,8 @@ ignore = []
 [licenses]
 version = 2
 # GPLv3-compatible licenses only. GPL-3.0-only matches Cargo.toml; the
-# permissive set covers RustCrypto, serde, gpui-component and other audited
-# transitive dependencies (e.g. `ar_archive_writer` /
+# permissive set covers RustCrypto, serde, webpki-root-certs (`CDLA-Permissive-2.0`),
+# and other audited transitive dependencies (e.g. `ar_archive_writer` /
 # `libfuzzer-sys` need `Apache-2.0 WITH LLVM-exception` and `NCSA`).
 allow = [
     "GPL-3.0-only",
@@ -37,6 +37,7 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
     "ISC",
     "Zlib",
     "NCSA",
