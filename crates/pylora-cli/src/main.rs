@@ -10,6 +10,7 @@
 #![deny(unsafe_code)]
 
 mod key_files;
+mod release;
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -69,6 +70,15 @@ Usage:
   pylora vault sign <path> --signer-id <id> --key <keypair.json>
   pylora vault recipients list|add|remove <path> ...
                                     Manage hybrid PQC team recipients
+  pylora release keygen --signer-id <id> --out <secret-key.json> [--pub-out <pubkey.json>] [--force]
+  pylora release sign --version <X.Y.Z> --key <secret-key.json>
+                --artifacts-dir <dir> --out-dir <dir> [--channel stable|prerelease]
+                [--changelog <CHANGELOG.md>] [--valid-days <n>]
+                [--url-prefix <https://...>] [--minisign-sig <target=file>]...
+  pylora release verify --manifest <file> --sig <file> --pubkey <file>
+                --current-version <X.Y.Z> [--artifacts-dir <dir>]
+                [--url-prefix <https://...>]...
+                                    Sign and verify offline hybrid PQC update manifests
   pylora record --vault-root <path> --vault-id <uuid> --session-id <id>
                 [--layout <year-month|flat>] [--log-dir <path>] [--cast] [--no-redact]
                 [--no-raw] [--no-clean] [--askpass-handoff <path>]
@@ -148,6 +158,7 @@ fn main() -> ExitCode {
         Some("discover") => run_discover(args),
         Some("status") => run_status(),
         Some("vault") => run_vault(args),
+        Some("release") => release::run_release(args),
         Some("record") => run_record(args),
         Some("exec") => run_exec(args),
         Some("connect" | "launch") => run_connect(args),
@@ -1610,7 +1621,7 @@ fn print_import_report(report: &ImportReport) {
 /// to a fresh `create_new(true)` `0600` temp sibling in the same directory,
 /// the target is re-checked for symlinks after the flush, and the temp file
 /// is atomically renamed over the target.
-fn write_private_output(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_output(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     reject_symlink(path)?;
 
     let parent = path
@@ -1663,7 +1674,7 @@ fn write_private_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 }
 
 /// Reject `path` when it exists as a symlink.
-fn reject_symlink(path: &Path) -> std::io::Result<()> {
+pub(crate) fn reject_symlink(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
