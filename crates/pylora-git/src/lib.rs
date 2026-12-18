@@ -72,7 +72,8 @@ pub fn build_ssh_command(path: &Path) -> Result<Option<String>, GitError> {
         || raw.starts_with('-')
         || raw.contains('\0')
         || raw.contains('\r')
-        || raw.contains('\n');
+        || raw.contains('\n')
+        || (cfg!(windows) && raw.contains(['$', '`', '%']));
     if unsafe_path {
         return Err(GitError::InvalidArgument(raw.to_owned()));
     }
@@ -88,6 +89,20 @@ pub fn build_ssh_command(path: &Path) -> Result<Option<String>, GitError> {
 const GIT_PROGRAM: &str = "git";
 const PATHSPEC_SEPARATOR: &str = "--";
 const NO_PAGER: &str = "--no-pager";
+
+#[cfg(windows)]
+const HOOKS_NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const HOOKS_NULL_DEVICE: &str = "/dev/null";
+
+/// Hardened `-c` options prepended before every Git subcommand so a
+/// pre-poisoned local `.git/config` cannot run hooks or a filesystem monitor.
+const HARDENED_CONFIG_ARGS: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
 
 /// Shortest SHA-1 abbreviation Git resolves unambiguously by default.
 const MIN_COMMIT_SHA_LEN: usize = 7;
@@ -160,7 +175,12 @@ impl GitInvocation {
         );
         Self {
             program: GIT_PROGRAM.to_owned(),
-            args: Vec::new(),
+            args: vec![
+                HARDENED_CONFIG_ARGS[0].to_owned(),
+                HARDENED_CONFIG_ARGS[1].to_owned(),
+                HARDENED_CONFIG_ARGS[2].to_owned(),
+                format!("core.hooksPath={HOOKS_NULL_DEVICE}"),
+            ],
             env,
         }
     }
@@ -936,8 +956,14 @@ fn redact_query_credentials(input: &str) -> String {
 /// traverses out of the repository.
 fn validate_ref_name(name: &str) -> Result<(), GitError> {
     let unsafe_name = name.is_empty()
-        || name.starts_with('-')
+        || name.starts_with(['-', '+'])
+        || name
+            .chars()
+            .any(|character| matches!(character, ':' | '^' | '~' | '?' | '*' | '[' | '\\'))
         || name.contains("..")
+        || name.contains("@{")
+        || name.ends_with('.')
+        || name.ends_with(".lock")
         || name.contains('\0')
         || name
             .chars()
@@ -1025,7 +1051,36 @@ mod tests {
     use super::*;
 
     fn args(invocation: &GitInvocation) -> Vec<&str> {
-        invocation.args().iter().map(String::as_str).collect()
+        invocation
+            .args()
+            .iter()
+            .map(String::as_str)
+            .skip(HARDENED_CONFIG_ARGS.len())
+            .collect()
+    }
+
+    #[test]
+    fn hardens_every_invocation_against_hooks_and_fsmonitor() {
+        let invocation = GitInvocation::new();
+        assert_eq!(
+            invocation.args(),
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                if cfg!(windows) {
+                    "core.hooksPath=NUL"
+                } else {
+                    "core.hooksPath=/dev/null"
+                },
+            ]
+            .map(str::to_owned)
+            .as_slice()
+        );
+        assert_eq!(
+            invocation.status().args()[..HARDENED_CONFIG_ARGS.len()],
+            invocation.args()[..HARDENED_CONFIG_ARGS.len()]
+        );
     }
 
     #[test]
@@ -1184,12 +1239,7 @@ mod tests {
     #[test]
     fn status_uses_pathspec_separator() {
         let invocation = GitInvocation::new().status();
-        assert_eq!(
-            invocation.args(),
-            ["status", "--porcelain=v1", "--", "."]
-                .map(str::to_owned)
-                .as_slice()
-        );
+        assert_eq!(args(&invocation), ["status", "--porcelain=v1", "--", "."]);
         assert_eq!(invocation.env_var("GIT_TERMINAL_PROMPT"), Some("0"));
     }
 
@@ -1197,12 +1247,7 @@ mod tests {
     fn add_paths_uses_pathspec_separator() {
         let paths = vec!["vault/connections/a.json".to_owned()];
         let invocation = GitInvocation::new().add_paths(&paths).expect("add");
-        assert_eq!(
-            invocation.args(),
-            ["add", "--", "vault/connections/a.json"]
-                .map(str::to_owned)
-                .as_slice()
-        );
+        assert_eq!(args(&invocation), ["add", "--", "vault/connections/a.json"]);
     }
 
     #[test]
@@ -1224,10 +1269,8 @@ mod tests {
             .commit("vault: add prod ssh")
             .expect("commit");
         assert_eq!(
-            invocation.args(),
+            args(&invocation),
             ["commit", "--message", "vault: add prod ssh", "--"]
-                .map(str::to_owned)
-                .as_slice()
         );
         assert_eq!(
             GitInvocation::new().commit("  "),
@@ -1253,6 +1296,17 @@ mod tests {
             "",
             "-b",
             "--bare",
+            "+main",
+            "main:other",
+            "main^2",
+            "main~1",
+            "main?",
+            "main*",
+            "main[0]",
+            "main@{1}",
+            "main\\evil",
+            "main.",
+            "main.lock",
             "main..evil",
             "ma in",
             "main\tevil",
@@ -1630,6 +1684,20 @@ mod tests {
                 GitInvocation::new().with_ssh_auth(Some(GitSshAuth::new(Some(PathBuf::from(bad))))),
                 Err(GitError::InvalidArgument(_))
             ));
+        }
+        #[cfg(windows)]
+        for bad in ["C:\\keys\\$id", "C:\\keys\\`id`", "C:\\keys\\%USERPROFILE%"] {
+            assert!(matches!(
+                build_ssh_command(Path::new(bad)),
+                Err(GitError::InvalidArgument(_))
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let cmd = build_ssh_command(Path::new("/keys/$id%`x`"))
+                .expect("unix single quotes neutralize shell metacharacters")
+                .expect("cmd");
+            assert!(cmd.contains("'/keys/$id%`x`'"));
         }
         // None / keyless auth leaves the environment untouched.
         assert_eq!(GitSshAuth::default().git_ssh_command().expect("none"), None);

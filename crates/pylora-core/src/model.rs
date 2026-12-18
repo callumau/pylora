@@ -413,7 +413,16 @@ impl SecretRef {
 
         match scheme {
             "op" => Ok(Self::OnePassword(path.to_owned())),
-            "keychain" => Ok(Self::Keychain(path.to_owned())),
+            "keychain" => {
+                let service = path.split('/').next().unwrap_or(path);
+                if service
+                    .get(.."pylora-".len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case("pylora-"))
+                {
+                    return Err(ValidationError::ReservedKeychainService { prefix: "pylora-" });
+                }
+                Ok(Self::Keychain(path.to_owned()))
+            }
             "ssh-agent" => Ok(Self::SshAgent(path.to_owned())),
             "bw" => Ok(Self::Bitwarden(path.to_owned())),
             "keepassxc" => Ok(Self::KeePassXc(path.to_owned())),
@@ -843,6 +852,25 @@ mod tests {
         assert_eq!(
             SecretRef::parse("pass://work/prod ssh"),
             Ok(SecretRef::Pass("work/prod ssh".to_owned()))
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_internal_keychain_services() {
+        for raw in [
+            "keychain://pylora-vmk/foo",
+            "keychain://PYLORA-cache/bar",
+            "keychain://Pylora-Vault/0dd00000-0000-0000-0000-000000000000",
+        ] {
+            assert_eq!(
+                SecretRef::parse(raw),
+                Err(ValidationError::ReservedKeychainService { prefix: "pylora-" }),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            SecretRef::parse("keychain://pylora/prod-db"),
+            Ok(SecretRef::Keychain("pylora/prod-db".to_owned()))
         );
     }
 

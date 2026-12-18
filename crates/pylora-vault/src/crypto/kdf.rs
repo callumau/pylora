@@ -23,14 +23,14 @@ pub const MIN_ARGON2_MEMORY_KIB: u32 = 65_536;
 pub const DEFAULT_ARGON2_TIME_COST: u32 = 3;
 /// Default Argon2id parallelism (lanes).
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
-/// Maximum Argon2id memory cost accepted when unwrapping: 1 GiB. Anything
+/// Maximum Argon2id memory cost accepted when unwrapping: 256 MiB. Anything
 /// larger in a (possibly attacker-supplied) keyring is rejected before
 /// Argon2id gets a chance to allocate it.
-pub const MAX_ARGON2_MEMORY_KIB: u32 = 1_048_576;
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 262_144;
 /// Maximum Argon2id pass count accepted when unwrapping.
-pub const MAX_ARGON2_TIME_COST: u32 = 32;
+pub const MAX_ARGON2_TIME_COST: u32 = 10;
 /// Maximum Argon2id parallelism (lanes) accepted when unwrapping.
-pub const MAX_ARGON2_PARALLELISM: u32 = 16;
+pub const MAX_ARGON2_PARALLELISM: u32 = 8;
 
 const ARGON2_SALT_LEN: usize = 16;
 const VMK_PASSWORD_AAD_PREFIX: &str = "pylora-vmk-pw-v1";
@@ -126,6 +126,9 @@ pub fn wrap_vmk_with_password(
     vault_id: Uuid,
     params: Argon2Params,
 ) -> Result<PasswordWrappedVmk, VaultError> {
+    if password.expose_secret().is_empty() {
+        return Err(VaultError::EmptyPassword);
+    }
     params.validate()?;
 
     let salt = random_array::<ARGON2_SALT_LEN>()?;
@@ -283,6 +286,10 @@ mod tests {
                 ..Argon2Params::default()
             },
             Argon2Params {
+                memory_kib: 512 * 1024,
+                ..Argon2Params::default()
+            },
+            Argon2Params {
                 memory_kib: u32::MAX,
                 ..Argon2Params::default()
             },
@@ -291,7 +298,15 @@ mod tests {
                 ..Argon2Params::default()
             },
             Argon2Params {
+                time_cost: 11,
+                ..Argon2Params::default()
+            },
+            Argon2Params {
                 parallelism: MAX_ARGON2_PARALLELISM + 1,
+                ..Argon2Params::default()
+            },
+            Argon2Params {
+                parallelism: 9,
                 ..Argon2Params::default()
             },
         ] {
@@ -355,6 +370,15 @@ mod tests {
                 salt.len()
             );
         }
+    }
+
+    #[test]
+    fn rejects_empty_password() {
+        let vmk = VaultMasterKey::from_bytes([0x66; 32]);
+        assert!(matches!(
+            wrap_vmk_with_password(&vmk, &password(""), VAULT_ID, Argon2Params::default()),
+            Err(VaultError::EmptyPassword)
+        ));
     }
 
     #[test]
