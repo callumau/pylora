@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-18
+
 ### Added
 - macOS `.pkg` installer with in-place upgrade over `/Applications/Pylora.app` and `/usr/local/bin/pylora` symlink.
 - SLSA Build Level 3 provenance attestations for release artifacts.
 - Hybrid PQC-signed cross-platform in-app auto-updater with cumulative changelog and explicit user confirmation.
+- Offline 1Password-backed release build, SLSA verification, and signing automation script.
 
 ## [0.1.5] - 2026-12-18
 
