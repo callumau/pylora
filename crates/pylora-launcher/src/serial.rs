@@ -494,6 +494,7 @@ pub fn probe_serial_params(device: &str) -> Option<DetectedSerialParams> {
             .arg(flag)
             .arg(device)
             .arg("-a")
+            .env_remove("PYLORA_VAULT_PASSPHRASE")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -665,6 +666,7 @@ fn is_serious_device_metadata(path: &Path) -> bool {
 fn discover_windows_com_ports() -> Result<Vec<DiscoveredDevice>, CoreError> {
     let output = std::process::Command::new("reg")
         .args(["query", r"HKLM\HARDWARE\DEVICEMAP\SERIALCOMM"])
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
         .output()
         .map_err(|error| CoreError::Adapter(format!("failed to query serial ports: {error}")))?;
     if !output.status.success() {

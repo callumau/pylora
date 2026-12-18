@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
 use secrecy::SecretString;
-use secrecy::zeroize::Zeroizing;
+use secrecy::zeroize::{Zeroize, Zeroizing};
 use serde::Deserialize;
 
 use crate::{
@@ -151,10 +151,11 @@ impl BitwardenProvider {
             )));
         }
 
-        let payload = Zeroizing::new(
-            String::from_utf8(output.stdout)
-                .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
-        );
+        let payload = Zeroizing::new(String::from_utf8(output.stdout).map_err(|error| {
+            let mut bytes = error.into_bytes();
+            bytes.zeroize();
+            CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned())
+        })?);
         let items: Vec<BwCatalogItem> = serde_json::from_str(payload.as_str())
             .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item list".to_owned()))?;
 
@@ -276,10 +277,11 @@ fn bitwarden_target(secret_ref: &SecretRef) -> Result<BitwardenTarget<'_>, CoreE
 
 /// Deserialize `bw get item` stdout, zeroizing the raw buffer on drop.
 fn parse_item(stdout: Vec<u8>) -> Result<BwItem, CoreError> {
-    let payload = Zeroizing::new(
-        String::from_utf8(stdout)
-            .map_err(|_| CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned()))?,
-    );
+    let payload = Zeroizing::new(String::from_utf8(stdout).map_err(|error| {
+        let mut bytes = error.into_bytes();
+        bytes.zeroize();
+        CoreError::Adapter("'bw' returned non-UTF-8 output".to_owned())
+    })?);
     serde_json::from_str(payload.as_str())
         .map_err(|_| CoreError::Adapter("'bw' returned an unexpected item".to_owned()))
 }

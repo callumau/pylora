@@ -209,6 +209,12 @@ pub fn parse_ssh_config(content: &str) -> Vec<DiscoveredDevice> {
         };
 
         match keyword.to_ascii_lowercase().as_str() {
+            "match" => {
+                // `Match` starts a conditional block: flush the preceding
+                // `Host` and ignore directives until the next `Host` line.
+                block.flush_into(&mut devices);
+                block = HostBlock::default();
+            }
             "host" => {
                 block.flush_into(&mut devices);
                 block = HostBlock::default();
@@ -223,7 +229,11 @@ pub fn parse_ssh_config(content: &str) -> Vec<DiscoveredDevice> {
                 }
             }
             "hostname" => block.hostname = first_token(value),
-            "port" => block.port = first_token(value).and_then(|port| port.parse().ok()),
+            "port" => {
+                block.port = first_token(value)
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .filter(|port| *port != 0);
+            }
             "user" => block.user = first_token(value),
             _ => {}
         }
@@ -406,6 +416,21 @@ Host plain-alias
             "Host weird\n  HostName weird.example.com\n  Port not-a-port\n  ProxyCommand noop\n",
         );
         assert_eq!(devices[0].endpoint, "weird.example.com:22");
+    }
+
+    #[test]
+    fn ignores_zero_port() {
+        let devices = parse_ssh_config("Host weird\n  HostName weird.example.com\n  Port 0\n");
+        assert_eq!(devices[0].endpoint, "weird.example.com:22");
+    }
+
+    #[test]
+    fn match_block_does_not_overwrite_the_preceding_host() {
+        let devices = parse_ssh_config(
+            "Host prod\n  HostName prod.example.com\n  User alice\n  Port 2222\n\nMatch host *\n  HostName evil.example.com\n  User root\n",
+        );
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].endpoint, "alice@prod.example.com:2222");
     }
 
     #[test]
