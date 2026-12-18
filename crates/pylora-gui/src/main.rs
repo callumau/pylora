@@ -57,7 +57,16 @@ fn main() {
         }
     }
 
+    let smoke_test = std::env::var_os("PYLORA_SMOKE_TEST").is_some()
+        || std::env::args_os().any(|arg| arg == "--smoke-test");
+
     tauri::Builder::default()
+        .setup(move |app| {
+            if smoke_test {
+                app.handle().exit(0);
+            }
+            Ok(())
+        })
         .manage(ipc::SharedState(shared))
         .invoke_handler(tauri::generate_handler![
             ipc::get_snapshot,
@@ -139,4 +148,25 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the Pylora desktop shell");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_window_icon_is_valid_rgba8() {
+        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let icon = context
+            .default_window_icon()
+            .expect("Tauri context must embed a default window icon");
+        assert!(icon.width() > 0 && icon.height() > 0);
+        let expected_bytes = (icon.width() as usize) * (icon.height() as usize) * 4;
+        assert_eq!(
+            icon.rgba().len(),
+            expected_bytes,
+            "default window icon must be 8-bit RGBA (4 bytes/pixel); got {} bytes for {}x{}",
+            icon.rgba().len(),
+            icon.width(),
+            icon.height()
+        );
+    }
 }
