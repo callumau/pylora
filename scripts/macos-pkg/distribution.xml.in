@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+    <title>Pylora @VERSION@</title>
+    <license file="LICENSE" />
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true" />
+    <options customize="never" require-scripts="false" hostArchitectures="@HOST_ARCH@" />
+    <choices-outline>
+        <line choice="io.pylora.desktop" />
+    </choices-outline>
+    <choice id="io.pylora.desktop" title="Pylora">
+        <pkg-ref id="io.pylora.desktop" />
+    </choice>
+    <pkg-ref id="io.pylora.desktop" version="@VERSION@" onConclusion="none">@COMPONENT_PKG@</pkg-ref>
+</installer-gui-script>

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+# Cleanly quit any running Pylora instance before upgrading the app bundle.
+osascript -e 'tell application id "io.pylora.desktop" to quit' >/dev/null 2>&1 || true
+
+i=0
+while [ "$i" -lt 5 ]; do
+    if ! pgrep -x pylora-gui >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+
+pkill -x pylora-gui >/dev/null 2>&1 || true
+
+exit 0
