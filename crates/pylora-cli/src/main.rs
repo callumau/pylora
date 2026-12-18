@@ -552,6 +552,8 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
         }
         // Inherited stdio, no shell and no pipes: the child owns the real TTY.
         let mut command = Command::new(program);
+        // Never leak the vault passphrase into spawned child processes.
+        command.env_remove("PYLORA_VAULT_PASSPHRASE");
         let mut attempt_args = child_args.clone();
         if first_attempt {
             command.envs(&askpass_env);
