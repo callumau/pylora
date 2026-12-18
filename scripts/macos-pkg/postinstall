@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+TARGET="/Applications/Pylora.app/Contents/MacOS/pylora"
+LINK="/usr/local/bin/pylora"
+
+if [ -f "$TARGET" ]; then
+    mkdir -p /usr/local/bin
+    if [ -L "$LINK" ] || [ ! -e "$LINK" ]; then
+        ln -sfn "$TARGET" "$LINK"
+    fi
+fi
+
+exit 0

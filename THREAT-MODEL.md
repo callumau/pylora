@@ -98,6 +98,14 @@ Pylora is a local-first, Git-driven remote connection manager and session launch
   - I12 Shared-vault `(secret_ref, host)` approval is recomputed server-side from `effective_connection` (resolving host templates and `var://` references), never auto-approved on save, refused when the vault is locked or local-only, and persisted owner-only (`0600`) outside Git. Enforced: `crates/pylora-gui/src/state.rs` `pending_secret_approval`, `approve_secret_for_connection`; `crates/pylora-gui/src/ipc.rs` `approve_secret_host`.
 - sinks: Tauri IPC commands, OS keychain vault passphrase cache, React DOM rendering, filesystem/process actions triggered from UI.
 
+### S8 Release Packaging & Auto-Updater
+- paths: `crates/pylora-vault/src/update_manifest.rs`, `crates/pylora-gui/src/updater.rs`, `crates/pylora-gui/release-keys.json`, `.github/workflows/release.yml`, `scripts/macos-pkg/**`
+- reached by: P1, P2, P4, P5
+- input: remote `update-manifest.json`, `update-manifest.sig`, `latest.json`, downloaded update archives, IPC update actions.
+- invariants:
+  - I13 Update manifests require valid Hybrid `ML-DSA-87 + Ed25519` signatures from pinned keys (fail-closed when unconfigured), strict SemVer anti-rollback (`new > current`), `now <= expires_at` anti-freeze (rechecked at install time), HTTPS allowlisted download URLs matching the signed manifest, and in-memory `SHA3-256` + `size_bytes` + Tauri minisign verification before install; `tauri-plugin-updater` is never exposed to webview capabilities and all cryptographic verification runs in Rust, so the webview cannot forge URLs/hashes/downgrades or install unverified code. Normal user confirmation is enforced in the UI; future OS-native confirmation can be layered on if defending against webview XSS triggering a legitimate verified upgrade. Enforced: `crates/pylora-vault/src/update_manifest.rs`, `crates/pylora-gui/src/updater.rs`, `crates/pylora-gui/src/ipc.rs`, `crates/pylora-gui/capabilities/default.json`.
+- sinks: HTTPS update fetches, in-memory archive verification, OS installer/bundle replacement and app relaunch.
+
 ## Global invariants
 - G1 Zero plaintext secrets in Git-tracked vault files (`vault.json`, `folders/`, `connections/`, `identities/`). Enforced: `crates/pylora-core/src/validation.rs` `validate_identity_custom_field`, `crates/pylora-vault/src/repo.rs`.
 - G2 No secrets in process `argv` or diagnostic/error logs. Enforced: `crates/pylora-launcher/src/askpass.rs`, `crates/pylora-secrets/src/lib.rs`, `crates/pylora-gui/src/ipc.rs`.

@@ -47,6 +47,8 @@ import type {
   ThemePresetDto,
   ToneId,
   TourStepDto,
+  UpdateChannelId,
+  UpdateCheckDto,
   VaultDto,
   VaultFolderTreeDto,
   VaultRecipientDto,
@@ -408,6 +410,10 @@ interface MockDb {
   gitAutoPullMins: number
   autoLockMins: number
   locale: string
+  appVersion: string
+  autoCheckUpdates: boolean
+  updateChannel: UpdateChannelId
+  skippedUpdateVersion: string | null
   tour: { open: boolean; step: number }
 }
 
@@ -1009,6 +1015,10 @@ function initialDb(): MockDb {
     gitAutoPullMins: 5,
     autoLockMins: 15,
     locale: 'en',
+    appVersion: '0.1.5',
+    autoCheckUpdates: true,
+    updateChannel: 'stable',
+    skippedUpdateVersion: null,
     tour: { open: false, step: 0 },
   }
 }
@@ -1668,6 +1678,10 @@ function settingsDto(): SettingsDto {
     gitAutoPullMins: db.gitAutoPullMins,
     autoLockMins: db.autoLockMins,
     locale: db.locale,
+    appVersion: db.appVersion,
+    autoCheckUpdates: db.autoCheckUpdates,
+    updateChannel: db.updateChannel,
+    skippedUpdateVersion: db.skippedUpdateVersion,
   }
 }
 
@@ -1890,7 +1904,9 @@ export async function mockInvoke(
   | GitRemoteTestResult
   | SerialPortDto[]
   | VaultRecipientDto[]
+  | UpdateCheckDto
   | ManifestSignatureStatusDto
+  | undefined
 > {
   const args = rawArgs as Args
   let vault = active()
@@ -3547,8 +3563,58 @@ export async function mockInvoke(
         }
         db.locale = locale
       }
+      if (patch.autoCheckUpdates !== undefined) {
+        db.autoCheckUpdates = patch.autoCheckUpdates
+      }
+      if (patch.updateChannel !== undefined) {
+        const channel = patch.updateChannel.trim().toLowerCase()
+        if (channel !== 'stable' && channel !== 'prerelease' && channel !== 'pre-release') {
+          setNotice(`Unknown update channel '${patch.updateChannel}'`, 'error')
+          return snapshot()
+        }
+        db.updateChannel = channel === 'stable' ? 'stable' : 'prerelease'
+      }
+      if (patch.skippedUpdateVersion !== undefined) {
+        const skipped = patch.skippedUpdateVersion?.trim() ?? ''
+        db.skippedUpdateVersion = skipped || null
+      }
       if (themeChanged) setNotice(`Theme: ${presetFor(db.themePreset).label}`, 'success')
       else setNotice('Settings saved', 'success')
+      return snapshot()
+    }
+
+    case 'check_for_updates': {
+      await delay(350)
+      return {
+        status: 'up-to-date',
+        currentVersion: db.appVersion,
+        installMode: 'in-app',
+        message: `Pylora ${db.appVersion} is up to date.`,
+        available: null,
+      }
+    }
+
+    case 'install_verified_update': {
+      const expectedVersion = stringArg(args, 'expectedVersion')
+      if (!expectedVersion.trim()) {
+        setNotice('Requested update version is required', 'error')
+        return undefined
+      }
+      await delay(700)
+      setNotice(`Update installed — restarting Pylora`, 'success')
+      return undefined
+    }
+
+    case 'skip_update_version': {
+      const raw = args?.version
+      const version = typeof raw === 'string' && raw.trim() ? raw.trim() : null
+      if (db.skippedUpdateVersion !== version) {
+        db.skippedUpdateVersion = version
+        setNotice(
+          version ? 'Update version skipped' : 'Skipped update version cleared',
+          'success',
+        )
+      }
       return snapshot()
     }
 

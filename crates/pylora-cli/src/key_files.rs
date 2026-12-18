@@ -213,6 +213,11 @@ impl SigningSecretKey {
         Ok(Self { inner })
     }
 
+    /// Borrow the hybrid signing keypair for release-manifest signing.
+    pub(crate) fn keypair(&self) -> &HybridSigningKeypair {
+        &self.inner
+    }
+
     /// Sign the canonical manifest bytes with hybrid ML-DSA-87 + Ed25519.
     pub(crate) fn sign_manifest(
         &self,

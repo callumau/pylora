@@ -20,6 +20,7 @@ mod state;
 mod text_input;
 mod theme;
 mod tour;
+mod updater;
 mod vault_keychain;
 
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,7 @@ fn main() {
         || std::env::args_os().any(|arg| arg == "--smoke-test");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             if smoke_test {
                 app.handle().exit(0);
@@ -144,6 +146,9 @@ fn main() {
             ipc::open_logs_folder,
             ipc::refresh_sessions,
             ipc::update_settings,
+            ipc::check_for_updates,
+            ipc::install_verified_update,
+            ipc::skip_update_version,
             ipc::tour_action,
         ])
         .run(tauri::generate_context!())

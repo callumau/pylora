@@ -35,7 +35,8 @@ use pylora_git::GitRepo;
 use pylora_logging::{LogFolderLayout, SessionLogSummary, utc_datetime};
 use pylora_secrets::SecretCatalogItem;
 use pylora_vault::{
-    GitAuthConfig, NotificationEntry, NotificationTone, RecipientInfo, VaultRepository,
+    GitAuthConfig, NotificationEntry, NotificationTone, RecipientInfo, UpdateChannel,
+    VaultRepository,
 };
 
 use crate::dialogs::{
@@ -49,6 +50,7 @@ use crate::state::{
 };
 use crate::theme::{ThemePalette, ThemePreset};
 use crate::tour::STEPS;
+use crate::updater::{UpdateCheckDto, check_for_updates as run_update_check};
 use crate::vault_keychain;
 
 /// Application state shared by every Tauri command handler.
@@ -515,6 +517,14 @@ pub struct SettingsDto {
     pub auto_lock_mins: u32,
     /// UI language code; defaults to `en`.
     pub locale: String,
+    /// Version string of the running desktop shell.
+    pub app_version: String,
+    /// Whether startup update checks are enabled.
+    pub auto_check_updates: bool,
+    /// `stable` or `prerelease`.
+    pub update_channel: String,
+    /// Version the user chose to skip, if any.
+    pub skipped_update_version: Option<String>,
 }
 
 /// Ambient status-bar line.
@@ -678,6 +688,9 @@ pub struct SettingsPatchInput {
     pub git_auto_pull_mins: Option<u32>,
     pub auto_lock_mins: Option<u32>,
     pub locale: Option<String>,
+    pub auto_check_updates: Option<bool>,
+    pub update_channel: Option<String>,
+    pub skipped_update_version: Option<String>,
 }
 
 /// One SSH connection queued by a bulk cipher probe.
@@ -1338,6 +1351,10 @@ fn settings_dto(state: &AppState) -> SettingsDto {
         git_auto_pull_mins: state.settings.git_auto_pull_mins,
         auto_lock_mins: state.settings.auto_lock_mins,
         locale: state.settings.locale.clone(),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        auto_check_updates: state.settings.auto_check_updates,
+        update_channel: update_channel_id(state.settings.update_channel).to_owned(),
+        skipped_update_version: state.settings.skipped_update_version.clone(),
     }
 }
 
@@ -2691,6 +2708,66 @@ pub fn update_settings(
     Ok(snapshot(&state))
 }
 
+/// Check the configured release channel for a hybrid-PQC verified update.
+#[tauri::command]
+pub async fn check_for_updates(state: State<'_, SharedState>) -> Result<UpdateCheckDto, String> {
+    let (channel, skipped_version) = {
+        let state = lock(&state)?;
+        (
+            state.settings.update_channel,
+            state.settings.skipped_update_version.clone(),
+        )
+    };
+    let (dto, pending) = run_update_check(channel, skipped_version.as_deref()).await;
+    let mut state = lock(&state)?;
+    state.pending_update = pending;
+    Ok(dto)
+}
+
+/// Download, verify and install the pending Rust-verified update.
+#[tauri::command]
+pub async fn install_verified_update(
+    app: tauri::AppHandle,
+    state: State<'_, SharedState>,
+    expected_version: String,
+) -> Result<(), String> {
+    let pending = {
+        let state = lock(&state)?;
+        state
+            .pending_update
+            .clone()
+            .ok_or_else(|| "no verified update is pending".to_owned())?
+    };
+    let expected = expected_version.trim().trim_start_matches('v');
+    let actual = pending.manifest.version.trim().trim_start_matches('v');
+    if expected != actual {
+        return Err(format!(
+            "requested update version {expected:?} does not match pending verified version {actual:?}"
+        ));
+    }
+    crate::updater::install_verified_update(app, pending).await
+}
+
+/// Persist a skipped update version (`None` clears the skip).
+#[tauri::command]
+pub fn skip_update_version(
+    version: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    let skipped = version.and_then(|value| non_empty(&value));
+    if state.settings.skipped_update_version != skipped {
+        state.settings.skipped_update_version = skipped;
+        let message = if state.settings.skipped_update_version.is_some() {
+            "Update version skipped".to_owned()
+        } else {
+            "Skipped update version cleared".to_owned()
+        };
+        persist_settings_patch(&mut state, message);
+    }
+    Ok(snapshot(&state))
+}
+
 /// Drive the welcome guide (`open`, `next`, `prev`, `dismiss`).
 #[tauri::command]
 pub fn tour_action(state: State<'_, SharedState>, action: String) -> Result<AppSnapshot, String> {
@@ -2996,6 +3073,36 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
         if state.settings.locale != locale {
             state.settings.locale = locale.to_owned();
             persist_settings_patch(state, format!("Language: {locale}"));
+        }
+    }
+    if let Some(enabled) = patch.auto_check_updates
+        && state.settings.auto_check_updates != enabled
+    {
+        state.settings.auto_check_updates = enabled;
+        persist_settings_patch(
+            state,
+            if enabled {
+                "Automatic update checks enabled".to_owned()
+            } else {
+                "Automatic update checks disabled".to_owned()
+            },
+        );
+    }
+    if let Some(channel) = patch.update_channel {
+        let channel = parse_update_channel(&channel)?;
+        if state.settings.update_channel != channel {
+            state.settings.update_channel = channel;
+            persist_settings_patch(
+                state,
+                format!("Update channel: {}", update_channel_id(channel)),
+            );
+        }
+    }
+    if let Some(version) = patch.skipped_update_version {
+        let version = non_empty(&version);
+        if state.settings.skipped_update_version != version {
+            state.settings.skipped_update_version = version;
+            persist_settings_patch(state, "Skipped update version updated".to_owned());
         }
     }
     if let Some(layout) = patch.log_layout {
@@ -3402,6 +3509,21 @@ fn parse_optional_uuid(raw: Option<String>) -> Result<Option<Uuid>, String> {
 
 fn non_empty_string(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
+}
+
+fn parse_update_channel(raw: &str) -> Result<UpdateChannel, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok(UpdateChannel::Stable),
+        "prerelease" | "pre-release" => Ok(UpdateChannel::Prerelease),
+        other => Err(format!("unknown update channel '{other}'")),
+    }
+}
+
+fn update_channel_id(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Prerelease => "prerelease",
+    }
 }
 
 fn parse_git_sync_mode(raw: &str) -> Result<GitSyncMode, String> {

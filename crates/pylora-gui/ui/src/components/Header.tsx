@@ -43,8 +43,20 @@ function formatNotificationTime(timestampMs: number): string {
 }
 
 export default function Header({ autoLockCountdown }: { autoLockCountdown?: string }) {
-  const { snapshot, run, openPalette, openConnectionEditor, openVaultModal, openSettings } =
-    useWorkspace()
+  const {
+    snapshot,
+    run,
+    openPalette,
+    openConnectionEditor,
+    openVaultModal,
+    openSettings,
+    updateState,
+    openUpdateModal,
+  } = useWorkspace()
+  const availableUpdate =
+    updateState?.status === 'available' && updateState.available && !updateState.available.skipped
+      ? updateState.available
+      : null
   const vault = snapshot.activeVault
   const providers = snapshot.providers
   const notifications = snapshot.notifications
@@ -300,6 +312,21 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
             </>
           )}
         </button>
+
+        {availableUpdate ? (
+          <button
+            type="button"
+            onClick={openUpdateModal}
+            title={`View update v${availableUpdate.version.replace(/^v/, '')} changelog and install`}
+            className="focus-ring inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[var(--accent-border)] bg-[var(--accent-tint)] px-2.5 text-[12px] font-medium text-[var(--tone-accent-fg)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-fg)]"
+          >
+            <Download size={13} />
+            <span className="hidden sm:inline">
+              Update v{availableUpdate.version.replace(/^v/, '')}
+            </span>
+            <span className="sm:hidden">v{availableUpdate.version.replace(/^v/, '')}</span>
+          </button>
+        ) : null}
 
         <Popover.Root>
           <Popover.Trigger asChild>

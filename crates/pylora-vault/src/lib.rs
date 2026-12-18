@@ -12,6 +12,7 @@ pub mod overlay_store;
 pub mod personal_identities;
 pub mod repo;
 pub mod transfer;
+pub mod update_manifest;
 
 use std::path::PathBuf;
 
@@ -116,4 +117,11 @@ pub use repo::{
 pub use transfer::{
     ExportBundle, ExportConnection, ExportFolder, ImportReport, export_to_csv, export_to_json,
     import_into_vault, parse_import_csv, parse_import_json,
+};
+pub use update_manifest::{
+    ChangelogEntry, DEFAULT_ALLOWED_DOWNLOAD_PREFIX, DOMAIN_UPDATE_MANIFEST, PlatformArtifact,
+    SemVer, UPDATE_MANIFEST_SCHEMA_VERSION, UPDATE_MANIFEST_SIG_FORMAT_VERSION, UpdateChannel,
+    UpdateManifest, UpdateManifestError, UpdateManifestSignatureFile, build_tauri_latest_json,
+    cumulative_changelog, parse_changelog_md, sha3_256_hex, sign_update_manifest,
+    verify_artifact_bytes, verify_update_manifest,
 };
