@@ -1,6 +1,8 @@
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
+  ChevronRight,
   ClipboardCopy,
   Download,
   ExternalLink,
@@ -20,6 +22,7 @@ import {
 import { useEffect, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
 import type {
+  BuiltinFilterRuleDto,
   ManifestSignatureStatusDto,
   McpSettingsDto,
   SettingsPatchInput,
@@ -308,7 +311,9 @@ export default function SettingsView({
   const [customText, setCustomText] = useState(settings.customText ?? '')
   const [filenameTemplate, setFilenameTemplate] = useState(settings.filenameTemplate)
   const [mcpSettings, setMcpSettings] = useState<McpSettingsDto | null>(null)
-  const [mcpPatternsText, setMcpPatternsText] = useState('')
+  const [mcpBuiltinFilters, setMcpBuiltinFilters] = useState<BuiltinFilterRuleDto[]>([])
+  const [mcpBuiltinsError, setMcpBuiltinsError] = useState<string | null>(null)
+  const [expandedPresets, setExpandedPresets] = useState<Set<string>>(new Set())
   const [mcpLoading, setMcpLoading] = useState(false)
   const [mcpError, setMcpError] = useState<string | null>(null)
 
@@ -447,7 +452,6 @@ export default function SettingsView({
       .then(loaded => {
         if (cancelled) return
         setMcpSettings(loaded)
-        setMcpPatternsText(loaded.custom_deny_patterns.join(', '))
         setMcpLoading(false)
       })
       .catch((cause: unknown) => {
@@ -461,10 +465,27 @@ export default function SettingsView({
   }, [section])
 
   useEffect(() => {
-    if (mcpSettings) {
-      setMcpPatternsText(mcpSettings.custom_deny_patterns.join(', '))
+    if (section !== 'mcp') return
+    let cancelled = false
+    setMcpBuiltinsError(null)
+    api
+      .getMcpBuiltinFilters()
+      .then(rules => {
+        if (cancelled) return
+        setMcpBuiltinFilters(rules)
+        setExpandedPresets(previous => {
+          if (previous.size > 0) return previous
+          return new Set(rules.map(rule => rule.preset))
+        })
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setMcpBuiltinsError(cause instanceof Error ? cause.message : String(cause))
+      })
+    return () => {
+      cancelled = true
     }
-  }, [mcpSettings])
+  }, [section])
 
   const persistMcp = (next: McpSettingsDto) => {
     setMcpSettings(next)
@@ -478,6 +499,59 @@ export default function SettingsView({
         notify(message, 'error')
       })
   }
+
+  const updateNetworkFilters = (patch: Partial<McpSettingsDto['network_filters']>) => {
+    if (!mcpSettings) return
+    persistMcp({
+      ...mcpSettings,
+      network_filters: { ...mcpSettings.network_filters, ...patch },
+    })
+  }
+
+  const togglePreset = (preset: string, enabled: boolean) => {
+    if (!mcpSettings) return
+    const current = mcpSettings.network_filters.enabled_presets
+    updateNetworkFilters({
+      enabled_presets: enabled
+        ? Array.from(new Set([...current, preset]))
+        : current.filter(item => item !== preset),
+    })
+  }
+
+  const toggleBuiltinRule = (ruleId: string, enabled: boolean) => {
+    if (!mcpSettings) return
+    const current = mcpSettings.network_filters.disabled_builtin_ids
+    updateNetworkFilters({
+      disabled_builtin_ids: enabled
+        ? current.filter(item => item !== ruleId)
+        : Array.from(new Set([...current, ruleId])),
+    })
+  }
+
+  const togglePresetExpanded = (preset: string) => {
+    setExpandedPresets(previous => {
+      const next = new Set(previous)
+      if (next.has(preset)) next.delete(preset)
+      else next.add(preset)
+      return next
+    })
+  }
+
+  const groupedBuiltinFilters = (() => {
+    const groups = new Map<
+      string,
+      { preset: string; vendorLabel: string; rules: BuiltinFilterRuleDto[] }
+    >()
+    for (const rule of mcpBuiltinFilters) {
+      let group = groups.get(rule.preset)
+      if (!group) {
+        group = { preset: rule.preset, vendorLabel: rule.vendor_label, rules: [] }
+        groups.set(rule.preset, group)
+      }
+      group.rules.push(rule)
+    }
+    return Array.from(groups.values())
+  })()
 
   const mcpSnippet = (() => {
     if (!mcpSettings) return ''
@@ -1498,11 +1572,11 @@ export default function SettingsView({
                         />
                       </SettingRow>
                     </div>
-                    <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[var(--border-color)]/60 pt-3 sm:grid-cols-2">
+                    <div className="mt-3 border-t border-[var(--border-color)]/60 pt-3">
                       <Field
                         label="SSH Guard Mode"
                         htmlFor="mcp-ssh-mode"
-                        hint="Read-only blocks network configuration, destructive OS commands and output redirection."
+                        hint="Network Read-Only is a strict allowlist for network devices. Read-Only is the general denylist. Full only applies custom deny patterns."
                       >
                         <Select
                           id="mcp-ssh-mode"
@@ -1510,44 +1584,184 @@ export default function SettingsView({
                           onValueChange={value =>
                             persistMcp({
                               ...mcpSettings,
-                              ssh_mode: value === 'full' ? 'full' : 'read-only',
+                              ssh_mode:
+                                value === 'full'
+                                  ? 'full'
+                                  : value === 'read-only'
+                                    ? 'read-only'
+                                    : 'network-read-only',
                             })
                           }
                           options={[
-                            { value: 'read-only', label: 'Read-only (recommended)' },
+                            {
+                              value: 'network-read-only',
+                              label: 'Network Read-Only (Strict Allowlist)',
+                            },
+                            { value: 'read-only', label: 'Read-Only (General Denylist)' },
                             { value: 'full', label: 'Full (custom deny patterns only)' },
                           ]}
                         />
                       </Field>
-                      <Field
-                        label="Custom Deny Patterns"
-                        htmlFor="mcp-deny-patterns"
-                        hint="Always blocked in both modes, case-insensitive substring match. Separate with commas or new lines."
+                    </div>
+                  </Card>
+
+                  <Card>
+                    <h3 className="text-[13px] font-semibold">Filters → Network</h3>
+                    <p className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
+                      Built-in filter rules ship inside Pylora and update automatically with app
+                      releases and security fixes. Only your preset toggles, individual rule
+                      overrides, and custom rules are stored in mcp-settings.json.
+                    </p>
+
+                    <div className="mt-3 border-t border-[var(--border-color)]/60 pt-1">
+                      <SettingRow
+                        title="Block Config-Mode Prompts (PTY Prompt Guard)"
+                        description="While an interactive PTY shows a config-mode prompt (Cisco/Arista/FortiOS, JunOS, Huawei/H3C), only end, exit, or quit may be sent."
                       >
-                        <textarea
-                          id="mcp-deny-patterns"
-                          value={mcpPatternsText}
-                          onChange={event => setMcpPatternsText(event.target.value)}
-                          onBlur={() => {
-                            const parsed = parseAllowlist(mcpPatternsText)
-                            if (
-                              parsed.join('\u0000') !==
-                              mcpSettings.custom_deny_patterns.join('\u0000')
-                            ) {
-                              persistMcp({
-                                ...mcpSettings,
-                                custom_deny_patterns: parsed,
-                              })
-                            } else {
-                              setMcpPatternsText(parsed.join(', '))
-                            }
-                          }}
-                          placeholder="e.g. show running-config, secret-host"
-                          rows={3}
-                          className={cn(inputClass, 'mono h-auto py-2 text-[11.5px]')}
-                          spellCheck={false}
+                        <Switch
+                          checked={mcpSettings.network_filters.block_config_prompts}
+                          onCheckedChange={value =>
+                            updateNetworkFilters({ block_config_prompts: value })
+                          }
+                          label="Block Config-Mode Prompts"
                         />
-                      </Field>
+                      </SettingRow>
+                    </div>
+
+                    {mcpBuiltinsError ? (
+                      <div className="mt-3">
+                        <FormError message={mcpBuiltinsError} />
+                      </div>
+                    ) : null}
+
+                    <div className="mt-3 space-y-2">
+                      {groupedBuiltinFilters.map(group => {
+                        const presetEnabled =
+                          mcpSettings.network_filters.enabled_presets.includes(group.preset)
+                        const expanded = expandedPresets.has(group.preset)
+                        const shortLabels: Record<string, string> = {
+                          cisco_arista: 'Cisco / Arista',
+                          huawei_h3c: 'Huawei / H3C',
+                          juniper_junos: 'Juniper JunOS',
+                          mikrotik_routeros: 'MikroTik',
+                          fortios_panos: 'FortiOS / PAN-OS',
+                          network_pipes: 'Safe Pipe Filters',
+                        }
+                        const label = shortLabels[group.preset] ?? group.vendorLabel
+                        return (
+                          <div
+                            key={group.preset}
+                            className="overflow-hidden rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)]"
+                          >
+                            <div className="flex items-center gap-2 px-3 py-2">
+                              <input
+                                type="checkbox"
+                                checked={presetEnabled}
+                                onChange={event =>
+                                  togglePreset(group.preset, event.target.checked)
+                                }
+                                aria-label={`Enable ${label} preset`}
+                                className="h-3.5 w-3.5 accent-[var(--accent)]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => togglePresetExpanded(group.preset)}
+                                className="focus-ring flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                              >
+                                {expanded ? (
+                                  <ChevronDown size={13} className="shrink-0 text-[var(--text-muted)]" />
+                                ) : (
+                                  <ChevronRight size={13} className="shrink-0 text-[var(--text-muted)]" />
+                                )}
+                                <span className="min-w-0">
+                                  <span className="block truncate text-[12px] font-medium">
+                                    {label}
+                                  </span>
+                                  <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
+                                    {group.vendorLabel} · {group.rules.length} rules
+                                  </span>
+                                </span>
+                              </button>
+                              <Badge tone={presetEnabled ? 'green' : 'neutral'}>
+                                {presetEnabled ? 'On' : 'Off'}
+                              </Badge>
+                            </div>
+                            {expanded ? (
+                              <div className="border-t border-[var(--border-color)]/60">
+                                {group.rules.map(rule => {
+                                  const ruleEnabled =
+                                    !mcpSettings.network_filters.disabled_builtin_ids.includes(
+                                      rule.id,
+                                    )
+                                  return (
+                                    <label
+                                      key={rule.id}
+                                      className={cn(
+                                        'flex cursor-pointer items-start gap-2.5 border-b border-[var(--border-color)]/40 px-3 py-1.5 last:border-b-0',
+                                        !presetEnabled && 'opacity-55',
+                                      )}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={ruleEnabled}
+                                        onChange={event =>
+                                          toggleBuiltinRule(rule.id, event.target.checked)
+                                        }
+                                        aria-label={`Enable rule ${rule.id}`}
+                                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                                      />
+                                      <span className="min-w-0 flex-1">
+                                        <span className="mono block truncate text-[11px] text-[var(--text-primary)]">
+                                          “{rule.pattern}”
+                                        </span>
+                                        <span className="block text-[10.5px] leading-snug text-[var(--text-muted)]">
+                                          {rule.description}
+                                        </span>
+                                      </span>
+                                      <span className="mono shrink-0 text-[9.5px] uppercase tracking-wide text-[var(--text-muted)]">
+                                        {rule.kind.replace('-', ' ')}
+                                      </span>
+                                    </label>
+                                  )
+                                })}
+                              </div>
+                            ) : null}
+                          </div>
+                        )
+                      })}
+                    </div>
+
+                    <div className="mt-4 space-y-3 border-t border-[var(--border-color)]/60 pt-3">
+                      <AllowlistField
+                        title="Extra Allowed Commands"
+                        description="Additional read-only command prefixes/exact names for Network Read-Only mode."
+                        options={[]}
+                        values={mcpSettings.network_filters.extra_allow_commands}
+                        placeholder="e.g. show environment all"
+                        onChange={next =>
+                          updateNetworkFilters({ extra_allow_commands: next })
+                        }
+                      />
+                      <AllowlistField
+                        title="Extra Allowed Pipe Filters"
+                        description="Additional safe pipe filters allowed after '|' in Network Read-Only mode."
+                        options={[]}
+                        values={mcpSettings.network_filters.extra_allow_pipes}
+                        placeholder="e.g. grep"
+                        onChange={next =>
+                          updateNetworkFilters({ extra_allow_pipes: next })
+                        }
+                      />
+                      <AllowlistField
+                        title="Extra Deny Patterns"
+                        description="Always blocked in every mode, case-insensitive substring match."
+                        options={[]}
+                        values={mcpSettings.custom_deny_patterns}
+                        placeholder="e.g. secret-host, factory-reset"
+                        onChange={next =>
+                          persistMcp({ ...mcpSettings, custom_deny_patterns: next })
+                        }
+                      />
                     </div>
                   </Card>
 

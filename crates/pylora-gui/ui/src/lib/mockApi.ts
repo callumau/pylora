@@ -10,6 +10,7 @@
 
 import type {
   ApplyBulkSshProbeItemInput,
+  BuiltinFilterRuleDto,
   AppSnapshot,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
@@ -154,6 +155,337 @@ const PASSWORD_MANAGERS: PasswordManagerDto[] = [
   { id: 'dashlane', label: 'Dashlane' },
   { id: 'doppler', label: 'Doppler' },
   { id: 'infisical', label: 'Infisical' },
+]
+
+const MOCK_BUILTIN_FILTERS: BuiltinFilterRuleDto[] = [
+  {
+    id: "cisco_arista.show_prefix",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "show ",
+    kind: 'allow-command',
+    description: "Show commands with arguments (show running-config, show ip int brief, ...)",
+  },
+  {
+    id: "cisco_arista.show",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "show",
+    kind: 'allow-command',
+    description: "Bare show command",
+  },
+  {
+    id: "cisco_arista.ping",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "ping ",
+    kind: 'allow-command',
+    description: "Ping target",
+  },
+  {
+    id: "cisco_arista.traceroute",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "traceroute ",
+    kind: 'allow-command',
+    description: "Traceroute target",
+  },
+  {
+    id: "cisco_arista.terminal_length_0",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "terminal length 0",
+    kind: 'allow-command',
+    description: "Disable paging for the current session",
+  },
+  {
+    id: "cisco_arista.terminal_width",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "terminal width ",
+    kind: 'allow-command',
+    description: "Set terminal width for the current session",
+  },
+  {
+    id: "cisco_arista.dir",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "dir",
+    kind: 'allow-command',
+    description: "List files in the current directory",
+  },
+  {
+    id: "cisco_arista.dir_prefix",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "dir ",
+    kind: 'allow-command',
+    description: "List files with a path argument",
+  },
+  {
+    id: "cisco_arista.where",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "where",
+    kind: 'allow-command',
+    description: "Show current connection context",
+  },
+  {
+    id: "cisco_arista.who",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "who",
+    kind: 'allow-command',
+    description: "Show logged-in users",
+  },
+  {
+    id: "cisco_arista.exit",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "exit",
+    kind: 'allow-command',
+    description: "Exit the current CLI context",
+  },
+  {
+    id: "cisco_arista.quit",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "quit",
+    kind: 'allow-command',
+    description: "Quit the current CLI context",
+  },
+  {
+    id: "cisco_arista.logout",
+    preset: "cisco_arista",
+    vendor_label: "Cisco IOS / NX-OS / Arista EOS",
+    pattern: "logout",
+    kind: 'allow-command',
+    description: "Log out of the device",
+  },
+  {
+    id: "huawei_h3c.display",
+    preset: "huawei_h3c",
+    vendor_label: "Huawei VRP / H3C Comware",
+    pattern: "display ",
+    kind: 'allow-command',
+    description: "Display inspection commands with arguments",
+  },
+  {
+    id: "huawei_h3c.screen_length_0",
+    preset: "huawei_h3c",
+    vendor_label: "Huawei VRP / H3C Comware",
+    pattern: "screen-length 0 temporary",
+    kind: 'allow-command',
+    description: "Disable paging for the current session",
+  },
+  {
+    id: "huawei_h3c.tracert",
+    preset: "huawei_h3c",
+    vendor_label: "Huawei VRP / H3C Comware",
+    pattern: "tracert ",
+    kind: 'allow-command',
+    description: "Traceroute target",
+  },
+  {
+    id: "juniper_junos.set_cli_screen_length",
+    preset: "juniper_junos",
+    vendor_label: "Juniper JunOS",
+    pattern: "set cli screen-length 0",
+    kind: 'allow-command',
+    description: "Exact: disable screen paging without allowing arbitrary 'set' commands",
+  },
+  {
+    id: "mikrotik_routeros.print",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "print",
+    kind: 'allow-command',
+    description: "Print current menu",
+  },
+  {
+    id: "mikrotik_routeros.export",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "/export",
+    kind: 'allow-command',
+    description: "Export configuration",
+  },
+  {
+    id: "mikrotik_routeros.system_resource_print",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "/system resource print",
+    kind: 'allow-command',
+    description: "Show system resource usage",
+  },
+  {
+    id: "mikrotik_routeros.interface_print",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "/interface print",
+    kind: 'allow-command',
+    description: "Show interfaces",
+  },
+  {
+    id: "mikrotik_routeros.ip_address_print",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "/ip address print",
+    kind: 'allow-command',
+    description: "Show IP addresses",
+  },
+  {
+    id: "mikrotik_routeros.ip_route_print",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "/ip route print",
+    kind: 'allow-command',
+    description: "Show IP routes",
+  },
+  {
+    id: "mikrotik_routeros.tool_traceroute",
+    preset: "mikrotik_routeros",
+    vendor_label: "MikroTik RouterOS",
+    pattern: "/tool traceroute ",
+    kind: 'allow-command',
+    description: "Traceroute target",
+  },
+  {
+    id: "fortios_panos.get",
+    preset: "fortios_panos",
+    vendor_label: "FortiOS / Palo Alto PAN-OS",
+    pattern: "get ",
+    kind: 'allow-command',
+    description: "Get operational status",
+  },
+  {
+    id: "fortios_panos.diagnose_sys",
+    preset: "fortios_panos",
+    vendor_label: "FortiOS / Palo Alto PAN-OS",
+    pattern: "diagnose sys ",
+    kind: 'allow-command',
+    description: "Safe diagnose sys inspection",
+  },
+  {
+    id: "fortios_panos.diagnose_netlink",
+    preset: "fortios_panos",
+    vendor_label: "FortiOS / Palo Alto PAN-OS",
+    pattern: "diagnose netlink ",
+    kind: 'allow-command',
+    description: "Safe diagnose netlink inspection",
+  },
+  {
+    id: "fortios_panos.diagnose_hardware",
+    preset: "fortios_panos",
+    vendor_label: "FortiOS / Palo Alto PAN-OS",
+    pattern: "diagnose hardware ",
+    kind: 'allow-command',
+    description: "Safe diagnose hardware inspection",
+  },
+  {
+    id: "fortios_panos.set_cli_pager_off",
+    preset: "fortios_panos",
+    vendor_label: "FortiOS / Palo Alto PAN-OS",
+    pattern: "set cli pager off",
+    kind: 'allow-command',
+    description: "Exact: disable CLI pager without allowing arbitrary 'set' commands",
+  },
+  {
+    id: "network_pipes.include",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "include",
+    kind: 'allow-pipe',
+    description: "Include matching output lines",
+  },
+  {
+    id: "network_pipes.exclude",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "exclude",
+    kind: 'allow-pipe',
+    description: "Exclude matching output lines",
+  },
+  {
+    id: "network_pipes.begin",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "begin",
+    kind: 'allow-pipe',
+    description: "Begin output at match",
+  },
+  {
+    id: "network_pipes.section",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "section",
+    kind: 'allow-pipe',
+    description: "Show matching section",
+  },
+  {
+    id: "network_pipes.count",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "count",
+    kind: 'allow-pipe',
+    description: "Count matching lines",
+  },
+  {
+    id: "network_pipes.match",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "match",
+    kind: 'allow-pipe',
+    description: "Match lines (JunOS)",
+  },
+  {
+    id: "network_pipes.except",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "except",
+    kind: 'allow-pipe',
+    description: "Exclude lines (JunOS)",
+  },
+  {
+    id: "network_pipes.find",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "find",
+    kind: 'allow-pipe',
+    description: "Find output lines",
+  },
+  {
+    id: "network_pipes.nomore",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "nomore",
+    kind: 'allow-pipe',
+    description: "Disable paging",
+  },
+  {
+    id: "network_pipes.no_more",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "no-more",
+    kind: 'allow-pipe',
+    description: "Disable paging (JunOS)",
+  },
+  {
+    id: "network_pipes.json",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "json",
+    kind: 'allow-pipe',
+    description: "Render output as JSON",
+  },
+  {
+    id: "network_pipes.xml",
+    preset: "network_pipes",
+    vendor_label: "Safe Network Pipe Filters",
+    pattern: "xml",
+    kind: 'allow-pipe',
+    description: "Render output as XML",
+  },
 ]
 
 const TOUR_STEPS: TourStepDto[] = [
@@ -1026,7 +1358,21 @@ function initialDb(): MockDb {
       local_only: true,
       allow_write: false,
       allow_ssh: false,
-      ssh_mode: 'read-only',
+      ssh_mode: 'network-read-only',
+      network_filters: {
+        enabled_presets: [
+          'cisco_arista',
+          'huawei_h3c',
+          'juniper_junos',
+          'mikrotik_routeros',
+          'fortios_panos',
+          'network_pipes',
+        ],
+        disabled_builtin_ids: [],
+        extra_allow_commands: [],
+        extra_allow_pipes: [],
+        block_config_prompts: true,
+      },
       custom_deny_patterns: [],
       allowed_vaults: [],
       allowed_folders: [],
@@ -1922,6 +2268,13 @@ function cloneMcpSettings(settings: McpSettingsDto): McpSettingsDto {
     allow_write: settings.allow_write,
     allow_ssh: settings.allow_ssh,
     ssh_mode: settings.ssh_mode,
+    network_filters: {
+      enabled_presets: [...settings.network_filters.enabled_presets],
+      disabled_builtin_ids: [...settings.network_filters.disabled_builtin_ids],
+      extra_allow_commands: [...settings.network_filters.extra_allow_commands],
+      extra_allow_pipes: [...settings.network_filters.extra_allow_pipes],
+      block_config_prompts: settings.network_filters.block_config_prompts,
+    },
     custom_deny_patterns: [...settings.custom_deny_patterns],
     allowed_vaults: [...settings.allowed_vaults],
     allowed_folders: [...settings.allowed_folders],
@@ -1991,6 +2344,7 @@ export async function mockInvoke(
   | UpdateCheckDto
   | ManifestSignatureStatusDto
   | McpSettingsDto
+  | BuiltinFilterRuleDto[]
   | undefined
 > {
   const args = rawArgs as Args
@@ -3698,12 +4052,35 @@ export async function mockInvoke(
         Array.isArray(value)
           ? [...new Set(value.map(item => String(item).trim()).filter(Boolean))]
           : []
+      const incomingFilters = incoming.network_filters
+      const defaultPresets = [
+        'cisco_arista',
+        'huawei_h3c',
+        'juniper_junos',
+        'mikrotik_routeros',
+        'fortios_panos',
+        'network_pipes',
+      ]
       db.mcpSettings = {
         enabled: incoming.enabled === true,
         local_only: incoming.local_only !== false,
         allow_write: incoming.allow_write === true,
         allow_ssh: incoming.allow_ssh === true,
-        ssh_mode: incoming.ssh_mode === 'full' ? 'full' : 'read-only',
+        ssh_mode:
+          incoming.ssh_mode === 'full'
+            ? 'full'
+            : incoming.ssh_mode === 'read-only'
+              ? 'read-only'
+              : 'network-read-only',
+        network_filters: {
+          enabled_presets: Array.isArray(incomingFilters?.enabled_presets)
+            ? cleanList(incomingFilters.enabled_presets)
+            : defaultPresets,
+          disabled_builtin_ids: cleanList(incomingFilters?.disabled_builtin_ids),
+          extra_allow_commands: cleanList(incomingFilters?.extra_allow_commands),
+          extra_allow_pipes: cleanList(incomingFilters?.extra_allow_pipes),
+          block_config_prompts: incomingFilters?.block_config_prompts !== false,
+        },
         custom_deny_patterns: cleanList(incoming.custom_deny_patterns),
         allowed_vaults: cleanList(incoming.allowed_vaults),
         allowed_folders: cleanList(incoming.allowed_folders),
@@ -3713,6 +4090,9 @@ export async function mockInvoke(
       setNotice('MCP settings saved', 'success')
       return cloneMcpSettings(db.mcpSettings)
     }
+
+    case 'get_mcp_builtin_filters':
+      return MOCK_BUILTIN_FILTERS.map(rule => ({ ...rule }))
 
     case 'check_for_updates': {
       await delay(350)

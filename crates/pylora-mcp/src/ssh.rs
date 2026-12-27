@@ -26,7 +26,7 @@ use pylora_secrets::CompositeSecretProvider;
 use pylora_vault::VaultCatalog;
 
 use crate::catalog::resolve_connection_arg;
-use crate::{McpError, McpServer, SshCommandGuard, arg_opt_bool, arg_opt_u64, arg_str};
+use crate::{McpError, McpServer, SshCommandGuard, SshMode, arg_opt_bool, arg_opt_u64, arg_str};
 
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 40;
@@ -318,6 +318,7 @@ impl McpServer {
                 closed: false,
                 truncated: false,
                 cap,
+                last_prompt_line: String::new(),
             }),
             Condvar::new(),
         ));
@@ -782,9 +783,36 @@ impl SessionManager {
             .sessions
             .get_mut(id)
             .ok_or_else(|| McpError::Tool(format!("session not found: {id}")))?;
+        let last_prompt = {
+            let (lock, _) = &*session.state;
+            let state = lock
+                .lock()
+                .map_err(|_| McpError::Tool("session state lock poisoned".to_owned()))?;
+            state.last_prompt_line.clone()
+        };
+        let config_prompt_guard = guard.block_config_prompts()
+            && guard.mode() == SshMode::NetworkReadOnly
+            && SshCommandGuard::is_config_mode_prompt(&last_prompt);
+        if config_prompt_guard {
+            let candidate = input.trim_matches(['\n', '\r']).trim();
+            let allowed_recovery = matches!(
+                candidate.to_ascii_lowercase().as_str(),
+                "end" | "exit" | "quit"
+            );
+            if !allowed_recovery {
+                session.pending_line.clear();
+                return Err(McpError::Tool(
+                    "blocked by MCP PTY config-mode prompt guard: exit config mode with 'end', 'exit', or 'quit' before sending other input"
+                        .to_owned(),
+                ));
+            }
+            session.pending_line.clear();
+        }
         let mut combined = std::mem::take(&mut session.pending_line);
         combined.push_str(input);
-        if append_newline {
+        if append_newline
+            || (config_prompt_guard && !combined.ends_with('\n') && !combined.ends_with('\r'))
+        {
             combined.push('\n');
         }
 
@@ -796,7 +824,7 @@ impl SessionManager {
                 let line = combined[segment_start..line_end]
                     .trim_end_matches('\r')
                     .trim();
-                if let Err(reason) = guard.check_command(line) {
+                if !config_prompt_guard && let Err(reason) = guard.check_command(line) {
                     session.pending_line.clear();
                     return Err(McpError::Tool(reason));
                 }
@@ -884,6 +912,7 @@ struct SessionStateBuffer {
     closed: bool,
     truncated: bool,
     cap: usize,
+    last_prompt_line: String,
 }
 
 struct ManagedSession {
@@ -981,6 +1010,9 @@ fn push_output(state: &Arc<(Mutex<SessionStateBuffer>, Condvar)>, text: &str) {
     }
     let (lock, condvar) = &**state;
     if let Ok(mut guard) = lock.lock() {
+        if let Some(last_line) = text.lines().rev().find(|line| !line.trim().is_empty()) {
+            guard.last_prompt_line = last_line.trim().to_owned();
+        }
         guard.pending.push_str(text);
         if guard.pending.len() > guard.cap {
             let excess = guard.pending.len() - guard.cap;
@@ -1021,6 +1053,7 @@ mod tests {
                 closed: false,
                 truncated: false,
                 cap: 1024,
+                last_prompt_line: String::new(),
             }),
             Condvar::new(),
         ));
@@ -1083,5 +1116,41 @@ mod tests {
             "show running-config\n"
         );
         assert!(manager.sessions.get("s1").unwrap().pending_line.is_empty());
+    }
+
+    #[test]
+    fn config_mode_prompt_guard_blocks_non_recovery_input_until_exit() {
+        let guard = SshCommandGuard::new(SshMode::NetworkReadOnly, Vec::new());
+        let mut manager = SessionManager::default();
+        let (session, bytes) = session_with_capture();
+        {
+            let (lock, _) = &*session.state;
+            lock.lock().unwrap().last_prompt_line = "Switch(config)#".to_owned();
+        }
+        manager.insert(session);
+
+        let blocked = manager.send_session("s1", "show running-config", true, &guard);
+        assert!(blocked.is_err());
+        assert!(bytes.lock().unwrap().is_empty());
+        assert!(manager.sessions.get("s1").unwrap().pending_line.is_empty());
+
+        assert!(manager.send_session("s1", "exit", true, &guard).is_ok());
+        assert_eq!(
+            String::from_utf8(bytes.lock().unwrap().clone()).unwrap(),
+            "exit\n"
+        );
+    }
+
+    #[test]
+    fn config_prompt_guard_can_be_disabled_in_network_config() {
+        let guard = SshCommandGuard::with_network_config(
+            SshMode::NetworkReadOnly,
+            Vec::new(),
+            crate::guard::NetworkFilterConfig {
+                block_config_prompts: false,
+                ..crate::guard::NetworkFilterConfig::default()
+            },
+        );
+        assert!(!guard.block_config_prompts());
     }
 }

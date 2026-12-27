@@ -11,7 +11,7 @@ use pylora_core::ConnectionEntry;
 use uuid::Uuid;
 
 use crate::McpError;
-use crate::guard::{SshCommandGuard, SshMode};
+use crate::guard::{NetworkFilterConfig, SshCommandGuard, SshMode};
 
 /// Runtime permission policy for one MCP server instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub struct McpPolicy {
     pub allowed_connections: BTreeSet<Uuid>,
     /// SSH command guard mode.
     pub ssh_mode: SshMode,
+    /// Layered network-filter overrides for `NetworkReadOnly` mode.
+    pub network_filters: NetworkFilterConfig,
     /// Always-enforced custom deny patterns for SSH commands.
     pub custom_deny_patterns: Vec<String>,
     /// Default command timeout in seconds.
@@ -49,7 +51,8 @@ impl Default for McpPolicy {
             allowed_folders: BTreeSet::new(),
             allowed_vaults: BTreeSet::new(),
             allowed_connections: BTreeSet::new(),
-            ssh_mode: SshMode::ReadOnly,
+            ssh_mode: SshMode::NetworkReadOnly,
+            network_filters: NetworkFilterConfig::default(),
             custom_deny_patterns: Vec::new(),
             default_timeout_secs: 30,
             max_timeout_secs: 300,
@@ -106,7 +109,11 @@ impl McpPolicy {
     /// Build the SSH command guard configured by this policy.
     #[must_use]
     pub fn ssh_guard(&self) -> SshCommandGuard {
-        SshCommandGuard::new(self.ssh_mode, self.custom_deny_patterns.clone())
+        SshCommandGuard::with_network_config(
+            self.ssh_mode,
+            self.custom_deny_patterns.clone(),
+            self.network_filters.clone(),
+        )
     }
 
     /// Check that `vault_id` is permitted by the vault allowlist.

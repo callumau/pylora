@@ -420,7 +420,26 @@ export interface SettingsDto {
   skippedUpdateVersion: string | null
 }
 
-export type SshModeId = 'read-only' | 'full'
+export type SshModeId = 'network-read-only' | 'read-only' | 'full'
+
+export type BuiltinFilterKindDto = 'allow-command' | 'allow-pipe' | 'config-prompt'
+
+export interface BuiltinFilterRuleDto {
+  id: string
+  preset: string
+  vendor_label: string
+  pattern: string
+  kind: BuiltinFilterKindDto
+  description: string
+}
+
+export interface NetworkFilterConfigDto {
+  enabled_presets: string[]
+  disabled_builtin_ids: string[]
+  extra_allow_commands: string[]
+  extra_allow_pipes: string[]
+  block_config_prompts: boolean
+}
 
 /** Persistent local-only MCP connector settings (`mcp-settings.json`). */
 export interface McpSettingsDto {
@@ -429,6 +448,7 @@ export interface McpSettingsDto {
   allow_write: boolean
   allow_ssh: boolean
   ssh_mode: SshModeId
+  network_filters: NetworkFilterConfigDto
   custom_deny_patterns: string[]
   allowed_vaults: string[]
   allowed_folders: string[]

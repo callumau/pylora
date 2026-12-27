@@ -2744,6 +2744,12 @@ pub fn update_settings(
     Ok(snapshot(&state))
 }
 
+/// Return the built-in network filter catalog shipped in Rust code.
+#[tauri::command]
+pub fn get_mcp_builtin_filters() -> Vec<pylora_mcp::BuiltinFilterRuleView> {
+    pylora_mcp::builtin_network_filters()
+}
+
 /// Read persistent local-only MCP connector settings.
 #[tauri::command]
 pub fn get_mcp_settings() -> Result<pylora_mcp::McpSettings, String> {

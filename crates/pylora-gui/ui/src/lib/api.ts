@@ -11,6 +11,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
   ApplyBulkSshProbeItemInput,
+  BuiltinFilterRuleDto,
   AppSnapshot,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
@@ -354,6 +355,9 @@ export const api = {
 
   saveMcpSettings: (settings: McpSettingsDto) =>
     send<McpSettingsDto>('save_mcp_settings', { settings }),
+
+  getMcpBuiltinFilters: () =>
+    send<BuiltinFilterRuleDto[]>('get_mcp_builtin_filters'),
 
   checkForUpdates: () => send<UpdateCheckDto>('check_for_updates'),
 

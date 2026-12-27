@@ -33,7 +33,10 @@ use pylora_vault::{
     ManifestSignatureStatus, OverlayStore, VaultCatalog, VaultError, VaultRepository,
 };
 
-pub use guard::{SshCommandGuard, SshMode};
+pub use guard::{
+    BuiltinFilterKind, BuiltinFilterRule, BuiltinFilterRuleView, NetworkFilterConfig,
+    SshCommandGuard, SshMode, builtin_network_filters,
+};
 pub use policy::McpPolicy;
 pub use settings::{
     McpSettings, load_mcp_settings, load_mcp_settings_from_path, mcp_settings_path,
