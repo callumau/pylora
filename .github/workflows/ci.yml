@@ -30,13 +30,11 @@ env:
 jobs:
   test-cross-platform:
     name: CI (${{ matrix.os }})
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, pylora-linux]
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # windows-latest and macos-15 temporarily disabled until Actions quota / runner solution is sorted out
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

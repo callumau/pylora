@@ -32,7 +32,7 @@ env:
 jobs:
   prepare:
     name: Prepare Release Tag
-    runs-on: [self-hosted, Linux, X64, pylora-linux]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
@@ -106,7 +106,7 @@ jobs:
   build:
     name: Build Release (${{ matrix.target_label }})
     needs: prepare
-    runs-on: [self-hosted, Linux, X64, pylora-linux]
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       id-token: write
@@ -119,20 +119,18 @@ jobs:
             target_label: linux-x86_64
             rust_target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          # macOS and Windows targets are temporarily disabled until Actions quota
-          # / long-term self-hosted runner solution is sorted out.
-          # - os: macos-15
-          #   target_label: macos-aarch64
-          #   rust_target: aarch64-apple-darwin
-          #   archive: tar.gz
-          # - os: macos-15
-          #   target_label: macos-x86_64
-          #   rust_target: x86_64-apple-darwin
-          #   archive: tar.gz
-          # - os: windows-latest
-          #   target_label: windows-x86_64
-          #   rust_target: x86_64-pc-windows-msvc
-          #   archive: zip
+          - os: macos-15
+            target_label: macos-aarch64
+            rust_target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15
+            target_label: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target_label: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            archive: zip
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -359,7 +357,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Checksums
     needs: [prepare, build]
-    runs-on: [self-hosted, Linux, X64, pylora-linux]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
