@@ -1,0 +1,23 @@
+[package]
+name = "pylora-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pylora-core.workspace = true
+pylora-git.workspace = true
+pylora-launcher.workspace = true
+pylora-logging.workspace = true
+pylora-secrets.workspace = true
+pylora-vault.workspace = true
+portable-pty = "0.9"
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { AppSnapshot, BulkSshProbeScope, ConnectionDto, ToneId, UpdateCheckDto } from './types'
 
-export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'updates' | 'providers'
+export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'updates' | 'providers' | 'mcp'
 
 export type InspectorTabId = 'details' | 'git' | 'logs'
 

@@ -28,6 +28,7 @@ import type {
   LaunchSerialPortInput,
   LogLayoutId,
   ManifestSignatureStatusDto,
+  McpSettingsDto,
   NoticeDto,
   PasswordManagerDto,
   ProtocolFilterId,
@@ -414,6 +415,7 @@ interface MockDb {
   autoCheckUpdates: boolean
   updateChannel: UpdateChannelId
   skippedUpdateVersion: string | null
+  mcpSettings: McpSettingsDto
   tour: { open: boolean; step: number }
 }
 
@@ -1019,6 +1021,18 @@ function initialDb(): MockDb {
     autoCheckUpdates: true,
     updateChannel: 'stable',
     skippedUpdateVersion: null,
+    mcpSettings: {
+      enabled: false,
+      local_only: true,
+      allow_write: false,
+      allow_ssh: false,
+      ssh_mode: 'read-only',
+      custom_deny_patterns: [],
+      allowed_vaults: [],
+      allowed_folders: [],
+      allowed_tags: [],
+      allowed_connections: [],
+    },
     tour: { open: false, step: 0 },
   }
 }
@@ -1901,6 +1915,21 @@ function payloadArg<T>(args: Args, key: string): T {
   return args?.[key] as T
 }
 
+function cloneMcpSettings(settings: McpSettingsDto): McpSettingsDto {
+  return {
+    enabled: settings.enabled,
+    local_only: settings.local_only,
+    allow_write: settings.allow_write,
+    allow_ssh: settings.allow_ssh,
+    ssh_mode: settings.ssh_mode,
+    custom_deny_patterns: [...settings.custom_deny_patterns],
+    allowed_vaults: [...settings.allowed_vaults],
+    allowed_folders: [...settings.allowed_folders],
+    allowed_tags: [...settings.allowed_tags],
+    allowed_connections: [...settings.allowed_connections],
+  }
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => {
     window.setTimeout(resolve, ms)
@@ -1961,6 +1990,7 @@ export async function mockInvoke(
   | VaultRecipientDto[]
   | UpdateCheckDto
   | ManifestSignatureStatusDto
+  | McpSettingsDto
   | undefined
 > {
   const args = rawArgs as Args
@@ -3653,6 +3683,35 @@ export async function mockInvoke(
       if (themeChanged) setNotice(`Theme: ${presetFor(db.themePreset).label}`, 'success')
       else setNotice('Settings saved', 'success')
       return snapshot()
+    }
+
+    case 'get_mcp_settings':
+      return cloneMcpSettings(db.mcpSettings)
+
+    case 'save_mcp_settings': {
+      const incoming = payloadArg<McpSettingsDto>(args, 'settings')
+      if (!incoming || typeof incoming !== 'object') {
+        setNotice('MCP settings payload is required', 'error')
+        return cloneMcpSettings(db.mcpSettings)
+      }
+      const cleanList = (value: unknown): string[] =>
+        Array.isArray(value)
+          ? [...new Set(value.map(item => String(item).trim()).filter(Boolean))]
+          : []
+      db.mcpSettings = {
+        enabled: incoming.enabled === true,
+        local_only: incoming.local_only !== false,
+        allow_write: incoming.allow_write === true,
+        allow_ssh: incoming.allow_ssh === true,
+        ssh_mode: incoming.ssh_mode === 'full' ? 'full' : 'read-only',
+        custom_deny_patterns: cleanList(incoming.custom_deny_patterns),
+        allowed_vaults: cleanList(incoming.allowed_vaults),
+        allowed_folders: cleanList(incoming.allowed_folders),
+        allowed_tags: cleanList(incoming.allowed_tags),
+        allowed_connections: cleanList(incoming.allowed_connections),
+      }
+      setNotice('MCP settings saved', 'success')
+      return cloneMcpSettings(db.mcpSettings)
     }
 
     case 'check_for_updates': {

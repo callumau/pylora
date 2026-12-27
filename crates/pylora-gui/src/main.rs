@@ -146,6 +146,8 @@ fn main() {
             ipc::open_logs_folder,
             ipc::refresh_sessions,
             ipc::update_settings,
+            ipc::get_mcp_settings,
+            ipc::save_mcp_settings,
             ipc::check_for_updates,
             ipc::install_verified_update,
             ipc::skip_update_version,
