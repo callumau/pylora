@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-27
+
+### Added
+- Local-only Model Context Protocol (MCP) connector (`pylora-mcp` crate and `pylora mcp` stdio JSON-RPC 2.0 server) with zero new external dependencies.
+- Full catalog CRUD, bulk add, folder/subnet/tier sorting, SSH algorithm probing (`ssh_probe` / `ssh_probe_bulk`), local discovery, and Git commit tools for AI agents.
+- One-shot `ssh_exec`, persistent interactive PTY sessions (`ssh_session_*`), and `open_terminal` routed through `SSH_ASKPASS`, VT100 cleaning, secret redaction, and `0600` local session logs.
+- Hardened SSH Read-Only Command Guard intercepting `ssh_exec` and chunked PTY input to block switch/router config modes (`conf t`, `sys`, `system-view`, `reload`, etc.), destructive OS commands, shells/interpreters, redirections, and PTY control-byte bypasses.
+- GUI MCP Connector settings panel (disabled by default, local-only) with granular allowlists down to vaults, folders, tags, and individual connections (`mcp-settings.json`, `0600`).
+
 ## [0.1.6] - 2026-12-18
 
 ### Added
