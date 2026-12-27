@@ -15,6 +15,8 @@ use uuid::Uuid;
 use crate::guard::SshMode;
 use crate::policy::McpPolicy;
 
+pub use crate::guard::NetworkFilterConfig;
+
 const FILE_NAME: &str = "mcp-settings.json";
 
 /// Local-only MCP connector preferences.
@@ -31,7 +33,11 @@ pub struct McpSettings {
     pub allow_ssh: bool,
     /// SSH command guard mode.
     pub ssh_mode: SshMode,
+    /// Layered network-filter overrides (built-ins live in Rust).
+    #[serde(default)]
+    pub network_filters: NetworkFilterConfig,
     /// Always-blocked command substrings (case-insensitive).
+    #[serde(default, alias = "extra_deny_patterns")]
     pub custom_deny_patterns: Vec<String>,
     /// Vault UUID allowlist (empty = active vault only/unrestricted).
     pub allowed_vaults: BTreeSet<Uuid>,
@@ -50,7 +56,8 @@ impl Default for McpSettings {
             local_only: true,
             allow_write: false,
             allow_ssh: false,
-            ssh_mode: SshMode::ReadOnly,
+            ssh_mode: SshMode::NetworkReadOnly,
+            network_filters: NetworkFilterConfig::default(),
             custom_deny_patterns: Vec::new(),
             allowed_vaults: BTreeSet::new(),
             allowed_folders: BTreeSet::new(),
@@ -72,6 +79,7 @@ impl McpSettings {
             allowed_vaults: self.allowed_vaults.clone(),
             allowed_connections: self.allowed_connections.clone(),
             ssh_mode: self.ssh_mode,
+            network_filters: self.network_filters.clone(),
             custom_deny_patterns: self.custom_deny_patterns.clone(),
             ..McpPolicy::default()
         }
@@ -304,7 +312,10 @@ mod tests {
         assert!(settings.local_only);
         assert!(!settings.allow_write);
         assert!(!settings.allow_ssh);
-        assert_eq!(settings.ssh_mode, SshMode::ReadOnly);
+        assert_eq!(settings.ssh_mode, SshMode::NetworkReadOnly);
+        assert_eq!(settings.network_filters.enabled_presets.len(), 6);
+        assert!(settings.network_filters.disabled_builtin_ids.is_empty());
+        assert!(settings.network_filters.block_config_prompts);
         assert!(settings.custom_deny_patterns.is_empty());
         assert!(settings.allowed_vaults.is_empty());
         assert!(settings.allowed_folders.is_empty());
@@ -327,6 +338,13 @@ mod tests {
             allow_ssh: true,
             ssh_mode: SshMode::Full,
             custom_deny_patterns: vec!["forbidden".to_owned()],
+            network_filters: NetworkFilterConfig {
+                enabled_presets: BTreeSet::from(["cisco_arista".to_owned()]),
+                disabled_builtin_ids: BTreeSet::from(["cisco_arista.show".to_owned()]),
+                extra_allow_commands: vec!["custom show".to_owned()],
+                extra_allow_pipes: vec!["myfilter".to_owned()],
+                block_config_prompts: false,
+            },
             ..McpSettings::default()
         };
         let vault_id = Uuid::new_v4();
@@ -359,6 +377,9 @@ mod tests {
         assert!(settings.local_only);
         assert!(settings.allow_write);
         assert!(!settings.allow_ssh);
-        assert_eq!(settings.ssh_mode, SshMode::ReadOnly);
+        assert_eq!(settings.ssh_mode, SshMode::NetworkReadOnly);
+        assert_eq!(settings.network_filters.enabled_presets.len(), 6);
+        assert!(settings.network_filters.block_config_prompts);
+        assert!(settings.custom_deny_patterns.is_empty());
     }
 }

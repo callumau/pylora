@@ -148,6 +148,7 @@ fn main() {
             ipc::update_settings,
             ipc::get_mcp_settings,
             ipc::save_mcp_settings,
+            ipc::get_mcp_builtin_filters,
             ipc::check_for_updates,
             ipc::install_verified_update,
             ipc::skip_update_version,

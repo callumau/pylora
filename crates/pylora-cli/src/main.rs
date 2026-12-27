@@ -110,7 +110,7 @@ Usage:
                                     UUID, an exact name, or a unique host), or
                                     print its argv with --dry-run
   pylora mcp [--vault <path>] [--recipient-key <path>] [--passphrase-stdin]
-             [--enable] [--allow-write] [--allow-ssh] [--ssh-mode <read-only|full>]
+             [--enable] [--allow-write] [--allow-ssh] [--ssh-mode <network-read-only|read-only|full>]
              [--allow-tag <tag>]... [--allow-folder <folder>]...
              [--allow-vault <uuid>]... [--allow-connection <uuid>]...
              [--log-dir <path>]
@@ -1475,7 +1475,7 @@ fn parse_mcp_args(mut args: impl Iterator<Item = String>) -> Result<McpArgs, Str
             "--ssh-mode" => {
                 let raw = take_value(&mut args, "--ssh-mode")?;
                 parsed.ssh_mode = Some(pylora_mcp::SshMode::parse(&raw).ok_or_else(|| {
-                    format!("invalid --ssh-mode '{raw}' (expected read-only or full)")
+                    format!("invalid --ssh-mode '{raw}' (expected network-read-only, read-only, or full)")
                 })?);
             }
             "--allow-tag" => parsed
