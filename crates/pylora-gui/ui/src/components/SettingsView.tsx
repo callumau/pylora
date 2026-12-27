@@ -1,6 +1,7 @@
 import {
   Check,
   ChevronLeft,
+  ClipboardCopy,
   Download,
   ExternalLink,
   FileTerminal,
@@ -20,6 +21,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
 import type {
   ManifestSignatureStatusDto,
+  McpSettingsDto,
   SettingsPatchInput,
   ThemePresetDto,
   UpdateChannelId,
@@ -51,6 +53,7 @@ const SECTIONS: {
   { id: 'security', label: 'Vault Security', description: 'Encryption, team access and signatures', icon: ShieldCheck },
   { id: 'updates', label: 'Updates', description: 'Signed release checks and channels', icon: Download },
   { id: 'providers', label: 'Secrets & Providers', description: 'Resolved at launch', icon: ShieldCheck },
+  { id: 'mcp', label: 'MCP Connector', description: 'Local-only AI agent bridge', icon: SquareTerminal },
 ]
 
 const SECTION_COPY: Record<SettingsSectionId, { title: string; description: string }> = {
@@ -77,6 +80,10 @@ const SECTION_COPY: Record<SettingsSectionId, { title: string; description: stri
   providers: {
     title: 'Secrets & Providers',
     description: 'Vault entries hold references only; values are resolved at launch time.',
+  },
+  mcp: {
+    title: 'MCP Connector (Local Only)',
+    description: 'Local stdio MCP server for AI agents — off by default, with granular scopes and a read-only SSH guard.',
   },
 }
 
@@ -180,6 +187,99 @@ function ThemeCard({
   )
 }
 
+function parseAllowlist(raw: string): string[] {
+  const seen = new Set<string>()
+  const values: string[] = []
+  for (const part of raw.split(/[\n,]+/)) {
+    const value = part.trim()
+    if (!value) continue
+    const key = value.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    values.push(value)
+  }
+  return values
+}
+
+function AllowlistField({
+  title,
+  description,
+  options,
+  values,
+  placeholder,
+  onChange,
+}: {
+  title: string
+  description: string
+  options: { value: string; label: string }[]
+  values: string[]
+  placeholder: string
+  onChange: (next: string[]) => void
+}) {
+  const [text, setText] = useState(values.join(', '))
+  const joined = values.join(', ')
+  useEffect(() => {
+    setText(joined)
+  }, [joined])
+
+  const toggle = (value: string) => {
+    const present = values.some(existing => existing.toLowerCase() === value.toLowerCase())
+    onChange(
+      present
+        ? values.filter(existing => existing.toLowerCase() !== value.toLowerCase())
+        : [...values, value],
+    )
+  }
+
+  const commitText = () => {
+    const parsed = parseAllowlist(text)
+    setText(parsed.join(', '))
+    onChange(parsed)
+  }
+
+  return (
+    <Field label={title} hint={description}>
+      {options.length > 0 ? (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {options.map(option => {
+            const selected = values.some(
+              value => value.toLowerCase() === option.value.toLowerCase(),
+            )
+            return (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => toggle(option.value)}
+                className={cn(
+                  'focus-ring mono max-w-full truncate rounded-md border px-2 py-1 text-left text-[10.5px] transition-colors',
+                  selected
+                    ? 'border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                    : 'border-[var(--border-color)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]',
+                )}
+                title={option.label}
+              >
+                {selected ? '✓ ' : ''}
+                {option.label}
+              </button>
+            )
+          })}
+        </div>
+      ) : null}
+      <input
+        value={text}
+        onChange={event => setText(event.target.value)}
+        onBlur={commitText}
+        onKeyDown={event => {
+          if (event.key === 'Enter') event.currentTarget.blur()
+        }}
+        placeholder={placeholder}
+        className={cn(inputClass, 'mono text-[11.5px]')}
+        spellCheck={false}
+      />
+    </Field>
+  )
+}
+
 export default function SettingsView({
   section,
   onSectionChange,
@@ -207,6 +307,10 @@ export default function SettingsView({
   const [customBg, setCustomBg] = useState(settings.customBg ?? '')
   const [customText, setCustomText] = useState(settings.customText ?? '')
   const [filenameTemplate, setFilenameTemplate] = useState(settings.filenameTemplate)
+  const [mcpSettings, setMcpSettings] = useState<McpSettingsDto | null>(null)
+  const [mcpPatternsText, setMcpPatternsText] = useState('')
+  const [mcpLoading, setMcpLoading] = useState(false)
+  const [mcpError, setMcpError] = useState<string | null>(null)
 
   const activeVaultRoot = snapshot.activeVault.root
   const activeVaultSummary = snapshot.vaults.find(row => row.root === activeVaultRoot)
@@ -332,6 +436,74 @@ export default function SettingsView({
   useEffect(() => {
     setFilenameTemplate(settings.filenameTemplate)
   }, [settings.filenameTemplate])
+
+  useEffect(() => {
+    if (section !== 'mcp') return
+    let cancelled = false
+    setMcpLoading(true)
+    setMcpError(null)
+    api
+      .getMcpSettings()
+      .then(loaded => {
+        if (cancelled) return
+        setMcpSettings(loaded)
+        setMcpPatternsText(loaded.custom_deny_patterns.join(', '))
+        setMcpLoading(false)
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setMcpError(cause instanceof Error ? cause.message : String(cause))
+        setMcpLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [section])
+
+  useEffect(() => {
+    if (mcpSettings) {
+      setMcpPatternsText(mcpSettings.custom_deny_patterns.join(', '))
+    }
+  }, [mcpSettings])
+
+  const persistMcp = (next: McpSettingsDto) => {
+    setMcpSettings(next)
+    setMcpError(null)
+    api
+      .saveMcpSettings(next)
+      .then(saved => setMcpSettings(saved))
+      .catch((cause: unknown) => {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        setMcpError(message)
+        notify(message, 'error')
+      })
+  }
+
+  const mcpSnippet = (() => {
+    if (!mcpSettings) return ''
+    const args = ['mcp', '--enable']
+    if (mcpSettings.allow_write) args.push('--allow-write')
+    if (mcpSettings.allow_ssh) args.push('--allow-ssh')
+    args.push('--ssh-mode', mcpSettings.ssh_mode)
+    for (const tag of mcpSettings.allowed_tags) args.push('--allow-tag', tag)
+    for (const folder of mcpSettings.allowed_folders) args.push('--allow-folder', folder)
+    for (const vault of mcpSettings.allowed_vaults) args.push('--allow-vault', vault)
+    for (const connection of mcpSettings.allowed_connections) {
+      args.push('--allow-connection', connection)
+    }
+    return JSON.stringify(
+      {
+        mcpServers: {
+          pylora: {
+            command: 'pylora',
+            args,
+          },
+        },
+      },
+      null,
+      2,
+    )
+  })()
 
   const patchSettings = (patch: SettingsPatchInput) => {
     void run(api.updateSettings(patch))
@@ -1266,6 +1438,211 @@ export default function SettingsView({
                   </p>
                 </Card>
               </>
+            ) : null}
+
+            {section === 'mcp' ? (
+              mcpLoading && !mcpSettings ? (
+                <Card>
+                  <p className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+                    <Loader2 size={13} className="animate-spin text-[var(--accent)]" />
+                    Loading MCP connector settings…
+                  </p>
+                </Card>
+              ) : mcpSettings ? (
+                <>
+                  {mcpError ? <FormError message={mcpError} /> : null}
+                  <Card>
+                    <h3 className="flex items-center gap-1.5 text-[13px] font-semibold">
+                      <SquareTerminal size={14} className="text-[var(--accent)]" />
+                      Local MCP Connector
+                    </h3>
+                    <p className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
+                      Serves Pylora tools over local stdio JSON-RPC. Disabled by default; nothing
+                      listens on a network socket.
+                    </p>
+                    <div className="mt-3 border-t border-[var(--border-color)]/60 pt-1">
+                      <SettingRow
+                        title="Enable Local MCP Connector"
+                        description="Off by default. When disabled, pylora mcp exits unless --enable is passed."
+                      >
+                        <Switch
+                          checked={mcpSettings.enabled}
+                          onCheckedChange={value =>
+                            persistMcp({ ...mcpSettings, enabled: value })
+                          }
+                          label="Enable Local MCP Connector"
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        title="Allow Vault Writes"
+                        description="Permit catalog, folder, connection and Git commit tools (--allow-write)."
+                      >
+                        <Switch
+                          checked={mcpSettings.allow_write}
+                          onCheckedChange={value =>
+                            persistMcp({ ...mcpSettings, allow_write: value })
+                          }
+                          label="Allow Vault Writes"
+                        />
+                      </SettingRow>
+                      <SettingRow
+                        title="Allow SSH Sessions"
+                        description="Permit SSH probe, exec, interactive PTY sessions and terminal launch (--allow-ssh)."
+                      >
+                        <Switch
+                          checked={mcpSettings.allow_ssh}
+                          onCheckedChange={value =>
+                            persistMcp({ ...mcpSettings, allow_ssh: value })
+                          }
+                          label="Allow SSH Sessions"
+                        />
+                      </SettingRow>
+                    </div>
+                    <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[var(--border-color)]/60 pt-3 sm:grid-cols-2">
+                      <Field
+                        label="SSH Guard Mode"
+                        htmlFor="mcp-ssh-mode"
+                        hint="Read-only blocks network configuration, destructive OS commands and output redirection."
+                      >
+                        <Select
+                          id="mcp-ssh-mode"
+                          value={mcpSettings.ssh_mode}
+                          onValueChange={value =>
+                            persistMcp({
+                              ...mcpSettings,
+                              ssh_mode: value === 'full' ? 'full' : 'read-only',
+                            })
+                          }
+                          options={[
+                            { value: 'read-only', label: 'Read-only (recommended)' },
+                            { value: 'full', label: 'Full (custom deny patterns only)' },
+                          ]}
+                        />
+                      </Field>
+                      <Field
+                        label="Custom Deny Patterns"
+                        htmlFor="mcp-deny-patterns"
+                        hint="Always blocked in both modes, case-insensitive substring match. Separate with commas or new lines."
+                      >
+                        <textarea
+                          id="mcp-deny-patterns"
+                          value={mcpPatternsText}
+                          onChange={event => setMcpPatternsText(event.target.value)}
+                          onBlur={() => {
+                            const parsed = parseAllowlist(mcpPatternsText)
+                            if (
+                              parsed.join('\u0000') !==
+                              mcpSettings.custom_deny_patterns.join('\u0000')
+                            ) {
+                              persistMcp({
+                                ...mcpSettings,
+                                custom_deny_patterns: parsed,
+                              })
+                            } else {
+                              setMcpPatternsText(parsed.join(', '))
+                            }
+                          }}
+                          placeholder="e.g. show running-config, secret-host"
+                          rows={3}
+                          className={cn(inputClass, 'mono h-auto py-2 text-[11.5px]')}
+                          spellCheck={false}
+                        />
+                      </Field>
+                    </div>
+                  </Card>
+
+                  <Card>
+                    <h3 className="text-[13px] font-semibold">Granular Allowlists</h3>
+                    <p className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
+                      Empty allowlists allow every target (subject to policy). Otherwise connections
+                      must match an allowed tag, folder, or connection UUID. Vault UUIDs restrict
+                      which vault this connector may serve.
+                    </p>
+                    <div className="mt-3 space-y-4">
+                      <AllowlistField
+                        title="Allowed Vaults"
+                        description="Vault UUIDs, one or more (comma or newline separated). Leave empty to allow the active vault."
+                        options={[]}
+                        values={mcpSettings.allowed_vaults}
+                        placeholder="e.g. 018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f"
+                        onChange={next =>
+                          persistMcp({ ...mcpSettings, allowed_vaults: next })
+                        }
+                      />
+                      <AllowlistField
+                        title="Allowed Folders"
+                        description="Pick folders or enter folder UUIDs/names. Applies to SSH and launch tools."
+                        options={snapshot.folders.map(folder => ({
+                          value: folder.id,
+                          label: `${'· '.repeat(folder.depth)}${folder.name}`,
+                        }))}
+                        values={mcpSettings.allowed_folders}
+                        placeholder="folder UUID or name"
+                        onChange={next =>
+                          persistMcp({ ...mcpSettings, allowed_folders: next })
+                        }
+                      />
+                      <AllowlistField
+                        title="Allowed Tags"
+                        description="Pick tags or enter tag names. Connections carrying any allowed tag are in scope."
+                        options={snapshot.tags.map(tag => ({
+                          value: tag.name,
+                          label: `${tag.name} (${tag.count})`,
+                        }))}
+                        values={mcpSettings.allowed_tags}
+                        placeholder="tag name"
+                        onChange={next =>
+                          persistMcp({ ...mcpSettings, allowed_tags: next })
+                        }
+                      />
+                      <AllowlistField
+                        title="Allowed Connections"
+                        description="Pick individual connections or enter connection UUIDs."
+                        options={snapshot.connections.map(connection => ({
+                          value: connection.id,
+                          label: `${connection.name} — ${connection.host}`,
+                        }))}
+                        values={mcpSettings.allowed_connections}
+                        placeholder="connection UUID"
+                        onChange={next =>
+                          persistMcp({ ...mcpSettings, allowed_connections: next })
+                        }
+                      />
+                    </div>
+                  </Card>
+
+                  <Card>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[13px] font-semibold">MCP Client JSON Config</h3>
+                        <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          Copyable snippet for Claude Desktop, Cursor, Paseo and other MCP clients.
+                        </p>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => {
+                          if (navigator.clipboard) {
+                            void navigator.clipboard
+                              .writeText(mcpSnippet)
+                              .then(() => notify('MCP client config copied', 'success'))
+                              .catch(() => notify('Could not access the clipboard', 'error'))
+                          } else {
+                            notify('Clipboard API is unavailable', 'error')
+                          }
+                        }}
+                      >
+                        <ClipboardCopy size={12} />
+                        Copy JSON
+                      </Button>
+                    </div>
+                    <pre className={cn(inputClass, 'mono mt-3 h-auto overflow-x-auto p-3 text-[11px] leading-relaxed')}>
+                      {mcpSnippet}
+                    </pre>
+                  </Card>
+                </>
+              ) : null
             ) : null}
             </div>
           </div>

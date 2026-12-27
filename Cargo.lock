@@ -2683,6 +2683,7 @@ dependencies = [
  "pylora-git",
  "pylora-launcher",
  "pylora-logging",
+ "pylora-mcp",
  "pylora-secrets",
  "pylora-vault",
  "secrecy",
@@ -2719,6 +2720,7 @@ dependencies = [
  "pylora-git",
  "pylora-launcher",
  "pylora-logging",
+ "pylora-mcp",
  "pylora-secrets",
  "pylora-vault",
  "reqwest",
@@ -2749,6 +2751,25 @@ name = "pylora-logging"
 version = "0.1.6"
 dependencies = [
  "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "pylora-mcp"
+version = "0.1.6"
+dependencies = [
+ "portable-pty",
+ "pylora-core",
+ "pylora-git",
+ "pylora-launcher",
+ "pylora-logging",
+ "pylora-secrets",
+ "pylora-vault",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

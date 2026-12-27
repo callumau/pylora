@@ -2744,6 +2744,21 @@ pub fn update_settings(
     Ok(snapshot(&state))
 }
 
+/// Read persistent local-only MCP connector settings.
+#[tauri::command]
+pub fn get_mcp_settings() -> Result<pylora_mcp::McpSettings, String> {
+    pylora_mcp::load_mcp_settings()
+}
+
+/// Persist local-only MCP connector settings (owner-only `mcp-settings.json`).
+#[tauri::command]
+pub fn save_mcp_settings(
+    settings: pylora_mcp::McpSettings,
+) -> Result<pylora_mcp::McpSettings, String> {
+    pylora_mcp::save_mcp_settings(&settings)?;
+    Ok(settings)
+}
+
 /// Check the configured release channel for a hybrid-PQC verified update.
 #[tauri::command]
 pub async fn check_for_updates(state: State<'_, SharedState>) -> Result<UpdateCheckDto, String> {

@@ -9,6 +9,7 @@ pylora-core.workspace = true
 pylora-git.workspace = true
 pylora-launcher.workspace = true
 pylora-logging.workspace = true
+pylora-mcp.workspace = true
 pylora-secrets.workspace = true
 pylora-vault.workspace = true
 secrecy.workspace = true

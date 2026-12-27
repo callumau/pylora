@@ -109,6 +109,14 @@ Usage:
                                     Launch the vault connection matching <query> (a
                                     UUID, an exact name, or a unique host), or
                                     print its argv with --dry-run
+  pylora mcp [--vault <path>] [--recipient-key <path>] [--passphrase-stdin]
+             [--enable] [--allow-write] [--allow-ssh] [--ssh-mode <read-only|full>]
+             [--allow-tag <tag>]... [--allow-folder <folder>]...
+             [--allow-vault <uuid>]... [--allow-connection <uuid>]...
+             [--log-dir <path>]
+                                    Serve Pylora tools over MCP (stdio JSON-RPC;
+                                    disabled by default unless settings enable it
+                                    or --enable is passed)
   pylora export --format <json|csv> [--vault <path>] [--output <file>]
                 [--passphrase-stdin] [--recipient-key <path>]
                                     Export folders and connections without any
@@ -162,6 +170,7 @@ fn main() -> ExitCode {
         Some("record") => run_record(args),
         Some("exec") => run_exec(args),
         Some("connect" | "launch") => run_connect(args),
+        Some("mcp") => run_mcp(args),
         Some("export") => run_export(args),
         Some("import") => run_import(args),
         Some("-h" | "--help") | None => {
@@ -1334,6 +1343,171 @@ struct ImportArgs {
     vault: Option<PathBuf>,
     file: PathBuf,
     unlock: UnlockArgs,
+}
+
+/// Parsed `pylora mcp` invocation.
+struct McpArgs {
+    vault: Option<PathBuf>,
+    recipient_key: Option<PathBuf>,
+    passphrase_stdin: bool,
+    enable: bool,
+    allow_write: bool,
+    allow_ssh: bool,
+    ssh_mode: Option<pylora_mcp::SshMode>,
+    allow_tags: Vec<String>,
+    allow_folders: Vec<String>,
+    allow_vaults: Vec<Uuid>,
+    allow_connections: Vec<Uuid>,
+    log_dir: Option<PathBuf>,
+}
+
+/// `pylora mcp`: serve MCP over newline-delimited JSON-RPC on stdio.
+fn run_mcp(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_mcp_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("pylora mcp: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if parsed.passphrase_stdin && parsed.recipient_key.is_some() {
+        eprintln!("pylora mcp: pass --passphrase-stdin or --recipient-key, not both");
+        return ExitCode::from(2);
+    }
+    let settings = match pylora_mcp::load_mcp_settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("pylora mcp: cannot load MCP settings: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !settings.enabled && !parsed.enable {
+        eprintln!(
+            "pylora mcp: MCP is disabled by default; enable it in Pylora Settings or pass --enable"
+        );
+        return ExitCode::FAILURE;
+    }
+    let passphrase = if parsed.passphrase_stdin {
+        match pylora_mcp::read_passphrase_line() {
+            Ok(passphrase) => Some(passphrase),
+            Err(error) => {
+                eprintln!("pylora mcp: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match pylora_mcp::env_passphrase() {
+            // Safe Rust cannot unset a process environment variable in
+            // edition 2024; every child-process spawn in the launcher, Git
+            // wrapper, and MCP session code strips
+            // `PYLORA_VAULT_PASSPHRASE` explicitly instead.
+            Ok(passphrase) => passphrase,
+            Err(error) => {
+                eprintln!("pylora mcp: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let mut policy = settings.to_policy();
+    policy.allow_write |= parsed.allow_write;
+    policy.allow_ssh |= parsed.allow_ssh;
+    if let Some(mode) = parsed.ssh_mode {
+        policy.ssh_mode = mode;
+    }
+    policy.allowed_tags.extend(
+        parsed
+            .allow_tags
+            .into_iter()
+            .map(|tag| tag.trim().to_owned())
+            .filter(|tag| !tag.is_empty()),
+    );
+    policy.allowed_folders.extend(
+        parsed
+            .allow_folders
+            .into_iter()
+            .map(|folder| folder.trim().to_owned())
+            .filter(|folder| !folder.is_empty()),
+    );
+    policy.allowed_vaults.extend(parsed.allow_vaults);
+    policy.allowed_connections.extend(parsed.allow_connections);
+    let config = pylora_mcp::McpConfig {
+        vault: parsed.vault,
+        recipient_key: parsed.recipient_key,
+        passphrase,
+        log_dir: parsed.log_dir,
+        policy,
+    };
+    match pylora_mcp::run_stdio_server(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pylora mcp: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_mcp_args(mut args: impl Iterator<Item = String>) -> Result<McpArgs, String> {
+    let mut parsed = McpArgs {
+        vault: None,
+        recipient_key: None,
+        passphrase_stdin: false,
+        enable: false,
+        allow_write: false,
+        allow_ssh: false,
+        ssh_mode: None,
+        allow_tags: Vec::new(),
+        allow_folders: Vec::new(),
+        allow_vaults: Vec::new(),
+        allow_connections: Vec::new(),
+        log_dir: None,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--vault" => parsed.vault = Some(PathBuf::from(take_value(&mut args, "--vault")?)),
+            "--recipient-key" => {
+                parsed.recipient_key =
+                    Some(PathBuf::from(take_value(&mut args, "--recipient-key")?));
+            }
+            "--passphrase-stdin" => parsed.passphrase_stdin = true,
+            "--enable" => parsed.enable = true,
+            "--allow-write" => parsed.allow_write = true,
+            "--allow-ssh" => parsed.allow_ssh = true,
+            "--ssh-mode" => {
+                let raw = take_value(&mut args, "--ssh-mode")?;
+                parsed.ssh_mode = Some(pylora_mcp::SshMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --ssh-mode '{raw}' (expected read-only or full)")
+                })?);
+            }
+            "--allow-tag" => parsed
+                .allow_tags
+                .push(take_value(&mut args, "--allow-tag")?),
+            "--allow-folder" => parsed
+                .allow_folders
+                .push(take_value(&mut args, "--allow-folder")?),
+            "--allow-vault" => {
+                let raw = take_value(&mut args, "--allow-vault")?;
+                parsed.allow_vaults.push(
+                    Uuid::parse_str(raw.trim())
+                        .map_err(|_| format!("invalid --allow-vault UUID '{raw}'"))?,
+                );
+            }
+            "--allow-connection" => {
+                let raw = take_value(&mut args, "--allow-connection")?;
+                parsed.allow_connections.push(
+                    Uuid::parse_str(raw.trim())
+                        .map_err(|_| format!("invalid --allow-connection UUID '{raw}'"))?,
+                );
+            }
+            "--log-dir" => {
+                parsed.log_dir = Some(PathBuf::from(take_value(&mut args, "--log-dir")?));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    Ok(parsed)
 }
 
 /// `pylora export`: write a zero-secret JSON or CSV bundle to stdout or a file.

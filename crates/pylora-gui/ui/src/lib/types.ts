@@ -420,6 +420,22 @@ export interface SettingsDto {
   skippedUpdateVersion: string | null
 }
 
+export type SshModeId = 'read-only' | 'full'
+
+/** Persistent local-only MCP connector settings (`mcp-settings.json`). */
+export interface McpSettingsDto {
+  enabled: boolean
+  local_only: boolean
+  allow_write: boolean
+  allow_ssh: boolean
+  ssh_mode: SshModeId
+  custom_deny_patterns: string[]
+  allowed_vaults: string[]
+  allowed_folders: string[]
+  allowed_tags: string[]
+  allowed_connections: string[]
+}
+
 export interface NoticeDto {
   message: string
   tone: ToneId

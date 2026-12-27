@@ -7,6 +7,7 @@ members = [
     "crates/pylora-secrets",
     "crates/pylora-launcher",
     "crates/pylora-logging",
+    "crates/pylora-mcp",
     "crates/pylora-cli",
     "crates/pylora-gui",
 ]
@@ -24,6 +25,7 @@ pylora-core = { path = "crates/pylora-core" }
 pylora-git = { path = "crates/pylora-git" }
 pylora-launcher = { path = "crates/pylora-launcher" }
 pylora-logging = { path = "crates/pylora-logging" }
+pylora-mcp = { path = "crates/pylora-mcp" }
 pylora-secrets = { path = "crates/pylora-secrets" }
 pylora-vault = { path = "crates/pylora-vault" }
 

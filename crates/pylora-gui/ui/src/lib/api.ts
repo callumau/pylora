@@ -19,6 +19,7 @@ import type {
   GitSyncModeId,
   LaunchSerialPortInput,
   ManifestSignatureStatusDto,
+  McpSettingsDto,
   NotificationTone,
   ProtocolFilterId,
   SaveConnectionInput,
@@ -348,6 +349,11 @@ export const api = {
   refreshSessions: () => send('refresh_sessions'),
 
   updateSettings: (patch: SettingsPatchInput) => send('update_settings', { patch }),
+
+  getMcpSettings: () => send<McpSettingsDto>('get_mcp_settings'),
+
+  saveMcpSettings: (settings: McpSettingsDto) =>
+    send<McpSettingsDto>('save_mcp_settings', { settings }),
 
   checkForUpdates: () => send<UpdateCheckDto>('check_for_updates'),
 
