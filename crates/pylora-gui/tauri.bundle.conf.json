@@ -19,7 +19,7 @@
     ],
     "category": "DeveloperTool",
     "shortDescription": "Local-first, Git-driven remote connection manager and launcher",
-    "longDescription": "Pylora is a local-first, post-quantum encrypted, Git-driven remote connection manager and launcher for SSH, RDP, and VNC.",
+    "longDescription": "Pylora is a local-first, encrypted, Git-driven remote connection manager and launcher for SSH, RDP, VNC, and Serial.",
     "license": "GPL-3.0-only",
     "licenseFile": "../../LICENSE",
     "macOS": {
