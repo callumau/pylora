@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-27
+
+### Added
+- Strict default-deny **Network Read-Only** (`network-read-only`) SSH command allowlist with built-in vendor presets (Cisco IOS/NX-OS/Arista EOS, Huawei VRP/H3C Comware, Juniper JunOS, MikroTik RouterOS, FortiOS/Palo Alto PAN-OS) and safe pipe-filter validation (`| include`, `| match`, `| section`, etc., automatically blocking `c t`, `sy`, `wr`, `rel`, `| redirect`, `| tee`, etc.).
+- Interactive PTY config-mode prompt guard detecting `(config`, `[edit`, and Huawei `[Sysname]` prompts and blocking all writes except `end`/`exit`/`quit`.
+- Updater-safe layered filter architecture: built-in rules ship in the binary so app updates automatically deliver new filters, while user overrides (`enabled_presets`, `disabled_builtin_ids`, `extra_allow_commands`, `extra_allow_pipes`, `extra_deny_patterns`) persist in `mcp-settings.json`.
+- GUI **Settings → MCP Connector → Filters → Network** panel allowing users to inspect and toggle every built-in vendor preset and rule, plus edit custom allow/deny lists.
+
 ## [0.1.7] - 2026-12-27
 
 ### Added
