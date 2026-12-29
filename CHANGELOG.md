@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-29
+
+### Fixed
+- Added missing `plugins.updater` configuration (`pubkey`) in `crates/pylora-gui/tauri.conf.json` so `tauri-plugin-updater` initializes cleanly instead of panicking on startup.
+
 ## [0.1.8] - 2026-12-27
 
 ### Added
