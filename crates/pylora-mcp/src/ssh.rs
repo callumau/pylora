@@ -60,6 +60,7 @@ impl McpServer {
             .check_command(&command_args.join(" "))
             .map_err(McpError::Tool)?;
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut prepared = self.prepare_ssh(&catalog, &connection)?;
         prepared.spec.args.extend(command_args);
 
@@ -126,6 +127,7 @@ impl McpServer {
             None
         };
         #[cfg(not(unix))]
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let askpass_cleanup: Option<std::path::PathBuf> = {
             if prepared.secret.is_some() {
                 return Err(McpError::Tool(
@@ -510,6 +512,7 @@ impl McpServer {
 
 struct PreparedSsh {
     spec: LaunchSpec,
+    #[cfg_attr(not(unix), allow(dead_code))]
     layers: VariableLayers,
     secret: Option<SecretString>,
 }
