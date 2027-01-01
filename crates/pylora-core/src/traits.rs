@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use std::fmt;
+
 use crate::SecretString;
-use thiserror::Error;
 
 use crate::model::{
     CommandTrustApproval, ConnectionEntry, ProtocolKind, SecretRef, TrustedCommandKind,
@@ -14,23 +15,71 @@ use crate::overlay::{OverlayError, VariableLayers};
 use crate::validation::ValidationError;
 
 /// Failure at a core trait boundary.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum CoreError {
-    #[error(transparent)]
-    Validation(#[from] ValidationError),
-    #[error(transparent)]
-    Overlay(#[from] OverlayError),
-    #[error("secret provider for scheme '{scheme}' is not implemented")]
-    UnsupportedSecretScheme { scheme: String },
-    #[error("secret '{reference}' was not found by the provider")]
-    SecretNotFound { reference: String },
-    #[error("adapter error: {0}")]
+    Validation(ValidationError),
+    Overlay(OverlayError),
+    UnsupportedSecretScheme {
+        scheme: String,
+    },
+    SecretNotFound {
+        reference: String,
+    },
     Adapter(String),
-    #[error("untrusted {kind} requires explicit approval (digest {digest})")]
     UntrustedCommandRequired {
         kind: TrustedCommandKind,
         digest: String,
     },
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validation(error) => error.fmt(formatter),
+            Self::Overlay(error) => error.fmt(formatter),
+            Self::UnsupportedSecretScheme { scheme } => {
+                write!(
+                    formatter,
+                    "secret provider for scheme '{scheme}' is not implemented"
+                )
+            }
+            Self::SecretNotFound { reference } => {
+                write!(
+                    formatter,
+                    "secret '{reference}' was not found by the provider"
+                )
+            }
+            Self::Adapter(message) => write!(formatter, "adapter error: {message}"),
+            Self::UntrustedCommandRequired { kind, digest } => {
+                write!(
+                    formatter,
+                    "untrusted {kind} requires explicit approval (digest {digest})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Validation(error) => error.source(),
+            Self::Overlay(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<ValidationError> for CoreError {
+    fn from(error: ValidationError) -> Self {
+        Self::Validation(error)
+    }
+}
+
+impl From<OverlayError> for CoreError {
+    fn from(error: OverlayError) -> Self {
+        Self::Overlay(error)
+    }
 }
 
 /// Launch-time context carrying the vault identity and command trust approvals.

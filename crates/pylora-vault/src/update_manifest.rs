@@ -12,7 +12,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use thiserror::Error;
 
 use crate::VaultError;
 use crate::canonical::to_canonical_json;
@@ -239,50 +238,152 @@ pub struct UpdateManifestSignatureFile {
 }
 
 /// Failure from update manifest parsing, signing, or verification.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum UpdateManifestError {
-    #[error("invalid semantic version: {0}")]
     InvalidVersion(String),
-    #[error("unsupported update manifest schema version {found} (supported: {supported})")]
-    UnsupportedSchemaVersion { found: u32, supported: u32 },
-    #[error("unsupported update manifest signature format version {0}")]
+    UnsupportedSchemaVersion {
+        found: u32,
+        supported: u32,
+    },
     UnsupportedSignatureFormat(u32),
-    #[error("no pinned update signing keys configured")]
     NoPinnedKeys,
-    #[error("unknown update manifest signer: {0}")]
     UnknownSigner(String),
-    #[error("update manifest signature verification failed")]
     SignatureInvalid,
-    #[error("update manifest bytes are not the canonical JSON encoding")]
     NonCanonicalManifest,
-    #[error("update rollback rejected: target {target} is not newer than current {current}")]
-    RollbackDetected { current: String, target: String },
-    #[error("update manifest expired at {expires_at} (now {now})")]
-    ManifestExpired { expires_at: u64, now: u64 },
-    #[error("invalid manifest timestamps: published_at {published_at} >= expires_at {expires_at}")]
-    InvalidTimestamps { published_at: u64, expires_at: u64 },
-    #[error("insecure or disallowed artifact URL: {0}")]
+    RollbackDetected {
+        current: String,
+        target: String,
+    },
+    ManifestExpired {
+        expires_at: u64,
+        now: u64,
+    },
+    InvalidTimestamps {
+        published_at: u64,
+        expires_at: u64,
+    },
     InsecureOrDisallowedUrl(String),
-    #[error("invalid SHA3-256 digest: {0}")]
     InvalidDigest(String),
-    #[error("artifact for platform '{0}' has zero size")]
     EmptyArtifact(String),
-    #[error(
-        "artifact for platform '{platform}' is too large: {size_bytes} bytes exceeds maximum {max_bytes} bytes"
-    )]
     ArtifactTooLarge {
         platform: String,
         size_bytes: u64,
         max_bytes: u64,
     },
-    #[error("artifact size mismatch: expected {expected} bytes, got {actual}")]
-    SizeMismatch { expected: u64, actual: u64 },
-    #[error("artifact digest mismatch: expected {expected}, got {actual}")]
-    DigestMismatch { expected: String, actual: String },
-    #[error("update manifest serialization failed: {0}")]
-    Serialize(#[from] serde_json::Error),
-    #[error(transparent)]
-    Crypto(#[from] VaultError),
+    SizeMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    DigestMismatch {
+        expected: String,
+        actual: String,
+    },
+    Serialize(serde_json::Error),
+    Crypto(VaultError),
+}
+
+impl fmt::Display for UpdateManifestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidVersion(message) => {
+                write!(formatter, "invalid semantic version: {message}")
+            }
+            Self::UnsupportedSchemaVersion { found, supported } => write!(
+                formatter,
+                "unsupported update manifest schema version {found} (supported: {supported})"
+            ),
+            Self::UnsupportedSignatureFormat(version) => write!(
+                formatter,
+                "unsupported update manifest signature format version {version}"
+            ),
+            Self::NoPinnedKeys => write!(formatter, "no pinned update signing keys configured"),
+            Self::UnknownSigner(signer) => {
+                write!(formatter, "unknown update manifest signer: {signer}")
+            }
+            Self::SignatureInvalid => {
+                write!(formatter, "update manifest signature verification failed")
+            }
+            Self::NonCanonicalManifest => {
+                write!(
+                    formatter,
+                    "update manifest bytes are not the canonical JSON encoding"
+                )
+            }
+            Self::RollbackDetected { current, target } => write!(
+                formatter,
+                "update rollback rejected: target {target} is not newer than current {current}"
+            ),
+            Self::ManifestExpired { expires_at, now } => {
+                write!(
+                    formatter,
+                    "update manifest expired at {expires_at} (now {now})"
+                )
+            }
+            Self::InvalidTimestamps {
+                published_at,
+                expires_at,
+            } => write!(
+                formatter,
+                "invalid manifest timestamps: published_at {published_at} >= expires_at {expires_at}"
+            ),
+            Self::InsecureOrDisallowedUrl(url) => {
+                write!(formatter, "insecure or disallowed artifact URL: {url}")
+            }
+            Self::InvalidDigest(digest) => {
+                write!(formatter, "invalid SHA3-256 digest: {digest}")
+            }
+            Self::EmptyArtifact(platform) => {
+                write!(
+                    formatter,
+                    "artifact for platform '{platform}' has zero size"
+                )
+            }
+            Self::ArtifactTooLarge {
+                platform,
+                size_bytes,
+                max_bytes,
+            } => write!(
+                formatter,
+                "artifact for platform '{platform}' is too large: {size_bytes} bytes exceeds maximum {max_bytes} bytes"
+            ),
+            Self::SizeMismatch { expected, actual } => write!(
+                formatter,
+                "artifact size mismatch: expected {expected} bytes, got {actual}"
+            ),
+            Self::DigestMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "artifact digest mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::Serialize(error) => {
+                write!(formatter, "update manifest serialization failed: {error}")
+            }
+            Self::Crypto(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for UpdateManifestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialize(error) => Some(error),
+            Self::Crypto(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for UpdateManifestError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialize(error)
+    }
+}
+
+impl From<VaultError> for UpdateManifestError {
+    fn from(error: VaultError) -> Self {
+        Self::Crypto(error)
+    }
 }
 
 /// Lowercase hex `SHA3-256` digest of `bytes`.

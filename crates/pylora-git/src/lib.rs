@@ -17,8 +17,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use thiserror::Error;
-
 mod runner;
 
 pub use runner::{CommitSummary, GitOutput, GitRepo, StatusEntry, ls_remote_at};
@@ -115,37 +113,70 @@ const MAX_COMMIT_SHA_LEN: usize = 40;
 const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%aI%x1f%s";
 
 /// Failure while building or running a safe Git invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitError {
-    #[error("at least one path is required for `git add`")]
     NoPaths,
-    #[error("path arguments must not be empty")]
     EmptyPath,
-    #[error("commit message must not be empty")]
     EmptyCommitMessage,
-    #[error("invalid argument: {0}")]
     InvalidArgument(String),
-    #[error("invalid Git ref name: {0}")]
     InvalidRefName(String),
-    #[error("invalid commit SHA: {0}")]
     InvalidCommitSha(String),
-    #[error("could not revert {sha}: {stderr} (the revert was aborted)")]
-    RevertFailed { sha: String, stderr: String },
-    #[error("repository path does not exist: {}", .0.display())]
+    RevertFailed {
+        sha: String,
+        stderr: String,
+    },
     RepoPathMissing(PathBuf),
-    #[error("filesystem error: {0}")]
     Io(String),
-    #[error("failed to spawn `git`: {0}")]
     SpawnFailed(String),
-    #[error("`git {}` failed with exit code {exit_code:?}: {stderr}", args.join(" "))]
     CommandFailed {
         args: Vec<String>,
         exit_code: Option<i32>,
         stderr: String,
     },
-    #[error("could not parse `git` output: {0}")]
     ParseError(String),
 }
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPaths => write!(formatter, "at least one path is required for `git add`"),
+            Self::EmptyPath => write!(formatter, "path arguments must not be empty"),
+            Self::EmptyCommitMessage => write!(formatter, "commit message must not be empty"),
+            Self::InvalidArgument(message) => write!(formatter, "invalid argument: {message}"),
+            Self::InvalidRefName(name) => write!(formatter, "invalid Git ref name: {name}"),
+            Self::InvalidCommitSha(sha) => write!(formatter, "invalid commit SHA: {sha}"),
+            Self::RevertFailed { sha, stderr } => {
+                write!(
+                    formatter,
+                    "could not revert {sha}: {stderr} (the revert was aborted)"
+                )
+            }
+            Self::RepoPathMissing(path) => {
+                write!(
+                    formatter,
+                    "repository path does not exist: {}",
+                    path.display()
+                )
+            }
+            Self::Io(message) => write!(formatter, "filesystem error: {message}"),
+            Self::SpawnFailed(message) => write!(formatter, "failed to spawn `git`: {message}"),
+            Self::CommandFailed {
+                args,
+                exit_code,
+                stderr,
+            } => write!(
+                formatter,
+                "`git {}` failed with exit code {exit_code:?}: {stderr}",
+                args.join(" ")
+            ),
+            Self::ParseError(message) => {
+                write!(formatter, "could not parse `git` output: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GitError {}
 
 /// A shell-free `git` command: program, argv array, and environment.
 #[derive(Debug, Clone, PartialEq, Eq)]

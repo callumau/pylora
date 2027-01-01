@@ -14,23 +14,59 @@ pub mod store;
 pub mod time_buckets;
 pub mod vt;
 
+use std::fmt;
 use std::path::PathBuf;
 
-use thiserror::Error;
-
 /// Failure surfaced by the logging pipeline.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum LoggingError {
-    #[error("failed to write session log: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("session logs must not be written inside the vault working tree: {}", .0.display())]
+    Io(std::io::Error),
     LogInsideVault(PathBuf),
-    #[error("invalid session id: {0}")]
     InvalidSessionId(String),
-    #[error("session log serialization failed: {0}")]
-    Serialize(#[from] serde_json::Error),
-    #[error("pty recording failed: {0}")]
+    Serialize(serde_json::Error),
     Pty(String),
+}
+
+impl fmt::Display for LoggingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "failed to write session log: {error}"),
+            Self::LogInsideVault(path) => write!(
+                formatter,
+                "session logs must not be written inside the vault working tree: {}",
+                path.display()
+            ),
+            Self::InvalidSessionId(session_id) => {
+                write!(formatter, "invalid session id: {session_id}")
+            }
+            Self::Serialize(error) => {
+                write!(formatter, "session log serialization failed: {error}")
+            }
+            Self::Pty(message) => write!(formatter, "pty recording failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for LoggingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Serialize(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for LoggingError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for LoggingError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialize(error)
+    }
 }
 
 pub use pty::{

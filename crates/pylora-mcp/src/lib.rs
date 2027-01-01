@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 
 use pylora_core::Uuid;
 use pylora_core::{ExposeSecret, SecretString};
-use thiserror::Error;
 
 use pylora_core::{ConnectionEntry, CoreError, FolderEntry, VariableLayers};
 use pylora_git::{GitError, GitRepo};
@@ -44,26 +43,83 @@ pub use settings::{
 };
 
 /// Failure from an MCP protocol or tool operation.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum McpError {
-    #[error("invalid params: {0}")]
     InvalidParams(String),
-    #[error("policy denied: {0}")]
     PolicyDenied(String),
-    #[error("{0}")]
     Tool(String),
-    #[error("vault error: {0}")]
-    Vault(#[from] VaultError),
-    #[error("core error: {0}")]
-    Core(#[from] CoreError),
-    #[error("git error: {0}")]
-    Git(#[from] GitError),
-    #[error("logging error: {0}")]
-    Logging(#[from] LoggingError),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
+    Vault(VaultError),
+    Core(CoreError),
+    Git(GitError),
+    Logging(LoggingError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidParams(message) => write!(formatter, "invalid params: {message}"),
+            Self::PolicyDenied(message) => write!(formatter, "policy denied: {message}"),
+            Self::Tool(message) => message.fmt(formatter),
+            Self::Vault(error) => write!(formatter, "vault error: {error}"),
+            Self::Core(error) => write!(formatter, "core error: {error}"),
+            Self::Git(error) => write!(formatter, "git error: {error}"),
+            Self::Logging(error) => write!(formatter, "logging error: {error}"),
+            Self::Io(error) => write!(formatter, "io error: {error}"),
+            Self::Json(error) => write!(formatter, "json error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for McpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Vault(error) => Some(error),
+            Self::Core(error) => Some(error),
+            Self::Git(error) => Some(error),
+            Self::Logging(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<VaultError> for McpError {
+    fn from(error: VaultError) -> Self {
+        Self::Vault(error)
+    }
+}
+
+impl From<CoreError> for McpError {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<GitError> for McpError {
+    fn from(error: GitError) -> Self {
+        Self::Git(error)
+    }
+}
+
+impl From<LoggingError> for McpError {
+    fn from(error: LoggingError) -> Self {
+        Self::Logging(error)
+    }
+}
+
+impl From<std::io::Error> for McpError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for McpError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
 }
 
 /// Configuration used to open one [`McpServer`].

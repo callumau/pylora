@@ -4,7 +4,7 @@
 //! be interpreted as an option (e.g. `-oProxyCommand=...`), and shell
 //! metacharacters must never reach a client invocation.
 
-use thiserror::Error;
+use std::fmt;
 
 use crate::model::{FieldValue, SerialConfig};
 
@@ -44,46 +44,125 @@ const SHORT_SECRET_FIELD_TOKENS: [&str; 8] =
     ["pwd", "pin", "auth", "pass", "otp", "totp", "cookie", "jwt"];
 
 /// Validation failure for a vault field.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
-    #[error("{field} must not be empty")]
-    Empty { field: &'static str },
-    #[error("{field} exceeds {max} characters")]
-    TooLong { field: &'static str, max: usize },
-    #[error("{field} must not start with '-' (option injection)")]
-    LeadingDash { field: &'static str },
-    #[error("{field} must not contain whitespace")]
-    Whitespace { field: &'static str },
-    #[error("{field} must not contain control characters")]
-    ControlCharacter { field: &'static str },
-    #[error("{field} must be a port between 1 and 65535")]
-    InvalidPort { field: &'static str },
-    #[error("jump host must be comma-separated '[user@]host[:port]' hops")]
+    Empty {
+        field: &'static str,
+    },
+    TooLong {
+        field: &'static str,
+        max: usize,
+    },
+    LeadingDash {
+        field: &'static str,
+    },
+    Whitespace {
+        field: &'static str,
+    },
+    ControlCharacter {
+        field: &'static str,
+    },
+    InvalidPort {
+        field: &'static str,
+    },
     InvalidJumpHost,
-    #[error("{field} must not contain shell metacharacter '{character}'")]
     ShellMetacharacter {
         field: &'static str,
         character: char,
     },
-    #[error("secret reference must be a non-empty 'scheme://path' URI")]
     InvalidSecretRef,
-    #[error("unsupported secret reference scheme '{0}'")]
     UnsupportedSecretScheme(String),
-    #[error("keychain service prefix '{prefix}' is reserved for internal vault key caching")]
-    ReservedKeychainService { prefix: &'static str },
-    #[error("identity field '{name}' looks secret; store a secret reference, not plaintext text")]
-    PlaintextSecret { name: String },
-    #[error("{field} must not contain path traversal '..'")]
-    PathTraversal { field: &'static str },
-    #[error("{field} must be a Unix '/dev/...' path or Windows COM1..COM256")]
-    InvalidSerialDevice { field: &'static str },
-    #[error("{field} must be between {min} and {max}")]
+    ReservedKeychainService {
+        prefix: &'static str,
+    },
+    PlaintextSecret {
+        name: String,
+    },
+    PathTraversal {
+        field: &'static str,
+    },
+    InvalidSerialDevice {
+        field: &'static str,
+    },
     OutOfRange {
         field: &'static str,
         min: u32,
         max: u32,
     },
 }
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { field } => write!(formatter, "{field} must not be empty"),
+            Self::TooLong { field, max } => {
+                write!(formatter, "{field} exceeds {max} characters")
+            }
+            Self::LeadingDash { field } => {
+                write!(
+                    formatter,
+                    "{field} must not start with '-' (option injection)"
+                )
+            }
+            Self::Whitespace { field } => {
+                write!(formatter, "{field} must not contain whitespace")
+            }
+            Self::ControlCharacter { field } => {
+                write!(formatter, "{field} must not contain control characters")
+            }
+            Self::InvalidPort { field } => {
+                write!(formatter, "{field} must be a port between 1 and 65535")
+            }
+            Self::InvalidJumpHost => {
+                write!(
+                    formatter,
+                    "jump host must be comma-separated '[user@]host[:port]' hops"
+                )
+            }
+            Self::ShellMetacharacter { field, character } => {
+                write!(
+                    formatter,
+                    "{field} must not contain shell metacharacter '{character}'"
+                )
+            }
+            Self::InvalidSecretRef => {
+                write!(
+                    formatter,
+                    "secret reference must be a non-empty 'scheme://path' URI"
+                )
+            }
+            Self::UnsupportedSecretScheme(scheme) => {
+                write!(formatter, "unsupported secret reference scheme '{scheme}'")
+            }
+            Self::ReservedKeychainService { prefix } => {
+                write!(
+                    formatter,
+                    "keychain service prefix '{prefix}' is reserved for internal vault key caching"
+                )
+            }
+            Self::PlaintextSecret { name } => {
+                write!(
+                    formatter,
+                    "identity field '{name}' looks secret; store a secret reference, not plaintext text"
+                )
+            }
+            Self::PathTraversal { field } => {
+                write!(formatter, "{field} must not contain path traversal '..'")
+            }
+            Self::InvalidSerialDevice { field } => {
+                write!(
+                    formatter,
+                    "{field} must be a Unix '/dev/...' path or Windows COM1..COM256"
+                )
+            }
+            Self::OutOfRange { field, min, max } => {
+                write!(formatter, "{field} must be between {min} and {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
 
 /// Validate a hostname before it becomes an argument to a protocol client.
 ///
