@@ -1782,22 +1782,48 @@ pub async fn unlock_secret_provider(
 /// 1Password desktop approval. Stdout is discarded; stderr is drained and its
 /// first non-empty line is surfaced on failure.
 fn sign_in_to_one_password() -> Result<(), String> {
+    let mut direct = Command::new("op");
+    direct
+        .arg("signin")
+        .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
+        .env_remove("PYLORA_VAULT_PASSPHRASE");
+    let direct_result = wait_for_op_signin(&mut direct, "op signin");
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &direct_result
+        && error.to_ascii_lowercase().contains("connection reset")
+    {
+        let mut fallback = Command::new("systemd-run");
+        fallback
+            .args([
+                "--user",
+                "--wait",
+                "--quiet",
+                "--collect",
+                "--setenv=OP_BIOMETRIC_UNLOCK_ENABLED=true",
+                "op",
+                "signin",
+            ])
+            .env_remove("PYLORA_VAULT_PASSPHRASE");
+        return wait_for_op_signin(&mut fallback, "systemd-run op signin");
+    }
+    direct_result
+}
+
+/// Run one `op signin` command with detached stdin, discarded stdout, drained
+/// stderr and the shared 60-second timeout.
+fn wait_for_op_signin(cmd: &mut Command, label: &str) -> Result<(), String> {
     const TIMEOUT: Duration = Duration::from_secs(60);
     const STDERR_LIMIT: u64 = 8 * 1024;
     const INTEGRATION_HINT: &str =
         "Enable 1Password → Settings → Developer → Integrate with 1Password CLI, then try again.";
-    let mut cmd = Command::new("op");
-    cmd.arg("signin")
-        .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
-        .env_remove("PYLORA_VAULT_PASSPHRASE")
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => {
+        std::io::ErrorKind::NotFound if label == "op signin" => {
             format!("The 1Password CLI ('op') is not installed. Install it and {INTEGRATION_HINT}")
         }
-        _ => format!("Could not run 'op signin': {error}. {INTEGRATION_HINT}"),
+        _ => format!("Could not run '{label}': {error}. {INTEGRATION_HINT}"),
     })?;
     let stderr_rx = child.stderr.take().map(|mut pipe| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1839,7 +1865,7 @@ fn sign_in_to_one_password() -> Result<(), String> {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "Could not wait for 'op signin': {error}. {INTEGRATION_HINT}"
+                    "Could not wait for '{label}': {error}. {INTEGRATION_HINT}"
                 ));
             }
         }
