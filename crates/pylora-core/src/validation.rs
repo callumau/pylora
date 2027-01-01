@@ -83,6 +83,8 @@ pub enum ValidationError {
         min: u32,
         max: u32,
     },
+    #[error("{field} has unsupported value '{value}'")]
+    InvalidValue { field: &'static str, value: String },
 }
 
 /// Validate a hostname before it becomes an argument to a protocol client.

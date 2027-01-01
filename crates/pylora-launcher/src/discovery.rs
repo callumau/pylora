@@ -6,14 +6,21 @@
 //! hosts), and unsafe entries are dropped silently so one bad block cannot
 //! poison the discovery list.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use pylora_core::{
     CoreError, DeviceDiscovery, DiscoveredDevice, ProtocolKind, validate_hostname,
-    validate_username,
+    validate_identity_file, validate_jump_host, validate_username,
 };
+
+/// Maximum nesting depth of `Include` directives.
+pub const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// Maximum number of files pulled in through `Include` directives.
+pub const MAX_INCLUDE_FILES: usize = 64;
 
 /// Discovery source name reported on every device.
 pub const SOURCE: &str = "ssh-config";
@@ -159,24 +166,199 @@ impl SshConfigDiscovery {
         &self.config_path
     }
 
-    /// Parse config text into devices.
+    /// Parse config text into devices, following `Include` directives.
     ///
     /// A missing file is an empty result (not an error), because "no SSH
-    /// config" is a normal state on fresh machines.
+    /// config" is a normal state on fresh machines. Missing or unreadable
+    /// included files are ignored, and include cycles, excessive nesting, and
+    /// excessive include counts are cut off by fixed guards.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Adapter`] when the file exists but cannot be read.
+    /// Returns [`CoreError::Adapter`] when the root file exists but cannot be
+    /// read.
     pub fn discover_from_path(path: &Path) -> Result<Vec<DiscoveredDevice>, CoreError> {
-        match fs::read_to_string(path) {
-            Ok(content) => Ok(parse_ssh_config(&content)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(CoreError::Adapter(format!(
+        let content = load_ssh_config(path)?;
+        Ok(parse_ssh_config(&content))
+    }
+
+    /// Parse host entries from config text, following `Include` directives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Adapter`] when the root file exists but cannot be
+    /// read.
+    pub fn discover_hosts_from_path(path: &Path) -> Result<Vec<SshConfigHost>, CoreError> {
+        let content = load_ssh_config(path)?;
+        Ok(parse_ssh_config_hosts(&content))
+    }
+}
+
+/// One non-wildcard `Host` entry with the directives Pylora understands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConfigHost {
+    pub alias: String,
+    pub hostname: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub identity_file: Option<String>,
+    pub local_forwards: Vec<String>,
+    pub remote_forwards: Vec<String>,
+    pub dynamic_forwards: Vec<String>,
+}
+
+#[derive(Default)]
+struct IncludeState {
+    visited: HashSet<PathBuf>,
+    included_files: usize,
+    output: String,
+}
+
+/// Read `path` and expand `Include` directives inline, bounded by safety guards.
+fn load_ssh_config(path: &Path) -> Result<String, CoreError> {
+    let root = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => {
+            return Err(CoreError::Adapter(format!(
                 "failed to read SSH config '{}': {error}",
                 path.display()
-            ))),
+            )));
+        }
+    };
+
+    let mut state = IncludeState::default();
+    let canonical_root = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    state.visited.insert(canonical_root);
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    append_config_lines(&root, base_dir, 0, &mut state);
+    Ok(state.output)
+}
+
+fn append_config_lines(content: &str, base_dir: &Path, depth: usize, state: &mut IncludeState) {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && let Some((keyword, value)) = split_option(trimmed)
+            && keyword.eq_ignore_ascii_case("include")
+        {
+            for pattern in value
+                .split_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+            {
+                let Some(resolved) = resolve_include_pattern(pattern, base_dir) else {
+                    continue;
+                };
+                for candidate in expand_include_pattern(&resolved) {
+                    include_file(&candidate, depth + 1, base_dir, state);
+                }
+            }
+            continue;
+        }
+        state.output.push_str(line);
+        state.output.push('\n');
+    }
+}
+
+fn include_file(candidate: &Path, depth: usize, parent_base: &Path, state: &mut IncludeState) {
+    if depth > MAX_INCLUDE_DEPTH || state.included_files >= MAX_INCLUDE_FILES {
+        return;
+    }
+    let Ok(canonical) = fs::canonicalize(candidate) else {
+        return;
+    };
+    if !state.visited.insert(canonical) {
+        return;
+    }
+    let Ok(content) = fs::read_to_string(candidate) else {
+        return;
+    };
+    state.included_files += 1;
+    let base_dir = candidate
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(parent_base);
+    append_config_lines(&content, base_dir, depth, state);
+}
+
+fn resolve_include_pattern(raw: &str, base_dir: &Path) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        return Some(PathBuf::from(home).join(rest));
+    }
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    })
+}
+
+fn expand_include_pattern(pattern: &Path) -> Vec<PathBuf> {
+    let Some(file_name) = pattern.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    if !file_name.contains('*') {
+        return vec![pattern.to_path_buf()];
+    }
+    let parent = pattern
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let include_dotfiles = file_name.starts_with('.');
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !include_dotfiles && name.starts_with('.') {
+            continue;
+        }
+        if wildcard_match(file_name, name) {
+            matches.push(entry.path());
         }
     }
+    matches.sort();
+    matches
+}
+
+/// Pure-`std` glob matching for a filename pattern where `*` matches any run.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_index, mut text_index) = (0, 0);
+    let mut star_index = None;
+    let mut star_text_index = 0;
+
+    while text_index < text.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == text[text_index] {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+            star_index = Some(pattern_index);
+            pattern_index += 1;
+            star_text_index = text_index;
+        } else if let Some(star) = star_index {
+            pattern_index = star + 1;
+            star_text_index += 1;
+            text_index = star_text_index;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 impl DeviceDiscovery for SshConfigDiscovery {
@@ -241,6 +423,130 @@ pub fn parse_ssh_config(content: &str) -> Vec<DiscoveredDevice> {
     block.flush_into(&mut devices);
 
     devices
+}
+
+/// Parse OpenSSH config text into rich host entries, one per non-wildcard
+/// `Host` alias.
+///
+/// Only `HostName`, `Port`, `User`, `ProxyJump`, `IdentityFile` and the
+/// forward directives are interpreted; every other keyword (and `Match`
+/// blocks) is ignored. Invalid hostnames, usernames, jump targets, and key
+/// paths are dropped.
+#[must_use]
+pub fn parse_ssh_config_hosts(content: &str) -> Vec<SshConfigHost> {
+    let mut hosts = Vec::new();
+    let mut block = RichHostBlock::default();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((keyword, value)) = split_option(line) else {
+            continue;
+        };
+
+        match keyword.to_ascii_lowercase().as_str() {
+            "match" => {
+                block.flush_into(&mut hosts);
+                block = RichHostBlock::default();
+            }
+            "host" => {
+                block.flush_into(&mut hosts);
+                block = RichHostBlock::default();
+                for pattern in value.split_whitespace() {
+                    if pattern.starts_with('#') {
+                        break;
+                    }
+                    if !pattern.contains(WILDCARD_CHARS) {
+                        block.aliases.push(pattern.to_owned());
+                    }
+                }
+            }
+            "hostname" => block.hostname = first_token(value),
+            "port" => {
+                block.port = first_token(value)
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .filter(|port| *port != 0);
+            }
+            "user" => block.user = first_token(value),
+            "proxyjump" => {
+                block.proxy_jump = first_token(value).filter(|jump| {
+                    !jump.eq_ignore_ascii_case("none") && validate_jump_host(jump).is_ok()
+                });
+            }
+            "identityfile" => {
+                block.identity_file =
+                    first_token(value).filter(|path| validate_identity_file(path).is_ok());
+            }
+            "localforward" => push_forward(&mut block.local_forwards, value),
+            "remoteforward" => push_forward(&mut block.remote_forwards, value),
+            "dynamicforward" => push_forward(&mut block.dynamic_forwards, value),
+            _ => {}
+        }
+    }
+    block.flush_into(&mut hosts);
+
+    hosts
+}
+
+fn push_forward(forwards: &mut Vec<String>, value: &str) {
+    let tokens: Vec<&str> = value
+        .split_whitespace()
+        .take_while(|token| !token.starts_with('#'))
+        .collect();
+    if tokens.is_empty() || tokens.iter().any(|token| !is_valid_forward_token(token)) {
+        return;
+    }
+    forwards.push(tokens.join(" "));
+}
+
+fn is_valid_forward_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('-')
+        && !token.chars().any(|character| {
+            character.is_control() || matches!(character, ';' | '|' | '&' | '$' | '`' | '<' | '>')
+        })
+}
+
+#[derive(Default)]
+struct RichHostBlock {
+    aliases: Vec<String>,
+    hostname: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    proxy_jump: Option<String>,
+    identity_file: Option<String>,
+    local_forwards: Vec<String>,
+    remote_forwards: Vec<String>,
+    dynamic_forwards: Vec<String>,
+}
+
+impl RichHostBlock {
+    fn flush_into(&mut self, hosts: &mut Vec<SshConfigHost>) {
+        for alias in std::mem::take(&mut self.aliases) {
+            let hostname = self.hostname.clone().unwrap_or_else(|| alias.clone());
+            if validate_hostname(&hostname).is_err() {
+                continue;
+            }
+            if let Some(user) = &self.user
+                && validate_username(user).is_err()
+            {
+                continue;
+            }
+            hosts.push(SshConfigHost {
+                alias,
+                hostname,
+                port: self.port.unwrap_or(DEFAULT_SSH_PORT),
+                user: self.user.clone(),
+                proxy_jump: self.proxy_jump.clone(),
+                identity_file: self.identity_file.clone(),
+                local_forwards: self.local_forwards.clone(),
+                remote_forwards: self.remote_forwards.clone(),
+                dynamic_forwards: self.dynamic_forwards.clone(),
+            });
+        }
+    }
 }
 
 /// Keywords and values of the `Host` block currently being parsed.
@@ -500,5 +806,125 @@ Host plain-alias
         let devices = discovery.discover().expect("discover");
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].endpoint, "work.example.com:22");
+    }
+
+    #[test]
+    fn expands_relative_include_and_globbed_files_deterministically() {
+        let temp = TempDir::new();
+        let config = temp.0.join("config");
+        let config_d = temp.0.join("config.d");
+        fs::create_dir_all(&config_d).expect("create config.d");
+        fs::write(
+            &config,
+            "Host base\n  HostName base.example.com\nInclude config.d/*.conf local.conf\n",
+        )
+        .expect("write config");
+        fs::write(
+            config_d.join("b.conf"),
+            "Host from-b\n  HostName b.example.com\n",
+        )
+        .expect("write b");
+        fs::write(
+            config_d.join("a.conf"),
+            "Host from-a\n  HostName a.example.com\n",
+        )
+        .expect("write a");
+        fs::write(config_d.join("ignored.txt"), "Host ignored\n").expect("write ignored");
+        fs::write(
+            temp.0.join("local.conf"),
+            "Host local\n  HostName local.example.com\n",
+        )
+        .expect("write local");
+
+        let hosts = SshConfigDiscovery::discover_hosts_from_path(&config).expect("hosts");
+        let aliases: Vec<&str> = hosts.iter().map(|host| host.alias.as_str()).collect();
+        assert_eq!(aliases, ["base", "from-a", "from-b", "local"]);
+
+        let devices = SshConfigDiscovery::discover_from_path(&config).expect("devices");
+        let labels: Vec<&str> = devices.iter().map(|device| device.label.as_str()).collect();
+        assert_eq!(labels, ["base", "from-a", "from-b", "local"]);
+    }
+
+    #[test]
+    fn include_cycle_is_ignored_and_depth_is_capped() {
+        let temp = TempDir::new();
+        let root = temp.0.join("config");
+        let nested = temp.0.join("nested.conf");
+        fs::write(
+            &root,
+            "Host root\n  HostName root.example.com\nInclude nested.conf\n",
+        )
+        .expect("write root");
+        fs::write(&nested, "Host nested\nInclude config\n").expect("write nested");
+
+        let hosts = SshConfigDiscovery::discover_hosts_from_path(&root).expect("hosts");
+        let aliases: Vec<&str> = hosts.iter().map(|host| host.alias.as_str()).collect();
+        assert_eq!(aliases, ["root", "nested"]);
+
+        // A chain deeper than MAX_INCLUDE_DEPTH stops at the guard.
+        let deep_root = temp.0.join("deep");
+        fs::write(&deep_root, "Host depth0\nInclude deep1\n").expect("write deep");
+        for level in 1..=MAX_INCLUDE_DEPTH + 2 {
+            fs::write(
+                temp.0.join(format!("deep{level}")),
+                format!("Host depth{level}\nInclude deep{}\n", level + 1),
+            )
+            .expect("write deep level");
+        }
+        let deep_hosts = SshConfigDiscovery::discover_hosts_from_path(&deep_root).expect("deep");
+        assert_eq!(deep_hosts.len(), MAX_INCLUDE_DEPTH + 1);
+    }
+
+    #[test]
+    fn include_missing_files_are_ignored_and_file_count_is_capped() {
+        let temp = TempDir::new();
+        let config = temp.0.join("config");
+        fs::write(
+            &config,
+            "Host root\nInclude does-not-exist include-dir/*.conf\n",
+        )
+        .expect("write config");
+        let include_dir = temp.0.join("include-dir");
+        fs::create_dir_all(&include_dir).expect("create include dir");
+        for index in 0..(MAX_INCLUDE_FILES + 5) {
+            fs::write(
+                include_dir.join(format!("host-{index:03}.conf")),
+                format!("Host h{index}\n"),
+            )
+            .expect("write include");
+        }
+
+        let hosts = SshConfigDiscovery::discover_hosts_from_path(&config).expect("hosts");
+        assert_eq!(hosts.len(), 1 + MAX_INCLUDE_FILES);
+    }
+
+    #[test]
+    fn parses_rich_host_directives_and_drops_invalid_ones() {
+        let content = "\
+Host prod\n  HostName prod.example.com\n  User alice\n  Port 2222\n  ProxyJump ops@bastion.example.com:22\n  IdentityFile ~/.ssh/id_ed25519\n  LocalForward 8080 localhost:80\n  LocalForward 8443 localhost:443\n  RemoteForward 9090 localhost:3000\n  DynamicForward 1080\n\nHost unsafe\n  HostName unsafe.example.com\n  ProxyJump -oProxyCommand=sh\n  IdentityFile -oFoo\n  LocalForward 9000 localhost:9000\n";
+        let hosts = parse_ssh_config_hosts(content);
+        assert_eq!(hosts.len(), 2);
+
+        let prod = &hosts[0];
+        assert_eq!(prod.alias, "prod");
+        assert_eq!(prod.hostname, "prod.example.com");
+        assert_eq!(prod.port, 2222);
+        assert_eq!(prod.user.as_deref(), Some("alice"));
+        assert_eq!(
+            prod.proxy_jump.as_deref(),
+            Some("ops@bastion.example.com:22")
+        );
+        assert_eq!(prod.identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(
+            prod.local_forwards,
+            ["8080 localhost:80", "8443 localhost:443"]
+        );
+        assert_eq!(prod.remote_forwards, ["9090 localhost:3000"]);
+        assert_eq!(prod.dynamic_forwards, ["1080"]);
+
+        let unsafe_host = &hosts[1];
+        assert!(unsafe_host.proxy_jump.is_none());
+        assert!(unsafe_host.identity_file.is_none());
+        assert_eq!(unsafe_host.local_forwards, ["9000 localhost:9000"]);
     }
 }

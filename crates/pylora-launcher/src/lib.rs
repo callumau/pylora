@@ -8,6 +8,7 @@
 
 pub mod autologin;
 mod discovery;
+pub mod known_hosts;
 mod rdp;
 pub mod serial;
 pub mod session;
@@ -36,9 +37,11 @@ pub use autologin::{
     enable_rdp_stdin_password, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
 pub use discovery::{
-    SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, discover_local_ssh_keys, discover_ssh_keys_in,
-    parse_ssh_config,
+    MAX_INCLUDE_DEPTH, MAX_INCLUDE_FILES, SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery,
+    SshConfigHost, discover_local_ssh_keys, discover_ssh_keys_in, parse_ssh_config,
+    parse_ssh_config_hosts,
 };
+pub use known_hosts::{KnownHostEntry, lookup_known_host, parse_known_hosts};
 pub use rdp::{
     DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in,
     is_freerdp_spec,
@@ -170,6 +173,10 @@ impl SshProtocolAdapter {
         if let Some(pubkey) = ssh_algorithm_override(conn, "ssh_pubkey_accepted_algorithms")? {
             args.push("-o".to_owned());
             args.push(format!("PubkeyAcceptedAlgorithms={pubkey}"));
+        }
+        if let Some(strict) = ssh_strict_host_key_checking(conn)? {
+            args.push("-o".to_owned());
+            args.push(format!("StrictHostKeyChecking={strict}"));
         }
 
         if let Some(port) = conn.port {
@@ -410,6 +417,34 @@ fn ssh_algorithm_override<'a>(
     };
     validate_ssh_algorithm_list(field, value)?;
     Ok(Some(value))
+}
+
+/// Read and validate an explicit `StrictHostKeyChecking` override from
+/// `conn.extra`.
+///
+/// Only `yes` and `accept-new` are accepted (case-insensitive, normalised to
+/// lowercase). Anything else — notably `no` or `off` — is rejected so a shared
+/// vault can never silently disable SSH host-key verification.
+fn ssh_strict_host_key_checking(conn: &ConnectionEntry) -> Result<Option<&'static str>, CoreError> {
+    let Some(value) = conn.extra.get("ssh_strict_host_key_checking") else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(pylora_core::ValidationError::InvalidValue {
+            field: "ssh_strict_host_key_checking",
+            value: value.to_string(),
+        }
+        .into());
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "yes" => Ok(Some("yes")),
+        "accept-new" => Ok(Some("accept-new")),
+        other => Err(pylora_core::ValidationError::InvalidValue {
+            field: "ssh_strict_host_key_checking",
+            value: other.to_owned(),
+        }
+        .into()),
+    }
 }
 
 /// Ghostty terminal adapter (V1).
@@ -1244,6 +1279,44 @@ mod tests {
             ),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn strict_host_key_checking_accepts_safe_values_and_rejects_no() {
+        for (value, expected) in [
+            ("yes", "yes"),
+            ("YES", "yes"),
+            ("accept-new", "accept-new"),
+            ("Accept-New", "accept-new"),
+        ] {
+            let mut conn = connection("example.com", Some("alice"));
+            conn.extra
+                .insert("ssh_strict_host_key_checking".to_owned(), value.into());
+            let spec = SshProtocolAdapter
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .unwrap_or_else(|error| panic!("{value} must be accepted: {error}"));
+            let expected_arg = format!("StrictHostKeyChecking={expected}");
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == expected_arg),
+                "missing StrictHostKeyChecking={expected} in {:?}",
+                spec.args
+            );
+        }
+
+        for value in ["no", "NO", "off", "ask", "", "yes,no"] {
+            let mut conn = connection("example.com", Some("alice"));
+            conn.extra
+                .insert("ssh_strict_host_key_checking".to_owned(), value.into());
+            let error = SshProtocolAdapter
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .expect_err("unsafe StrictHostKeyChecking must be rejected");
+            assert!(
+                matches!(error, CoreError::Validation(_)),
+                "{value:?} produced {error:?}"
+            );
+        }
     }
 
     #[test]
