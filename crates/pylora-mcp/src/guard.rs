@@ -1688,6 +1688,11 @@ impl SshCommandGuard {
 
     fn check_read_only(&self, input: &str) -> Result<(), String> {
         check_control_bytes(input)?;
+        if input.contains('\\') {
+            return Err(
+                "blocked by SSH read-only guard: backslash escape or line continuation".to_owned(),
+            );
+        }
         if input.contains("$(")
             || input.contains('`')
             || input.contains("<(")
@@ -1878,11 +1883,51 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
     {
         return Some(format!("chronyc subcommand '{command}' is not permitted"));
     }
+    if first == "ip" {
+        const IP_OBJECTS: &[&str] = &[
+            "link",
+            "addr",
+            "address",
+            "route",
+            "neigh",
+            "neighbour",
+            "rule",
+            "a",
+            "l",
+            "r",
+            "n",
+        ];
+        let mut index = 1;
+        while index < tokens.len() && tokens[index].starts_with('-') {
+            index += 1;
+        }
+        if let Some(object) = tokens.get(index).copied()
+            && IP_OBJECTS.contains(&object)
+        {
+            let mut next = index + 1;
+            while next < tokens.len() && tokens[next].starts_with('-') {
+                next += 1;
+            }
+            if let Some(subcommand) = tokens.get(next).copied()
+                && !matches!(subcommand, "show" | "list" | "ls" | "get" | "help")
+            {
+                return Some(format!("ip subcommand '{subcommand}' is not permitted"));
+            }
+        }
+    }
     if first == "ss" {
         for token in &raw_tokens {
-            if token.eq_ignore_ascii_case("--kill")
-                || (token.starts_with('-') && token.trim_start_matches('-').contains('K'))
-            {
+            let lower = token.to_ascii_lowercase();
+            let long_opt = lower.split('=').next().unwrap_or("");
+            let long_kill_prefix =
+                long_opt.starts_with("--") && long_opt.len() >= 3 && "--kill".starts_with(long_opt);
+            let short_kill = token.starts_with('-')
+                && !token.starts_with("--")
+                && token
+                    .chars()
+                    .skip(1)
+                    .any(|character| character.eq_ignore_ascii_case(&'k'));
+            if long_kill_prefix || short_kill {
                 return Some("ss socket-kill option is not permitted".to_owned());
             }
         }
@@ -1912,13 +1957,21 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
         }
     }
     if first == "journalctl" {
+        const JOURNALCTL_MUTATING: &[&str] = &[
+            "--rotate",
+            "--vacuum-size",
+            "--vacuum-time",
+            "--vacuum-files",
+            "--flush",
+            "--relinquish-var",
+            "--smart-relinquish-var",
+            "--sync",
+        ];
         for token in &raw_tokens {
             let lower = token.to_ascii_lowercase();
-            if lower.starts_with("--vacuum")
-                || matches!(
-                    lower.as_str(),
-                    "--rotate" | "--flush" | "--relinquish-var" | "--sync"
-                )
+            if JOURNALCTL_MUTATING
+                .iter()
+                .any(|forbidden| matches_long_opt_prefix(&lower, forbidden))
             {
                 return Some(format!(
                     "journalctl mutating option '{token}' is not permitted"
@@ -2101,6 +2154,14 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
         return Some("dmesg buffer-clearing option is not permitted".to_owned());
     }
     None
+}
+
+/// Whether a lowercased option token is an unambiguous prefix (GNU
+/// `getopt_long` abbreviation) of a forbidden long option. Splits at `=` so
+/// `--vacuum-time=1s` and `--vacuum-t=1s` are both matched.
+fn matches_long_opt_prefix(token_lower: &str, forbidden: &str) -> bool {
+    let option = token_lower.split('=').next().unwrap_or(token_lower);
+    option.starts_with("--") && option.len() >= 3 && forbidden.starts_with(option)
 }
 
 /// Collapse whitespace and lowercase for strict network matching.
@@ -2744,6 +2805,16 @@ mod tests {
     fn network_read_only_blocks_quoting_escapes_and_mutating_subcommands() {
         let guard = preset_only_guard("linux-read-only");
         for command in [
+            "ip link s eth0 down",
+            "ip addr f eth0",
+            "ip route d default",
+            "ip -br link s eth0 down",
+            "ss --ki dst 1.2.3.4",
+            "ss --kil -t",
+            "journalctl --rot",
+            "journalctl --relin",
+            "journalctl --smart-relinquish-var",
+            "journalctl --vacuum-t=1s",
             "ip link 'set' eth0 down",
             "ip addr \"flush\" dev eth0",
             "ip link \\set eth0 down",
@@ -2808,6 +2879,21 @@ mod tests {
         ] {
             assert!(
                 fortigate.check_command(command).is_err(),
+                "{command:?} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_blocks_backslash_line_continuation() {
+        let guard = SshCommandGuard::new(SshMode::ReadOnly, Vec::new());
+        for command in [
+            "r\\\nm -rf /",
+            "rm -rf / \\\n--no-preserve-root",
+            "sudo \\\nrm -rf /",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
                 "{command:?} must be blocked"
             );
         }
