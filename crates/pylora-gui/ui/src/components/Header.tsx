@@ -53,6 +53,9 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
     openSettings,
     updateState,
     openUpdateModal,
+    externalUpdate,
+    externalUpdateDismissed,
+    restartApp,
   } = useWorkspace()
   const availableUpdate =
     updateState?.status === 'available' && updateState.available && !updateState.available.skipped
@@ -370,6 +373,18 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
               Update v{availableUpdate.version.replace(/^v/, '')}
             </span>
             <span className="sm:hidden">v{availableUpdate.version.replace(/^v/, '')}</span>
+          </button>
+        ) : null}
+
+        {externalUpdate?.updatedOnDisk && externalUpdateDismissed ? (
+          <button
+            type="button"
+            onClick={() => void restartApp()}
+            title="Restart Pylora to apply the installed update"
+            className="focus-ring inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-[var(--green-border)] bg-[var(--green-tint)] px-2.5 text-[12px] font-medium text-[var(--tone-green-fg)] transition-colors hover:brightness-110"
+          >
+            <RefreshCw size={12} />
+            Restart to apply
           </button>
         ) : null}
 

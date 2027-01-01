@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Loader2, TriangleAlert } from 'lucide-react'
+import { Loader2, RefreshCw, TriangleAlert, X } from 'lucide-react'
 import { api, hasGitRemote, isVaultMutation, subscribeUnlocking } from '@/lib/api'
 import type {
   AppSnapshot,
   BulkSshProbeScope,
   ConnectionDto,
+  ExternalUpdateStatusDto,
+  InstallInfoDto,
   NoticeDto,
+  PackageManagerUpgradeDto,
   SettingsDto,
   ThemePaletteDto,
   ToneId,
@@ -262,6 +265,12 @@ export default function App() {
   const [updateState, setUpdateState] = useState<UpdateCheckDto | null>(null)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [installInfo, setInstallInfo] = useState<InstallInfoDto | null>(null)
+  const [externalUpdate, setExternalUpdate] = useState<ExternalUpdateStatusDto | null>(null)
+  const [externalUpdateDismissed, setExternalUpdateDismissed] = useState(false)
+  const [upgradingPackageManager, setUpgradingPackageManager] = useState(false)
+  const [packageManagerUpgradeResult, setPackageManagerUpgradeResult] =
+    useState<PackageManagerUpgradeDto | null>(null)
   const [mainPane, setMainPane] = useState<'connections' | 'serial-ports'>('connections')
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
@@ -275,6 +284,7 @@ export default function App() {
   const autoLockFiredRef = useRef(false)
   const lockedByTimeoutVaultIdRef = useRef<string | null>(null)
   const autoUpdateCheckedRef = useRef(false)
+  const lastExternalUpdateFocusCheckRef = useRef(0)
   /** Bumped by every action so a late background sync cannot overwrite it. */
   const runSeq = useRef(0)
 
@@ -482,6 +492,7 @@ export default function App() {
       try {
         const result = await api.checkForUpdates()
         setUpdateState(result)
+        setInstallInfo(result.installInfo)
         return result
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause)
@@ -492,10 +503,20 @@ export default function App() {
           installMode: 'in-app',
           message,
           available: null,
+          installInfo: installInfo ?? {
+            installMode: 'in-app',
+            source: 'unknown',
+            label: 'Unknown',
+            packageName: null,
+            upgradeCommand: null,
+            canRunUpgrade: false,
+            upgradeNote: null,
+          },
         }
         setUpdateState(current => ({
           ...failed,
           installMode: current?.installMode ?? failed.installMode,
+          installInfo: current?.installInfo ?? installInfo ?? failed.installInfo,
         }))
         if (!opts?.silent) notify(message, 'error')
         return failed
@@ -503,7 +524,7 @@ export default function App() {
         setCheckingUpdates(false)
       }
     },
-    [notify],
+    [notify, installInfo],
   )
 
   // One silent signed-release check per app launch, never installing on its own.
@@ -552,6 +573,99 @@ export default function App() {
       pushToast(message, 'info', undefined, details, false)
     })
   }, [snapshot, checkForUpdates, applySnapshot, pushToast])
+
+  const hasSnapshot = snapshot !== null
+
+  useEffect(() => {
+    if (!hasSnapshot) return
+    let cancelled = false
+    api
+      .getInstallInfo()
+      .then(info => {
+        if (!cancelled) setInstallInfo(info)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [hasSnapshot])
+
+  const externalUpdateOnDisk = externalUpdate?.updatedOnDisk ?? false
+  useEffect(() => {
+    if (!hasSnapshot || externalUpdateOnDisk) return
+    let cancelled = false
+    const apply = (result: ExternalUpdateStatusDto) => {
+      if (cancelled) return
+      setExternalUpdate(current =>
+        result.updatedOnDisk || !current ? result : current,
+      )
+    }
+    const check = () => {
+      api
+        .checkExternalUpdate()
+        .then(apply)
+        .catch(() => undefined)
+    }
+    void check()
+    const timer = window.setInterval(() => {
+      void check()
+    }, 30_000)
+    const onFocus = () => {
+      const now = Date.now()
+      if (now - lastExternalUpdateFocusCheckRef.current < 5_000) return
+      lastExternalUpdateFocusCheckRef.current = now
+      void check()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [hasSnapshot, externalUpdateOnDisk])
+
+  const runPackageManagerUpgrade =
+    useCallback(async (): Promise<PackageManagerUpgradeDto | null> => {
+      setUpgradingPackageManager(true)
+      try {
+        const result = await api.runPackageManagerUpgrade()
+        setPackageManagerUpgradeResult(result)
+        notify(result.message, result.success ? 'success' : 'error')
+        if (result.success) {
+          try {
+            const status = await api.checkExternalUpdate()
+            setExternalUpdate(status)
+          } catch {
+            // External update detection is best-effort after an upgrade.
+          }
+        }
+        return result
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        const failed: PackageManagerUpgradeDto = {
+          success: false,
+          packageManager: installInfo?.label ?? 'package manager',
+          command: installInfo?.upgradeCommand ?? '',
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          message,
+        }
+        setPackageManagerUpgradeResult(failed)
+        notify(message, 'error')
+        return failed
+      } finally {
+        setUpgradingPackageManager(false)
+      }
+    }, [installInfo, notify])
+
+  const restartApp = useCallback(async (): Promise<void> => {
+    try {
+      await api.restartApp()
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause), 'error')
+    }
+  }, [notify])
 
   const run = useCallback(
     async (
@@ -1050,6 +1164,13 @@ export default function App() {
     checkingUpdates,
     checkForUpdates,
     openUpdateModal: () => setUpdateModalOpen(true),
+    installInfo,
+    externalUpdate,
+    externalUpdateDismissed,
+    upgradingPackageManager,
+    packageManagerUpgradeResult,
+    runPackageManagerUpgrade,
+    restartApp,
   }
 
   return (
@@ -1058,6 +1179,31 @@ export default function App() {
       <WorkspaceContext.Provider value={workspace}>
         <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
           <Header autoLockCountdown={autoLockCountdown} />
+          {externalUpdate?.updatedOnDisk && !externalUpdateDismissed ? (
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--green-border)] bg-[var(--green-tint)] px-4 py-2 text-[12px]">
+              <div className="flex min-w-0 items-center gap-2 text-[var(--tone-green-fg)]">
+                <RefreshCw size={14} className="shrink-0" />
+                <span className="truncate">
+                  {externalUpdate.detectedVersion
+                    ? `Pylora v${externalUpdate.detectedVersion.replace(/^v/, '')} has been installed — restart to apply.`
+                    : 'New version installed — restart to apply.'}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button variant="primary" size="xs" onClick={() => void restartApp()}>
+                  Restart Now
+                </Button>
+                <button
+                  type="button"
+                  aria-label="Dismiss restart banner"
+                  onClick={() => setExternalUpdateDismissed(true)}
+                  className="focus-ring inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--tone-green-fg)] transition-colors hover:bg-[var(--green-border)]"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="flex min-h-0 flex-1">
             <Navigator width={effectiveNavWidth} focusSignal={focusSearchSignal} />
             <Splitter

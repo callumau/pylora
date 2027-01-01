@@ -16,6 +16,7 @@ import type {
   BulkSshProbeResultDto,
   BindingDto,
   CommitDto,
+  ExternalUpdateStatusDto,
   ConnectionDto,
   DiscoveredDto,
   FolderDto,
@@ -24,6 +25,7 @@ import type {
   GitScopeId,
   GitSyncModeId,
   IdentityDto,
+  InstallInfoDto,
   IdentitiesDto,
   InspectorDto,
   LaunchSerialPortInput,
@@ -31,6 +33,7 @@ import type {
   ManifestSignatureStatusDto,
   McpSettingsDto,
   NoticeDto,
+  PackageManagerUpgradeDto,
   NotificationItem,
   PasswordManagerDto,
   ProtocolFilterId,
@@ -157,6 +160,16 @@ const PASSWORD_MANAGERS: PasswordManagerDto[] = [
   { id: 'doppler', label: 'Doppler' },
   { id: 'infisical', label: 'Infisical' },
 ]
+
+const MOCK_INSTALL_INFO: InstallInfoDto = {
+  installMode: 'in-app',
+  source: 'appimage',
+  label: 'AppImage',
+  packageName: null,
+  upgradeCommand: null,
+  canRunUpgrade: false,
+  upgradeNote: null,
+}
 
 const MOCK_BUILTIN_FILTERS: BuiltinFilterRuleDto[] = [
   {
@@ -2352,6 +2365,9 @@ export async function mockInvoke(
   | SerialPortDto[]
   | VaultRecipientDto[]
   | UpdateCheckDto
+  | InstallInfoDto
+  | PackageManagerUpgradeDto
+  | ExternalUpdateStatusDto
   | ManifestSignatureStatusDto
   | McpSettingsDto
   | BuiltinFilterRuleDto[]
@@ -4124,8 +4140,38 @@ export async function mockInvoke(
         installMode: 'in-app',
         message: `Pylora ${db.appVersion} is up to date.`,
         available: null,
+        installInfo: { ...MOCK_INSTALL_INFO },
       }
     }
+
+    case 'get_install_info':
+      return { ...MOCK_INSTALL_INFO }
+
+    case 'run_package_manager_upgrade': {
+      await delay(650)
+      return {
+        success: true,
+        packageManager: 'Homebrew',
+        command: 'brew upgrade --cask pylora',
+        exitCode: 0,
+        stdout: 'Upgraded pylora successfully.\n',
+        stderr: '',
+        message: 'Homebrew upgrade completed. Restart Pylora to use the new version.',
+      }
+    }
+
+    case 'check_external_update':
+      return {
+        updatedOnDisk: false,
+        currentVersion: db.appVersion,
+        detectedVersion: null,
+        executablePath: '/usr/bin/pylora-gui',
+        detectedAt: null,
+      }
+
+    case 'restart_app':
+      setNotice('Restarting Pylora…', 'info')
+      return undefined
 
     case 'install_verified_update': {
       const expectedVersion = stringArg(args, 'expectedVersion')

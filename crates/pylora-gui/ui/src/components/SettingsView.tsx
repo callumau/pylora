@@ -457,6 +457,12 @@ export default function SettingsView({
     checkingUpdates,
     checkForUpdates,
     openUpdateModal,
+    installInfo,
+    externalUpdate,
+    upgradingPackageManager,
+    packageManagerUpgradeResult,
+    runPackageManagerUpgrade,
+    restartApp,
   } = useWorkspace()
   const { t } = useI18n()
   const settings = snapshot.settings
@@ -469,6 +475,7 @@ export default function SettingsView({
   const [expandedPresets, setExpandedPresets] = useState<Set<string>>(new Set())
   const [mcpLoading, setMcpLoading] = useState(false)
   const [mcpError, setMcpError] = useState<string | null>(null)
+  const [copiedUpgradeCommand, setCopiedUpgradeCommand] = useState(false)
 
   const activeVaultRoot = snapshot.activeVault.root
   const activeVaultSummary = snapshot.vaults.find(row => row.root === activeVaultRoot)
@@ -733,12 +740,26 @@ export default function SettingsView({
   }
 
   const appVersionLabel = `v${settings.appVersion.replace(/^v/, '')}`
+  const effectiveInstallInfo = updateState?.installInfo ?? installInfo
   const installModeLabel =
-    updateState?.installMode === 'package-manager'
+    effectiveInstallInfo?.installMode === 'package-manager'
       ? 'System package manager'
-      : updateState?.installMode === 'in-app'
+      : effectiveInstallInfo?.installMode === 'in-app'
         ? 'In-app auto-update'
         : 'Detected on check'
+  const copyUpgradeCommand = (command: string) => {
+    if (!navigator.clipboard) {
+      notify('Clipboard API is unavailable', 'error')
+      return
+    }
+    void navigator.clipboard
+      .writeText(command)
+      .then(() => {
+        setCopiedUpgradeCommand(true)
+        window.setTimeout(() => setCopiedUpgradeCommand(false), 1600)
+      })
+      .catch(() => notify('Could not access the clipboard', 'error'))
+  }
   const skippedVersionLabel = settings.skippedUpdateVersion
     ? `v${settings.skippedUpdateVersion.replace(/^v/, '')}`
     : null
@@ -1440,6 +1461,19 @@ export default function SettingsView({
                       <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
                         Install mode: <span className="font-medium">{installModeLabel}</span>
                       </p>
+                      <p className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                        <span>
+                          Installation:{' '}
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {effectiveInstallInfo?.label ?? 'Detecting…'}
+                          </span>
+                        </span>
+                        {effectiveInstallInfo?.packageName ? (
+                          <span className="mono rounded border border-[var(--border-color)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                            {effectiveInstallInfo.packageName}
+                          </span>
+                        ) : null}
+                      </p>
                     </div>
                     <Button
                       variant="secondary"
@@ -1518,7 +1552,120 @@ export default function SettingsView({
                       </p>
                     )}
                   </div>
+
+                  {effectiveInstallInfo?.installMode === 'package-manager' ? (
+                    <div className="mt-3 space-y-2.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2.5">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                            Package manager upgrade
+                          </p>
+                          <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                            <span>{effectiveInstallInfo.label}</span>
+                            {effectiveInstallInfo.packageName ? (
+                              <span className="mono rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10.5px]">
+                                {effectiveInstallInfo.packageName}
+                              </span>
+                            ) : null}
+                          </p>
+                        </div>
+                        {effectiveInstallInfo.canRunUpgrade ? (
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            disabled={upgradingPackageManager}
+                            onClick={() => void runPackageManagerUpgrade()}
+                          >
+                            {upgradingPackageManager ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <RefreshCw size={12} />
+                            )}
+                            {upgradingPackageManager
+                              ? 'Upgrading…'
+                              : `Upgrade via ${effectiveInstallInfo.label}`}
+                          </Button>
+                        ) : null}
+                      </div>
+                      {effectiveInstallInfo.upgradeCommand ? (
+                        <div>
+                          <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                            Commands to run in your terminal
+                          </p>
+                          <div className="mt-1 flex items-start gap-2">
+                            <pre className="mono min-w-0 flex-1 select-all whitespace-pre-wrap break-all rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                              {effectiveInstallInfo.upgradeCommand}
+                            </pre>
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              onClick={() =>
+                                copyUpgradeCommand(effectiveInstallInfo.upgradeCommand ?? '')
+                              }
+                            >
+                              {copiedUpgradeCommand ? (
+                                <Check size={12} />
+                              ) : (
+                                <ClipboardCopy size={12} />
+                              )}
+                              {copiedUpgradeCommand ? 'Copied' : 'Copy'}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+                      {effectiveInstallInfo.upgradeNote ? (
+                        <p className="text-[11px] leading-snug text-[var(--text-muted)]">
+                          {effectiveInstallInfo.upgradeNote}
+                        </p>
+                      ) : null}
+                      {packageManagerUpgradeResult ? (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge tone={packageManagerUpgradeResult.success ? 'green' : 'red'}>
+                              {packageManagerUpgradeResult.success
+                                ? 'Upgrade succeeded'
+                                : 'Upgrade failed'}
+                              {packageManagerUpgradeResult.exitCode !== null
+                                ? ` · exit ${packageManagerUpgradeResult.exitCode}`
+                                : ''}
+                            </Badge>
+                            <span className="text-[11.5px] text-[var(--text-secondary)]">
+                              {packageManagerUpgradeResult.message}
+                            </span>
+                          </div>
+                          {packageManagerUpgradeResult.stdout ||
+                          packageManagerUpgradeResult.stderr ? (
+                            <pre className="mono max-h-[180px] overflow-auto rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] p-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                              {[packageManagerUpgradeResult.stdout, packageManagerUpgradeResult.stderr]
+                                .filter(part => part.length > 0)
+                                .join('\n')}
+                            </pre>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </Card>
+
+                {externalUpdate?.updatedOnDisk || packageManagerUpgradeResult?.success ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--green-border)] bg-[var(--green-tint)] px-4 py-3">
+                    <p className="text-[12px] font-medium text-[var(--tone-green-fg)]">
+                      New version installed on disk
+                      {externalUpdate?.detectedVersion
+                        ? ` (v${externalUpdate.detectedVersion.replace(/^v/, '')})`
+                        : ''}{' '}
+                      — restart Pylora to apply.
+                    </p>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      className="shrink-0"
+                      onClick={() => void restartApp()}
+                    >
+                      Restart Now
+                    </Button>
+                  </div>
+                ) : null}
 
                 <Card>
                   <SettingRow

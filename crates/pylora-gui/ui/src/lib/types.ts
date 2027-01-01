@@ -6,7 +6,7 @@
  * maps JS camelCase arguments onto snake_case Rust parameters.
  */
 
-export type ToneId = 'idle' | 'success' | 'warning' | 'error'
+export type ToneId = 'idle' | 'info' | 'success' | 'warning' | 'error'
 export type ProtocolFilterId = 'all' | 'ssh' | 'rdp' | 'vnc'
 export type ProtocolId = 'ssh' | 'rdp' | 'vnc' | 'serial'
 export type GitScopeId = 'selected-connection' | 'entire-vault'
@@ -15,6 +15,47 @@ export type GitAuthMode = 'system-default' | 'ssh-key'
 export type UpdateChannelId = 'stable' | 'prerelease'
 export type UpdateInstallModeId = 'in-app' | 'package-manager'
 export type UpdateCheckStatusId = 'up-to-date' | 'available' | 'unconfigured' | 'error'
+
+export type InstallSourceId =
+  | 'appimage'
+  | 'macos-bundle'
+  | 'windows-installer'
+  | 'winget'
+  | 'scoop'
+  | 'homebrew'
+  | 'pacman'
+  | 'deb'
+  | 'rpm'
+  | 'cargo'
+  | 'unknown'
+
+export interface InstallInfoDto {
+  installMode: UpdateInstallModeId
+  source: InstallSourceId
+  label: string
+  packageName: string | null
+  upgradeCommand: string | null
+  canRunUpgrade: boolean
+  upgradeNote: string | null
+}
+
+export interface PackageManagerUpgradeDto {
+  success: boolean
+  packageManager: string
+  command: string
+  exitCode: number | null
+  stdout: string
+  stderr: string
+  message: string
+}
+
+export interface ExternalUpdateStatusDto {
+  updatedOnDisk: boolean
+  currentVersion: string
+  detectedVersion: string | null
+  executablePath: string | null
+  detectedAt: number | null
+}
 
 /** This user's Git SSH auth for the active vault (local overlay only). */
 export interface GitAuthSnapshot {
@@ -372,6 +413,8 @@ export interface UpdateAvailableDto {
   coolingDown: boolean
   eligibleAt: number | null
   canInstallInApp: boolean
+  pqcVerified: boolean
+  verificationSource: string
   changelog: ChangelogEntryDto[]
 }
 
@@ -382,6 +425,7 @@ export interface UpdateCheckDto {
   installMode: UpdateInstallModeId
   message: string
   available: UpdateAvailableDto | null
+  installInfo: InstallInfoDto
 }
 
 export interface SettingsDto {
