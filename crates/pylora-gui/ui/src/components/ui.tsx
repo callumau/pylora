@@ -354,6 +354,7 @@ export function Modal({
             turns blurry. */}
         <div className="pointer-events-none fixed inset-0 z-[71] flex items-center justify-center p-6">
           <Dialog.Content
+            {...(!description ? { 'aria-describedby': undefined } : {})}
             className={cn(
               'animate-content pointer-events-auto relative flex max-h-[86vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-panel)] shadow-[var(--shadow-panel)] focus:outline-none',
               modalWidths[size],

@@ -231,6 +231,8 @@ function useDismissableLayer(
       event.preventDefault()
       event.stopImmediatePropagation()
       onCloseRef.current()
+      const trigger = triggerRef?.current
+      if (trigger && typeof trigger.focus === 'function') trigger.focus()
     }
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
@@ -244,8 +246,6 @@ function useDismissableLayer(
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true)
       document.removeEventListener('pointerdown', handlePointerDown, true)
-      const trigger = triggerRef?.current
-      if (trigger && typeof trigger.focus === 'function') trigger.focus()
     }
   }, [open, contentRef, triggerRef])
 }
@@ -255,7 +255,6 @@ function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElement | nul
     if (!active) return
     const container = containerRef.current
     if (!container) return
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const selector =
       'a[href],button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])'
 
@@ -293,7 +292,6 @@ function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElement | nul
     if (!container.contains(document.activeElement)) container.focus()
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true)
-      if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus()
     }
   }, [active, containerRef])
 }
@@ -343,6 +341,36 @@ export interface DialogRootProps {
 function DialogRoot({ open, onOpenChange, children }: DialogRootProps) {
   const titleId = useId()
   const descriptionId = useId()
+  const previousOpenRef = useRef(open)
+  const wasOpenRef = useRef(open)
+  const openerRef = useRef<HTMLElement | null>(null)
+
+  if (open && !previousOpenRef.current && typeof document !== 'undefined') {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+  previousOpenRef.current = open
+
+  useEffect(() => {
+    if (open) {
+      wasOpenRef.current = true
+      return
+    }
+    if (!wasOpenRef.current) return
+    wasOpenRef.current = false
+    const opener = openerRef.current
+    openerRef.current = null
+    if (!opener || !document.contains(opener)) return
+    const activeElement = document.activeElement
+    if (
+      activeElement instanceof HTMLElement &&
+      activeElement !== opener &&
+      activeElement.closest('[role="dialog"]')
+    ) {
+      return
+    }
+    opener.focus()
+  }, [open])
+
   const value = useMemo(
     () => ({ open, onOpenChange, titleId, descriptionId }),
     [open, onOpenChange, titleId, descriptionId],
