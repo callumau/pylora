@@ -30,6 +30,8 @@ import type {
   InspectorDto,
   LaunchSerialPortInput,
   LogLayoutId,
+  LogReadPageDto,
+  LogSearchMatchDto,
   ManifestSignatureStatusDto,
   McpSettingsDto,
   NoticeDto,
@@ -47,6 +49,7 @@ import type {
   SerialPortDto,
   SessionDto,
   SettingsDto,
+  SshTunnelDto,
   SettingsPatchInput,
   TagDto,
   ThemePaletteDto,
@@ -638,6 +641,7 @@ interface ConnRow {
   rdpClient?: string | null
   proxyCommand?: string | null
   initScript?: string | null
+  sshTunnels?: SshTunnelDto[]
 }
 
 interface IdentityRow {
@@ -852,6 +856,16 @@ function acmeConnections(): ConnRow[] {
       identityFile: null,
       loggingEnabled: true,
       extra: {},
+      sshTunnels: [
+        {
+          kind: 'dynamic',
+          bindAddress: '127.0.0.1',
+          bindPort: 1080,
+          targetHost: null,
+          targetPort: null,
+          label: 'SOCKS proxy for internal tools',
+        },
+      ],
     },
     {
       id: CONN_DATABASE,
@@ -869,6 +883,24 @@ function acmeConnections(): ConnRow[] {
       identityFile: null,
       loggingEnabled: true,
       extra: {},
+      sshTunnels: [
+        {
+          kind: 'local',
+          bindAddress: '127.0.0.1',
+          bindPort: 5432,
+          targetHost: 'db1.prod.acme.internal',
+          targetPort: 5432,
+          label: 'PostgreSQL primary',
+        },
+        {
+          kind: 'remote',
+          bindAddress: '127.0.0.1',
+          bindPort: 9090,
+          targetHost: 'metrics.acme.internal',
+          targetPort: 3000,
+          label: 'Metrics scrape endpoint',
+        },
+      ],
     },
     {
       id: CONN_WIN_JUMP,
@@ -1812,6 +1844,11 @@ function connectionDto(vault: VaultState, conn: ConnRow): ConnectionDto {
         : null,
     sshCipherTier: conn.extra.ssh_security_tier ?? null,
     launchPreview: launchPreview(vault, conn),
+    sshTunnels: (conn.sshTunnels ?? []).map(tunnel => ({
+      ...tunnel,
+      bindAddress: vault.locked ? (tunnel.bindAddress ? '[locked]' : null) : tunnel.bindAddress,
+      targetHost: vault.locked ? (tunnel.targetHost ? '[locked]' : null) : tunnel.targetHost,
+    })),
     serialConfig: conn.serialConfig ?? null,
     rdpClient: conn.rdpClient ?? null,
     proxyCommand: conn.proxyCommand ? (vault.locked ? '[locked]' : conn.proxyCommand) : null,
@@ -2004,6 +2041,95 @@ function sessionDto(session: SessionRow): SessionDto {
     castPath: session.castPath,
     sizeBytes: session.sizeBytes,
   }
+}
+
+const MOCK_DISCOVERED_CONTAINERS: DiscoveredDto[] = [
+  {
+    index: 0,
+    name: 'acme-web-1',
+    host: '172.17.0.2',
+    port: 22,
+    username: 'root',
+    source: 'docker',
+    identityFile: null,
+  },
+  {
+    index: 1,
+    name: 'acme-redis-1',
+    host: '172.17.0.3',
+    port: 6379,
+    username: null,
+    source: 'docker',
+    identityFile: null,
+  },
+  {
+    index: 2,
+    name: 'podman-builder',
+    host: '10.88.0.4',
+    port: 22,
+    username: 'builder',
+    source: 'podman',
+    identityFile: null,
+  },
+  {
+    index: 3,
+    name: 'prod/api-gateway-7d9c',
+    host: 'api-gateway.prod.svc',
+    port: 8443,
+    username: null,
+    source: 'kubernetes',
+    identityFile: null,
+  },
+  {
+    index: 4,
+    name: 'Ubuntu-24.04',
+    host: 'wsl-ubuntu-24.04',
+    port: 22,
+    username: 'alice',
+    source: 'wsl',
+    identityFile: null,
+  },
+]
+
+function mockSessionLogLines(session: SessionRow): string[] {
+  const started = session.startedAt
+    ? new Date(session.startedAt * 1000).toISOString()
+    : 'unknown time'
+  const lines = [
+    `$ ssh ${session.connectionName}`,
+    `Connected to ${session.connectionName} — session ${session.id}`,
+    `Last login: ${started}`,
+    '[pylora] recording clean transcript; raw PTY stream stored separately',
+    '$ hostname',
+    session.connectionName,
+    '$ uname -srm',
+    'Linux 6.12.4 x86_64',
+    '$ uptime',
+    ' 09:12:01 up 42 days,  3:14,  1 user,  load average: 0.18, 0.24, 0.31',
+    '$ systemctl is-active sshd',
+    'active',
+    '$ df -h /',
+    'Filesystem      Size  Used Avail Use% Mounted on',
+    '/dev/vda1        40G   18G   20G  48% /',
+    '$ journalctl -n 12 --no-pager',
+  ]
+  for (let index = 1; index <= 48; index += 1) {
+    const healthy = index % 7 !== 0
+    lines.push(
+      `Dec 11 09:${String(index % 60).padStart(2, '0')}:00 host kernel: worker-${String(index).padStart(2, '0')} ${
+        healthy ? 'heartbeat healthy' : 'retrying connection'
+      }`,
+    )
+  }
+  lines.push('$ exit', `Session closed with exit code ${session.exitCode ?? 0}`)
+  return lines
+}
+
+function findMockSession(sessionId: string): { vault: VaultState; session: SessionRow } {
+  const vault = active()
+  const session = vault.sessions.find(row => row.id === sessionId)
+  if (!session) throw new Error(`session log not found: ${sessionId}`)
+  return { vault, session }
 }
 
 function identityDto(row: IdentityRow, personal: boolean, vault: VaultState): IdentityDto {
@@ -2362,8 +2488,11 @@ export async function mockInvoke(
 ): Promise<
   | AppSnapshot
   | GitRemoteTestResult
+  | DiscoveredDto[]
   | SerialPortDto[]
   | VaultRecipientDto[]
+  | LogReadPageDto
+  | LogSearchMatchDto[]
   | UpdateCheckDto
   | InstallInfoDto
   | PackageManagerUpgradeDto
@@ -3959,6 +4088,75 @@ export async function mockInvoke(
       setNotice(`Opened '${name}' in the system handler`, 'success')
       return snapshot()
     }
+
+    case 'read_session_log': {
+      const sessionId = stringArg(args, 'sessionId')
+      if (active().locked) {
+        throw new Error('Cannot read session log: vault is locked — unlock it first')
+      }
+      if (!sessionId) throw new Error('session id is required')
+      const { session } = findMockSession(sessionId)
+      const allLines = mockSessionLogLines(session)
+      const offset = Math.max(0, numberArg(args, 'offsetLines') ?? 0)
+      const maxLines = Math.min(1000, Math.max(1, numberArg(args, 'maxLines') ?? 300))
+      const maxBytes = 512 * 1024
+      const lines: string[] = []
+      let totalLinesScanned = 0
+      let bytesUsed = 0
+      let truncated = false
+      let index = 0
+      for (;;) {
+        if (lines.length >= maxLines) {
+          if (index < allLines.length) truncated = true
+          break
+        }
+        if (index >= allLines.length) break
+        const line = allLines[index]
+        index += 1
+        totalLinesScanned += 1
+        if (totalLinesScanned - 1 < offset) continue
+        if (bytesUsed + line.length > maxBytes) {
+          truncated = true
+          break
+        }
+        bytesUsed += line.length
+        lines.push(line)
+      }
+      return { lines, totalLinesScanned, truncated }
+    }
+
+    case 'search_session_logs': {
+      if (active().locked) {
+        throw new Error('Cannot search session logs: vault is locked — unlock it first')
+      }
+      const query = stringArg(args, 'query')
+      if (!query) return []
+      const caseSensitive = boolArg(args, 'caseSensitive')
+      const maxMatches = Math.min(200, Math.max(1, numberArg(args, 'maxMatches') ?? 100))
+      const queryLower = query.toLowerCase()
+      const matches: LogSearchMatchDto[] = []
+      for (const session of active().sessions) {
+        const lines = mockSessionLogLines(session)
+        for (let index = 0; index < lines.length; index += 1) {
+          const line = lines[index]
+          const hit = caseSensitive
+            ? line.includes(query)
+            : line.toLowerCase().includes(queryLower)
+          if (!hit) continue
+          matches.push({
+            sessionId: session.id,
+            connectionName: session.connectionName,
+            lineNumber: index + 1,
+            line,
+          })
+          if (matches.length >= maxMatches) return matches
+        }
+      }
+      return matches
+    }
+
+    case 'list_discovered_containers':
+      return MOCK_DISCOVERED_CONTAINERS.map(device => ({ ...device }))
 
     case 'open_logs_folder':
       setNotice(`Opened ${active().logDir}`, 'success')

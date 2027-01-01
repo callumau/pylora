@@ -2241,7 +2241,7 @@ impl AppState {
     }
 
     /// Session-log store rooted at the configured directory, else the XDG default.
-    fn log_store(&self) -> Result<SessionLogStore, String> {
+    pub(crate) fn log_store(&self) -> Result<SessionLogStore, String> {
         match &self.settings.logging.custom_dir {
             Some(dir) => Ok(SessionLogStore::new(dir)),
             None => SessionLogStore::default_xdg().map_err(|error| error.to_string()),

@@ -194,6 +194,15 @@ export interface VaultFolderTreeDto {
   folders: FolderDto[]
 }
 
+export interface SshTunnelDto {
+  kind: 'local' | 'remote' | 'dynamic'
+  bindAddress: string | null
+  bindPort: number
+  targetHost: string | null
+  targetPort: number | null
+  label: string | null
+}
+
 export interface ConnectionDto {
   id: string
   name: string
@@ -229,6 +238,8 @@ export interface ConnectionDto {
   localOverrideIdentityId: string | null
   sshCipherTier: string | null
   launchPreview: string
+  /** Configured SSH port-forwarding tunnels (host fields masked while locked). */
+  sshTunnels?: SshTunnelDto[]
   serialConfig?: SerialConfigDto | null
   rdpClient?: string | null
   proxyCommand?: string | null
@@ -294,6 +305,19 @@ export interface SessionDto {
   rawPath: string | null
   castPath: string | null
   sizeBytes: number
+}
+
+export interface LogReadPageDto {
+  lines: string[]
+  totalLinesScanned: number
+  truncated: boolean
+}
+
+export interface LogSearchMatchDto {
+  sessionId: string
+  connectionName: string | null
+  lineNumber: number
+  line: string
 }
 
 export interface InspectorDto {

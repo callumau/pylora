@@ -273,6 +273,32 @@ export default function CommandPalette({
         action: () => openTour(),
       },
       {
+        id: 'action:discover-containers',
+        group: 'Actions',
+        title: 'Discover Containers',
+        subtitle: 'Scan Docker, Podman, Kubernetes and WSL targets',
+        icon: <Radar size={15} />,
+        haystack: 'discover containers docker podman kubernetes k8s wsl pods',
+        action: () => {
+          void api
+            .listDiscoveredContainers()
+            .then(devices => {
+              notify(
+                devices.length > 0
+                  ? `Discovered ${devices.length} container / WSL target${devices.length === 1 ? '' : 's'}`
+                  : 'No containers or WSL targets discovered',
+                devices.length > 0 ? 'success' : 'info',
+              )
+            })
+            .catch(error => {
+              notify(
+                `Container discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+                'error',
+              )
+            })
+        },
+      },
+      {
         id: 'action:discovered',
         group: 'Actions',
         title: 'Discovered SSH Hosts',

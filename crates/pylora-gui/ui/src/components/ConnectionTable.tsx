@@ -77,7 +77,7 @@ function ProtocolPill({ protocol }: { protocol: string }) {
   return (
     <span
       className={cn(
-        'inline-flex h-5 items-center rounded border px-1.5 text-[10.5px] font-semibold uppercase tracking-wider',
+        'inline-flex h-5 items-center rounded border px-1.5 text-[11px] font-semibold uppercase tracking-wider',
         protocolTint(protocol),
       )}
     >
@@ -378,7 +378,7 @@ export default function ConnectionTable() {
             <ListFilter size={15} className="text-[var(--text-muted)]" />
           )}
           <h1 className="truncate text-[13px] font-semibold tracking-tight">{title}</h1>
-          <span className="mono shrink-0 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1.5 py-px text-[10.5px] text-[var(--text-muted)]">
+          <span className="mono shrink-0 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">
             {selection.showDiscoveredFolder ? snapshot.discovered.length : snapshot.connections.length}
             {!selection.showDiscoveredFolder && snapshot.totalConnections !== snapshot.connections.length
               ? ` / ${snapshot.totalConnections}`
@@ -565,7 +565,7 @@ export default function ConnectionTable() {
           snapshot.discovered.length > 0 ? (
             <table className="w-full table-fixed border-collapse text-left">
               <thead className="sticky top-0 z-10 bg-[var(--bg-panel)]">
-                <tr className="h-9 border-b border-[var(--border-color)] text-[11px] uppercase tracking-wider text-[var(--text-secondary)]">
+                <tr className="h-9 border-b border-[var(--border-color)] text-[11.5px] uppercase tracking-wider text-[var(--text-secondary)]">
                   <th className="w-[22%] pl-4 pr-3 font-semibold">Host</th>
                   <th className="w-[25%] px-3 font-semibold">Endpoint</th>
                   <th className="w-[10%] px-3 font-semibold">User</th>
@@ -606,16 +606,24 @@ export default function ConnectionTable() {
                           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-[var(--accent-border)] bg-[var(--accent-tint)] text-[var(--accent)]">
                             <Terminal size={13} />
                           </span>
-                          <span className="truncate text-[13.5px] font-semibold">{host.name}</span>
+                          <span className="truncate text-[13.5px] font-semibold" title={host.name}>
+                            {host.name}
+                          </span>
                         </div>
                       </td>
                       <td className="px-3">
-                        <span className="mono block truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                        <span
+                          className="mono block truncate text-[12.5px] font-medium text-[var(--text-primary)]"
+                          title={`${host.host}:${host.port}`}
+                        >
                           {host.host}
                           <span className="text-[var(--text-muted)]">:{host.port}</span>
                         </span>
                       </td>
-                      <td className="mono px-3 text-[12px] font-medium text-[var(--text-primary)]">
+                      <td
+                        className="mono truncate px-3 text-[12px] font-medium text-[var(--text-primary)]"
+                        title={host.username ?? undefined}
+                      >
                         {host.username ?? '—'}
                       </td>
                       <td className="mono px-3 text-[11.5px] text-[var(--text-muted)]">{host.source}</td>
@@ -677,7 +685,7 @@ export default function ConnectionTable() {
         ) : snapshot.connections.length > 0 ? (
           <table className="w-full table-fixed border-collapse text-left">
             <thead className="sticky top-0 z-10 bg-[var(--bg-panel)]">
-              <tr className="h-9 border-b border-[var(--border-color)] text-[11px] uppercase tracking-wider text-[var(--text-secondary)]">
+              <tr className="h-9 border-b border-[var(--border-color)] text-[11.5px] uppercase tracking-wider text-[var(--text-secondary)]">
                 <th className="w-9 pl-3 pr-0">
                   <input
                     ref={selectAllRef}
@@ -788,7 +796,10 @@ export default function ConnectionTable() {
                         </td>
                         <td className="col-user px-3">
                           <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="mono truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                            <span
+                              className="mono truncate text-[12.5px] font-medium text-[var(--text-primary)]"
+                              title={connection.resolvedUsername ?? undefined}
+                            >
                               {connection.resolvedUsername ?? '—'}
                             </span>
                             {connection.hasLocalOverride && !snapshot.activeVault.locked ? (
@@ -805,14 +816,15 @@ export default function ConnectionTable() {
                             {connection.tags.slice(0, 2).map(tag => (
                               <span
                                 key={tag}
-                                className="inline-flex h-[18px] max-w-[64px] items-center truncate rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1 text-[10.5px] text-[var(--text-muted)]"
+                                title={tag}
+                                className="inline-flex h-[18px] max-w-[64px] items-center truncate rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1 text-[11px] text-[var(--text-muted)]"
                               >
                                 {tag}
                               </span>
                             ))}
                             {connection.tags.length > 2 ? (
                               <span
-                                className="text-[11px] text-[var(--text-muted)]"
+                                className="text-[11.5px] text-[var(--text-muted)]"
                                 title={connection.tags.join(', ')}
                               >
                                 +{connection.tags.length - 2}

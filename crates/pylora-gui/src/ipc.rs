@@ -27,12 +27,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use pylora_core::{
-    AuthMethod, ConnectionEntry, CoreError, FieldValue, FolderEntry, IdentityAuthMethod,
-    IdentityEntry, ProtocolKind, RdpClientKind, SecretRef, SerialConfig, SerialFlowControl,
-    SerialParity, validate_serial_config,
+    AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
+    FolderEntry, IdentityAuthMethod, IdentityEntry, ProtocolKind, RdpClientKind, SecretRef,
+    SerialConfig, SerialFlowControl, SerialParity, SshTunnel, TunnelKind, validate_serial_config,
 };
 use pylora_git::GitRepo;
-use pylora_logging::{LogFolderLayout, SessionLogSummary, utc_datetime};
+use pylora_launcher::{DockerDiscovery, KubernetesDiscovery, PodmanDiscovery, WslDiscovery};
+use pylora_logging::{
+    LogFolderLayout, LogReadOptions, LogReadPage, LogSearchMatch, SessionLogSummary, utc_datetime,
+};
 use pylora_secrets::SecretCatalogItem;
 use pylora_vault::{
     GitAuthConfig, NotificationEntry, NotificationTone, RecipientInfo, UpdateChannel,
@@ -206,6 +209,8 @@ pub struct ConnectionDto {
     pub local_override_identity_id: Option<String>,
     pub ssh_cipher_tier: Option<String>,
     pub launch_preview: String,
+    /// Configured SSH port-forwarding tunnels (host fields masked while locked).
+    pub ssh_tunnels: Vec<SshTunnelDto>,
     pub serial_config: Option<SerialConfigDto>,
     pub rdp_client: Option<String>,
     pub proxy_command: Option<String>,
@@ -225,6 +230,19 @@ pub struct ConnectionDto {
     /// Whether any command template expanded from shared folder defaults.
     #[serde(rename = "commandUsesSharedDefaults")]
     pub command_uses_shared_defaults: bool,
+}
+
+/// One SSH port-forwarding tunnel rendered by the inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnelDto {
+    /// `local`, `remote` or `dynamic`.
+    pub kind: String,
+    pub bind_address: Option<String>,
+    pub bind_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
+    pub label: Option<String>,
 }
 
 /// Serial/UART configuration sent to and rendered by the UI.
@@ -372,6 +390,25 @@ pub struct SessionDto {
     pub raw_path: Option<String>,
     pub cast_path: Option<String>,
     pub size_bytes: u64,
+}
+
+/// One bounded page of a clean session transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogReadPageDto {
+    pub lines: Vec<String>,
+    pub total_lines_scanned: usize,
+    pub truncated: bool,
+}
+
+/// One matching line from a clean session transcript search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSearchMatchDto {
+    pub session_id: String,
+    pub connection_name: Option<String>,
+    pub line_number: usize,
+    pub line: String,
 }
 
 /// Right-hand inspector payload: overlay bindings, Git, sessions.
@@ -984,18 +1021,7 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
             .discovered
             .iter()
             .enumerate()
-            .map(|(index, device)| {
-                let (username, host, port) = split_endpoint(&device.endpoint);
-                DiscoveredDto {
-                    index,
-                    name: device.label.clone(),
-                    host,
-                    port: port.unwrap_or(22),
-                    username,
-                    source: device.source.clone(),
-                    identity_file: None,
-                }
-            })
+            .map(|(index, device)| discovered_dto(index, device))
             .collect(),
         tags: state
             .tag_counts()
@@ -1113,6 +1139,11 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             .and_then(|value| value.as_str())
             .map(str::to_owned),
         launch_preview: state.launch_command_preview(connection),
+        ssh_tunnels: connection
+            .ssh_tunnels
+            .iter()
+            .map(|tunnel| ssh_tunnel_dto(locked, tunnel))
+            .collect(),
         serial_config: connection.serial.as_ref().map(serial_config_dto),
         rdp_client: connection.rdp_client.map(rdp_client_id).map(str::to_owned),
         proxy_command: mask_when_locked(locked, connection.proxy_command.as_deref()),
@@ -1132,6 +1163,19 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
         command_uses_shared_defaults: command_preview
             .as_ref()
             .is_some_and(|preview| preview.command_uses_shared_defaults),
+    }
+}
+
+fn discovered_dto(index: usize, device: &DiscoveredDevice) -> DiscoveredDto {
+    let (username, host, port) = split_endpoint(&device.endpoint);
+    DiscoveredDto {
+        index,
+        name: device.label.clone(),
+        host,
+        port: port.unwrap_or(22),
+        username,
+        source: device.source.clone(),
+        identity_file: None,
     }
 }
 
@@ -2733,6 +2777,95 @@ pub fn open_session_log(
     Ok(snapshot(&state))
 }
 
+/// Read a bounded page of one session's clean `.log` transcript.
+///
+/// Refused while the active vault is locked, matching [`open_session_log`];
+/// the session id is validated by `SessionLogStore`.
+#[tauri::command]
+pub fn read_session_log(
+    state: State<'_, SharedState>,
+    session_id: String,
+    offset_lines: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<LogReadPageDto, String> {
+    let state = lock(&state)?;
+    if state.locked {
+        return Err("Cannot read session log: vault is locked — unlock it first".to_owned());
+    }
+    let store = state.log_store()?;
+    let options = LogReadOptions {
+        offset_lines: offset_lines.unwrap_or(0),
+        max_lines: max_lines.unwrap_or(300).clamp(1, 1000),
+        max_bytes: 512 * 1024,
+    };
+    let page = store
+        .read_clean_log(&session_id, &options)
+        .map_err(|error| error.to_string())?;
+    Ok(log_read_page_dto(page))
+}
+
+/// Search clean `.log` transcripts across this vault's sessions.
+///
+/// Refused while the active vault is locked.
+#[tauri::command]
+pub fn search_session_logs(
+    state: State<'_, SharedState>,
+    query: String,
+    case_sensitive: Option<bool>,
+    max_matches: Option<usize>,
+) -> Result<Vec<LogSearchMatchDto>, String> {
+    let state = lock(&state)?;
+    if state.locked {
+        return Err("Cannot search session logs: vault is locked — unlock it first".to_owned());
+    }
+    let store = state.log_store()?;
+    let max_matches = max_matches.unwrap_or(100).clamp(1, 200);
+    let matches = store
+        .search_clean_logs(&query, case_sensitive.unwrap_or(false), max_matches)
+        .map_err(|error| error.to_string())?;
+    Ok(matches.into_iter().map(log_search_match_dto).collect())
+}
+
+/// Discover local containers/pods/WSL distributions without failing the whole
+/// list when one external tool is missing or errors.
+#[tauri::command]
+pub fn list_discovered_containers() -> Result<Vec<DiscoveredDto>, String> {
+    let mut devices = Vec::new();
+    for mut found in [
+        DockerDiscovery::new().discover(),
+        PodmanDiscovery::new().discover(),
+        KubernetesDiscovery::new().discover(),
+        WslDiscovery::new().discover(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        devices.append(&mut found);
+    }
+    Ok(devices
+        .iter()
+        .enumerate()
+        .map(|(index, device)| discovered_dto(index, device))
+        .collect())
+}
+
+fn log_read_page_dto(page: LogReadPage) -> LogReadPageDto {
+    LogReadPageDto {
+        lines: page.lines,
+        total_lines_scanned: page.total_lines_scanned,
+        truncated: page.truncated,
+    }
+}
+
+fn log_search_match_dto(matched: LogSearchMatch) -> LogSearchMatchDto {
+    LogSearchMatchDto {
+        session_id: matched.session_id,
+        connection_name: matched.connection_name,
+        line_number: matched.line_number,
+        line: matched.line,
+    }
+}
+
 /// Open this vault's log directory in the OS file manager.
 #[tauri::command]
 pub fn open_logs_folder(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
@@ -3379,6 +3512,22 @@ fn serial_config_from_dto(dto: &SerialConfigDto) -> Result<SerialConfig, String>
     validate_serial_config(&config)
         .map_err(|error| format!("Invalid serial configuration: {error}"))?;
     Ok(config)
+}
+
+fn ssh_tunnel_dto(locked: bool, tunnel: &SshTunnel) -> SshTunnelDto {
+    let kind = match tunnel.kind {
+        TunnelKind::Local => "local",
+        TunnelKind::Remote => "remote",
+        TunnelKind::Dynamic => "dynamic",
+    };
+    SshTunnelDto {
+        kind: kind.to_owned(),
+        bind_address: mask_when_locked(locked, tunnel.bind_address.as_deref()),
+        bind_port: tunnel.bind_port,
+        target_host: mask_when_locked(locked, tunnel.target_host.as_deref()),
+        target_port: tunnel.target_port,
+        label: tunnel.label.clone(),
+    }
 }
 
 fn serial_config_dto(config: &SerialConfig) -> SerialConfigDto {

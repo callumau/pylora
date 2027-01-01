@@ -13,6 +13,7 @@ import type {
   ApplyBulkSshProbeItemInput,
   BuiltinFilterRuleDto,
   AppSnapshot,
+  DiscoveredDto,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
   ExternalUpdateStatusDto,
@@ -21,6 +22,8 @@ import type {
   InstallInfoDto,
   GitSyncModeId,
   LaunchSerialPortInput,
+  LogReadPageDto,
+  LogSearchMatchDto,
   ManifestSignatureStatusDto,
   McpSettingsDto,
   NotificationTone,
@@ -349,6 +352,22 @@ export const api = {
 
   openSessionLog: (sessionId: string, artifact: 'log' | 'raw' | 'cast') =>
     send('open_session_log', { sessionId, artifact }),
+
+  readSessionLog: (sessionId: string, offsetLines?: number, maxLines?: number) =>
+    send<LogReadPageDto>('read_session_log', {
+      sessionId,
+      offsetLines: offsetLines ?? null,
+      maxLines: maxLines ?? null,
+    }),
+
+  searchSessionLogs: (query: string, caseSensitive?: boolean, maxMatches?: number) =>
+    send<LogSearchMatchDto[]>('search_session_logs', {
+      query,
+      caseSensitive: caseSensitive ?? null,
+      maxMatches: maxMatches ?? null,
+    }),
+
+  listDiscoveredContainers: () => send<DiscoveredDto[]>('list_discovered_containers'),
 
   openLogsFolder: () => send('open_logs_folder'),
 
