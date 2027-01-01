@@ -6,7 +6,7 @@
 //! clamped to bounded ranges so MCP/CLI callers cannot hang the process.
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -272,14 +272,56 @@ pub fn traceroute(
     max_hops: u8,
     timeout_ms: u64,
 ) -> Result<TracerouteResult, CoreError> {
+    traceroute_streaming(target, max_hops, timeout_ms, |_| {})
+}
+
+/// Trace the network path to `target`, invoking `on_hop` as each parsed hop
+/// arrives.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Validation`] for an invalid target or
+/// [`CoreError::Adapter`] when neither `traceroute`/`tracepath` nor `tracert`
+/// can be spawned or its output cannot be read.
+pub fn traceroute_streaming<F: FnMut(&TracerouteHop)>(
+    target: &str,
+    max_hops: u8,
+    timeout_ms: u64,
+    mut on_hop: F,
+) -> Result<TracerouteResult, CoreError> {
     validate_hostname(target)?;
     let max_hops = max_hops.clamp(1, 30);
     let timeout_ms = timeout_ms.clamp(200, 10_000);
     let started = Instant::now();
 
-    let output = run_traceroute_command(target, max_hops, timeout_ms)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let hops = parse_traceroute_output(&stdout);
+    let mut child = spawn_traceroute_command(target, max_hops, timeout_ms)?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CoreError::Adapter(format!(
+            "failed to capture traceroute output for '{target}'"
+        )));
+    };
+    let reader = BufReader::new(stdout);
+    let mut hops = Vec::new();
+    for line in reader.lines() {
+        let line = line.map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            CoreError::Adapter(format!(
+                "failed to read traceroute output for '{target}': {error}"
+            ))
+        })?;
+        if let Some(hop) = parse_traceroute_line(&line) {
+            on_hop(&hop);
+            hops.push(hop);
+        }
+    }
+    child.wait().map_err(|error| {
+        CoreError::Adapter(format!(
+            "failed to wait for traceroute for '{target}': {error}"
+        ))
+    })?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(TracerouteResult {
@@ -290,14 +332,14 @@ pub fn traceroute(
     })
 }
 
-fn run_traceroute_command(
+fn spawn_traceroute_command(
     target: &str,
     max_hops: u8,
     timeout_ms: u64,
-) -> Result<std::process::Output, CoreError> {
+) -> Result<std::process::Child, CoreError> {
     #[cfg(target_os = "windows")]
     {
-        let output = Command::new("tracert")
+        return Command::new("tracert")
             .arg("-d")
             .arg("-h")
             .arg(max_hops.to_string())
@@ -306,18 +348,18 @@ fn run_traceroute_command(
             .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|error| {
                 CoreError::Adapter(format!("failed to spawn tracert for '{target}': {error}"))
-            })?;
-        return Ok(output);
+            });
     }
 
     #[cfg(unix)]
     {
         let seconds = timeout_ms.div_ceil(1000).max(1);
-        let traceroute = Command::new("traceroute")
+        let mut traceroute = Command::new("traceroute");
+        traceroute
             .arg("-n")
             .arg("-m")
             .arg(max_hops.to_string())
@@ -327,26 +369,24 @@ fn run_traceroute_command(
             .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-        match traceroute {
-            Ok(output) => Ok(output),
+            .stderr(Stdio::null());
+        match traceroute.spawn() {
+            Ok(child) => Ok(child),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                let output = Command::new("tracepath")
+                let mut tracepath = Command::new("tracepath");
+                tracepath
                     .arg("-n")
                     .arg("-m")
                     .arg(max_hops.to_string())
                     .arg(target)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|fallback_error| {
-                        CoreError::Adapter(format!(
-                            "failed to spawn traceroute or tracepath for '{target}': {fallback_error}"
-                        ))
-                    })?;
-                Ok(output)
+                    .stderr(Stdio::null());
+                tracepath.spawn().map_err(|fallback_error| {
+                    CoreError::Adapter(format!(
+                        "failed to spawn traceroute or tracepath for '{target}': {fallback_error}"
+                    ))
+                })
             }
             Err(error) => Err(CoreError::Adapter(format!(
                 "failed to spawn traceroute for '{target}': {error}"
@@ -366,97 +406,93 @@ fn run_traceroute_command(
 /// Parse Linux/macOS `traceroute`/`tracepath` and Windows `tracert` output.
 #[must_use]
 pub fn parse_traceroute_output(stdout: &str) -> Vec<TracerouteHop> {
-    let mut hops = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut tokens = trimmed.split_whitespace();
-        let Some(first) = tokens.next() else {
-            continue;
-        };
-        let hop_token = first.trim_end_matches([':', '?', '.']);
-        let Ok(hop) = hop_token.parse::<u8>() else {
-            continue;
-        };
-        let rest: Vec<&str> = tokens.collect();
-        if rest.is_empty() {
-            continue;
-        }
+    stdout.lines().filter_map(parse_traceroute_line).collect()
+}
 
-        let lower_line = trimmed.to_ascii_lowercase();
-        let request_timeout =
-            lower_line.contains("timed out") || lower_line.contains("request timeout");
-
-        let mut rtt_ms = Vec::new();
-        let mut names = Vec::new();
-        let mut index = 0;
-        while index < rest.len() {
-            let token = rest[index];
-            if token == "*" {
-                rtt_ms.push(None);
-                index += 1;
-                continue;
-            }
-            let cleaned = token.trim_start_matches('<');
-            if let Some(number) = cleaned.strip_suffix("ms")
-                && let Ok(value) = number.parse::<f64>()
-            {
-                rtt_ms.push(Some(value));
-                index += 1;
-                continue;
-            }
-            if let Ok(value) = cleaned.parse::<f64>()
-                && rest
-                    .get(index + 1)
-                    .is_some_and(|next| next.eq_ignore_ascii_case("ms"))
-            {
-                rtt_ms.push(Some(value));
-                index += 2;
-                continue;
-            }
-            if token.eq_ignore_ascii_case("ms") {
-                index += 1;
-                continue;
-            }
-            names.push(token);
-            index += 1;
-        }
-
-        let mut host = None;
-        let mut ip = None;
-        if !request_timeout {
-            for name in &names {
-                let candidate = name.trim_matches(['(', ')', ',']);
-                if candidate.is_empty()
-                    || candidate.eq_ignore_ascii_case("pmtu")
-                    || candidate.eq_ignore_ascii_case("resume:")
-                    || candidate.starts_with("pmtu")
-                {
-                    continue;
-                }
-                if let Ok(parsed) = candidate.parse::<IpAddr>() {
-                    if ip.is_none() {
-                        ip = Some(parsed.to_string());
-                    }
-                } else if host.is_none() {
-                    host = Some(candidate.to_owned());
-                }
-            }
-        }
-        let timed_out = request_timeout
-            || (rtt_ms.iter().all(Option::is_none) && host.is_none() && ip.is_none());
-
-        hops.push(TracerouteHop {
-            hop,
-            host,
-            ip,
-            rtt_ms,
-            timed_out,
-        });
+fn parse_traceroute_line(line: &str) -> Option<TracerouteHop> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    hops
+    let mut tokens = trimmed.split_whitespace();
+    let first = tokens.next()?;
+    let hop_token = first.trim_end_matches([':', '?', '.']);
+    let hop = hop_token.parse::<u8>().ok()?;
+    let rest: Vec<&str> = tokens.collect();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let lower_line = trimmed.to_ascii_lowercase();
+    let request_timeout =
+        lower_line.contains("timed out") || lower_line.contains("request timeout");
+
+    let mut rtt_ms = Vec::new();
+    let mut names = Vec::new();
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "*" {
+            rtt_ms.push(None);
+            index += 1;
+            continue;
+        }
+        let cleaned = token.trim_start_matches('<');
+        if let Some(number) = cleaned.strip_suffix("ms")
+            && let Ok(value) = number.parse::<f64>()
+        {
+            rtt_ms.push(Some(value));
+            index += 1;
+            continue;
+        }
+        if let Ok(value) = cleaned.parse::<f64>()
+            && rest
+                .get(index + 1)
+                .is_some_and(|next| next.eq_ignore_ascii_case("ms"))
+        {
+            rtt_ms.push(Some(value));
+            index += 2;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("ms") {
+            index += 1;
+            continue;
+        }
+        names.push(token);
+        index += 1;
+    }
+
+    let mut host = None;
+    let mut ip = None;
+    if !request_timeout {
+        for name in &names {
+            let candidate = name.trim_matches(['(', ')', ',']);
+            if candidate.is_empty()
+                || candidate.eq_ignore_ascii_case("pmtu")
+                || candidate.eq_ignore_ascii_case("resume:")
+                || candidate.starts_with("pmtu")
+            {
+                continue;
+            }
+            if let Ok(parsed) = candidate.parse::<IpAddr>() {
+                if ip.is_none() {
+                    ip = Some(parsed.to_string());
+                }
+            } else if host.is_none() {
+                host = Some(candidate.to_owned());
+            }
+        }
+    }
+    let timed_out =
+        request_timeout || (rtt_ms.iter().all(Option::is_none) && host.is_none() && ip.is_none());
+
+    Some(TracerouteHop {
+        hop,
+        host,
+        ip,
+        rtt_ms,
+        timed_out,
+    })
 }
 
 /// Check whether a TCP port accepts connections using a pure-std timeout

@@ -103,7 +103,7 @@ pub fn provider_display_name(scheme: &str) -> &'static str {
 pub fn provider_suggestion(scheme: &str) -> &'static str {
     match scheme {
         "op" => {
-            "Make sure you are signed in to 1Password (unlock the 1Password app with CLI integration enabled, or run 'op signin') and verify the vault and item path."
+            "Make sure the 1Password CLI is installed and signed in: enable Settings → Developer → Integrate with 1Password CLI in the 1Password app or run 'op signin', then verify the vault and item path."
         }
         "bw" => {
             "Make sure the Bitwarden CLI is installed and unlocked (run 'bw login' or 'bw unlock') and verify the vault and item path."

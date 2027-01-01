@@ -54,7 +54,7 @@ pub use known_hosts::{KnownHostEntry, lookup_known_host, parse_known_hosts};
 pub use netutil::{
     DnsLookupResult, PingSample, PingSummary, TcpCheckResult, TracerouteHop, TracerouteResult,
     dns_lookup, export_ping_csv, export_traceroute_csv, parse_ping_output, parse_traceroute_output,
-    ping_batch, ping_once, tcp_port_check, traceroute,
+    ping_batch, ping_once, tcp_port_check, traceroute, traceroute_streaming,
 };
 pub use rdp::{
     DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in,

@@ -18,8 +18,18 @@ use crate::{
 
 const DEFAULT_BINARY: &str = "op";
 
-/// Substrings in `op`'s stderr that mean "installed but not signed in".
-const LOCKED_HINTS: [&str; 4] = ["signed in", "no accounts", "session expired", "locked"];
+/// Substrings in `op` output that mean "installed but not signed in".
+const LOCKED_HINTS: [&str; 9] = [
+    "signed in",
+    "sign in",
+    "no accounts",
+    "no account",
+    "session expired",
+    "locked",
+    "app integration",
+    "cli integration",
+    "integrate with 1password",
+];
 
 /// 1Password CLI (`op`) secret provider.
 #[derive(Debug, Clone)]
@@ -87,8 +97,14 @@ impl OnePasswordProvider {
             };
         }
 
-        let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if LOCKED_HINTS.iter().any(|hint| message.contains(hint)) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+        let empty_accounts = stdout.trim() == "[]";
+        if LOCKED_HINTS.iter().any(|hint| message.contains(hint))
+            || empty_accounts
+            || output.status.code() == Some(1)
+        {
             ProviderStatus::Locked
         } else {
             ProviderStatus::Unavailable(format!(
@@ -269,6 +285,26 @@ mod tests {
         );
         assert_eq!(
             OnePasswordProvider::with_binary(as_str(&locked)).status(),
+            ProviderStatus::Locked
+        );
+
+        let desktop_disabled = mock_op(
+            temp.path(),
+            "op-desktop-disabled",
+            "echo '1Password CLI could not connect to the desktop app. Enable Settings > Developer > Integrate with 1Password CLI.' >&2\nexit 1\n",
+        );
+        assert_eq!(
+            OnePasswordProvider::with_binary(as_str(&desktop_disabled)).status(),
+            ProviderStatus::Locked
+        );
+
+        let empty = mock_op(
+            temp.path(),
+            "op-empty",
+            "echo 'No accounts configured' >&2\nexit 2\n",
+        );
+        assert_eq!(
+            OnePasswordProvider::with_binary(as_str(&empty)).status(),
             ProviderStatus::Locked
         );
 

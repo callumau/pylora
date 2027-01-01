@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use pylora_core::SecretString;
 use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
 use zeroize::Zeroizing;
 
 use pylora_core::{
@@ -1498,6 +1498,7 @@ pub async fn net_ping_once(
 /// Trace the network path to a target off the UI thread.
 #[tauri::command]
 pub async fn net_traceroute(
+    app: tauri::AppHandle,
     target: String,
     max_hops: Option<u8>,
     timeout_ms: Option<u64>,
@@ -1505,7 +1506,9 @@ pub async fn net_traceroute(
     let max_hops = max_hops.unwrap_or(15);
     let timeout_ms = timeout_ms.unwrap_or(2_000);
     tauri::async_runtime::spawn_blocking(move || {
-        pylora_launcher::traceroute(&target, max_hops, timeout_ms)
+        pylora_launcher::traceroute_streaming(&target, max_hops, timeout_ms, |hop| {
+            let _ = app.emit("net-traceroute-hop", hop.clone());
+        })
     })
     .await
     .map_err(|error| format!("traceroute failed: {error}"))?
@@ -2868,22 +2871,36 @@ pub fn read_session_log(
 
 /// Search clean `.log` transcripts across this vault's sessions.
 ///
-/// Refused while the active vault is locked.
+/// When `connection_id` is supplied, only sessions belonging to that
+/// connection are returned. Refused while the active vault is locked.
 #[tauri::command]
 pub fn search_session_logs(
     state: State<'_, SharedState>,
     query: String,
     case_sensitive: Option<bool>,
     max_matches: Option<usize>,
+    connection_id: Option<String>,
 ) -> Result<Vec<LogSearchMatchDto>, String> {
     // Snapshot the active vault and log store, then release the state mutex
     // before searching so log scans never block other commands.
-    let (vault_id, store) = {
+    let (vault_id, store, connection_name) = {
         let state = lock(&state)?;
         if state.locked {
             return Err("Cannot search session logs: vault is locked — unlock it first".to_owned());
         }
-        (state.active_vault.id, state.log_store()?)
+        let connection_name = match connection_id.as_deref() {
+            Some(raw) => {
+                let id = parse_uuid(raw)?;
+                let connection = state
+                    .connections
+                    .iter()
+                    .find(|connection| connection.id == id)
+                    .ok_or_else(|| format!("unknown connection id: {raw}"))?;
+                Some(connection.name.clone())
+            }
+            None => None,
+        };
+        (state.active_vault.id, state.log_store()?, connection_name)
     };
     let query = clamp_search_query(&query);
     let max_matches = max_matches.unwrap_or(100).clamp(1, 200);
@@ -2895,7 +2912,17 @@ pub fn search_session_logs(
             max_matches,
         )
         .map_err(|error| error.to_string())?;
-    Ok(matches.into_iter().map(log_search_match_dto).collect())
+    Ok(matches
+        .into_iter()
+        .map(log_search_match_dto)
+        .filter(|matched| match connection_name.as_deref() {
+            None => true,
+            Some(name) => {
+                session_matches_connection(&matched.session_id, name)
+                    || matched.connection_name.as_deref() == Some(name)
+            }
+        })
+        .collect())
 }
 
 /// Cap a user-supplied log search query to at most 256 bytes on a UTF-8
