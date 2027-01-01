@@ -1786,6 +1786,7 @@ fn sign_in_to_one_password() -> Result<(), String> {
         "Enable 1Password → Settings → Developer → Integrate with 1Password CLI, then try again.";
     let mut cmd = Command::new("op");
     cmd.arg("signin")
+        .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
         .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

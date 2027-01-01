@@ -75,7 +75,8 @@ impl OnePasswordProvider {
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["account", "list", "--format=json"]);
+        cmd.args(["account", "list", "--format=json"])
+            .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
         let output = match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -126,7 +127,8 @@ impl OnePasswordProvider {
     /// or reports something other than a JSON item array.
     pub fn list_items(&self) -> Result<Vec<SecretCatalogItem>, CoreError> {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["item", "list", "--format=json"]);
+        cmd.args(["item", "list", "--format=json"])
+            .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
         let output =
             run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => {
@@ -186,7 +188,8 @@ impl SecretProvider for OnePasswordProvider {
         let reference = secret_ref.as_uri();
 
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["read", "--no-newline", "--", reference.as_str()]);
+        cmd.args(["read", "--no-newline", "--", reference.as_str()])
+            .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
         let output =
             run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => {
