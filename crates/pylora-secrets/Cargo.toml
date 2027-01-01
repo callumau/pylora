@@ -8,7 +8,7 @@ license.workspace = true
 pylora-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-zeroize = { workspace = true, features = ["serde"] }
+zeroize.workspace = true
 
 [lints]
 workspace = true
