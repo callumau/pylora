@@ -7,6 +7,7 @@
 //! an option terminator, and passwords are never placed in `argv`.
 
 pub mod autologin;
+pub mod containers;
 mod discovery;
 pub mod known_hosts;
 mod rdp;
@@ -35,6 +36,12 @@ pub use autologin::attach_ssh_askpass_with_expectation;
 pub use autologin::{
     ASKPASS_HANDOFF_FLAG, AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass,
     enable_rdp_stdin_password, spawn_vnc_with_secret, spawn_with_stdin_secret,
+};
+pub use containers::{
+    DOCKER_SOURCE, DockerDiscovery, KUBERNETES_SOURCE, KubernetesDiscovery, PODMAN_SOURCE,
+    PodmanDiscovery, WSL_SOURCE, WslDiscovery, build_docker_exec_spec, build_kubectl_exec_spec,
+    build_podman_exec_spec, build_wsl_launch_spec, parse_container_ps, parse_kubectl_pods,
+    parse_wsl_list, validate_container_id, validate_k8s_name, validate_wsl_distro,
 };
 pub use discovery::{
     MAX_INCLUDE_DEPTH, MAX_INCLUDE_FILES, SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery,
