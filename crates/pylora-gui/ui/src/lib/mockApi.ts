@@ -31,6 +31,7 @@ import type {
   ManifestSignatureStatusDto,
   McpSettingsDto,
   NoticeDto,
+  NotificationItem,
   PasswordManagerDto,
   ProtocolFilterId,
   ProtocolId,
@@ -723,6 +724,7 @@ interface MockDb {
   approvedSecretHosts: Set<string>
   probingConnectionId: string | null
   notice: NoticeDto
+  notifications: NotificationItem[]
   providers: ProviderRow[]
   // Settings
   themePreset: string
@@ -1318,6 +1320,7 @@ function initialDb(): MockDb {
       message: 'Ready — pick a connection and launch it into Ghostty / FreeRDP / TigerVNC',
       tone: 'idle',
     },
+    notifications: [],
     providers: [
       { id: 'keychain', name: 'OS Keychain', label: 'Connected', scheme: 'keychain://', tone: 'success', detail: 'Connected — Secret Service via secret-tool' },
       { id: 'op', name: '1Password', label: 'Connected', scheme: 'op://', tone: 'success', detail: 'Connected — op CLI 2.30.0, account alice@acme.dev' },
@@ -2219,7 +2222,7 @@ function snapshot(): AppSnapshot {
     providers: providersDto(),
     settings: settingsDto(),
     notice: { ...db.notice },
-    notifications: [],
+    notifications: db.notifications,
     probingConnectionId: db.probingConnectionId,
     currentOsUser: 'alice',
     tour: { open: db.tour.open, step: db.tour.step, steps: TOUR_STEPS.map(step => ({ ...step })) },
@@ -2362,6 +2365,12 @@ export async function mockInvoke(
 
     case 'clear_notifications':
       return snapshot()
+
+    case 'dismiss_notification': {
+      const id = stringArg(args, 'id')
+      db.notifications = db.notifications.filter(notification => notification.id !== id)
+      return snapshot()
+    }
 
     case 'probe_providers': {
       await delay(420)

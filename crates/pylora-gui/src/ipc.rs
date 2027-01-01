@@ -2237,6 +2237,17 @@ pub fn clear_notifications(state: State<'_, SharedState>) -> Result<AppSnapshot,
     Ok(snapshot(&state))
 }
 
+/// Remove one local notification from the active vault's history.
+#[tauri::command]
+pub fn dismiss_notification(
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    let mut state = lock(&state)?;
+    state.dismiss_notification(&id);
+    Ok(snapshot(&state))
+}
+
 /// Seal every entity of a plaintext vault with a new password.
 #[tauri::command]
 pub async fn encrypt_vault(

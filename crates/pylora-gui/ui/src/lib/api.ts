@@ -111,6 +111,8 @@ export const api = {
 
   clearNotifications: () => send('clear_notifications'),
 
+  dismissNotification: (id: string) => send('dismiss_notification', { id }),
+
   probeProviders: () => send('probe_providers'),
 
   setSearch: (query: string) => send('set_search', { query }),

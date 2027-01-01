@@ -7256,6 +7256,19 @@ impl AppState {
         }
     }
 
+    /// Remove one notification from the active vault's history and persist it.
+    pub fn dismiss_notification(&mut self, id: &str) {
+        let before = self.notifications.len();
+        self.notifications
+            .retain(|notification| notification.id != id);
+        if self.notifications.len() != before
+            && let Err(error) = self.persist_notifications()
+        {
+            self.status =
+                StatusMessage::error(format!("Cannot save notification history: {error}"));
+        }
+    }
+
     /// Refresh commit history and working-tree status from Git.
     fn refresh_git(&mut self) {
         if self.locked {
@@ -18728,6 +18741,69 @@ mod tests {
             manifest_before
         );
         assert!(state.git_status.is_empty(), "{:?}", state.git_status);
+    }
+
+    #[test]
+    fn dismiss_notification_removes_only_matching_id_and_persists_remaining() {
+        let temp = TempDir::new("notifications-dismiss");
+        let vault_root = temp.join("vault");
+        let store = OverlayStore::new(temp.join("overlays"));
+        let mut state = AppState::load_from_paths(vault_root.clone(), store.clone());
+
+        state.record_notification(
+            NotificationTone::Info,
+            "first notification".to_owned(),
+            None,
+        );
+        state.record_notification(
+            NotificationTone::Success,
+            "second notification".to_owned(),
+            Some("details".to_owned()),
+        );
+        state.record_notification(
+            NotificationTone::Error,
+            "third notification".to_owned(),
+            None,
+        );
+        assert_eq!(state.notifications.len(), 3);
+        let target = state
+            .notifications
+            .iter()
+            .find(|notification| notification.message == "second notification")
+            .expect("target notification")
+            .id
+            .clone();
+        let remaining_ids: Vec<String> = state
+            .notifications
+            .iter()
+            .filter(|notification| notification.id != target)
+            .map(|notification| notification.id.clone())
+            .collect();
+
+        state.dismiss_notification(&target);
+
+        assert_eq!(state.notifications.len(), 2);
+        assert!(!state.notifications.iter().any(|n| n.id == target));
+        assert_eq!(
+            state
+                .notifications
+                .iter()
+                .map(|notification| notification.id.clone())
+                .collect::<Vec<_>>(),
+            remaining_ids
+        );
+        assert_eq!(state.status.tone, Tone::Idle, "{}", state.status.text);
+
+        let reloaded = AppState::load_from_paths(vault_root, store);
+        assert_eq!(reloaded.notifications.len(), 2);
+        assert_eq!(
+            reloaded
+                .notifications
+                .iter()
+                .map(|notification| notification.id.clone())
+                .collect::<Vec<_>>(),
+            remaining_ids
+        );
     }
 
     #[test]

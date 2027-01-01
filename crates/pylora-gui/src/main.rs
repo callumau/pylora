@@ -120,6 +120,7 @@ fn main() {
             ipc::record_notification,
             ipc::mark_notifications_read,
             ipc::clear_notifications,
+            ipc::dismiss_notification,
             ipc::encrypt_vault,
             ipc::forget_vault_passphrase,
             ipc::git_refresh,

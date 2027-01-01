@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Unlock,
+  X,
 } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '@/lib/api'
@@ -456,12 +457,31 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
                               <p className="min-w-0 flex-1 break-words text-[12px] leading-snug text-[var(--text-primary)]">
                                 {item.message}
                               </p>
-                              {!item.read ? (
-                                <span
-                                  aria-label="Unread"
-                                  className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
-                                />
-                              ) : null}
+                              <div className="flex shrink-0 items-center gap-1">
+                                {!item.read ? (
+                                  <span
+                                    aria-label="Unread"
+                                    className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                                  />
+                                ) : null}
+                                <button
+                                  type="button"
+                                  aria-label="Remove notification"
+                                  title="Remove notification"
+                                  onClick={() => {
+                                    setExpandedNotifications(current => {
+                                      if (!current.has(item.id)) return current
+                                      const next = new Set(current)
+                                      next.delete(item.id)
+                                      return next
+                                    })
+                                    void run(api.dismissNotification(item.id))
+                                  }}
+                                  className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                >
+                                  <X size={12} />
+                                </button>
+                              </div>
                             </div>
                             <div className="mt-1 flex items-center justify-between gap-2">
                               <span
