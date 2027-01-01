@@ -24,7 +24,13 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '@/lib/api'
-import { cn, toneClass, toneDotClass } from '@/lib/utils'
+import {
+  cn,
+  formatNotificationFullTime,
+  formatNotificationTime,
+  toneClass,
+  toneDotClass,
+} from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
 import {
   Button,
@@ -35,12 +41,6 @@ import {
   menuLabelClass,
   menuSeparatorClass,
 } from '@/components/ui'
-
-function formatNotificationTime(timestampMs: number): string {
-  const date = new Date(timestampMs)
-  if (Number.isNaN(date.getTime())) return ''
-  return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-}
 
 export default function Header({ autoLockCountdown }: { autoLockCountdown?: string }) {
   const {
@@ -420,7 +420,10 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
                               ) : null}
                             </div>
                             <div className="mt-1 flex items-center justify-between gap-2">
-                              <span className="mono text-[10.5px] text-[var(--text-muted)]">
+                              <span
+                                className="mono text-[10.5px] text-[var(--text-muted)]"
+                                title={formatNotificationFullTime(item.timestampMs)}
+                              >
                                 {formatNotificationTime(item.timestampMs)}
                               </span>
                               {item.details ? (
