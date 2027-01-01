@@ -95,13 +95,25 @@ impl Uuid {
         Self(bytes)
     }
 
-    /// Parse a 36-character hyphenated or 32-character simple hex UUID.
+    /// Parse a 36-character hyphenated, 32-character simple hex, braced GUID, or
+    /// case-insensitive `urn:uuid:` UUID.
     ///
     /// # Errors
     ///
-    /// Returns [`UuidParseError`] when the input does not match either form.
+    /// Returns [`UuidParseError`] when the input does not match a supported form.
     pub fn parse_str(input: &str) -> Result<Self, UuidParseError> {
-        let bytes = input.as_bytes();
+        let normalized = if input.starts_with('{') && input.ends_with('}') {
+            let inner = &input[1..input.len() - 1];
+            if inner.len() != 36 {
+                return Err(UuidParseError);
+            }
+            inner
+        } else if input.len() == 45 && input.as_bytes()[..9].eq_ignore_ascii_case(b"urn:uuid:") {
+            &input[9..]
+        } else {
+            input
+        };
+        let bytes = normalized.as_bytes();
         let mut raw = [0u8; 16];
         match bytes.len() {
             36 => {
@@ -299,6 +311,38 @@ mod tests {
             "12345678-9abc-def0-1234-56789abcdeg0",
             "123456789abcdef0123456789abcdefg",
             "123456789abcdef0123456789abcde",
+        ];
+        for input in invalid {
+            assert_eq!(Uuid::parse_str(input), Err(UuidParseError), "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_str_accepts_braced_and_urn_forms() {
+        let expected = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let valid = [
+            "{12345678-9abc-def0-1234-56789abcdef0}",
+            "{12345678-9ABC-DEF0-1234-56789ABCDEF0}",
+            "urn:uuid:12345678-9abc-def0-1234-56789abcdef0",
+            "URN:UUID:12345678-9abc-def0-1234-56789abcdef0",
+            "Urn:Uuid:12345678-9abc-def0-1234-56789abcdef0",
+        ];
+        for input in valid {
+            assert_eq!(Uuid::parse_str(input).expect(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_str_rejects_malformed_braced_and_urn_forms() {
+        let invalid = [
+            "{123456789abcdef0123456789abcdef0}",
+            "urn:uuid:123456789abcdef0123456789abcdef0",
+            "{12345678-9abc-def0-1234-56789abcdef0",
+            "12345678-9abc-def0-1234-56789abcdef0}",
+            "urn:uuid:{12345678-9abc-def0-1234-56789abcdef0}",
+            "{urn:uuid:12345678-9abc-def0-1234-56789abcdef0}",
+            "urn:uuid:12345678-9abc-def0-1234-56789abcdef",
+            "urn:uuid:12345678_9abc_def0_1234_56789abcdef0",
         ];
         for input in invalid {
             assert_eq!(Uuid::parse_str(input), Err(UuidParseError), "{input}");
