@@ -567,6 +567,7 @@ pub fn import_into_vault(
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         match repo.save_connection(&entry, key) {
@@ -1010,6 +1011,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

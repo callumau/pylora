@@ -3288,6 +3288,7 @@ impl AppState {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
 
@@ -8996,6 +8997,7 @@ impl AppState {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
 
@@ -9922,6 +9924,7 @@ impl AppState {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         let message = format!("vault: add serial connection {name}");
@@ -10625,6 +10628,7 @@ fn serial_connection(config: &SerialConfig, name: &str, record_session: bool) ->
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     }
 }
@@ -10745,6 +10749,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10768,6 +10773,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10793,6 +10799,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10816,6 +10823,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10839,6 +10847,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10862,6 +10871,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
     ];
@@ -14116,6 +14126,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         repository
@@ -17019,6 +17030,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         state.connections.push(conn.clone());
@@ -18489,6 +18501,7 @@ mod tests {
                     init_script: None,
                     custom_command: None,
                     command_signature: None,
+                    ssh_tunnels: Vec::new(),
                     extra: BTreeMap::new(),
                 },
                 Some(&vmk),

@@ -6,7 +6,7 @@
 
 use thiserror::Error;
 
-use crate::model::{FieldValue, SerialConfig};
+use crate::model::{FieldValue, SerialConfig, SshTunnel, TunnelKind};
 
 /// Maximum length of a DNS hostname, per RFC 1035.
 const MAX_HOSTNAME_LEN: usize = 253;
@@ -85,6 +85,8 @@ pub enum ValidationError {
     },
     #[error("{field} has unsupported value '{value}'")]
     InvalidValue { field: &'static str, value: String },
+    #[error("{field} must not be set")]
+    UnexpectedField { field: &'static str },
 }
 
 /// Validate a hostname before it becomes an argument to a protocol client.
@@ -264,6 +266,51 @@ pub fn validate_serial_config(config: &SerialConfig) -> Result<(), ValidationErr
             min: 1,
             max: 2,
         });
+    }
+    Ok(())
+}
+
+/// Validate an SSH port-forwarding tunnel definition before building argv.
+///
+/// # Errors
+///
+/// Rejects local/remote tunnels without a valid target host or non-zero target
+/// port, dynamic tunnels that carry a target, zero bind ports, and invalid bind
+/// or target addresses.
+pub fn validate_ssh_tunnel(tunnel: &SshTunnel) -> Result<(), ValidationError> {
+    if tunnel.bind_port == 0 {
+        return Err(ValidationError::InvalidPort {
+            field: "tunnel_bind_port",
+        });
+    }
+    if let Some(bind_address) = tunnel.bind_address.as_deref() {
+        validate_token("tunnel_bind_address", bind_address, Some(MAX_HOSTNAME_LEN))?;
+    }
+    match tunnel.kind {
+        TunnelKind::Local | TunnelKind::Remote => {
+            let target_host = tunnel
+                .target_host
+                .as_deref()
+                .ok_or(ValidationError::Empty {
+                    field: "tunnel_target_host",
+                })?;
+            validate_hostname(target_host)?;
+            match tunnel.target_port {
+                Some(port) if port != 0 => {}
+                _ => {
+                    return Err(ValidationError::InvalidPort {
+                        field: "tunnel_target_port",
+                    });
+                }
+            }
+        }
+        TunnelKind::Dynamic => {
+            if tunnel.target_host.is_some() || tunnel.target_port.is_some() {
+                return Err(ValidationError::UnexpectedField {
+                    field: "tunnel_target",
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -835,6 +882,98 @@ mod tests {
                 field: "serial_device"
             })
         ));
+    }
+
+    #[test]
+    fn validates_ssh_tunnels() {
+        use crate::model::{SshTunnel, TunnelKind};
+
+        let local = SshTunnel {
+            kind: TunnelKind::Local,
+            bind_address: Some("127.0.0.1".to_owned()),
+            bind_port: 5432,
+            target_host: Some("db.internal".to_owned()),
+            target_port: Some(5432),
+            label: Some("postgres".to_owned()),
+        };
+        assert_eq!(validate_ssh_tunnel(&local), Ok(()));
+
+        let remote = SshTunnel {
+            kind: TunnelKind::Remote,
+            bind_address: None,
+            bind_port: 8080,
+            target_host: Some("fe80::1".to_owned()),
+            target_port: Some(80),
+            label: None,
+        };
+        assert_eq!(validate_ssh_tunnel(&remote), Ok(()));
+
+        let dynamic = SshTunnel {
+            kind: TunnelKind::Dynamic,
+            bind_address: Some("::1".to_owned()),
+            bind_port: 1080,
+            target_host: None,
+            target_port: None,
+            label: None,
+        };
+        assert_eq!(validate_ssh_tunnel(&dynamic), Ok(()));
+
+        // Zero bind port is rejected for every tunnel kind.
+        let mut zero_bind = local.clone();
+        zero_bind.bind_port = 0;
+        assert!(matches!(
+            validate_ssh_tunnel(&zero_bind),
+            Err(ValidationError::InvalidPort {
+                field: "tunnel_bind_port"
+            })
+        ));
+
+        // Bind addresses must be safe tokens.
+        for bind in [
+            String::new(),
+            "-oProxyCommand=sh".to_owned(),
+            "bad host".to_owned(),
+            "bad\nhost".to_owned(),
+        ] {
+            let tunnel = SshTunnel {
+                bind_address: Some(bind.clone()),
+                ..local.clone()
+            };
+            assert!(
+                validate_ssh_tunnel(&tunnel).is_err(),
+                "bind address {bind:?} must be rejected"
+            );
+        }
+
+        // Local and remote tunnels require a valid target host and non-zero port.
+        let mut missing_host = local.clone();
+        missing_host.target_host = None;
+        assert!(validate_ssh_tunnel(&missing_host).is_err());
+
+        let mut bad_host = local.clone();
+        bad_host.target_host = Some("-oProxyCommand=sh".to_owned());
+        assert!(validate_ssh_tunnel(&bad_host).is_err());
+
+        let mut missing_port = local.clone();
+        missing_port.target_port = None;
+        assert!(validate_ssh_tunnel(&missing_port).is_err());
+
+        let mut zero_target_port = local.clone();
+        zero_target_port.target_port = Some(0);
+        assert!(validate_ssh_tunnel(&zero_target_port).is_err());
+
+        let mut remote_missing_host = remote.clone();
+        remote_missing_host.target_host = None;
+        assert!(validate_ssh_tunnel(&remote_missing_host).is_err());
+
+        // Dynamic tunnels must not carry a target.
+        let mut dynamic_with_host = dynamic.clone();
+        dynamic_with_host.target_host = Some("example.com".to_owned());
+        assert!(validate_ssh_tunnel(&dynamic_with_host).is_err());
+
+        let mut dynamic_with_port = dynamic.clone();
+        dynamic_with_port.target_port = Some(80);
+        assert!(validate_ssh_tunnel(&dynamic_with_port).is_err());
     }
 
     #[test]

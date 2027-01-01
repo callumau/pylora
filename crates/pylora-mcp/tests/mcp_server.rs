@@ -259,6 +259,7 @@ fn policy_blocks_writes_and_ssh_by_default_and_enforces_scope() {
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     };
     let mut lab = prod.clone();
@@ -667,6 +668,7 @@ fn granular_allowlists_enforce_vaults_and_connections() {
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     };
     let alpha_conn = conn_from(alpha_id, "alpha", "10.9.0.1");

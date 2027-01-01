@@ -107,6 +107,7 @@ fn canary_connection(id: Uuid, folder_id: Uuid) -> ConnectionEntry {
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     }
 }

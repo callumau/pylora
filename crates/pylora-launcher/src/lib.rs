@@ -27,8 +27,9 @@ use std::sync::OnceLock;
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind,
-    TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, resolve_template,
-    validate_hostname, validate_identity_file, validate_jump_host, validate_username,
+    SshTunnel, TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, TunnelKind,
+    VariableLayers, resolve_template, validate_hostname, validate_identity_file,
+    validate_jump_host, validate_ssh_tunnel, validate_username,
 };
 
 #[cfg(unix)]
@@ -233,6 +234,25 @@ impl SshProtocolAdapter {
             init_script = Some(script);
         }
 
+        if !conn.ssh_tunnels.is_empty() {
+            for tunnel in &conn.ssh_tunnels {
+                validate_ssh_tunnel(tunnel)?;
+            }
+            args.push("-o".to_owned());
+            args.push("ExitOnForwardFailure=yes".to_owned());
+            for tunnel in &conn.ssh_tunnels {
+                append_tunnel_args(&mut args, tunnel);
+            }
+            if conn
+                .extra
+                .get("ssh_tunnel_only")
+                .and_then(serde_json::Value::as_str)
+                == Some("true")
+            {
+                args.push("-N".to_owned());
+            }
+        }
+
         let username = conn
             .username
             .as_deref()
@@ -256,6 +276,42 @@ impl SshProtocolAdapter {
             args,
             env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
         })
+    }
+}
+
+fn bracket_ipv6(address: &str) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_owned()
+    }
+}
+
+fn append_tunnel_args(args: &mut Vec<String>, tunnel: &SshTunnel) {
+    let bind = match tunnel.bind_address.as_deref() {
+        Some(address) => format!("{}:{}", bracket_ipv6(address), tunnel.bind_port),
+        None => tunnel.bind_port.to_string(),
+    };
+    match tunnel.kind {
+        TunnelKind::Local | TunnelKind::Remote => {
+            let flag = match tunnel.kind {
+                TunnelKind::Local => "-L",
+                TunnelKind::Remote => "-R",
+                TunnelKind::Dynamic => unreachable!(),
+            };
+            let target_host = tunnel
+                .target_host
+                .as_deref()
+                .map(bracket_ipv6)
+                .unwrap_or_default();
+            let target_port = tunnel.target_port.unwrap_or_default();
+            args.push(flag.to_owned());
+            args.push(format!("{bind}:{target_host}:{target_port}"));
+        }
+        TunnelKind::Dynamic => {
+            args.push("-D".to_owned());
+            args.push(bind);
+        }
     }
 }
 
@@ -631,8 +687,136 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn builds_ssh_argv_with_local_remote_and_dynamic_tunnels() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.ssh_tunnels = vec![
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Local,
+                bind_address: Some("127.0.0.1".to_owned()),
+                bind_port: 5432,
+                target_host: Some("db.internal".to_owned()),
+                target_port: Some(5432),
+                label: None,
+            },
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Remote,
+                bind_address: None,
+                bind_port: 8080,
+                target_host: Some("web.internal".to_owned()),
+                target_port: Some(80),
+                label: None,
+            },
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Dynamic,
+                bind_address: Some("127.0.0.1".to_owned()),
+                bind_port: 1080,
+                target_host: None,
+                target_port: None,
+                label: None,
+            },
+        ];
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ExitOnForwardFailure=yes"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-L", "127.0.0.1:5432:db.internal:5432"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-R", "8080:web.internal:80"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-D", "127.0.0.1:1080"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(!spec.args.iter().any(|arg| arg == "-N"), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn brackets_ipv6_tunnel_addresses_and_supports_tunnel_only_mode() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.ssh_tunnels = vec![
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Local,
+                bind_address: Some("::1".to_owned()),
+                bind_port: 5432,
+                target_host: Some("fe80::1".to_owned()),
+                target_port: Some(5432),
+                label: None,
+            },
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Dynamic,
+                bind_address: Some("[::1]".to_owned()),
+                bind_port: 1080,
+                target_host: None,
+                target_port: None,
+                label: None,
+            },
+        ];
+        conn.extra
+            .insert("ssh_tunnel_only".to_owned(), "true".into());
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-L", "[::1]:5432:[fe80::1]:5432"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-D", "[::1]:1080"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(spec.args.iter().any(|arg| arg == "-N"), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn rejects_invalid_ssh_tunnel_before_launching() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.ssh_tunnels = vec![pylora_core::SshTunnel {
+            kind: TunnelKind::Local,
+            bind_address: None,
+            bind_port: 5432,
+            target_host: None,
+            target_port: Some(5432),
+            label: None,
+        }];
+        let error = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("invalid tunnel must be rejected");
+        assert!(matches!(error, CoreError::Validation(_)));
     }
 
     #[test]
