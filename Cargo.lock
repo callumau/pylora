@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-cli"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "base64 0.23.1",
  "ml-kem",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-core"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "secrecy",
  "serde",
@@ -2706,14 +2706,14 @@ dependencies = [
 
 [[package]]
 name = "pylora-git"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "pylora-gui"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "pylora-core",
  "pylora-git",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-launcher"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "pylora-core",
  "secrecy",
@@ -2747,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-logging"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "portable-pty",
  "serde",
@@ -2759,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-mcp"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "portable-pty",
  "pylora-core",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-secrets"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "pylora-core",
  "secrecy",
@@ -2790,7 +2790,7 @@ dependencies = [
 
 [[package]]
 name = "pylora-vault"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "argon2",
  "base64 0.23.1",
