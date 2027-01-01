@@ -17,6 +17,7 @@
 //!   snapshot of the state it just changed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1778,10 +1779,11 @@ pub async fn unlock_secret_provider(
 }
 
 /// Wait up to 60 seconds for a background `op signin` to trigger and pass
-/// 1Password desktop approval. Only the exit status is inspected; stdout and
-/// stderr are discarded.
+/// 1Password desktop approval. Stdout is discarded; stderr is drained and its
+/// first non-empty line is surfaced on failure.
 fn sign_in_to_one_password() -> Result<(), String> {
     const TIMEOUT: Duration = Duration::from_secs(60);
+    const STDERR_LIMIT: u64 = 8 * 1024;
     const INTEGRATION_HINT: &str =
         "Enable 1Password → Settings → Developer → Integrate with 1Password CLI, then try again.";
     let mut cmd = Command::new("op");
@@ -1790,21 +1792,40 @@ fn sign_in_to_one_password() -> Result<(), String> {
         .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => {
             format!("The 1Password CLI ('op') is not installed. Install it and {INTEGRATION_HINT}")
         }
         _ => format!("Could not run 'op signin': {error}. {INTEGRATION_HINT}"),
     })?;
+    let stderr_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut limited = pipe.by_ref().take(STDERR_LIMIT);
+            let mut buffer = Vec::new();
+            let _ = limited.read_to_end(&mut buffer);
+            let _ = tx.send(buffer);
+        });
+        rx
+    });
     let deadline = Instant::now() + TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(format!(
-                    "1Password sign-in did not complete ({status}). {INTEGRATION_HINT}"
-                ));
+                let stderr = stderr_rx
+                    .as_ref()
+                    .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+                    .unwrap_or_default();
+                let detail = first_non_empty_stderr_line(&stderr);
+                let message = match detail {
+                    Some(detail) => {
+                        format!("1Password sign-in did not complete ({status}): {detail}")
+                    }
+                    None => format!("1Password sign-in did not complete ({status})"),
+                };
+                return Err(format!("{message}. {INTEGRATION_HINT}"));
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
@@ -1823,6 +1844,18 @@ fn sign_in_to_one_password() -> Result<(), String> {
             }
         }
     }
+}
+
+/// First non-empty trimmed stderr line, capped at 200 characters.
+fn first_non_empty_stderr_line(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= 200 {
+        return Some(line.to_owned());
+    }
+    let mut truncated: String = line.chars().take(199).collect();
+    truncated.push('…');
+    Some(truncated)
 }
 
 /// Launch one discovered host without importing it.
