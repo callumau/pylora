@@ -64,6 +64,7 @@ impl ReleaseKeyConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateInstallMode {
     InApp,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     PackageManager,
 }
 

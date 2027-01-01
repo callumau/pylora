@@ -154,15 +154,19 @@ fn main() {
             ipc::skip_update_version,
             ipc::tour_action,
         ])
-        .run(tauri::generate_context!())
+        .run(tauri_context())
         .expect("failed to run the Pylora desktop shell");
+}
+
+fn tauri_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn default_window_icon_is_valid_rgba8() {
-        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let context = super::tauri_context();
         let icon = context
             .default_window_icon()
             .expect("Tauri context must embed a default window icon");
