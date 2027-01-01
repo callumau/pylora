@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use pylora_vault::crypto::VaultMasterKey;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SERVICE: &str = "pylora-vault";
 const VMK_PREFIX: &str = "vmk-v1:";
 

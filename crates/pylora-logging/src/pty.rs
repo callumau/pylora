@@ -483,21 +483,30 @@ fn spawn_stdin_forwarder(mut pty_writer: Box<dyn Write + Send>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::path::Path;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
     use uuid::Uuid;
 
     use super::*;
+    #[cfg(unix)]
     use crate::{SessionLogStore, SessionMetadata};
 
+    #[cfg(unix)]
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     /// Minimal RAII temporary directory (no extra crates).
+    #[cfg(unix)]
     struct TempDir(std::path::PathBuf);
 
+    #[cfg(unix)]
     impl TempDir {
         fn new(label: &str) -> Self {
             let nanos = SystemTime::now()
@@ -517,16 +526,19 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(unix)]
     fn vault_id() -> Uuid {
         Uuid::from_u128(0x0bad_c0de_0bad_c0de_0bad_c0de_0bad_c0de)
     }
 
+    #[cfg(unix)]
     fn session_writer(
         temp: &TempDir,
         session_id: &str,

@@ -127,7 +127,9 @@ Usage:
                                     Import folders and connections into a vault
   pylora --help                     Show this help";
 
+#[cfg(unix)]
 const ASKPASS_SOCKET_ENV: &str = "PYLORA_ASKPASS_SOCK";
+#[cfg(unix)]
 const ASKPASS_TOKEN_ENV: &str = "PYLORA_ASKPASS_TOKEN";
 const ASKPASS_HELPER_ENV: &str = "PYLORA_ASKPASS_HELPER";
 

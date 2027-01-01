@@ -1651,6 +1651,7 @@ mod tests {
     #[test]
     fn ssh_auth_quoting_and_injection_rejection() {
         // Plain path, and a path needing Unix single-quote escaping.
+        #[cfg(not(windows))]
         let plain = GitSshAuth::new(Some(PathBuf::from("/home/u/.ssh/id_ed25519")))
             .git_ssh_command()
             .expect("plain")

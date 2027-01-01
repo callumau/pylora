@@ -13,9 +13,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(unix)]
+use pylora_core::{AuthMethod, resolve_template};
 use pylora_core::{
-    AuthMethod, ConnectionEntry, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind,
-    SecretProvider, SecretRef, VariableLayers, resolve_template,
+    ConnectionEntry, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider,
+    SecretRef, VariableLayers,
 };
 use pylora_launcher::{
     AskpassHandle, CustomProtocolAdapter, RdpProtocolAdapter, SerialProtocolAdapter,
@@ -58,6 +60,7 @@ impl McpServer {
             .check_command(&command_args.join(" "))
             .map_err(McpError::Tool)?;
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut prepared = self.prepare_ssh(&catalog, &connection)?;
         prepared.spec.args.extend(command_args);
 
@@ -124,6 +127,7 @@ impl McpServer {
             None
         };
         #[cfg(not(unix))]
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let askpass_cleanup: Option<std::path::PathBuf> = {
             if prepared.secret.is_some() {
                 return Err(McpError::Tool(
@@ -508,6 +512,7 @@ impl McpServer {
 
 struct PreparedSsh {
     spec: LaunchSpec,
+    #[cfg_attr(not(unix), allow(dead_code))]
     layers: VariableLayers,
     secret: Option<SecretString>,
 }
@@ -611,6 +616,7 @@ fn cap_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
     (text, true)
 }
 
+#[cfg(unix)]
 fn ssh_askpass_expectation(
     connection: &ConnectionEntry,
     layers: &VariableLayers,
@@ -640,6 +646,7 @@ fn ssh_askpass_expectation(
     }
 }
 
+#[cfg(unix)]
 fn insert_ssh_hardening_options(
     spec: &mut LaunchSpec,
     expectation: &pylora_launcher::AskpassExpectation,
