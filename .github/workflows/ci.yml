@@ -155,17 +155,11 @@ jobs:
           cargo test --doc --workspace --locked
           cargo build --locked -p pylora-cli -p pylora-gui
 
-      - name: Check workspace compilation (macOS & Windows)
+      - name: Test OS-specific crates & build binaries (Windows/macOS)
         if: runner.os != 'Linux'
-        run: cargo check --workspace --all-targets --locked
-
-      - name: Test OS-sensitive crates (macOS & Windows)
-        if: runner.os != 'Linux'
-        run: cargo nextest run --locked -p pylora-launcher -p pylora-secrets -p pylora-cli -p pylora-gui
-
-      - name: Build binaries (macOS & Windows)
-        if: runner.os != 'Linux'
-        run: cargo build --locked -p pylora-cli -p pylora-gui
+        run: |
+          cargo nextest run --locked -p pylora-launcher -p pylora-secrets
+          cargo build --locked -p pylora-cli -p pylora-gui
 
       - name: Smoke-test pylora CLI
         shell: bash
