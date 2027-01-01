@@ -2769,6 +2769,7 @@ dependencies = [
  "pylora-logging",
  "pylora-secrets",
  "pylora-vault",
+ "regex",
  "secrecy",
  "serde",
  "serde_json",

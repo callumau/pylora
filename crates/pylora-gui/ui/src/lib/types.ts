@@ -32,6 +32,7 @@ export interface GitRemoteTestResult {
 export type LogLayoutId = 'year-month' | 'flat'
 
 export interface VaultDto {
+  id: string
   name: string
   root: string
   branch: string

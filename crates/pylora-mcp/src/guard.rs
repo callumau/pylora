@@ -834,6 +834,35 @@ fn builtin_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
 }
 
 fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
+    let trimmed = raw_pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('/') {
+        let body = if let Some(body) = trimmed
+            .strip_prefix('/')
+            .and_then(|rest| rest.strip_suffix("/i"))
+        {
+            (!body.is_empty()).then_some(body)
+        } else if let Some(body) = trimmed
+            .strip_prefix('/')
+            .and_then(|rest| rest.strip_suffix('/'))
+        {
+            (!body.is_empty()).then_some(body)
+        } else {
+            None
+        };
+        if let Some(body) = body {
+            let Ok(regex) = regex::RegexBuilder::new(body)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+            else {
+                return false;
+            };
+            return regex.is_match(command.trim());
+        }
+    }
     let raw = raw_pattern.trim_start();
     if raw.is_empty() {
         return false;
@@ -1210,6 +1239,47 @@ mod tests {
                 guard.check_command(command)
             );
         }
+    }
+
+    #[test]
+    fn extra_allow_commands_support_regex_literals() {
+        let mut config = NetworkFilterConfig::default();
+        config.enabled_presets.clear();
+        config
+            .extra_allow_commands
+            .push("/^show ip route .+/".to_owned());
+        let guard =
+            SshCommandGuard::with_network_config(SshMode::NetworkReadOnly, Vec::new(), config);
+        assert!(guard.check_command("show ip route 10.0.0.0").is_ok());
+        assert!(guard.check_command("show ip interface brief").is_err());
+        assert!(guard.check_command("show ip route").is_err());
+    }
+
+    #[test]
+    fn invalid_extra_allow_regex_fails_closed() {
+        let mut config = NetworkFilterConfig::default();
+        config.enabled_presets.clear();
+        config.extra_allow_commands.push("/[unclosed/".to_owned());
+        let guard =
+            SshCommandGuard::with_network_config(SshMode::NetworkReadOnly, Vec::new(), config);
+        assert!(guard.check_command("show version").is_err());
+        assert!(guard.check_command("[unclosed").is_err());
+    }
+
+    #[test]
+    fn extra_allow_commands_keep_prefix_and_exact_rules() {
+        let mut config = NetworkFilterConfig::default();
+        config
+            .extra_allow_commands
+            .push("custom-inspect ".to_owned());
+        config.extra_allow_commands.push("custom-exact".to_owned());
+        let guard =
+            SshCommandGuard::with_network_config(SshMode::NetworkReadOnly, Vec::new(), config);
+        assert!(guard.check_command("custom-inspect device").is_ok());
+        assert!(guard.check_command("custom-inspect").is_err());
+        assert!(guard.check_command("custom-exact").is_ok());
+        assert!(guard.check_command("custom-exact extra").is_ok());
+        assert!(guard.check_command("custom-other").is_err());
     }
 
     #[test]

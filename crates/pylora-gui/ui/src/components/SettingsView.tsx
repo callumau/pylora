@@ -19,7 +19,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
 import type {
   BuiltinFilterRuleDto,
@@ -190,18 +190,99 @@ function ThemeCard({
   )
 }
 
-function parseAllowlist(raw: string): string[] {
-  const seen = new Set<string>()
-  const values: string[] = []
-  for (const part of raw.split(/[\n,]+/)) {
-    const value = part.trim()
-    if (!value) continue
-    const key = value.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    values.push(value)
+function addUniqueTag(values: string[], raw: string): string[] {
+  const value = raw.trim()
+  if (!value) return values
+  if (values.some(existing => existing.toLowerCase() === value.toLowerCase())) return values
+  return [...values, value]
+}
+
+function TagInputField({
+  title,
+  description,
+  values,
+  placeholder,
+  onChange,
+}: {
+  title: string
+  description: string
+  values: string[]
+  placeholder: string
+  onChange: (next: string[]) => void
+}) {
+  const [draft, setDraft] = useState('')
+
+  const commit = () => {
+    const next = addUniqueTag(values, draft)
+    if (next !== values) onChange(next)
+    setDraft('')
   }
-  return values
+
+  const remove = (value: string) => {
+    onChange(values.filter(existing => existing.toLowerCase() !== value.toLowerCase()))
+  }
+
+  return (
+    <Field label={title} hint={description}>
+      <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-2 py-1.5 focus-within:border-[var(--accent-border)]">
+        {values.map(value => (
+          <span
+            key={value}
+            className="mono inline-flex max-w-full items-center gap-1 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+          >
+            <span className="truncate" title={value}>
+              {value}
+            </span>
+            <button
+              type="button"
+              aria-label={`Remove ${value}`}
+              onClick={() => remove(value)}
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        <input
+          value={draft}
+          onChange={event => setDraft(event.target.value)}
+          onBlur={() => {
+            if (draft.trim()) commit()
+          }}
+          onKeyDown={event => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              if (draft.trim()) commit()
+              return
+            }
+            if (event.key === ',') {
+              event.preventDefault()
+              if (draft.trim()) commit()
+              return
+            }
+            if (event.key === ' ') {
+              const trimmedDraft = draft.trimStart()
+              const regexOpen =
+                trimmedDraft.startsWith('/') && !trimmedDraft.slice(1).includes('/')
+              if (!regexOpen) {
+                if (draft.trim()) {
+                  event.preventDefault()
+                  commit()
+                }
+              }
+              return
+            }
+            if (event.key === 'Backspace' && draft === '' && values.length > 0) {
+              onChange(values.slice(0, -1))
+            }
+          }}
+          placeholder={values.length === 0 ? placeholder : ''}
+          className="mono min-w-[10rem] flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          spellCheck={false}
+        />
+      </div>
+    </Field>
+  )
 }
 
 function AllowlistField({
@@ -219,66 +300,138 @@ function AllowlistField({
   placeholder: string
   onChange: (next: string[]) => void
 }) {
-  const [text, setText] = useState(values.join(', '))
-  const joined = values.join(', ')
+  const [query, setQuery] = useState('')
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+
   useEffect(() => {
-    setText(joined)
-  }, [joined])
+    if (!open) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    return () => document.removeEventListener('mousedown', handlePointerDown)
+  }, [open])
+
+  const isSelected = (value: string) =>
+    values.some(existing => existing.toLowerCase() === value.toLowerCase())
+
+  const labelFor = (value: string) =>
+    options.find(option => option.value.toLowerCase() === value.toLowerCase())?.label ?? value
 
   const toggle = (value: string) => {
-    const present = values.some(existing => existing.toLowerCase() === value.toLowerCase())
     onChange(
-      present
+      isSelected(value)
         ? values.filter(existing => existing.toLowerCase() !== value.toLowerCase())
         : [...values, value],
     )
   }
 
-  const commitText = () => {
-    const parsed = parseAllowlist(text)
-    setText(parsed.join(', '))
-    onChange(parsed)
+  const remove = (value: string) => {
+    onChange(values.filter(existing => existing.toLowerCase() !== value.toLowerCase()))
   }
+
+  const commitCustom = () => {
+    const raw = query.trim()
+    if (!raw) return
+    const match = options.find(
+      option =>
+        option.value.toLowerCase() === raw.toLowerCase() ||
+        option.label.toLowerCase() === raw.toLowerCase(),
+    )
+    const value = match ? match.value : raw
+    if (!isSelected(value)) onChange([...values, value])
+    setQuery('')
+  }
+
+  const needle = query.trim().toLowerCase()
+  const filteredOptions = options.filter(option =>
+    needle
+      ? option.label.toLowerCase().includes(needle) || option.value.toLowerCase().includes(needle)
+      : true,
+  )
 
   return (
     <Field label={title} hint={description}>
-      {options.length > 0 ? (
-        <div className="mb-2 flex flex-wrap gap-1.5">
-          {options.map(option => {
-            const selected = values.some(
-              value => value.toLowerCase() === option.value.toLowerCase(),
-            )
-            return (
+      <div ref={containerRef} className="relative">
+        <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-2 py-1.5 focus-within:border-[var(--accent-border)]">
+          {values.map(value => (
+            <span
+              key={value}
+              className="mono inline-flex max-w-full items-center gap-1 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+            >
+              <span className="truncate" title={labelFor(value)}>
+                {labelFor(value)}
+              </span>
               <button
-                key={option.value}
                 type="button"
-                onClick={() => toggle(option.value)}
-                className={cn(
-                  'focus-ring mono max-w-full truncate rounded-md border px-2 py-1 text-left text-[10.5px] transition-colors',
-                  selected
-                    ? 'border-[var(--accent)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
-                    : 'border-[var(--border-color)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]',
-                )}
-                title={option.label}
+                aria-label={`Remove ${labelFor(value)}`}
+                onClick={() => remove(value)}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
-                {selected ? '✓ ' : ''}
-                {option.label}
+                ×
               </button>
-            )
-          })}
+            </span>
+          ))}
+          <input
+            value={query}
+            onChange={event => {
+              setQuery(event.target.value)
+              setOpen(true)
+            }}
+            onFocus={() => setOpen(true)}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitCustom()
+              } else if (event.key === 'Escape') {
+                setOpen(false)
+              }
+            }}
+            placeholder={placeholder}
+            className="mono min-w-[10rem] flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            spellCheck={false}
+          />
         </div>
-      ) : null}
-      <input
-        value={text}
-        onChange={event => setText(event.target.value)}
-        onBlur={commitText}
-        onKeyDown={event => {
-          if (event.key === 'Enter') event.currentTarget.blur()
-        }}
-        placeholder={placeholder}
-        className={cn(inputClass, 'mono text-[11.5px]')}
-        spellCheck={false}
-      />
+        {open ? (
+          <div className="absolute z-20 mt-1 max-h-52 w-full overflow-y-auto rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] p-1 shadow-lg">
+            {filteredOptions.length > 0 ? (
+              filteredOptions.map(option => {
+                const selected = isSelected(option.value)
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => toggle(option.value)}
+                    className={cn(
+                      'focus-ring flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-[11px] transition-colors',
+                      selected
+                        ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                    title={option.label}
+                  >
+                    <span className="w-3 shrink-0 text-[var(--accent)]">
+                      {selected ? '✓' : ''}
+                    </span>
+                    <span className="truncate">{option.label}</span>
+                  </button>
+                )
+              })
+            ) : needle ? (
+              <div className="px-2 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+                Press Enter to add “{query.trim()}”
+              </div>
+            ) : (
+              <div className="px-2 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+                No options available
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
     </Field>
   )
 }
@@ -473,10 +626,6 @@ export default function SettingsView({
       .then(rules => {
         if (cancelled) return
         setMcpBuiltinFilters(rules)
-        setExpandedPresets(previous => {
-          if (previous.size > 0) return previous
-          return new Set(rules.map(rule => rule.preset))
-        })
       })
       .catch((cause: unknown) => {
         if (cancelled) return
@@ -1735,30 +1884,27 @@ export default function SettingsView({
                     </div>
 
                     <div className="mt-4 space-y-3 border-t border-[var(--border-color)]/60 pt-3">
-                      <AllowlistField
+                      <TagInputField
                         title="Extra Allowed Commands"
-                        description="Additional read-only command prefixes/exact names for Network Read-Only mode."
-                        options={[]}
+                        description="Additional read-only command prefixes, exact names, or /regex/ patterns for Network Read-Only mode. Press Enter or Space to add."
                         values={mcpSettings.network_filters.extra_allow_commands}
                         placeholder="e.g. show environment all"
                         onChange={next =>
                           updateNetworkFilters({ extra_allow_commands: next })
                         }
                       />
-                      <AllowlistField
+                      <TagInputField
                         title="Extra Allowed Pipe Filters"
                         description="Additional safe pipe filters allowed after '|' in Network Read-Only mode."
-                        options={[]}
                         values={mcpSettings.network_filters.extra_allow_pipes}
                         placeholder="e.g. grep"
                         onChange={next =>
                           updateNetworkFilters({ extra_allow_pipes: next })
                         }
                       />
-                      <AllowlistField
+                      <TagInputField
                         title="Extra Deny Patterns"
                         description="Always blocked in every mode, case-insensitive substring match."
-                        options={[]}
                         values={mcpSettings.custom_deny_patterns}
                         placeholder="e.g. secret-host, factory-reset"
                         onChange={next =>
@@ -1778,10 +1924,13 @@ export default function SettingsView({
                     <div className="mt-3 space-y-4">
                       <AllowlistField
                         title="Allowed Vaults"
-                        description="Vault UUIDs, one or more (comma or newline separated). Leave empty to allow the active vault."
-                        options={[]}
+                        description="Search and select vaults or enter vault UUIDs. Leave empty to allow the active vault."
+                        options={snapshot.vaults.map(vault => ({
+                          value: vault.id,
+                          label: vault.name,
+                        }))}
                         values={mcpSettings.allowed_vaults}
-                        placeholder="e.g. 018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f"
+                        placeholder="Search vaults or paste a UUID"
                         onChange={next =>
                           persistMcp({ ...mcpSettings, allowed_vaults: next })
                         }

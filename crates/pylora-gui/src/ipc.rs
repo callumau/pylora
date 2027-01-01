@@ -77,6 +77,7 @@ fn lock<'a>(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultDto {
+    pub id: String,
     pub name: String,
     pub root: String,
     pub branch: String,
@@ -892,6 +893,7 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
                     (0, 0)
                 };
                 VaultDto {
+                    id: vault.id.to_string(),
                     name: vault.name.clone(),
                     root: vault.root.display().to_string(),
                     branch: vault.branch.clone(),

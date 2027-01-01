@@ -2162,6 +2162,7 @@ function snapshot(): AppSnapshot {
   const discoveredIndex = db.discovered.findIndex(host => host.id === db.selectedDiscoveredId)
   return {
     vaults: db.vaults.map<VaultDto>(row => ({
+      id: row.id,
       name: row.name,
       root: row.root,
       branch: row.branch,
