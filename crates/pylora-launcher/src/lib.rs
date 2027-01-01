@@ -771,7 +771,7 @@ mod tests {
             },
             pylora_core::SshTunnel {
                 kind: TunnelKind::Dynamic,
-                bind_address: Some("[::1]".to_owned()),
+                bind_address: Some("::1".to_owned()),
                 bind_port: 1080,
                 target_host: None,
                 target_port: None,

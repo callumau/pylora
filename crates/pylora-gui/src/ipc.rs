@@ -2788,18 +2788,22 @@ pub fn read_session_log(
     offset_lines: Option<usize>,
     max_lines: Option<usize>,
 ) -> Result<LogReadPageDto, String> {
-    let state = lock(&state)?;
-    if state.locked {
-        return Err("Cannot read session log: vault is locked — unlock it first".to_owned());
-    }
-    let store = state.log_store()?;
+    // Snapshot the active vault and log store, then release the state mutex
+    // before touching the filesystem so log I/O never blocks other commands.
+    let (vault_id, store) = {
+        let state = lock(&state)?;
+        if state.locked {
+            return Err("Cannot read session log: vault is locked — unlock it first".to_owned());
+        }
+        (state.active_vault.id, state.log_store()?)
+    };
     let options = LogReadOptions {
-        offset_lines: offset_lines.unwrap_or(0),
+        offset_lines: offset_lines.unwrap_or(0).min(100_000),
         max_lines: max_lines.unwrap_or(300).clamp(1, 1000),
         max_bytes: 512 * 1024,
     };
     let page = store
-        .read_clean_log(&session_id, &options)
+        .read_clean_log(vault_id, &session_id, &options)
         .map_err(|error| error.to_string())?;
     Ok(log_read_page_dto(page))
 }
@@ -2814,16 +2818,40 @@ pub fn search_session_logs(
     case_sensitive: Option<bool>,
     max_matches: Option<usize>,
 ) -> Result<Vec<LogSearchMatchDto>, String> {
-    let state = lock(&state)?;
-    if state.locked {
-        return Err("Cannot search session logs: vault is locked — unlock it first".to_owned());
-    }
-    let store = state.log_store()?;
+    // Snapshot the active vault and log store, then release the state mutex
+    // before searching so log scans never block other commands.
+    let (vault_id, store) = {
+        let state = lock(&state)?;
+        if state.locked {
+            return Err("Cannot search session logs: vault is locked — unlock it first".to_owned());
+        }
+        (state.active_vault.id, state.log_store()?)
+    };
+    let query = clamp_search_query(&query);
     let max_matches = max_matches.unwrap_or(100).clamp(1, 200);
     let matches = store
-        .search_clean_logs(&query, case_sensitive.unwrap_or(false), max_matches)
+        .search_clean_logs(
+            vault_id,
+            query,
+            case_sensitive.unwrap_or(false),
+            max_matches,
+        )
         .map_err(|error| error.to_string())?;
     Ok(matches.into_iter().map(log_search_match_dto).collect())
+}
+
+/// Cap a user-supplied log search query to at most 256 bytes on a UTF-8
+/// character boundary.
+fn clamp_search_query(query: &str) -> &str {
+    const MAX_QUERY_BYTES: usize = 256;
+    if query.len() <= MAX_QUERY_BYTES {
+        return query;
+    }
+    let mut end = MAX_QUERY_BYTES;
+    while end > 0 && !query.is_char_boundary(end) {
+        end -= 1;
+    }
+    &query[..end]
 }
 
 /// Discover local containers/pods/WSL distributions without failing the whole

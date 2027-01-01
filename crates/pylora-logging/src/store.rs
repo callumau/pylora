@@ -9,7 +9,7 @@
 //! code, artifact sizes); it never contains transcript bytes or secrets.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +39,9 @@ pub const LOG_TRUNCATED_MARKER: &[u8] = b"[LOG_TRUNCATED: session size limit rea
 /// Adversarial transcripts can contain a single unbounded line; capping the
 /// retained prefix keeps bounded viewers and search from exhausting memory.
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
+/// Total bytes that one clean-log search may read across all sessions.
+pub const MAX_SEARCH_SCAN_BYTES: usize = 8 * 1024 * 1024;
 
 /// Per-session writer limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -789,8 +792,9 @@ impl SessionLogStore {
 
     /// Read a bounded window of a session's clean `.log` transcript.
     ///
-    /// The session id is validated as a single safe path component and the
-    /// resolved file must stay under the store root; symlinks are rejected.
+    /// The session must belong to `vault_id`; the session id is validated as a
+    /// single safe path component and the resolved file must stay strictly
+    /// inside `<base_dir>/<vault_id>`; symlinks are rejected.
     ///
     /// # Errors
     ///
@@ -799,10 +803,11 @@ impl SessionLogStore {
     /// cannot be resolved, or fails path/symlink checks.
     pub fn read_clean_log(
         &self,
+        vault_id: Uuid,
         session_id: &str,
         opts: &LogReadOptions,
     ) -> Result<LogReadPage, LoggingError> {
-        let path = self.locate_clean_log(session_id)?;
+        let path = self.locate_clean_log(vault_id, session_id)?;
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let mut lines = Vec::new();
@@ -817,7 +822,8 @@ impl SessionLogStore {
                 }
                 break;
             }
-            let Some((raw, line_truncated)) = read_line_bounded(&mut reader, MAX_LOG_LINE_BYTES)?
+            let Some((raw, line_truncated, _)) =
+                read_line_bounded(&mut reader, MAX_LOG_LINE_BYTES)?
             else {
                 break;
             };
@@ -846,18 +852,21 @@ impl SessionLogStore {
         })
     }
 
-    /// Search clean `.log` transcripts across the store, newest session first.
+    /// Search `vault_id`'s clean `.log` transcripts, newest session first.
     ///
-    /// An empty query yields no matches. Each line is length-bounded so an
-    /// adversarial transcript cannot allocate unbounded memory. `line_number`
-    /// is 1-indexed per session.
+    /// An empty query yields no matches. Each line is length-bounded and the
+    /// total bytes scanned across all sessions are capped at
+    /// [`MAX_SEARCH_SCAN_BYTES`] so an adversarial transcript cannot allocate
+    /// unbounded memory or stall the caller. `line_number` is 1-indexed per
+    /// session.
     ///
     /// # Errors
     ///
-    /// Returns [`LoggingError::Io`] when listing the store or opening a clean
-    /// transcript fails (including symlink rejection).
+    /// Returns [`LoggingError::Io`] when listing the vault's sessions or
+    /// opening a clean transcript fails (including symlink rejection).
     pub fn search_clean_logs(
         &self,
+        vault_id: Uuid,
         query: &str,
         case_sensitive: bool,
         max_matches: usize,
@@ -866,18 +875,25 @@ impl SessionLogStore {
             return Ok(Vec::new());
         }
         let query_lower = query.to_lowercase();
-        let sessions = self.list_sessions_outside_vault(None)?;
+        let sessions = self.list_sessions(vault_id)?;
         let mut matches = Vec::new();
+        let mut scanned_bytes = 0usize;
 
         for summary in sessions {
+            if scanned_bytes >= MAX_SEARCH_SCAN_BYTES {
+                break;
+            }
             let Some(clean_path) = summary.clean_path.as_deref() else {
                 continue;
             };
-            let path = self.verify_store_file(clean_path)?;
+            let path = self.verify_store_file(vault_id, clean_path)?;
             let file = File::open(path)?;
-            let mut reader = BufReader::new(file);
+            let remaining = MAX_SEARCH_SCAN_BYTES - scanned_bytes;
+            let mut reader = BufReader::new(file.take(remaining as u64));
             let mut line_number = 0usize;
-            while let Some((raw, _)) = read_line_bounded(&mut reader, MAX_LOG_LINE_BYTES)? {
+            while let Some((raw, _, consumed)) = read_line_bounded(&mut reader, MAX_LOG_LINE_BYTES)?
+            {
+                scanned_bytes = scanned_bytes.saturating_add(consumed);
                 line_number += 1;
                 let line = String::from_utf8_lossy(&raw).into_owned();
                 let is_match = if case_sensitive {
@@ -901,10 +917,10 @@ impl SessionLogStore {
         Ok(matches)
     }
 
-    /// Resolve one session's clean `.log` through the validated store listing.
-    fn locate_clean_log(&self, session_id: &str) -> Result<PathBuf, LoggingError> {
+    /// Resolve one session's clean `.log` through the validated vault listing.
+    fn locate_clean_log(&self, vault_id: Uuid, session_id: &str) -> Result<PathBuf, LoggingError> {
         validate_session_id(session_id)?;
-        let sessions = self.list_sessions_outside_vault(None)?;
+        let sessions = self.list_sessions(vault_id)?;
         let summary = sessions
             .into_iter()
             .find(|summary| summary.session_id == session_id)
@@ -920,18 +936,20 @@ impl SessionLogStore {
                 format!("session has no clean log: {session_id}"),
             ))
         })?;
-        self.verify_store_file(&clean_path)
+        self.verify_store_file(vault_id, &clean_path)
     }
 
-    /// Reject symlinks and ensure `path` canonicalises inside the store root.
-    fn verify_store_file(&self, path: &Path) -> Result<PathBuf, LoggingError> {
+    /// Reject symlinks and ensure `path` canonicalises strictly inside the
+    /// vault's own log directory (`<base_dir>/<vault_id>`).
+    fn verify_store_file(&self, vault_id: Uuid, path: &Path) -> Result<PathBuf, LoggingError> {
         reject_symlink(path)?;
+        let vault_dir = normalize(&self.base_dir.join(vault_id.to_string()))?;
         let base = normalize(&self.base_dir)?;
         let canonical = path.canonicalize()?;
-        if !canonical.starts_with(&base) {
+        if !canonical.starts_with(&vault_dir) || !canonical.starts_with(&base) {
             return Err(LoggingError::Io(std::io::Error::new(
                 ErrorKind::PermissionDenied,
-                format!("log path escapes store root: {}", path.display()),
+                format!("log path escapes vault log directory: {}", path.display()),
             )));
         }
         let metadata = fs::symlink_metadata(&canonical)?;
@@ -1363,10 +1381,11 @@ fn random_hex_suffix() -> String {
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
-) -> Result<Option<(Vec<u8>, bool)>, LoggingError> {
+) -> Result<Option<(Vec<u8>, bool, usize)>, LoggingError> {
     let mut line = Vec::new();
     let mut truncated = false;
     let mut saw_any = false;
+    let mut consumed_total = 0usize;
     loop {
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
@@ -1387,15 +1406,17 @@ fn read_line_bounded<R: BufRead>(
         saw_any = true;
         if let Some(position) = newline {
             reader.consume(position + 1);
+            consumed_total = consumed_total.saturating_add(position + 1);
             break;
         }
         let consumed = buffer.len();
         reader.consume(consumed);
+        consumed_total = consumed_total.saturating_add(consumed);
     }
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    Ok(Some((line, truncated)))
+    Ok(Some((line, truncated, consumed_total)))
 }
 
 /// Reject ids that are not a single safe path component.
@@ -2915,6 +2936,7 @@ mod tests {
 
         let page = store
             .read_clean_log(
+                vault_id(),
                 "paged",
                 &LogReadOptions {
                     offset_lines: 1,
@@ -2929,6 +2951,7 @@ mod tests {
 
         let tail = store
             .read_clean_log(
+                vault_id(),
                 "paged",
                 &LogReadOptions {
                     offset_lines: 4,
@@ -2959,6 +2982,7 @@ mod tests {
 
         let page = store
             .read_clean_log(
+                vault_id(),
                 "bytes",
                 &LogReadOptions {
                     offset_lines: 0,
@@ -2973,6 +2997,7 @@ mod tests {
 
         let empty = store
             .read_clean_log(
+                vault_id(),
                 "bytes",
                 &LogReadOptions {
                     offset_lines: 0,
@@ -2991,12 +3016,12 @@ mod tests {
         let (store, _vault_root) = store_and_vault(&temp);
         for bad_id in ["../escape", "nested/session", "..", "", "a\\b"] {
             assert!(matches!(
-                store.read_clean_log(bad_id, &LogReadOptions::default()),
+                store.read_clean_log(vault_id(), bad_id, &LogReadOptions::default()),
                 Err(LoggingError::InvalidSessionId(_))
             ));
         }
         assert!(matches!(
-            store.read_clean_log("missing", &LogReadOptions::default()),
+            store.read_clean_log(vault_id(), "missing", &LogReadOptions::default()),
             Err(LoggingError::Io(_))
         ));
     }
@@ -3020,7 +3045,7 @@ mod tests {
         symlink(&outside, &clean_path).expect("plant symlink");
 
         assert!(matches!(
-            store.read_clean_log("linked", &LogReadOptions::default()),
+            store.read_clean_log(vault_id(), "linked", &LogReadOptions::default()),
             Err(LoggingError::Io(_))
         ));
     }
@@ -3041,7 +3066,7 @@ mod tests {
         }
 
         let insensitive = store
-            .search_clean_logs("hello", false, 10)
+            .search_clean_logs(vault_id(), "hello", false, 10)
             .expect("insensitive search");
         assert_eq!(insensitive.len(), 3);
         assert_eq!(insensitive[0].session_id, "beta");
@@ -3054,14 +3079,14 @@ mod tests {
         assert_eq!(insensitive[2].line_number, 1);
 
         let sensitive = store
-            .search_clean_logs("hello", true, 10)
+            .search_clean_logs(vault_id(), "hello", true, 10)
             .expect("sensitive search");
         assert_eq!(sensitive.len(), 1);
         assert_eq!(sensitive[0].session_id, "beta");
         assert_eq!(sensitive[0].line_number, 1);
 
         let capped = store
-            .search_clean_logs("hello", false, 1)
+            .search_clean_logs(vault_id(), "hello", false, 1)
             .expect("capped search");
         assert_eq!(capped.len(), 1);
         assert_eq!(capped[0].session_id, "beta");
@@ -3069,16 +3094,55 @@ mod tests {
 
         assert!(
             store
-                .search_clean_logs("", false, 10)
+                .search_clean_logs(vault_id(), "", false, 10)
                 .expect("empty query")
                 .is_empty()
         );
         assert!(
             store
-                .search_clean_logs("hello", false, 0)
+                .search_clean_logs(vault_id(), "hello", false, 0)
                 .expect("zero cap")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn log_reads_and_searches_are_scoped_to_the_requested_vault() {
+        let temp = TempDir::new("vault-scope");
+        let (store, vault_root) = store_and_vault(&temp);
+        let vault_a = vault_id();
+        let vault_b = Uuid::from_u128(0xfeed_face_cafe_beef_0000_0000_0000_0001);
+
+        let mut writer = store
+            .create_session(&vault_root, vault_b, "vault-b-session", false, 80, 24)
+            .expect("create vault b session");
+        writer
+            .write_chunk(b"vault-b-secret transcript\n")
+            .expect("write");
+        writer.finish().expect("finish");
+
+        // Vault A cannot read Vault B's session by id.
+        assert!(matches!(
+            store.read_clean_log(vault_a, "vault-b-session", &LogReadOptions::default()),
+            Err(LoggingError::Io(_))
+        ));
+        let page = store
+            .read_clean_log(vault_b, "vault-b-session", &LogReadOptions::default())
+            .expect("vault b can read its own session");
+        assert_eq!(page.lines, ["vault-b-secret transcript"]);
+
+        // Vault A searches only its own logs, never Vault B's.
+        assert!(
+            store
+                .search_clean_logs(vault_a, "vault-b-secret", false, 10)
+                .expect("vault a search")
+                .is_empty()
+        );
+        let matches = store
+            .search_clean_logs(vault_b, "vault-b-secret", false, 10)
+            .expect("vault b search");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].session_id, "vault-b-session");
     }
 
     #[test]
@@ -3093,7 +3157,7 @@ mod tests {
         writer.finish().expect("finish");
 
         let matches = store
-            .search_clean_logs("needle", false, 10)
+            .search_clean_logs(vault_id(), "needle", false, 10)
             .expect("search long line");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].line_number, 1);

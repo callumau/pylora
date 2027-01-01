@@ -275,8 +275,8 @@ pub fn validate_serial_config(config: &SerialConfig) -> Result<(), ValidationErr
 /// # Errors
 ///
 /// Rejects local/remote tunnels without a valid target host or non-zero target
-/// port, dynamic tunnels that carry a target, zero bind ports, and invalid bind
-/// or target addresses.
+/// port, dynamic tunnels that carry a target, zero bind ports, non-loopback
+/// bind addresses, and invalid target addresses.
 pub fn validate_ssh_tunnel(tunnel: &SshTunnel) -> Result<(), ValidationError> {
     if tunnel.bind_port == 0 {
         return Err(ValidationError::InvalidPort {
@@ -285,6 +285,14 @@ pub fn validate_ssh_tunnel(tunnel: &SshTunnel) -> Result<(), ValidationError> {
     }
     if let Some(bind_address) = tunnel.bind_address.as_deref() {
         validate_token("tunnel_bind_address", bind_address, Some(MAX_HOSTNAME_LEN))?;
+        let loopback = matches!(bind_address, "127.0.0.1" | "::1")
+            || bind_address.eq_ignore_ascii_case("localhost");
+        if !loopback {
+            return Err(ValidationError::InvalidValue {
+                field: "tunnel_bind_address",
+                value: bind_address.to_owned(),
+            });
+        }
     }
     match tunnel.kind {
         TunnelKind::Local | TunnelKind::Remote => {
@@ -941,6 +949,37 @@ mod tests {
             };
             assert!(
                 validate_ssh_tunnel(&tunnel).is_err(),
+                "bind address {bind:?} must be rejected"
+            );
+        }
+
+        // Only loopback bind addresses are allowed; wildcard and LAN binds
+        // would expose forwarded ports from an untrusted shared vault.
+        for bind in ["localhost", "LOCALHOST"] {
+            let tunnel = SshTunnel {
+                bind_address: Some(bind.to_owned()),
+                ..local.clone()
+            };
+            assert_eq!(validate_ssh_tunnel(&tunnel), Ok(()));
+        }
+        for bind in [
+            "0.0.0.0",
+            "::",
+            "*",
+            "192.168.1.10",
+            "10.0.0.1",
+            "example.com",
+        ] {
+            let tunnel = SshTunnel {
+                bind_address: Some(bind.to_owned()),
+                ..local.clone()
+            };
+            assert_eq!(
+                validate_ssh_tunnel(&tunnel),
+                Err(ValidationError::InvalidValue {
+                    field: "tunnel_bind_address",
+                    value: bind.to_owned()
+                }),
                 "bind address {bind:?} must be rejected"
             );
         }
