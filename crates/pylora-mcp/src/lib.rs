@@ -21,9 +21,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use secrecy::{ExposeSecret, SecretString};
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
 use thiserror::Error;
-use uuid::Uuid;
 
 use pylora_core::{ConnectionEntry, CoreError, FolderEntry, VariableLayers};
 use pylora_git::{GitError, GitRepo};
@@ -719,7 +719,7 @@ pub fn env_passphrase() -> Result<Option<SecretString>, McpError> {
 fn _read_trait_marker<R: Read>() {}
 
 // Expose `ExposeSecret` for downstream CLI config construction without
-// requiring the CLI to depend on secrecy directly for passphrase handling.
+// requiring the CLI to depend on pylora-core directly for passphrase handling.
 #[allow(dead_code)]
 pub(crate) fn expose_secret(secret: &SecretString) -> &str {
     secret.expose_secret()

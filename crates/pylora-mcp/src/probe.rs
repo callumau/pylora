@@ -1,7 +1,7 @@
 //! SSH config / serial discovery and SSH algorithm probing tools.
 
+use pylora_core::Uuid;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use pylora_core::{ConnectionEntry, DeviceDiscovery, ProtocolKind, resolve_template};
 use pylora_launcher::{SshConfigDiscovery, discover_serial_ports, probe_ssh_algorithms};

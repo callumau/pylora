@@ -50,7 +50,7 @@ pub enum VaultError {
     #[error("signing failed")]
     SigningFailed,
     #[error("base64 decoding failed: {0}")]
-    Base64(#[from] base64::DecodeError),
+    Base64(#[from] pylora_core::base64::Base64DecodeError),
     #[error("filesystem error: {0}")]
     Io(String),
     #[error("local overlay root is inside the vault working tree: {}", .0.display())]

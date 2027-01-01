@@ -14,9 +14,9 @@ use ml_dsa::{
     SignatureEncoding as MlDsaSignatureEncoding, SigningKey as MlDsaSigningKey,
     Verifier as MlDsaVerifierTrait, VerifyingKey as MlDsaVerifyingKey,
 };
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use uuid::Uuid;
 
 use crate::VaultError;
 use crate::crypto::{b64_decode, b64_encode, random_array};

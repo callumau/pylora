@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::Uuid;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha3::{Digest, Sha3_256};
-use uuid::Uuid;
 
 use crate::overlay::{OverlayError, VariableLayers, resolve_template};
 use crate::validation::ValidationError;

@@ -8,8 +8,8 @@
 use std::io::ErrorKind;
 use std::process::Command;
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef};
-use secrecy::SecretString;
 
 use crate::{COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout};
 

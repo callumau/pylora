@@ -9,9 +9,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use secrecy::{ExposeSecret, SecretString};
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 #[cfg(unix)]
 use pylora_core::{AuthMethod, resolve_template};

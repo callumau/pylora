@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pylora_core::SecretString;
+use pylora_core::Uuid;
 #[cfg(unix)]
 use pylora_core::{AuthMethod, resolve_template};
 use pylora_core::{
@@ -49,12 +51,10 @@ use pylora_vault::{
     VaultCatalog, VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
     parse_import_csv, parse_import_json, to_canonical_json,
 };
-use secrecy::SecretString;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
-use secrecy::ExposeSecret;
+use pylora_core::ExposeSecret;
 
 const USAGE: &str = "\
 Pylora — Git-driven remote connection manager (headless CLI)
@@ -3581,9 +3581,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn askpass_round_trip_writes_only_the_secret() {
-        let mut server =
-            pylora_launcher::AskpassServer::new(secrecy::SecretString::from("hunter2".to_owned()))
-                .expect("server");
+        let mut server = pylora_launcher::AskpassServer::new(pylora_core::SecretString::from(
+            "hunter2".to_owned(),
+        ))
+        .expect("server");
         let socket = server.socket_path().to_path_buf();
         let token = server.token().as_str().to_owned();
 
@@ -4156,7 +4157,7 @@ mod tests {
     }
 
     fn secret_expose(secret: &SecretString) -> &str {
-        use secrecy::ExposeSecret as _;
+        use pylora_core::ExposeSecret as _;
         secret.expose_secret()
     }
 

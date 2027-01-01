@@ -17,9 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use secrecy::SecretString;
-use uuid::Uuid;
+use pylora_core::base64::{decode_standard, encode_standard};
+use pylora_core::{ExposeSecret, SecretString, Uuid};
 
 use pylora_core::{ConnectionEntry, FolderEntry, ProtocolKind, SecretRef};
 use pylora_vault::crypto::{
@@ -140,7 +139,7 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
 /// encoded leaks cannot hide behind invalid UTF-8.
 fn assert_no_plaintext_leaks(root: &Path, vault_password: &SecretString) {
     let mut needles: Vec<&str> = CANARIES.to_vec();
-    needles.push(secrecy::ExposeSecret::expose_secret(vault_password));
+    needles.push(vault_password.expose_secret());
 
     let mut files = Vec::new();
     collect_files(root, &mut files);
@@ -290,10 +289,9 @@ fn bit_flip_and_file_rename_fail_aead_authentication() -> Result<(), Box<dyn Err
 
     // A single flipped ciphertext bit must break the Poly1305 tag.
     let mut envelope: EncryptedFileEnvelope = serde_json::from_slice(&authentic)?;
-    let mut ciphertext =
-        base64::engine::general_purpose::STANDARD.decode(&envelope.ciphertext_b64)?;
+    let mut ciphertext = decode_standard(&envelope.ciphertext_b64)?;
     ciphertext[0] ^= 0x01;
-    envelope.ciphertext_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
+    envelope.ciphertext_b64 = encode_standard(&ciphertext);
     fs::write(&first_path, to_canonical_json(&envelope)?)?;
     assert!(
         matches!(

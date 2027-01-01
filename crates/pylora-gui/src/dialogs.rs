@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use secrecy::SecretString;
-use uuid::Uuid;
+use pylora_core::SecretString;
+use pylora_core::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use pylora_core::{
@@ -3318,7 +3318,7 @@ fn optional(text: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
 

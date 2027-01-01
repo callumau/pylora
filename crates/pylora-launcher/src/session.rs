@@ -28,9 +28,9 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+use pylora_core::Uuid;
 use pylora_core::{CoreError, LaunchSpec};
-use secrecy::zeroize::Zeroizing;
-use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::terminals::TerminalKind;
 #[cfg(unix)]

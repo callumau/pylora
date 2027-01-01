@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use pylora_core::Uuid;
 use pylora_core::{
     ConnectionEntry, LaunchSpec, ProtocolAdapter, ProtocolKind, SecretRef, TerminalAdapter,
     VariableLayers,
@@ -24,7 +25,6 @@ use pylora_launcher::ssh_probe::{
 };
 use pylora_launcher::wrap_with_hold_on_error;
 use pylora_launcher::{SshProtocolAdapter, TerminalKind};
-use uuid::Uuid;
 
 #[cfg(unix)]
 use std::fs;

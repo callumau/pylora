@@ -493,7 +493,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[cfg(unix)]
-    use uuid::Uuid;
+    use pylora_core::Uuid;
 
     use super::*;
     #[cfg(unix)]

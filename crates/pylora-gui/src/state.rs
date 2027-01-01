@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 
+use pylora_core::Uuid;
 use pylora_core::{
     AuthMethod, CommandTrustPolicy, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice,
     FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchContext,
@@ -20,6 +21,7 @@ use pylora_core::{
     TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, VaultManifest,
     resolve_template, resolved_command_payload, validate_serial_config,
 };
+use pylora_core::{ExposeSecret, SecretString};
 use pylora_git::{CommitSummary, GitError, GitRepo, GitSshAuth, StatusEntry};
 #[cfg(not(unix))]
 use pylora_launcher::attach_ssh_askpass;
@@ -55,9 +57,7 @@ use pylora_vault::{
     VaultRepository, export_to_csv, export_to_json, import_into_vault, parse_import_csv,
     parse_import_json, resolve_identity, resolve_identity_with_personal, sha3_256_hex,
 };
-use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::dialogs::{
@@ -11703,10 +11703,10 @@ fn display_arg(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_core::{ExposeSecret, SecretString};
     use pylora_launcher::ssh_probe::security_profiles;
     use pylora_launcher::{SshProbeResult, SshSecurityTier};
     use pylora_vault::crypto::Argon2Params;
-    use secrecy::{ExposeSecret, SecretString};
 
     fn state() -> AppState {
         let mut state = AppState::build(Vec::new(), None);

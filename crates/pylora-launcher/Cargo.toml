@@ -5,11 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zeroize.workspace = true
 pylora-core.workspace = true
-secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

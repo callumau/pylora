@@ -331,7 +331,7 @@ impl AppSettings {
             .unwrap_or("settings.json");
         let temp_path = parent.join(format!(
             ".{file_name}.{}.tmp",
-            uuid::Uuid::new_v4().simple()
+            pylora_core::Uuid::new_v4().simple()
         ));
         let write_result = (|| -> Result<(), String> {
             let mut file = open_private_new(&temp_path)
@@ -419,8 +419,8 @@ fn replace_file(temp: &Path, destination: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use pylora_core::Uuid;
     use pylora_logging::LogFolderLayout;
-    use uuid::Uuid;
 
     use super::*;
 

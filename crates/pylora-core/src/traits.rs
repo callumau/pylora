@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use secrecy::SecretString;
+use crate::SecretString;
 use thiserror::Error;
 
 use crate::model::{
@@ -37,7 +37,7 @@ pub enum CoreError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchContext {
     /// Vault that owns the connection, bound into command approval digests.
-    pub vault_id: uuid::Uuid,
+    pub vault_id: crate::Uuid,
     /// Explicitly approved vault-defined command digests.
     pub command_trust: CommandTrustApproval,
 }
@@ -45,7 +45,7 @@ pub struct LaunchContext {
 impl Default for LaunchContext {
     fn default() -> Self {
         Self {
-            vault_id: uuid::Uuid::nil(),
+            vault_id: crate::Uuid::nil(),
             command_trust: CommandTrustApproval::default(),
         }
     }
@@ -54,7 +54,7 @@ impl Default for LaunchContext {
 impl LaunchContext {
     /// Context for `vault_id` with no commands approved.
     #[must_use]
-    pub fn new(vault_id: uuid::Uuid) -> Self {
+    pub fn new(vault_id: crate::Uuid) -> Self {
         Self {
             vault_id,
             command_trust: CommandTrustApproval::new(),

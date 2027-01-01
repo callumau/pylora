@@ -11,8 +11,8 @@ use chacha20poly1305::{
     aead::{Aead, Key, KeyInit, Nonce, Payload},
 };
 use hkdf::SimpleHkdf;
+use pylora_core::Uuid;
 use sha3::Sha3_256;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::VaultError;

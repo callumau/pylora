@@ -25,9 +25,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pylora_core::CoreError;
-use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret, SecretString};
-use uuid::Uuid;
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -663,7 +663,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
 

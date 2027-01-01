@@ -6,9 +6,9 @@
 //! sealed vault file.
 
 use hkdf::SimpleHkdf;
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
 use sha3::Sha3_256;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::VaultError;

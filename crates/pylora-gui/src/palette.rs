@@ -5,7 +5,7 @@
 //! renders the palette and routes keystrokes into this state.
 
 use pylora_core::ConnectionEntry;
-use uuid::Uuid;
+use pylora_core::Uuid;
 
 use crate::state::protocol_label;
 

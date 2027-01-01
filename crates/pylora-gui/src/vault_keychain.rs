@@ -18,9 +18,9 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
 use pylora_vault::crypto::VaultMasterKey;
-use secrecy::{ExposeSecret, SecretString};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Service name every stored item is filed under.

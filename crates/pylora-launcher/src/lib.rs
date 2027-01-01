@@ -564,8 +564,8 @@ pub fn spawn_launch_spec(spec: &LaunchSpec) -> Result<Child, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_core::Uuid;
     use std::collections::BTreeMap;
-    use uuid::Uuid;
 
     fn connection(host: &str, username: Option<&str>) -> ConnectionEntry {
         ConnectionEntry {

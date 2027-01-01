@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pylora_core::Uuid;
 use pylora_logging::{LoggingError, SessionLogBuffers, SessionLogStore};
-use uuid::Uuid;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

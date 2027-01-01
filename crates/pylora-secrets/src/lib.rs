@@ -32,9 +32,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
-use secrecy::SecretString;
-use secrecy::zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 pub use bitwarden::BitwardenProvider;
 pub use composite::CompositeSecretProvider;
@@ -411,7 +411,7 @@ pub(crate) fn secret_from_stdout(stdout: Vec<u8>) -> Result<SecretString, CoreEr
 
 #[cfg(test)]
 mod tests {
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
 

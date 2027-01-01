@@ -4,7 +4,7 @@
 //! schema version. Swapping or downgrading a file at rest therefore fails
 //! authentication instead of silently decrypting under the wrong identity.
 
-use uuid::Uuid;
+use pylora_core::Uuid;
 
 use crate::VaultError;
 

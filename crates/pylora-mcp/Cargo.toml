@@ -13,11 +13,9 @@ pylora-secrets.workspace = true
 pylora-vault.workspace = true
 portable-pty = "0.9"
 regex = "1"
-secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
 zeroize.workspace = true
 
 [lints]

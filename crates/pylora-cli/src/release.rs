@@ -553,7 +553,7 @@ mod tests {
                 "pylora-cli-release-{label}-{}-{}-{}",
                 std::process::id(),
                 TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-                uuid::Uuid::new_v4().simple()
+                pylora_core::Uuid::new_v4().simple()
             ));
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
