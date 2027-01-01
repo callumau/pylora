@@ -8146,6 +8146,7 @@ impl AppState {
     /// # Errors
     ///
     /// Returns a user-facing message when a template variable is unbound.
+    #[cfg(unix)]
     fn resolved_target_host_username(
         conn: &ConnectionEntry,
         layers: &VariableLayers,

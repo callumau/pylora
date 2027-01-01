@@ -24,6 +24,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Service name every stored item is filed under.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SERVICE: &str = "pylora-vault";
 
 /// Versioned prefix marking a cached VMK handle rather than a legacy passphrase.
