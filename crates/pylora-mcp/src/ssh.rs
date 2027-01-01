@@ -218,6 +218,7 @@ impl McpServer {
         let catalog = self.load_catalog()?;
         let connection = resolve_connection_arg(&catalog, args)?.clone();
         self.check_ssh_target(&catalog, &connection)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut prepared = self.prepare_ssh(&catalog, &connection)?;
         let cols = arg_opt_u64(args, "cols")?
             .and_then(|value| u16::try_from(value).ok())
