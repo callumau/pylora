@@ -9,7 +9,7 @@
 //! code, artifact sizes); it never contains transcript bytes or secrets.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,12 @@ pub const DEFAULT_FILENAME_TEMPLATE: &str = "{timestamp}_{name}_{host}_{id}";
 pub const DEFAULT_MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
 /// Marker written once when a session reaches its byte cap.
 pub const LOG_TRUNCATED_MARKER: &[u8] = b"[LOG_TRUNCATED: session size limit reached]\n";
+
+/// Upper bound on one reader-supplied line retained in memory.
+///
+/// Adversarial transcripts can contain a single unbounded line; capping the
+/// retained prefix keeps bounded viewers and search from exhausting memory.
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 
 /// Per-session writer limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,6 +349,54 @@ pub struct SessionLogSummary {
     /// Taken from `meta.json`, or from the session artifact's modification time
     /// for legacy sessions that predate it; `None` when neither is readable.
     pub started_at_unix: Option<u64>,
+}
+
+/// Bounds for reading a window of a session's clean `.log` transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogReadOptions {
+    /// Number of leading lines to skip (0-based).
+    pub offset_lines: usize,
+    /// Maximum number of lines to return.
+    pub max_lines: usize,
+    /// Maximum total bytes of returned line content.
+    pub max_bytes: usize,
+}
+
+impl Default for LogReadOptions {
+    fn default() -> Self {
+        Self {
+            offset_lines: 0,
+            max_lines: 500,
+            max_bytes: 512 * 1024,
+        }
+    }
+}
+
+/// One bounded page of a clean session transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogReadPage {
+    /// The requested window of lines, without trailing newlines.
+    pub lines: Vec<String>,
+    /// Number of lines scanned from the start of the file, including skipped
+    /// lines and any line that did not fit within the page limits.
+    pub total_lines_scanned: usize,
+    /// True when reading stopped early (more lines remained) or a line was
+    /// length-capped.
+    pub truncated: bool,
+}
+
+/// One line matching a full-text search across clean session transcripts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogSearchMatch {
+    /// Session identifier owning the matched transcript.
+    pub session_id: String,
+    /// Connection name when recorded in session metadata; currently absent
+    /// for metadata written by this crate.
+    pub connection_name: Option<String>,
+    /// 1-indexed line number within the clean `.log` file.
+    pub line_number: usize,
+    /// Matched line content (bounded to the reader's per-line cap).
+    pub line: String,
 }
 
 /// Base directory layout for session logs (`<base>/<vault-id>/<session>`).
@@ -731,6 +785,163 @@ impl SessionLogStore {
         collect_sessions(&self.base_dir, 0, &mut sessions)?;
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
+    }
+
+    /// Read a bounded window of a session's clean `.log` transcript.
+    ///
+    /// The session id is validated as a single safe path component and the
+    /// resolved file must stay under the store root; symlinks are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::InvalidSessionId`] for an unsafe id,
+    /// [`LoggingError::Io`] when the session or clean transcript is missing,
+    /// cannot be resolved, or fails path/symlink checks.
+    pub fn read_clean_log(
+        &self,
+        session_id: &str,
+        opts: &LogReadOptions,
+    ) -> Result<LogReadPage, LoggingError> {
+        let path = self.locate_clean_log(session_id)?;
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+        let mut lines = Vec::new();
+        let mut total_lines_scanned = 0usize;
+        let mut bytes_used = 0usize;
+        let mut truncated = false;
+
+        loop {
+            if lines.len() >= opts.max_lines {
+                if !reader.fill_buf()?.is_empty() {
+                    truncated = true;
+                }
+                break;
+            }
+            let Some((raw, line_truncated)) = read_line_bounded(&mut reader, MAX_LOG_LINE_BYTES)?
+            else {
+                break;
+            };
+            let line_index = total_lines_scanned;
+            total_lines_scanned += 1;
+            if line_index < opts.offset_lines {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            if bytes_used.saturating_add(line.len()) > opts.max_bytes {
+                truncated = true;
+                break;
+            }
+            bytes_used += line.len();
+            lines.push(line);
+            if line_truncated {
+                truncated = true;
+                break;
+            }
+        }
+
+        Ok(LogReadPage {
+            lines,
+            total_lines_scanned,
+            truncated,
+        })
+    }
+
+    /// Search clean `.log` transcripts across the store, newest session first.
+    ///
+    /// An empty query yields no matches. Each line is length-bounded so an
+    /// adversarial transcript cannot allocate unbounded memory. `line_number`
+    /// is 1-indexed per session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::Io`] when listing the store or opening a clean
+    /// transcript fails (including symlink rejection).
+    pub fn search_clean_logs(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        max_matches: usize,
+    ) -> Result<Vec<LogSearchMatch>, LoggingError> {
+        if query.is_empty() || max_matches == 0 {
+            return Ok(Vec::new());
+        }
+        let query_lower = query.to_lowercase();
+        let sessions = self.list_sessions_outside_vault(None)?;
+        let mut matches = Vec::new();
+
+        for summary in sessions {
+            let Some(clean_path) = summary.clean_path.as_deref() else {
+                continue;
+            };
+            let path = self.verify_store_file(clean_path)?;
+            let file = File::open(path)?;
+            let mut reader = BufReader::new(file);
+            let mut line_number = 0usize;
+            while let Some((raw, _)) = read_line_bounded(&mut reader, MAX_LOG_LINE_BYTES)? {
+                line_number += 1;
+                let line = String::from_utf8_lossy(&raw).into_owned();
+                let is_match = if case_sensitive {
+                    line.contains(query)
+                } else {
+                    line.to_lowercase().contains(&query_lower)
+                };
+                if is_match {
+                    matches.push(LogSearchMatch {
+                        session_id: summary.session_id.clone(),
+                        connection_name: None,
+                        line_number,
+                        line,
+                    });
+                    if matches.len() >= max_matches {
+                        return Ok(matches);
+                    }
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Resolve one session's clean `.log` through the validated store listing.
+    fn locate_clean_log(&self, session_id: &str) -> Result<PathBuf, LoggingError> {
+        validate_session_id(session_id)?;
+        let sessions = self.list_sessions_outside_vault(None)?;
+        let summary = sessions
+            .into_iter()
+            .find(|summary| summary.session_id == session_id)
+            .ok_or_else(|| {
+                LoggingError::Io(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("session log not found: {session_id}"),
+                ))
+            })?;
+        let clean_path = summary.clean_path.ok_or_else(|| {
+            LoggingError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("session has no clean log: {session_id}"),
+            ))
+        })?;
+        self.verify_store_file(&clean_path)
+    }
+
+    /// Reject symlinks and ensure `path` canonicalises inside the store root.
+    fn verify_store_file(&self, path: &Path) -> Result<PathBuf, LoggingError> {
+        reject_symlink(path)?;
+        let base = normalize(&self.base_dir)?;
+        let canonical = path.canonicalize()?;
+        if !canonical.starts_with(&base) {
+            return Err(LoggingError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("log path escapes store root: {}", path.display()),
+            )));
+        }
+        let metadata = fs::symlink_metadata(&canonical)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(LoggingError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("log path is not a regular file: {}", path.display()),
+            )));
+        }
+        Ok(canonical)
     }
 }
 
@@ -1143,6 +1354,48 @@ fn session_artifacts_exist(dir: &Path, session_id: &str) -> bool {
 fn random_hex_suffix() -> String {
     let bytes = Uuid::new_v4().into_bytes();
     format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
+}
+
+/// Read one line while retaining at most `max_bytes` of its content.
+///
+/// Returns `Ok(None)` at end of file, otherwise the line bytes (without the
+/// terminating newline and optional `\r`) and whether the line was capped.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, bool)>, LoggingError> {
+    let mut line = Vec::new();
+    let mut truncated = false;
+    let mut saw_any = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = buffer.iter().position(|&byte| byte == b'\n');
+        let chunk_len = newline.unwrap_or(buffer.len());
+        let remaining = max_bytes.saturating_sub(line.len());
+        if chunk_len > remaining {
+            line.extend_from_slice(&buffer[..remaining]);
+            truncated = true;
+        } else {
+            line.extend_from_slice(&buffer[..chunk_len]);
+        }
+        saw_any = true;
+        if let Some(position) = newline {
+            reader.consume(position + 1);
+            break;
+        }
+        let consumed = buffer.len();
+        reader.consume(consumed);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some((line, truncated)))
 }
 
 /// Reject ids that are not a single safe path component.
@@ -2646,5 +2899,206 @@ mod tests {
             store.list_sessions(vault_id()),
             Err(LoggingError::Io(_))
         ));
+    }
+
+    #[test]
+    fn read_clean_log_paginates_with_offset_limit_and_truncation() {
+        let temp = TempDir::new("read-paginate");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "paged", false, 80, 24)
+            .expect("create session");
+        writer
+            .write_chunk(b"one\ntwo\nthree\nfour\nfive\nsix\n")
+            .expect("write");
+        writer.finish().expect("finish");
+
+        let page = store
+            .read_clean_log(
+                "paged",
+                &LogReadOptions {
+                    offset_lines: 1,
+                    max_lines: 2,
+                    max_bytes: 1024,
+                },
+            )
+            .expect("read page");
+        assert_eq!(page.lines, ["two", "three"]);
+        assert_eq!(page.total_lines_scanned, 3);
+        assert!(page.truncated);
+
+        let tail = store
+            .read_clean_log(
+                "paged",
+                &LogReadOptions {
+                    offset_lines: 4,
+                    max_lines: 2,
+                    max_bytes: 1024,
+                },
+            )
+            .expect("read tail");
+        assert_eq!(tail.lines, ["five", "six"]);
+        assert_eq!(tail.total_lines_scanned, 6);
+        assert!(!tail.truncated);
+
+        let defaults = LogReadOptions::default();
+        assert_eq!(defaults.offset_lines, 0);
+        assert_eq!(defaults.max_lines, 500);
+        assert_eq!(defaults.max_bytes, 512 * 1024);
+    }
+
+    #[test]
+    fn read_clean_log_respects_max_bytes() {
+        let temp = TempDir::new("read-bytes");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "bytes", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"alpha\nbeta\ngamma\n").expect("write");
+        writer.finish().expect("finish");
+
+        let page = store
+            .read_clean_log(
+                "bytes",
+                &LogReadOptions {
+                    offset_lines: 0,
+                    max_lines: 10,
+                    max_bytes: 9,
+                },
+            )
+            .expect("read page");
+        assert_eq!(page.lines, ["alpha", "beta"]);
+        assert_eq!(page.total_lines_scanned, 3);
+        assert!(page.truncated);
+
+        let empty = store
+            .read_clean_log(
+                "bytes",
+                &LogReadOptions {
+                    offset_lines: 0,
+                    max_lines: 10,
+                    max_bytes: 0,
+                },
+            )
+            .expect("zero byte page");
+        assert!(empty.lines.is_empty());
+        assert!(empty.truncated);
+    }
+
+    #[test]
+    fn read_clean_log_rejects_path_traversal_session_ids() {
+        let temp = TempDir::new("read-traversal");
+        let (store, _vault_root) = store_and_vault(&temp);
+        for bad_id in ["../escape", "nested/session", "..", "", "a\\b"] {
+            assert!(matches!(
+                store.read_clean_log(bad_id, &LogReadOptions::default()),
+                Err(LoggingError::InvalidSessionId(_))
+            ));
+        }
+        assert!(matches!(
+            store.read_clean_log("missing", &LogReadOptions::default()),
+            Err(LoggingError::Io(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_clean_log_rejects_symlinked_clean_log() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("read-symlink");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "linked", false, 80, 24)
+            .expect("create session");
+        writer.write_chunk(b"hello\n").expect("write");
+        let paths = writer.finish().expect("finish");
+        let clean_path = paths.clean_path.expect("clean path");
+        fs::remove_file(&clean_path).expect("remove clean log");
+        let outside = temp.path().join("outside.log");
+        fs::write(&outside, b"outside\n").expect("write outside");
+        symlink(&outside, &clean_path).expect("plant symlink");
+
+        assert!(matches!(
+            store.read_clean_log("linked", &LogReadOptions::default()),
+            Err(LoggingError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn search_clean_logs_handles_case_order_and_match_cap() {
+        let temp = TempDir::new("search");
+        let (store, vault_root) = store_and_vault(&temp);
+        for (session_id, content) in [
+            ("alpha", "Hello World\nsecond line\n"),
+            ("beta", "hello again\nHELLO\n"),
+        ] {
+            let mut writer = store
+                .create_session(&vault_root, vault_id(), session_id, false, 80, 24)
+                .expect("create session");
+            writer.write_chunk(content.as_bytes()).expect("write");
+            writer.finish().expect("finish");
+        }
+
+        let insensitive = store
+            .search_clean_logs("hello", false, 10)
+            .expect("insensitive search");
+        assert_eq!(insensitive.len(), 3);
+        assert_eq!(insensitive[0].session_id, "beta");
+        assert_eq!(insensitive[0].line_number, 1);
+        assert_eq!(insensitive[0].line, "hello again");
+        assert_eq!(insensitive[0].connection_name, None);
+        assert_eq!(insensitive[1].session_id, "beta");
+        assert_eq!(insensitive[1].line_number, 2);
+        assert_eq!(insensitive[2].session_id, "alpha");
+        assert_eq!(insensitive[2].line_number, 1);
+
+        let sensitive = store
+            .search_clean_logs("hello", true, 10)
+            .expect("sensitive search");
+        assert_eq!(sensitive.len(), 1);
+        assert_eq!(sensitive[0].session_id, "beta");
+        assert_eq!(sensitive[0].line_number, 1);
+
+        let capped = store
+            .search_clean_logs("hello", false, 1)
+            .expect("capped search");
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].session_id, "beta");
+        assert_eq!(capped[0].line_number, 1);
+
+        assert!(
+            store
+                .search_clean_logs("", false, 10)
+                .expect("empty query")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_clean_logs("hello", false, 0)
+                .expect("zero cap")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_clean_logs_bounds_adversarial_line_length() {
+        let temp = TempDir::new("search-long-line");
+        let (store, vault_root) = store_and_vault(&temp);
+        let mut writer = store
+            .create_session(&vault_root, vault_id(), "long", false, 80, 24)
+            .expect("create session");
+        let long_line = format!("needle {} tail\n", "x".repeat(MAX_LOG_LINE_BYTES * 2));
+        writer.write_chunk(long_line.as_bytes()).expect("write");
+        writer.finish().expect("finish");
+
+        let matches = store
+            .search_clean_logs("needle", false, 10)
+            .expect("search long line");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line_number, 1);
+        assert!(matches[0].line.len() <= MAX_LOG_LINE_BYTES);
+        assert!(matches[0].line.starts_with("needle "));
+        assert!(!matches[0].line.contains("tail"));
     }
 }
