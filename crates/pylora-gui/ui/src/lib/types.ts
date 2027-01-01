@@ -369,6 +369,8 @@ export interface UpdateAvailableDto {
   sizeBytes: number
   sha3256: string
   skipped: boolean
+  coolingDown: boolean
+  eligibleAt: number | null
   canInstallInApp: boolean
   changelog: ChangelogEntryDto[]
 }
@@ -415,6 +417,10 @@ export interface SettingsDto {
   appVersion: string
   /** Whether startup update checks are enabled. */
   autoCheckUpdates: boolean
+  /** Whether failed automatic update checks record a notification. */
+  notifyUpdateFailures: boolean
+  /** Hours to wait after a release is published before prompting. */
+  updateDelayHours: number
   /** `stable` or `prerelease`. */
   updateChannel: UpdateChannelId
   /** Version the user chose to skip, if any. */
@@ -595,6 +601,8 @@ export interface SettingsPatchInput {
   autoLockMins?: number
   locale?: string
   autoCheckUpdates?: boolean
+  notifyUpdateFailures?: boolean
+  updateDelayHours?: number
   updateChannel?: UpdateChannelId
   skippedUpdateVersion?: string | null
 }

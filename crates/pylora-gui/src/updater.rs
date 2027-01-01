@@ -164,6 +164,8 @@ pub struct UpdateAvailableDto {
     pub size_bytes: u64,
     pub sha3_256: String,
     pub skipped: bool,
+    pub cooling_down: bool,
+    pub eligible_at: Option<u64>,
     pub can_install_in_app: bool,
     pub changelog: Vec<ChangelogEntryDto>,
 }
@@ -345,10 +347,26 @@ fn check_dto(
     }
 }
 
+/// Compute whether a verified release is still inside the supply-chain soak
+/// period, returning `(cooling_down, eligible_at)`.
+fn update_cooldown(published_at: u64, delay_hours: u32, now: u64) -> (bool, Option<u64>) {
+    let delay_secs = u64::from(delay_hours) * 3600;
+    if delay_secs == 0 {
+        return (false, None);
+    }
+    let eligible_at = published_at.saturating_add(delay_secs);
+    if eligible_at > now {
+        (true, Some(eligible_at))
+    } else {
+        (false, None)
+    }
+}
+
 /// Check the configured release channel and verify its signed manifest.
 pub async fn check_for_updates(
     channel: UpdateChannel,
     skipped_version: Option<&str>,
+    delay_hours: u32,
 ) -> (UpdateCheckDto, Option<PendingVerifiedUpdate>) {
     let install_mode = detect_install_mode();
     let config = match ReleaseKeyConfig::load() {
@@ -391,7 +409,15 @@ pub async fn check_for_updates(
 
     let manifest_bytes = match fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES).await {
         Ok(bytes) => bytes,
-        Err(error) => return (check_dto("error", install_mode, error, None), None),
+        Err(error) => {
+            let message = if manifest_url.ends_with("update-manifest.json") && error.contains("404")
+            {
+                "No published update manifest found for this channel (HTTP 404). If only pre-releases exist, switch the update channel to Pre-release.".to_owned()
+            } else {
+                error
+            };
+            return (check_dto("error", install_mode, message, None), None);
+        }
     };
     let sig_bytes = match fetch_bounded(&client, &sig_url, MAX_SIG_BYTES).await {
         Ok(bytes) => bytes,
@@ -542,6 +568,8 @@ pub async fn check_for_updates(
             .as_deref()
             .is_some_and(|signature| !signature.trim().is_empty());
 
+    let (cooling_down, eligible_at) =
+        update_cooldown(manifest.published_at, delay_hours, now_unix());
     let dto = UpdateAvailableDto {
         version: manifest.version.clone(),
         channel: channel_str(manifest.channel).to_owned(),
@@ -552,6 +580,8 @@ pub async fn check_for_updates(
         size_bytes: artifact.size_bytes,
         sha3_256: artifact.sha3_256.clone(),
         skipped,
+        cooling_down,
+        eligible_at,
         can_install_in_app,
         changelog,
     };
@@ -783,6 +813,26 @@ mod tests {
             UpdateChannel::Prerelease,
             UpdateChannel::Prerelease
         ));
+    }
+
+    #[test]
+    fn update_cooldown_respects_delay_window() {
+        let published_at = 1_700_000_000;
+        let delay_hours = 24;
+        let delay_secs = 24 * 3600;
+
+        let (cooling, eligible) = update_cooldown(published_at, delay_hours, published_at + 3600);
+        assert!(cooling);
+        assert_eq!(eligible, Some(published_at + delay_secs));
+
+        let (cooling, eligible) =
+            update_cooldown(published_at, delay_hours, published_at + delay_secs);
+        assert!(!cooling);
+        assert_eq!(eligible, None);
+
+        let (cooling, eligible) = update_cooldown(published_at, 0, published_at);
+        assert!(!cooling);
+        assert_eq!(eligible, None);
     }
 
     #[test]

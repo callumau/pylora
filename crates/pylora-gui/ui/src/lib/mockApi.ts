@@ -747,6 +747,8 @@ interface MockDb {
   locale: string
   appVersion: string
   autoCheckUpdates: boolean
+  notifyUpdateFailures: boolean
+  updateDelayHours: number
   updateChannel: UpdateChannelId
   skippedUpdateVersion: string | null
   mcpSettings: McpSettingsDto
@@ -1354,6 +1356,8 @@ function initialDb(): MockDb {
     locale: 'en',
     appVersion: '0.1.5',
     autoCheckUpdates: true,
+    notifyUpdateFailures: true,
+    updateDelayHours: 24,
     updateChannel: 'stable',
     skippedUpdateVersion: null,
     mcpSettings: {
@@ -2098,6 +2102,8 @@ function settingsDto(): SettingsDto {
     locale: db.locale,
     appVersion: db.appVersion,
     autoCheckUpdates: db.autoCheckUpdates,
+    notifyUpdateFailures: db.notifyUpdateFailures,
+    updateDelayHours: db.updateDelayHours,
     updateChannel: db.updateChannel,
     skippedUpdateVersion: db.skippedUpdateVersion,
   }
@@ -4031,6 +4037,12 @@ export async function mockInvoke(
       }
       if (patch.autoCheckUpdates !== undefined) {
         db.autoCheckUpdates = patch.autoCheckUpdates
+      }
+      if (patch.notifyUpdateFailures !== undefined) {
+        db.notifyUpdateFailures = patch.notifyUpdateFailures
+      }
+      if (patch.updateDelayHours !== undefined) {
+        db.updateDelayHours = Math.max(0, Math.round(patch.updateDelayHours))
       }
       if (patch.updateChannel !== undefined) {
         const channel = patch.updateChannel.trim().toLowerCase()

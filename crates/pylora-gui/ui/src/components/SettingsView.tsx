@@ -30,7 +30,7 @@ import type {
   UpdateChannelId,
   VaultRecipientDto,
 } from '@/lib/types'
-import { cn, formatIsoTimestamp, toneClass, toneDotClass } from '@/lib/utils'
+import { cn, formatIsoTimestamp, formatTimestamp, toneClass, toneDotClass } from '@/lib/utils'
 import { SUPPORTED_LOCALES, useI18n } from '@/i18n'
 import { useWorkspace, type SettingsSectionId } from '@/lib/workspace'
 import {
@@ -1465,6 +1465,9 @@ export default function SettingsView({
                               <Badge tone="accent">
                                 Update v{updateState.available.version.replace(/^v/, '')} available
                               </Badge>
+                              {updateState.available.coolingDown ? (
+                                <Badge tone="amber">Cooling down</Badge>
+                              ) : null}
                               {updateState.available.skipped ? (
                                 <Badge tone="amber">Skipped</Badge>
                               ) : null}
@@ -1472,6 +1475,11 @@ export default function SettingsView({
                             <p className="mt-1 text-[11.5px] leading-snug text-[var(--text-muted)]">
                               {updateState.message}
                             </p>
+                            {updateState.available.coolingDown && updateState.available.eligibleAt !== null ? (
+                              <p className="mt-1 text-[11px] leading-snug text-[var(--amber)]">
+                                Eligible to prompt on {formatTimestamp(updateState.available.eligibleAt)} after the supply-chain soak period.
+                              </p>
+                            ) : null}
                           </div>
                           <Button
                             variant="primary"
@@ -1521,6 +1529,33 @@ export default function SettingsView({
                       checked={settings.autoCheckUpdates}
                       onCheckedChange={value => patchSettings({ autoCheckUpdates: value })}
                       label="Check for updates automatically"
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    title="Notify on update check failure"
+                    description="Record a notification when an automatic update check fails, at most once every 24 hours."
+                  >
+                    <Switch
+                      checked={settings.notifyUpdateFailures}
+                      onCheckedChange={value => patchSettings({ notifyUpdateFailures: value })}
+                      label="Notify on update check failure"
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    title="Supply-chain update delay"
+                    description="Wait before prompting to install new releases so compromised builds can be yanked during the soak period."
+                  >
+                    <Select
+                      value={String(settings.updateDelayHours)}
+                      onValueChange={value => patchSettings({ updateDelayHours: Number(value) })}
+                      ariaLabel="Supply-chain update delay"
+                      className="w-[180px]"
+                      options={[
+                        { value: '0', label: 'Off (immediate)' },
+                        { value: '24', label: '24 hours (Recommended)' },
+                        { value: '72', label: '3 days' },
+                        { value: '168', label: '7 days' },
+                      ]}
                     />
                   </SettingRow>
                   <SettingRow

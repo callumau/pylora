@@ -513,8 +513,33 @@ export default function App() {
     autoUpdateCheckedRef.current = true
     if (!snapshot.settings.autoCheckUpdates) return
     void checkForUpdates({ silent: true }).then(result => {
-      if (!result || result.status !== 'available' || !result.available) return
-      if (result.available.skipped) return
+      if (!result) return
+      if (result.status === 'error') {
+        if (!snapshot.settings.notifyUpdateFailures) return
+        const key = 'pylora.lastUpdateFailureNoticeAt'
+        const now = Date.now()
+        let last = 0
+        try {
+          const raw = window.localStorage.getItem(key)
+          if (raw !== null) last = Number.parseInt(raw, 10) || 0
+        } catch {
+          last = 0
+        }
+        if (last > 0 && now - last < 86_400_000) return
+        try {
+          window.localStorage.setItem(key, String(now))
+        } catch {
+          // Storage may be unavailable; still surface the failure once.
+        }
+        const sequence = runSeq.current
+        void api
+          .recordNotification('warning', 'Update check failed', result.message)
+          .then(next => applySnapshot(next, sequence))
+          .catch(() => undefined)
+        return
+      }
+      if (result.status !== 'available' || !result.available) return
+      if (result.available.skipped || result.available.coolingDown) return
       const available = result.available
       const count = available.changelog.length
       const message = `Update v${available.version.replace(/^v/, '')} available`

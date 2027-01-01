@@ -537,6 +537,10 @@ pub struct SettingsDto {
     pub app_version: String,
     /// Whether startup update checks are enabled.
     pub auto_check_updates: bool,
+    /// Whether failed automatic update checks record a notification.
+    pub notify_update_failures: bool,
+    /// Hours to wait after a release is published before prompting.
+    pub update_delay_hours: u32,
     /// `stable` or `prerelease`.
     pub update_channel: String,
     /// Version the user chose to skip, if any.
@@ -705,6 +709,8 @@ pub struct SettingsPatchInput {
     pub auto_lock_mins: Option<u32>,
     pub locale: Option<String>,
     pub auto_check_updates: Option<bool>,
+    pub notify_update_failures: Option<bool>,
+    pub update_delay_hours: Option<u32>,
     pub update_channel: Option<String>,
     pub skipped_update_version: Option<String>,
 }
@@ -1390,6 +1396,8 @@ fn settings_dto(state: &AppState) -> SettingsDto {
         locale: state.settings.locale.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         auto_check_updates: state.settings.auto_check_updates,
+        notify_update_failures: state.settings.notify_update_failures,
+        update_delay_hours: state.settings.update_delay_hours,
         update_channel: update_channel_id(state.settings.update_channel).to_owned(),
         skipped_update_version: state.settings.skipped_update_version.clone(),
     }
@@ -2781,14 +2789,16 @@ pub fn save_mcp_settings(
 /// Check the configured release channel for a hybrid-PQC verified update.
 #[tauri::command]
 pub async fn check_for_updates(state: State<'_, SharedState>) -> Result<UpdateCheckDto, String> {
-    let (channel, skipped_version) = {
+    let (channel, skipped_version, update_delay_hours) = {
         let state = lock(&state)?;
         (
             state.settings.update_channel,
             state.settings.skipped_update_version.clone(),
+            state.settings.update_delay_hours,
         )
     };
-    let (dto, pending) = run_update_check(channel, skipped_version.as_deref()).await;
+    let (dto, pending) =
+        run_update_check(channel, skipped_version.as_deref(), update_delay_hours).await;
     let mut state = lock(&state)?;
     state.pending_update = pending;
     Ok(dto)
@@ -3157,6 +3167,30 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
                 "Automatic update checks disabled".to_owned()
             },
         );
+    }
+    if let Some(enabled) = patch.notify_update_failures
+        && state.settings.notify_update_failures != enabled
+    {
+        state.settings.notify_update_failures = enabled;
+        persist_settings_patch(
+            state,
+            if enabled {
+                "Update failure notifications enabled".to_owned()
+            } else {
+                "Update failure notifications disabled".to_owned()
+            },
+        );
+    }
+    if let Some(hours) = patch.update_delay_hours
+        && state.settings.update_delay_hours != hours
+    {
+        state.settings.update_delay_hours = hours;
+        let message = if hours == 0 {
+            "Supply-chain update delay disabled".to_owned()
+        } else {
+            format!("Supply-chain update delay: {hours} hours")
+        };
+        persist_settings_patch(state, message);
     }
     if let Some(channel) = patch.update_channel {
         let channel = parse_update_channel(&channel)?;

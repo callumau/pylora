@@ -46,6 +46,14 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_notify_update_failures() -> bool {
+    true
+}
+
+fn default_update_delay_hours() -> u32 {
+    24
+}
+
 /// How a vault is kept in sync with its Git remote.
 ///
 /// The type now lives in `pylora-core` ([`pylora_core::GitSyncMode`]) and
@@ -211,6 +219,12 @@ pub struct AppSettings {
     /// Whether to check for updates automatically on startup.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// Whether failed automatic update checks record a notification.
+    #[serde(default = "default_notify_update_failures")]
+    pub notify_update_failures: bool,
+    /// Hours to wait after a release is published before prompting to install.
+    #[serde(default = "default_update_delay_hours")]
+    pub update_delay_hours: u32,
     /// Release channel checked for updates (`stable` by default).
     #[serde(default)]
     pub update_channel: UpdateChannel,
@@ -232,6 +246,8 @@ impl Default for AppSettings {
             auto_lock_mins: default_auto_lock_mins(),
             locale: default_locale(),
             auto_check_updates: default_auto_check_updates(),
+            notify_update_failures: default_notify_update_failures(),
+            update_delay_hours: default_update_delay_hours(),
             update_channel: UpdateChannel::default(),
             skipped_update_version: None,
         }
@@ -459,6 +475,8 @@ mod tests {
             auto_lock_mins: 30,
             locale: "fr".to_owned(),
             auto_check_updates: false,
+            notify_update_failures: false,
+            update_delay_hours: 72,
             update_channel: UpdateChannel::Prerelease,
             skipped_update_version: Some("0.1.5".to_owned()),
             appearance: AppearanceSettings {
@@ -541,6 +559,8 @@ mod tests {
         assert_eq!(settings.git_auto_pull_mins, 5);
         assert_eq!(settings.auto_lock_mins, 15);
         assert_eq!(settings.locale, "en");
+        assert!(settings.notify_update_failures);
+        assert_eq!(settings.update_delay_hours, 24);
     }
 
     #[test]
