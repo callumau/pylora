@@ -106,12 +106,13 @@ impl From<&BuiltinFilterRule> for BuiltinFilterRuleView {
 }
 
 /// Built-in vendor preset identifiers, all enabled by default.
-pub const BUILTIN_PRESET_IDS: [&str; 6] = [
+pub const BUILTIN_PRESET_IDS: [&str; 7] = [
     "cisco_arista",
     "huawei_h3c",
     "juniper_junos",
     "mikrotik_routeros",
     "fortios_panos",
+    "linux-read-only",
     "network_pipes",
 ];
 
@@ -312,27 +313,123 @@ static BUILTIN_FILTERS: &[BuiltinFilterRule] = &[
         kind: BuiltinFilterKind::AllowCommand,
         description: "Traceroute target",
     },
-    // FortiOS / Palo Alto PAN-OS
+    // FortiOS / FortiGate / Palo Alto PAN-OS / pfSense / OPNsense / Cisco ASA
     BuiltinFilterRule {
         id: "fortios_panos.get",
         preset: "fortios_panos",
-        vendor_label: "FortiOS / Palo Alto PAN-OS",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
         pattern: "get ",
         kind: BuiltinFilterKind::AllowCommand,
-        description: "Get operational status",
+        description: "Get operational status (get system status, ...)",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_system",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show system",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only show system diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_system_args",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show system ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only show system diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_router",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show router",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only show router diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_router_args",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show router ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only show router diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_firewall",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show firewall",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only show firewall diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_firewall_args",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show firewall ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only show firewall diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_interface",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show interface",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "PAN-OS/ASA show interface diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_interface_args",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show interface ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "PAN-OS/ASA show interface diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_routing",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show routing",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "PAN-OS show routing diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_routing_args",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show routing ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "PAN-OS show routing diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_config",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show config",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "PAN-OS read-only running configuration",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.show_config_args",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "show config ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "PAN-OS read-only running configuration",
     },
     BuiltinFilterRule {
         id: "fortios_panos.diagnose_sys",
         preset: "fortios_panos",
-        vendor_label: "FortiOS / Palo Alto PAN-OS",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
         pattern: "diagnose sys ",
         kind: BuiltinFilterKind::AllowCommand,
-        description: "Safe diagnose sys inspection",
+        description: "Safe diagnose sys inspection (mutating verbs are always denied)",
     },
     BuiltinFilterRule {
         id: "fortios_panos.diagnose_netlink",
         preset: "fortios_panos",
-        vendor_label: "FortiOS / Palo Alto PAN-OS",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
         pattern: "diagnose netlink ",
         kind: BuiltinFilterKind::AllowCommand,
         description: "Safe diagnose netlink inspection",
@@ -340,15 +437,936 @@ static BUILTIN_FILTERS: &[BuiltinFilterRule] = &[
     BuiltinFilterRule {
         id: "fortios_panos.diagnose_hardware",
         preset: "fortios_panos",
-        vendor_label: "FortiOS / Palo Alto PAN-OS",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
         pattern: "diagnose hardware ",
         kind: BuiltinFilterKind::AllowCommand,
         description: "Safe diagnose hardware inspection",
     },
     BuiltinFilterRule {
+        id: "fortios_panos.diagnose_vpn",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "diagnose vpn ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only VPN IKE/tunnel diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.diagnose_ip",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "diagnose ip ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Read-only IP route diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_show",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -s ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfSense/OPNsense pfctl read-only show state",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_show_exact",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -s",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfSense/OPNsense pfctl show",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_sr",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -sr",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show rules",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_ss",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -ss",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show state table",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_sa",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -sa",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show all",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_si",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -si",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show information",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_st",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -st",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show tables",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_sn",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -sn",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show NAT rules",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_sd",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -sd",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show tables",
+    },
+    BuiltinFilterRule {
+        id: "fortios_panos.pfctl_sp",
+        preset: "fortios_panos",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
+        pattern: "pfctl -sp",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "pfctl show pools",
+    },
+    // Linux read-only diagnostics
+    BuiltinFilterRule {
+        id: "linux_read_only.uname",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "uname",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kernel version",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.uname_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "uname ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kernel version with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.uptime",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "uptime",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "System uptime",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.uptime_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "uptime ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "System uptime with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.hostnamectl",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "hostnamectl",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Hostname and OS information",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.hostnamectl_status",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "hostnamectl status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Hostname status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.hostnamectl_hostname",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "hostnamectl hostname",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Show current hostname",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_addr",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip addr",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "IP addresses",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_addr_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip addr ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "IP addresses with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_address",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip address",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "IP addresses",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_address_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip address ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "IP addresses with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_route",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip route",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Routing table",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_route_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip route ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Routing table queries",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_neigh",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip neigh",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Neighbour table",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_neigh_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip neigh ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Neighbour table with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_neighbour",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip neighbour",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Neighbour table",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_neighbour_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip neighbour ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Neighbour table with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_link",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip link",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Network links",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_link_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip link ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Network links with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_rule",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip rule",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Policy routing rules",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_rule_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip rule ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Policy routing rules with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_stats",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip -s ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "IP statistics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ip_brief",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ip -br ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Brief IP output",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ss",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ss",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Socket statistics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ss_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ss ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Socket statistics with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.netstat",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "netstat",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Network statistics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.netstat_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "netstat ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Network statistics with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.df",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "df",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Filesystem usage",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.df_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "df ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Filesystem usage with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.free",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "free",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Memory usage",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.free_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "free ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Memory usage with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.vmstat",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "vmstat",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Virtual memory statistics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.vmstat_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "vmstat ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Virtual memory statistics with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.iostat",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "iostat",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "I/O statistics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.iostat_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "iostat ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "I/O statistics with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ps",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ps",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Process list",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ps_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ps ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Process list with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.top",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "top -bn1",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Non-interactive process snapshot",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.top_spaced",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "top -b -n 1",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Non-interactive process snapshot",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.lsblk",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "lsblk",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Block devices",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.lsblk_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "lsblk ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Block devices with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.lscpu",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "lscpu",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "CPU information",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.lscpu_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "lscpu ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "CPU information with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_status",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Service status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_status_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl status ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Service status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_is_active",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl is-active",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Check active state",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_is_active_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl is-active ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Check active state",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_list_units",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl list-units",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List units",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_list_units_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl list-units ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List units with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_list_timers",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl list-timers",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List timers",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.systemctl_list_timers_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "systemctl list-timers ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List timers with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.journalctl",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "journalctl",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Journal logs",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.journalctl_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "journalctl ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Journal logs with filters",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.dmesg",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "dmesg",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kernel ring buffer",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.dmesg_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "dmesg ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kernel ring buffer with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ethtool",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ethtool",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NIC diagnostics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ethtool_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ethtool ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NIC diagnostics (write flags are denied)",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nmcli_device_status",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nmcli device status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NetworkManager device status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nmcli_device_show",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nmcli device show",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NetworkManager device details",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nmcli_device_show_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nmcli device show ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NetworkManager device details",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nmcli_connection_show",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nmcli connection show",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NetworkManager connections",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nmcli_connection_show_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nmcli connection show ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NetworkManager connections",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nmcli_general_status",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nmcli general status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NetworkManager general status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.timedatectl",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "timedatectl",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Time and timezone status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.timedatectl_status",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "timedatectl status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Time and timezone status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.timedatectl_show",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "timedatectl show",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Show time properties",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.timedatectl_timesync",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "timedatectl timesync-status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "NTP sync status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.chronyc_tracking",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "chronyc tracking",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Chrony tracking status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.chronyc_sources",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "chronyc sources",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Chrony sources",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.chronyc_sourcestats",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "chronyc sourcestats",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Chrony source statistics",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.chronyc_activity",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "chronyc activity",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Chrony activity",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.iptables_list",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "iptables -l",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List iptables rules (read-only)",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.iptables_list_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "iptables -l ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List iptables rules with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nft_list",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nft list",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List nftables rules",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.nft_list_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "nft list ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "List nftables tables/rules",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ufw_status",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ufw status",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "UFW status",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.ufw_status_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "ufw status ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "UFW status with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list configuration",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list_all",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list-all",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list all configuration",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list_all_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list-all ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list all configuration",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list_services",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list-services",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list services",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list_ports",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list-ports",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list ports",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list_zones",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list-zones",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list zones",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_list_space",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --list ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld list configuration",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.firewall_cmd_state",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "firewall-cmd --state",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "firewalld state",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.docker_ps",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "docker ps",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Docker containers",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.docker_ps_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "docker ps ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Docker containers with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.docker_logs",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "docker logs",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Docker container logs",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.docker_logs_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "docker logs ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Docker container logs",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.docker_inspect",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "docker inspect",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Docker inspect",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.docker_inspect_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "docker inspect ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Docker inspect",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.podman_ps",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "podman ps",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Podman containers",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.podman_ps_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "podman ps ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Podman containers with flags",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.podman_logs",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "podman logs",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Podman container logs",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.podman_logs_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "podman logs ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Podman container logs",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.podman_inspect",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "podman inspect",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Podman inspect",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.podman_inspect_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "podman inspect ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Podman inspect",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.kubectl_get",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "kubectl get",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kubernetes resources",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.kubectl_get_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "kubectl get ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kubernetes resources",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.kubectl_describe",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "kubectl describe",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kubernetes resource details",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.kubectl_describe_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "kubectl describe ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kubernetes resource details",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.kubectl_logs",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "kubectl logs",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kubernetes pod logs",
+    },
+    BuiltinFilterRule {
+        id: "linux_read_only.kubectl_logs_args",
+        preset: "linux-read-only",
+        vendor_label: "Linux Read-Only Diagnostics",
+        pattern: "kubectl logs ",
+        kind: BuiltinFilterKind::AllowCommand,
+        description: "Kubernetes pod logs",
+    },
+    BuiltinFilterRule {
         id: "fortios_panos.set_cli_pager_off",
         preset: "fortios_panos",
-        vendor_label: "FortiOS / Palo Alto PAN-OS",
+        vendor_label: "FortiOS / PAN-OS / pfSense / OPNsense / Cisco ASA",
         pattern: "set cli pager off",
         kind: BuiltinFilterKind::AllowCommand,
         description: "Exact: disable CLI pager without allowing arbitrary 'set' commands",
@@ -465,7 +1483,7 @@ pub fn builtin_network_filters() -> Vec<BuiltinFilterRuleView> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkFilterConfig {
-    /// Enabled built-in vendor presets (defaults to all six built-ins).
+    /// Enabled built-in vendor presets (defaults to all seven built-ins).
     pub enabled_presets: BTreeSet<String>,
     /// Specific built-in rule IDs the user turned off.
     pub disabled_builtin_ids: BTreeSet<String>,
@@ -737,12 +1755,22 @@ impl SshCommandGuard {
                 continue;
             }
             let mut stages = line.split('|');
-            let command = normalize_network_text(stages.next().unwrap_or_default());
+            let raw_command = stages.next().unwrap_or_default().trim();
+            if raw_command.contains(['\'', '"', '\\']) {
+                return Err(
+                    "blocked by SSH network-read-only guard: shell quoting/escaping characters are forbidden"
+                        .to_owned(),
+                );
+            }
+            let command = normalize_network_text(raw_command);
             if command.is_empty() || !self.network_command_allowed(&command) {
                 return Err(format!(
                     "blocked by SSH network-read-only guard: command '{}' is not on the allowlist",
                     command
                 ));
+            }
+            if let Some(reason) = network_command_denied(&command, raw_command) {
+                return Err(format!("blocked by SSH network-read-only guard: {reason}"));
             }
             for stage in stages {
                 let pipe = normalize_network_text(stage);
@@ -807,6 +1835,272 @@ fn check_control_bytes(input: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Hard deny mutations, privilege wrappers, and interactive shells even when a
+/// broad allowlist prefix (e.g. `ip link `, `diagnose sys `, `docker `) matches.
+fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
+    if matches!(command, "set cli pager off" | "set cli screen-length 0") {
+        return None;
+    }
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let raw_tokens: Vec<&str> = raw_command.split_whitespace().collect();
+    let first = tokens.first().copied().unwrap_or_default();
+
+    if first == "hostnamectl"
+        && !matches!(
+            command,
+            "hostnamectl" | "hostnamectl status" | "hostnamectl hostname"
+        )
+    {
+        return Some(format!(
+            "hostnamectl subcommand '{command}' is not permitted"
+        ));
+    }
+    if first == "timedatectl"
+        && !matches!(
+            command,
+            "timedatectl"
+                | "timedatectl status"
+                | "timedatectl show"
+                | "timedatectl timesync-status"
+        )
+    {
+        return Some(format!(
+            "timedatectl subcommand '{command}' is not permitted"
+        ));
+    }
+    if first == "chronyc"
+        && !matches!(
+            command,
+            "chronyc tracking" | "chronyc sources" | "chronyc sourcestats" | "chronyc activity"
+        )
+    {
+        return Some(format!("chronyc subcommand '{command}' is not permitted"));
+    }
+    if first == "ss" {
+        for token in &raw_tokens {
+            if token.eq_ignore_ascii_case("--kill")
+                || (token.starts_with('-') && token.trim_start_matches('-').contains('K'))
+            {
+                return Some("ss socket-kill option is not permitted".to_owned());
+            }
+        }
+    }
+    if first == "iptables" {
+        const IPTABLES_WRITE_FLAGS: &[&str] = &["-Z", "-F", "-D", "-A", "-I", "-R", "-P", "-X"];
+        const IPTABLES_WRITE_LONG: &[&str] = &[
+            "--zero",
+            "--flush",
+            "--delete",
+            "--append",
+            "--insert",
+            "--replace",
+            "--policy",
+            "--delete-chain",
+        ];
+        for token in &raw_tokens {
+            if IPTABLES_WRITE_FLAGS
+                .iter()
+                .any(|flag| token.starts_with(flag))
+                || IPTABLES_WRITE_LONG
+                    .iter()
+                    .any(|flag| token.eq_ignore_ascii_case(flag))
+            {
+                return Some(format!("iptables write option '{token}' is not permitted"));
+            }
+        }
+    }
+    if first == "journalctl" {
+        for token in &raw_tokens {
+            let lower = token.to_ascii_lowercase();
+            if lower.starts_with("--vacuum")
+                || matches!(
+                    lower.as_str(),
+                    "--rotate" | "--flush" | "--relinquish-var" | "--sync"
+                )
+            {
+                return Some(format!(
+                    "journalctl mutating option '{token}' is not permitted"
+                ));
+            }
+        }
+    }
+    if first == "pfctl" {
+        const PFCTL_SHOW_TOKENS: &[&str] =
+            &["-s", "-sr", "-ss", "-sa", "-si", "-st", "-sn", "-sd", "-sp"];
+        for token in raw_tokens.iter().skip(1) {
+            if token.starts_with('-') && !PFCTL_SHOW_TOKENS.contains(token) {
+                return Some(format!("pfctl option '{token}' is not permitted"));
+            }
+        }
+    }
+    const DENIED_FIRST: &[&str] = &[
+        "sudo",
+        "doas",
+        "su",
+        "env",
+        "command",
+        "busybox",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "awk",
+        "gawk",
+        "eval",
+        "exec",
+        "source",
+        ".",
+        "config",
+        "configure",
+        "execute",
+        "edit",
+        "set",
+        "unset",
+        "delete",
+        "purge",
+    ];
+    if DENIED_FIRST.contains(&first) {
+        return Some(format!("'{first}' is not permitted"));
+    }
+    const DENIED_TOKENS: &[&str] = &[
+        "set",
+        "unset",
+        "delete",
+        "del",
+        "add",
+        "create",
+        "modify",
+        "edit",
+        "apply",
+        "patch",
+        "update",
+        "remove",
+        "rm",
+        "rmi",
+        "prune",
+        "purge",
+        "clear",
+        "flush",
+        "reset",
+        "restart",
+        "start",
+        "stop",
+        "reload",
+        "enable",
+        "disable",
+        "mask",
+        "unmask",
+        "kill",
+        "pkill",
+        "killall",
+        "reboot",
+        "poweroff",
+        "halt",
+        "shutdown",
+        "suspend",
+        "hibernate",
+        "isolate",
+        "exec",
+        "source",
+        "eval",
+        "chmod",
+        "chown",
+        "truncate",
+        "vacuum",
+        "wipe",
+        "format",
+        "erase",
+        "save",
+        "restore",
+        "append",
+        "prepend",
+        "replace",
+        "change",
+        "rename",
+        "move",
+        "copy",
+        "ln",
+        "touch",
+        "mkdir",
+        "rmdir",
+        "mount",
+        "umount",
+        "swapon",
+        "swapoff",
+        "write",
+        "commit",
+        "rollback",
+        "activate",
+        "deactivate",
+        "connect",
+        "disconnect",
+        "destroy",
+        "scale",
+        "drain",
+        "cordon",
+        "uncordon",
+        "taint",
+        "label",
+        "annotate",
+        "failover",
+        "downgrade",
+        "upgrade",
+        "install",
+    ];
+    for token in &tokens {
+        if DENIED_TOKENS.contains(token) {
+            return Some(format!("mutating token '{token}' is not permitted"));
+        }
+        if token.starts_with("--vacuum") || token.starts_with("--rotate") {
+            return Some(format!("mutating option '{token}' is not permitted"));
+        }
+    }
+    if first == "ethtool" {
+        const ETHTOOL_WRITE_FLAGS: &[&str] = &[
+            "-s",
+            "-k",
+            "-a",
+            "-c",
+            "-g",
+            "-l",
+            "-e",
+            "-p",
+            "-r",
+            "-t",
+            "-f",
+            "--change",
+            "--reset",
+            "--flash",
+            "--identify",
+            "--set",
+            "--features",
+            "--offload",
+            "--coalesce",
+            "--eee",
+        ];
+        if tokens
+            .iter()
+            .any(|token| ETHTOOL_WRITE_FLAGS.contains(token))
+        {
+            return Some("ethtool write option is not permitted".to_owned());
+        }
+    }
+    if first == "dmesg"
+        && tokens
+            .iter()
+            .any(|token| matches!(*token, "-c" | "--clear" | "-n"))
+    {
+        return Some("dmesg buffer-clearing option is not permitted".to_owned());
+    }
+    None
 }
 
 /// Collapse whitespace and lowercase for strict network matching.
@@ -1285,7 +2579,7 @@ mod tests {
     #[test]
     fn network_filter_overrides_disable_enable_and_custom_deny_override() {
         let mut config = NetworkFilterConfig::default();
-        assert_eq!(config.enabled_presets.len(), 6);
+        assert_eq!(config.enabled_presets.len(), BUILTIN_PRESET_IDS.len());
         config
             .disabled_builtin_ids
             .insert("cisco_arista.show_prefix".to_owned());
@@ -1416,7 +2710,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_filter_catalog_has_all_six_presets_and_views() {
+    fn builtin_filter_catalog_has_all_presets_and_views() {
         let rules = builtin_network_filters();
         let presets: BTreeSet<&str> = rules.iter().map(|rule| rule.preset.as_str()).collect();
         for preset in BUILTIN_PRESET_IDS {
@@ -1437,5 +2731,240 @@ mod tests {
         assert!(json["id"].is_string());
         assert!(json["vendor_label"].is_string());
         assert!(json["kind"].is_string());
+    }
+
+    fn preset_only_guard(preset: &str) -> SshCommandGuard {
+        let mut config = NetworkFilterConfig::default();
+        config.enabled_presets.clear();
+        config.enabled_presets.insert(preset.to_owned());
+        SshCommandGuard::with_network_config(SshMode::NetworkReadOnly, Vec::new(), config)
+    }
+
+    #[test]
+    fn network_read_only_blocks_quoting_escapes_and_mutating_subcommands() {
+        let guard = preset_only_guard("linux-read-only");
+        for command in [
+            "ip link 'set' eth0 down",
+            "ip addr \"flush\" dev eth0",
+            "ip link \\set eth0 down",
+            "ss -K dst 1.2.3.4",
+            "ss --kill dst 1.2.3.4",
+            "iptables -L -Z",
+            "iptables -L -F",
+            "iptables -L --zero",
+            "iptables -L -A INPUT -j DROP",
+            "iptables -L -D INPUT",
+            "hostnamectl set-hostname evil",
+            "hostnamectl set-machine-id abc",
+            "timedatectl set-time 2020-01-01",
+            "timedatectl set-timezone UTC",
+            "journalctl --vacuum-time=1s",
+            "journalctl --rotate",
+            "journalctl --flush",
+            "journalctl --sync",
+            "journalctl --relinquish-var",
+            "chronyc makestep",
+            "chronyc add server evil",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked"
+            );
+        }
+        for command in [
+            "ss -tulpn",
+            "iptables -L -n -v",
+            "hostnamectl",
+            "hostnamectl status",
+            "hostnamectl hostname",
+            "timedatectl status",
+            "timedatectl show",
+            "timedatectl timesync-status",
+            "journalctl -u sshd -n 100",
+            "chronyc tracking",
+            "chronyc sources",
+            "chronyc sourcestats",
+            "chronyc activity",
+        ] {
+            assert!(
+                guard.check_command(command).is_ok(),
+                "{command:?} must be allowed: {:?}",
+                guard.check_command(command)
+            );
+        }
+
+        let fortigate = preset_only_guard("fortios_panos");
+        for command in [
+            "pfctl -s rules -F all",
+            "pfctl -F rules",
+            "pfctl -f rules.conf",
+            "pfctl -s rules -e",
+            "pfctl -s rules -d",
+            "pfctl -s rules -k host",
+            "pfctl -s rules -K host",
+            "pfctl -s rules -T 1",
+            "diagnose sys \"kill\" 123",
+            "config \"system\" global",
+        ] {
+            assert!(
+                fortigate.check_command(command).is_err(),
+                "{command:?} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_read_only_preset_allows_safe_diagnostics_and_blocks_writes() {
+        let guard = preset_only_guard("linux-read-only");
+        for command in [
+            "uname -a",
+            "uptime",
+            "hostnamectl status",
+            "ip addr show",
+            "ip -br link show",
+            "ip route show",
+            "ip neigh show",
+            "ip rule list",
+            "ss -tulpn",
+            "netstat -rn",
+            "df -h",
+            "free -m",
+            "vmstat 1 5",
+            "iostat -xz",
+            "ps aux",
+            "top -bn1",
+            "lsblk -f",
+            "lscpu",
+            "systemctl status sshd",
+            "systemctl is-active sshd",
+            "systemctl list-units --type=service",
+            "systemctl list-timers --all",
+            "journalctl -u sshd --since today",
+            "dmesg -T",
+            "ethtool eth0",
+            "nmcli device status",
+            "nmcli connection show",
+            "timedatectl status",
+            "chronyc tracking",
+            "iptables -L -n -v",
+            "nft list ruleset",
+            "ufw status verbose",
+            "firewall-cmd --list-all",
+            "docker ps -a",
+            "docker logs --tail 50 web",
+            "docker inspect web",
+            "podman ps",
+            "podman logs web",
+            "podman inspect web",
+            "kubectl get pods -A",
+            "kubectl describe pod web",
+            "kubectl logs deployment/web",
+            "journalctl --no-pager -n 100",
+        ] {
+            assert!(
+                guard.check_command(command).is_ok(),
+                "{command:?} must be allowed: {:?}",
+                guard.check_command(command)
+            );
+        }
+
+        for command in [
+            "sudo uptime",
+            "sudo ip addr flush dev eth0",
+            "ip addr add 10.0.0.1/24 dev eth0",
+            "ip link set eth0 down",
+            "ip route del default",
+            "ip neigh flush all",
+            "systemctl restart sshd",
+            "systemctl stop sshd",
+            "systemctl disable sshd",
+            "journalctl --vacuum-time=1d",
+            "dmesg -c",
+            "ethtool -s eth0 speed 100",
+            "ethtool -K eth0 gro off",
+            "ufw enable",
+            "iptables -F",
+            "iptables -A INPUT -j DROP",
+            "nft flush ruleset",
+            "firewall-cmd --add-port=80/tcp",
+            "nmcli connection modify eth0 ipv4.method manual",
+            "nmcli device disconnect eth0",
+            "docker run --rm alpine",
+            "docker exec web sh",
+            "docker rm -f web",
+            "podman start web",
+            "kubectl delete pod web",
+            "kubectl apply -f x.yaml",
+            "kubectl exec -it web -- sh",
+            "uname -a; rm -rf /",
+            "uname -a && reboot",
+            "ip addr show | sh",
+            "uname -a > /tmp/out",
+            "echo $(id)",
+            "sh -c 'uname -a'",
+            "bash",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn fortigate_panos_pfsense_read_only_allow_and_deny_matrix() {
+        let guard = preset_only_guard("fortios_panos");
+        for command in [
+            "get system status",
+            "get system interface physical",
+            "diagnose sys top-summary",
+            "diagnose sys session stat",
+            "diagnose sys session list",
+            "diagnose hardware deviceinfo",
+            "diagnose vpn ike list",
+            "diagnose vpn tunnel list",
+            "diagnose netlink interface list",
+            "diagnose ip route list",
+            "show system status",
+            "show router bgp summary",
+            "show firewall policy",
+            "show config running",
+            "show interface all",
+            "show routing route",
+            "pfctl -s rules",
+            "pfctl -sr",
+            "pfctl -ss",
+            "pfctl -si",
+            "set cli pager off",
+        ] {
+            assert!(
+                guard.check_command(command).is_ok(),
+                "{command:?} must be allowed: {:?}",
+                guard.check_command(command)
+            );
+        }
+
+        for command in [
+            "diagnose debug enable",
+            "diagnose sys kill 123",
+            "execute ping 1.1.1.1",
+            "execute reboot",
+            "config system global",
+            "configure",
+            "edit 1",
+            "set system hostname evil",
+            "unset system hostname",
+            "delete firewall policy 1",
+            "purge",
+            "diagnose vpn tunnel flush",
+            "pfctl -f rules.conf",
+            "pfctl -F rules",
+            "show system status; config system global",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked"
+            );
+        }
     }
 }

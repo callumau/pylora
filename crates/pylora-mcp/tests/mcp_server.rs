@@ -917,3 +917,81 @@ fn catalog_tools_enforce_granular_scope_allowlists() {
             .contains("--allow-vault")
     );
 }
+
+#[test]
+fn network_utility_tools_available_read_only_and_validate_inputs() {
+    let (_dir, mut server, _vault) = setup_vault("net-tools", McpPolicy::default());
+
+    let list = rpc(
+        &mut server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    );
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    for name in [
+        "net_ping",
+        "net_traceroute",
+        "net_tcp_port_check",
+        "net_dns_lookup",
+    ] {
+        assert!(
+            tools.iter().any(|tool| tool["name"] == name),
+            "missing tool {name}"
+        );
+    }
+
+    // Available even with the default read-only, SSH-disabled policy.
+    let lookup = call_tool(
+        &mut server,
+        2,
+        "net_dns_lookup",
+        json!({ "host": "localhost" }),
+    );
+    let payload = tool_ok(&lookup);
+    assert!(
+        !payload["addresses"]
+            .as_array()
+            .expect("addresses")
+            .is_empty()
+    );
+
+    for (id, name, arguments) in [
+        (3, "net_ping", json!({})),
+        (4, "net_ping", json!({ "target": "127.0.0.1", "count": 0 })),
+        (5, "net_ping", json!({ "target": "127.0.0.1", "count": 21 })),
+        (6, "net_ping", json!({ "target": "-oProxyCommand=sh" })),
+        (
+            7,
+            "net_traceroute",
+            json!({ "target": "127.0.0.1", "max_hops": 0 }),
+        ),
+        (
+            8,
+            "net_traceroute",
+            json!({ "target": "127.0.0.1", "max_hops": 31 }),
+        ),
+        (
+            9,
+            "net_tcp_port_check",
+            json!({ "host": "127.0.0.1", "port": 0 }),
+        ),
+        (10, "net_tcp_port_check", json!({ "host": "127.0.0.1" })),
+        (
+            11,
+            "net_tcp_port_check",
+            json!({ "host": "bad host", "port": 80 }),
+        ),
+        (12, "net_dns_lookup", json!({ "host": "evil;id" })),
+        (
+            13,
+            "net_ping",
+            json!({ "target": "127.0.0.1", "timeout_ms": 0 }),
+        ),
+    ] {
+        let response = call_tool(&mut server, id, name, arguments);
+        let text = tool_error_text(&response);
+        assert!(
+            !text.contains("--allow-"),
+            "{name} must not be gated by write/ssh policy: {text}"
+        );
+    }
+}

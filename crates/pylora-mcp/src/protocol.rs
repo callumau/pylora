@@ -360,6 +360,40 @@ pub fn tool_definitions() -> Vec<Value> {
                 "query": { "type": "string" }
             })),
         ),
+        tool(
+            "net_ping",
+            "Run bounded ICMP ping probes against a validated hostname or IP and return summary statistics and samples.",
+            object_schema(json!({
+                "target": { "type": "string", "description": "Hostname or IP address to ping." },
+                "count": { "type": "integer", "minimum": 1, "maximum": 20, "default": 4 },
+                "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "default": 2000 }
+            })),
+        ),
+        tool(
+            "net_traceroute",
+            "Trace the network path to a validated hostname or IP with bounded hop count.",
+            object_schema(json!({
+                "target": { "type": "string", "description": "Hostname or IP address to trace." },
+                "max_hops": { "type": "integer", "minimum": 1, "maximum": 30, "default": 15 },
+                "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "default": 2000 }
+            })),
+        ),
+        tool(
+            "net_tcp_port_check",
+            "Attempt a bounded TCP connection to a validated host and port and report reachability and RTT.",
+            object_schema(json!({
+                "host": { "type": "string", "description": "Hostname or IP address." },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 5000, "default": 1000 }
+            })),
+        ),
+        tool(
+            "net_dns_lookup",
+            "Resolve a validated hostname to deduplicated sorted IP addresses.",
+            object_schema(json!({
+                "host": { "type": "string", "description": "Hostname or IP address to resolve." }
+            })),
+        ),
     ]
 }
 
@@ -413,4 +447,46 @@ fn connection_properties() -> Value {
         },
         "extra": { "type": "object" }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_tool_definitions_have_bounded_schemas() {
+        let tools = tool_definitions();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+
+        let ping = find("net_ping");
+        assert_eq!(ping["inputSchema"]["properties"]["count"]["minimum"], 1);
+        assert_eq!(ping["inputSchema"]["properties"]["count"]["maximum"], 20);
+        assert_eq!(
+            ping["inputSchema"]["properties"]["timeout_ms"]["minimum"],
+            200
+        );
+        assert_eq!(
+            ping["inputSchema"]["properties"]["timeout_ms"]["maximum"],
+            10_000
+        );
+
+        let trace = find("net_traceroute");
+        assert_eq!(trace["inputSchema"]["properties"]["max_hops"]["minimum"], 1);
+        assert_eq!(
+            trace["inputSchema"]["properties"]["max_hops"]["maximum"],
+            30
+        );
+
+        let tcp = find("net_tcp_port_check");
+        assert_eq!(tcp["inputSchema"]["properties"]["port"]["minimum"], 1);
+        assert_eq!(tcp["inputSchema"]["properties"]["port"]["maximum"], 65535);
+
+        let dns = find("net_dns_lookup");
+        assert!(dns["inputSchema"]["properties"]["host"].is_object());
+    }
 }

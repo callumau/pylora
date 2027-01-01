@@ -313,7 +313,10 @@ mod tests {
         assert!(!settings.allow_write);
         assert!(!settings.allow_ssh);
         assert_eq!(settings.ssh_mode, SshMode::NetworkReadOnly);
-        assert_eq!(settings.network_filters.enabled_presets.len(), 6);
+        assert_eq!(
+            settings.network_filters.enabled_presets.len(),
+            crate::guard::BUILTIN_PRESET_IDS.len()
+        );
         assert!(settings.network_filters.disabled_builtin_ids.is_empty());
         assert!(settings.network_filters.block_config_prompts);
         assert!(settings.custom_deny_patterns.is_empty());
@@ -378,7 +381,10 @@ mod tests {
         assert!(settings.allow_write);
         assert!(!settings.allow_ssh);
         assert_eq!(settings.ssh_mode, SshMode::NetworkReadOnly);
-        assert_eq!(settings.network_filters.enabled_presets.len(), 6);
+        assert_eq!(
+            settings.network_filters.enabled_presets.len(),
+            crate::guard::BUILTIN_PRESET_IDS.len()
+        );
         assert!(settings.network_filters.block_config_prompts);
         assert!(settings.custom_deny_patterns.is_empty());
     }

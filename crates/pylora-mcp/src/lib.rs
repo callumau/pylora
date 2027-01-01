@@ -327,6 +327,92 @@ impl McpServer {
             | "ssh_session_list" | "ssh_session_close" | "open_terminal" => {
                 self.dispatch_ssh(name, arguments)
             }
+            "net_ping" | "net_traceroute" | "net_tcp_port_check" | "net_dns_lookup" => {
+                self.dispatch_net(name, arguments)
+            }
+            other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
+        }
+    }
+
+    fn dispatch_net(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        use pylora_launcher::netutil;
+        match name {
+            "net_ping" => {
+                let target = arg_str(arguments, "target")?;
+                let count = arg_opt_u64(arguments, "count")?.unwrap_or(4);
+                if !(1..=20).contains(&count) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'count' must be between 1 and 20".to_owned(),
+                    ));
+                }
+                let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
+                if !(1..=60_000).contains(&timeout_ms) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                    ));
+                }
+                let count = u32::try_from(count).map_err(|_| {
+                    McpError::InvalidParams("argument 'count' is out of range".to_owned())
+                })?;
+                Ok(serde_json::to_value(netutil::ping_batch(
+                    target, count, timeout_ms,
+                )?)?)
+            }
+            "net_traceroute" => {
+                let target = arg_str(arguments, "target")?;
+                let max_hops = arg_opt_u64(arguments, "max_hops")?.unwrap_or(15);
+                if !(1..=30).contains(&max_hops) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'max_hops' must be between 1 and 30".to_owned(),
+                    ));
+                }
+                let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
+                if !(1..=60_000).contains(&timeout_ms) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                    ));
+                }
+                let max_hops = u8::try_from(max_hops).map_err(|_| {
+                    McpError::InvalidParams("argument 'max_hops' is out of range".to_owned())
+                })?;
+                Ok(serde_json::to_value(netutil::traceroute(
+                    target, max_hops, timeout_ms,
+                )?)?)
+            }
+            "net_tcp_port_check" => {
+                let host = arg_str(arguments, "host")?;
+                let port = arguments
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("missing integer argument 'port'".to_owned())
+                    })?;
+                if !(1..=65_535).contains(&port) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'port' must be between 1 and 65535".to_owned(),
+                    ));
+                }
+                let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(1_000);
+                if !(1..=60_000).contains(&timeout_ms) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                    ));
+                }
+                let port = u16::try_from(port).map_err(|_| {
+                    McpError::InvalidParams("argument 'port' is out of range".to_owned())
+                })?;
+                Ok(serde_json::to_value(netutil::tcp_port_check(
+                    host, port, timeout_ms,
+                )?)?)
+            }
+            "net_dns_lookup" => {
+                let host = arg_str(arguments, "host")?;
+                Ok(serde_json::to_value(netutil::dns_lookup(host)?)?)
+            }
             other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
         }
     }
