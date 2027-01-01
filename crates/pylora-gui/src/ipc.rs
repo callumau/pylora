@@ -18,7 +18,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pylora_core::SecretString;
 use pylora_core::Uuid;
@@ -1749,17 +1751,76 @@ pub fn launch_connection(
     Ok(snapshot(&state))
 }
 
-/// Launch a secret provider's CLI unlock flow in the user's configured terminal.
+/// Sign in to or unlock a secret provider without exposing secrets over IPC.
 ///
-/// The provider CLI prompts for any passphrase directly inside the external
-/// terminal, so unlock secrets never cross the Pylora IPC boundary.
-#[tauri::command(async)]
-pub fn unlock_secret_provider(state: State<'_, SharedState>, scheme: String) -> Result<(), String> {
-    let preferred = {
-        let state = lock(&state)?;
-        state.preferred_terminal()
-    };
-    crate::state::launch_provider_unlock_terminal(preferred, &scheme)
+/// 1Password uses `op whoami` in the background so the native desktop app
+/// approval/biometric prompt is triggered; Bitwarden still opens `bw unlock`
+/// in the configured terminal because its CLI has no desktop approval socket.
+#[tauri::command]
+pub async fn unlock_secret_provider(
+    state: State<'_, SharedState>,
+    scheme: String,
+) -> Result<(), String> {
+    match scheme.as_str() {
+        "op" => tauri::async_runtime::spawn_blocking(sign_in_to_one_password)
+            .await
+            .map_err(|error| format!("1Password sign-in failed to start: {error}"))?,
+        "bw" => {
+            let preferred = {
+                let state = lock(&state)?;
+                state.preferred_terminal()
+            };
+            crate::state::launch_provider_unlock_terminal(preferred, "bw")
+        }
+        other => Err(format!("unsupported secret provider scheme: {other}")),
+    }
+}
+
+/// Wait up to 60 seconds for a background `op whoami` to trigger and pass
+/// 1Password desktop approval. Only the exit status is inspected.
+fn sign_in_to_one_password() -> Result<(), String> {
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    const INTEGRATION_HINT: &str =
+        "Enable 1Password → Settings → Developer → Integrate with 1Password CLI, then try again.";
+    let mut command = Command::new("op");
+    command
+        .args(["whoami", "--format=json"])
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("The 1Password CLI ('op') is not installed. Install it and {INTEGRATION_HINT}")
+        }
+        _ => format!("Could not run 'op whoami': {error}. {INTEGRATION_HINT}"),
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "1Password sign-in did not complete ({status}). {INTEGRATION_HINT}"
+                ));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Timed out waiting for 1Password desktop approval. {INTEGRATION_HINT}"
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Could not wait for 'op whoami': {error}. {INTEGRATION_HINT}"
+                ));
+            }
+        }
+    }
 }
 
 /// Launch one discovered host without importing it.

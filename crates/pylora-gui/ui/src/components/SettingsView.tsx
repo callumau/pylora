@@ -477,6 +477,27 @@ export default function SettingsView({
   const [mcpLoading, setMcpLoading] = useState(false)
   const [mcpError, setMcpError] = useState<string | null>(null)
   const [copiedUpgradeCommand, setCopiedUpgradeCommand] = useState(false)
+  const [unlockingScheme, setUnlockingScheme] = useState<string | null>(null)
+
+  const unlockProvider = async (providerId: string, providerName: string) => {
+    if (unlockingScheme) return
+    setUnlockingScheme(providerId)
+    try {
+      if (providerId === 'op') {
+        notify('Approve the 1Password prompt to sign in…')
+        await api.unlockSecretProvider('op')
+        await run(api.probeProviders())
+        notify('1Password signed in', 'success')
+      } else {
+        await api.unlockSecretProvider(providerId)
+        notify(`Opened ${providerName} unlock in your terminal`, 'success')
+      }
+    } catch (cause: unknown) {
+      notify(cause instanceof Error ? cause.message : String(cause), 'error')
+    } finally {
+      setUnlockingScheme(null)
+    }
+  }
 
   const activeVaultRoot = snapshot.activeVault.root
   const activeVaultSummary = snapshot.vaults.find(row => row.root === activeVaultRoot)
@@ -1831,26 +1852,25 @@ export default function SettingsView({
                             variant="secondary"
                             size="xs"
                             className="h-6 shrink-0 px-2 text-[11px]"
-                            title={`Open ${provider.name} unlock in your terminal`}
-                            onClick={() => {
-                              void api
-                                .unlockSecretProvider(provider.id)
-                                .then(() =>
-                                  notify(
-                                    `Opened ${provider.name} unlock in your terminal`,
-                                    'success',
-                                  ),
-                                )
-                                .catch((cause: unknown) =>
-                                  notify(
-                                    cause instanceof Error ? cause.message : String(cause),
-                                    'error',
-                                  ),
-                                )
-                            }}
+                            title={
+                              provider.id === 'op'
+                                ? 'Sign in with the 1Password desktop app'
+                                : `Open ${provider.name} unlock in your terminal`
+                            }
+                            disabled={unlockingScheme !== null}
+                            onClick={() => void unlockProvider(provider.id, provider.name)}
                           >
-                            <Unlock size={11} />
-                            Unlock
+                            {unlockingScheme === provider.id && provider.id === 'op' ? (
+                              <>
+                                <Loader2 size={11} className="animate-spin" />
+                                Signing in…
+                              </>
+                            ) : (
+                              <>
+                                <Unlock size={11} />
+                                Unlock
+                              </>
+                            )}
                           </Button>
                         ) : null}
                         <span className="mono w-[104px] truncate text-right text-[10.5px] text-[var(--text-muted)]">

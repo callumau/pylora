@@ -11,6 +11,7 @@ import {
   History,
   KeyRound,
   Layers3,
+  Loader2,
   Lock,
   Plus,
   RefreshCw,
@@ -137,6 +138,27 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
   // would otherwise be blank. An explicit toggle wins until reopened.
   const [inactiveOverride, setInactiveOverride] = useState<boolean | null>(null)
   const inactiveExpanded = inactiveOverride ?? activeProviders.length === 0
+  const [unlockingScheme, setUnlockingScheme] = useState<string | null>(null)
+
+  const unlockProvider = async (providerId: string, providerName: string) => {
+    if (unlockingScheme) return
+    setUnlockingScheme(providerId)
+    try {
+      if (providerId === 'op') {
+        notify('Approve the 1Password prompt to sign in…')
+        await api.unlockSecretProvider('op')
+        await run(api.probeProviders())
+        notify('1Password signed in', 'success')
+      } else {
+        await api.unlockSecretProvider(providerId)
+        notify(`Opened ${providerName} unlock in your terminal`, 'success')
+      }
+    } catch (cause: unknown) {
+      notify(cause instanceof Error ? cause.message : String(cause), 'error')
+    } finally {
+      setUnlockingScheme(null)
+    }
+  }
 
   const providerCard = (provider: (typeof providers.items)[number]) => (
     <div
@@ -159,20 +181,25 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
               variant="secondary"
               size="xs"
               className="h-6 shrink-0 px-2 text-[11px]"
-              title={`Open ${provider.name} unlock in your terminal`}
-              onClick={() => {
-                void api
-                  .unlockSecretProvider(provider.id)
-                  .then(() =>
-                    notify(`Opened ${provider.name} unlock in your terminal`, 'success'),
-                  )
-                  .catch((cause: unknown) =>
-                    notify(cause instanceof Error ? cause.message : String(cause), 'error'),
-                  )
-              }}
+              title={
+                provider.id === 'op'
+                  ? 'Sign in with the 1Password desktop app'
+                  : `Open ${provider.name} unlock in your terminal`
+              }
+              disabled={unlockingScheme !== null}
+              onClick={() => void unlockProvider(provider.id, provider.name)}
             >
-              <Unlock size={11} />
-              Unlock
+              {unlockingScheme === provider.id && provider.id === 'op' ? (
+                <>
+                  <Loader2 size={11} className="animate-spin" />
+                  Signing in…
+                </>
+              ) : (
+                <>
+                  <Unlock size={11} />
+                  Unlock
+                </>
+              )}
             </Button>
           ) : null}
           <span className="mono shrink-0 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">

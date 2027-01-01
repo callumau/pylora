@@ -2553,9 +2553,7 @@ export async function mockInvoke(
         throw new Error(`unsupported secret provider scheme: ${scheme}`)
       }
       setNotice(
-        scheme === 'op'
-          ? 'Opened 1Password unlock in your terminal'
-          : 'Opened Bitwarden unlock in your terminal',
+        scheme === 'op' ? '1Password signed in' : 'Opened Bitwarden unlock in your terminal',
         'success',
       )
       return undefined

@@ -8328,26 +8328,7 @@ impl AppState {
             Ok(prepared) => prepared,
             Err(failure) => {
                 self.launch_runtime_overrides.clear();
-                let op_locked = self.is_op_locked_failure(&failure);
-                let signin_outcome = if op_locked {
-                    Some(launch_provider_unlock_terminal(
-                        self.preferred_terminal(),
-                        "op",
-                    ))
-                } else {
-                    None
-                };
                 let SecretResolutionFailure { summary, details } = failure;
-                let summary = match signin_outcome {
-                    Some(Ok(())) => {
-                        "1Password is locked — opened 'op signin' in your terminal; sign in and retry"
-                            .to_owned()
-                    }
-                    Some(Err(error)) => {
-                        format!("1Password is locked and 'op signin' could not be opened: {error}")
-                    }
-                    None => summary,
-                };
                 let status = if summary.starts_with("Shared vault secret") {
                     StatusMessage::error(summary)
                 } else {
@@ -8367,24 +8348,6 @@ impl AppState {
             Ok(message) => StatusMessage::success(message),
             Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
         };
-    }
-
-    /// Whether a launch-time secret failure means 1Password needs sign-in.
-    fn is_op_locked_failure(&self, failure: &SecretResolutionFailure) -> bool {
-        let haystack = format!(
-            "{} {}",
-            failure.summary,
-            failure.details.as_deref().unwrap_or("")
-        )
-        .to_ascii_lowercase();
-        let mentions_op = haystack.contains("op://") || haystack.contains("1password");
-        if !mentions_op {
-            return false;
-        }
-        haystack.contains("not signed in")
-            || haystack.contains("locked")
-            || haystack.contains("account")
-            || matches!(&self.onepassword, ProviderStatus::Locked)
     }
 
     /// Approve one `(secret_ref, host)` pair for this vault locally.
@@ -11154,20 +11117,12 @@ fn log_dir_display(custom_dir: Option<&Path>, vault_id: Uuid) -> String {
     }
 }
 
-/// Launch a secret provider's CLI unlock/sign-in flow in the terminal.
+/// Launch Bitwarden's CLI unlock flow in the terminal.
 pub(crate) fn launch_provider_unlock_terminal(
     preferred: Option<TerminalKind>,
     scheme: &str,
 ) -> Result<(), String> {
     let (spec, title) = match scheme {
-        "op" => (
-            pylora_core::LaunchSpec {
-                program: "op".to_owned(),
-                args: vec!["signin".to_owned()],
-                env: BTreeMap::new(),
-            },
-            "1Password unlock",
-        ),
         "bw" => (
             pylora_core::LaunchSpec {
                 program: "bw".to_owned(),
@@ -11736,7 +11691,7 @@ fn provider_detail_for(scheme: &str, status: &ProviderStatus) -> String {
         ProviderStatus::Connected { detail } => format!("Connected — {detail}"),
         ProviderStatus::Locked => match scheme {
             "op://" => {
-                "Locked or signed out — unlock the 1Password app (with CLI integration enabled) or run 'op signin'"
+                "Locked or signed out — unlock the 1Password app (with CLI integration enabled) and approve the prompt"
                     .to_owned()
             }
             "bw://" => "Locked — run 'bw unlock' and export BW_SESSION".to_owned(),
