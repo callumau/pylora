@@ -13,9 +13,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(unix)]
+use pylora_core::{AuthMethod, resolve_template};
 use pylora_core::{
-    AuthMethod, ConnectionEntry, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind,
-    SecretProvider, SecretRef, VariableLayers, resolve_template,
+    ConnectionEntry, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider,
+    SecretRef, VariableLayers,
 };
 use pylora_launcher::{
     AskpassHandle, CustomProtocolAdapter, RdpProtocolAdapter, SerialProtocolAdapter,
@@ -611,6 +613,7 @@ fn cap_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
     (text, true)
 }
 
+#[cfg(unix)]
 fn ssh_askpass_expectation(
     connection: &ConnectionEntry,
     layers: &VariableLayers,
@@ -640,6 +643,7 @@ fn ssh_askpass_expectation(
     }
 }
 
+#[cfg(unix)]
 fn insert_ssh_hardening_options(
     spec: &mut LaunchSpec,
     expectation: &pylora_launcher::AskpassExpectation,

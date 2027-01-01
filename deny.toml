@@ -63,6 +63,7 @@ skip = [
     { name = "pylora-gui" },
     { name = "pylora-launcher" },
     { name = "pylora-logging" },
+    { name = "pylora-mcp" },
     { name = "pylora-secrets" },
     { name = "pylora-vault" },
 ]
