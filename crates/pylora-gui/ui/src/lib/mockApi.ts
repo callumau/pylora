@@ -19,6 +19,7 @@ import type {
   ExternalUpdateStatusDto,
   ConnectionDto,
   DiscoveredDto,
+  DnsLookupResultDto,
   FolderDto,
   GitAuthSnapshot,
   GitRemoteTestResult,
@@ -37,6 +38,7 @@ import type {
   NoticeDto,
   PackageManagerUpgradeDto,
   NotificationItem,
+  PingSampleDto,
   PasswordManagerDto,
   ProtocolFilterId,
   ProtocolId,
@@ -51,11 +53,14 @@ import type {
   SettingsDto,
   SshTunnelDto,
   SettingsPatchInput,
+  TcpCheckResultDto,
   TagDto,
   ThemePaletteDto,
   ThemePresetDto,
   ToneId,
   TourStepDto,
+  TracerouteHopDto,
+  TracerouteResultDto,
   UpdateChannelId,
   UpdateCheckDto,
   VaultDto,
@@ -2400,6 +2405,14 @@ function boolArg(args: Args, key: string): boolean {
   return args?.[key] === true
 }
 
+function mockHostHash(value: string): number {
+  let hash = 0
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) % 100_003
+  }
+  return hash
+}
+
 /** Keychain preference: absent means "remember" (the UI switch is on). */
 function rememberArg(args: Args): boolean {
   const value = args?.rememberInKeychain
@@ -2490,6 +2503,10 @@ export async function mockInvoke(
   | GitRemoteTestResult
   | DiscoveredDto[]
   | SerialPortDto[]
+  | PingSampleDto
+  | TracerouteResultDto
+  | TcpCheckResultDto
+  | DnsLookupResultDto
   | VaultRecipientDto[]
   | LogReadPageDto
   | LogSearchMatchDto[]
@@ -3767,6 +3784,96 @@ export async function mockInvoke(
     case 'list_serial_ports': {
       const includeInactive = boolArg(args, 'includeInactive')
       return SERIAL_PORTS.filter(port => includeInactive || port.isActive).map(port => ({ ...port }))
+    }
+
+    case 'net_ping_once': {
+      const target = stringArg(args, 'target').trim()
+      const seq = numberArg(args, 'seq') ?? 1
+      if (!target) throw new Error('target hostname is required')
+      await delay(90)
+      const hash = mockHostHash(target)
+      const reachable = !target.endsWith('.invalid') && !target.includes('offline')
+      const jitter = ((hash + seq * 37) % 23) - 11
+      const rtt = Math.max(0.4, 8 + (hash % 52) + jitter)
+      return {
+        seq,
+        timestamp_ms: Date.now(),
+        target,
+        reachable,
+        rtt_ms: reachable ? Number(rtt.toFixed(3)) : null,
+        ttl: reachable ? 48 + (hash % 16) : null,
+        error: reachable ? null : 'Request timed out',
+      }
+    }
+
+    case 'net_traceroute': {
+      const target = stringArg(args, 'target').trim()
+      const maxHops = numberArg(args, 'maxHops') ?? 15
+      if (!target) throw new Error('target hostname is required')
+      await delay(700)
+      const hash = mockHostHash(target)
+      const totalHops = Math.max(3, Math.min(Math.max(1, maxHops), 6 + (hash % 5)))
+      const hops: TracerouteHopDto[] = []
+      for (let hop = 1; hop <= totalHops; hop += 1) {
+        const base = 2 + hop * (3 + (hash % 4))
+        const timedOut = hop === 3
+        const rtts = timedOut
+          ? [null, null, null]
+          : [0, 1, 2].map(index =>
+              Number((base + ((hash + hop * 13 + index * 7) % 9) - 4).toFixed(3)),
+            )
+        const isLast = hop === totalHops
+        hops.push({
+          hop,
+          host: isLast ? target : null,
+          ip: isLast
+            ? `${93 + (hash % 40)}.${(hash * 7) % 250}.${(hash * 13) % 250}.${1 + (hash % 250)}`
+            : `10.${(hash % 20) + 1}.${hop}.${1 + ((hash + hop) % 250)}`,
+          rtt_ms: rtts,
+          timed_out: timedOut,
+        })
+      }
+      return {
+        target,
+        max_hops: Math.min(30, Math.max(1, maxHops)),
+        hops,
+        elapsed_ms: 180 + totalHops * 93,
+      }
+    }
+
+    case 'net_tcp_port_check': {
+      const host = stringArg(args, 'host').trim()
+      const port = numberArg(args, 'port') ?? 0
+      if (!host) throw new Error('host is required')
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('port must be between 1 and 65535')
+      }
+      await delay(220)
+      const hash = mockHostHash(host)
+      const openPorts = [22, 80, 443, 3389, 5900, 5432, 3306, 6379]
+      const reachable = openPorts.includes(port) && !host.includes('offline')
+      return {
+        host,
+        port,
+        reachable,
+        rtt_ms: reachable ? Number((2 + (hash + port) % 24 + 0.4).toFixed(3)) : null,
+        error: reachable ? null : 'Connection refused',
+      }
+    }
+
+    case 'net_dns_lookup': {
+      const host = stringArg(args, 'host').trim()
+      if (!host) throw new Error('host is required')
+      await delay(160)
+      const hash = mockHostHash(host)
+      return {
+        host,
+        addresses: [
+          `${93 + (hash % 40)}.${(hash * 7) % 250}.${(hash * 13) % 250}.${1 + (hash % 250)}`,
+          `2606:4700:4700::${(hash % 9999).toString(16).padStart(4, '0')}`,
+        ],
+        elapsed_ms: 8 + (hash % 19),
+      }
     }
 
     case 'launch_serial_port': {

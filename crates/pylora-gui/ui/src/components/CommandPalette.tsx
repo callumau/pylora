@@ -1,5 +1,6 @@
 import { Dialog } from '@/components/primitives'
 import {
+  Activity,
   Download,
   FileTerminal,
   Folder,
@@ -50,6 +51,7 @@ export default function CommandPalette({
     openIdentities,
     openTour,
     openInspectorTab,
+    openUtilities,
     showConnectionCatalog,
   } = useWorkspace()
   const [query, setQuery] = useState('')
@@ -199,6 +201,15 @@ export default function CommandPalette({
         },
       },
       {
+        id: 'action:network-utilities',
+        group: 'Actions',
+        title: 'Network Utilities',
+        subtitle: 'Continuous ping, traceroute, TCP port and DNS checks',
+        icon: <Activity size={15} />,
+        haystack: 'network utilities ping traceroute port dns diagnostics connectivity',
+        action: () => openUtilities(),
+      },
+      {
         id: 'action:identities',
         group: 'Actions',
         title: 'Identities…',
@@ -334,6 +345,7 @@ export default function CommandPalette({
     openIdentities,
     openTour,
     openInspectorTab,
+    openUtilities,
     showConnectionCatalog,
   ])
 

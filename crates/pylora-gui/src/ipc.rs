@@ -1479,6 +1479,64 @@ pub async fn list_serial_ports(
     .map_err(|error| format!("serial port scan failed: {error}"))
 }
 
+/// Send one ICMP echo probe off the UI thread.
+#[tauri::command]
+pub async fn net_ping_once(
+    target: String,
+    seq: u32,
+    timeout_ms: Option<u64>,
+) -> Result<pylora_launcher::PingSample, String> {
+    let timeout_ms = timeout_ms.unwrap_or(2_000);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::ping_once(&target, seq, timeout_ms)
+    })
+    .await
+    .map_err(|error| format!("ping probe failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Trace the network path to a target off the UI thread.
+#[tauri::command]
+pub async fn net_traceroute(
+    target: String,
+    max_hops: Option<u8>,
+    timeout_ms: Option<u64>,
+) -> Result<pylora_launcher::TracerouteResult, String> {
+    let max_hops = max_hops.unwrap_or(15);
+    let timeout_ms = timeout_ms.unwrap_or(2_000);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::traceroute(&target, max_hops, timeout_ms)
+    })
+    .await
+    .map_err(|error| format!("traceroute failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Check whether a TCP port accepts connections off the UI thread.
+#[tauri::command]
+pub async fn net_tcp_port_check(
+    host: String,
+    port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<pylora_launcher::TcpCheckResult, String> {
+    let timeout_ms = timeout_ms.unwrap_or(1_000);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::tcp_port_check(&host, port, timeout_ms)
+    })
+    .await
+    .map_err(|error| format!("TCP port check failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Resolve a hostname with the platform resolver off the UI thread.
+#[tauri::command]
+pub async fn net_dns_lookup(host: String) -> Result<pylora_launcher::DnsLookupResult, String> {
+    tauri::async_runtime::spawn_blocking(move || pylora_launcher::dns_lookup(&host))
+        .await
+        .map_err(|error| format!("DNS lookup failed: {error}"))?
+        .map_err(|error| error.to_string())
+}
+
 /// Probe every secret backend off the UI thread.
 #[tauri::command]
 pub async fn probe_providers(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {

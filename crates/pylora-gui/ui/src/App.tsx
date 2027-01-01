@@ -38,6 +38,7 @@ import IdentitiesModal from '@/components/IdentitiesModal'
 import BulkSshProbeModal from '@/components/BulkSshProbeModal'
 import SettingsView from '@/components/SettingsView'
 import SerialPortsView from '@/components/SerialPortsView'
+import UtilitiesView from '@/components/UtilitiesView'
 import TourModal from '@/components/TourModal'
 import UpdateModal from '@/components/UpdateModal'
 import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
@@ -271,7 +272,10 @@ export default function App() {
   const [upgradingPackageManager, setUpgradingPackageManager] = useState(false)
   const [packageManagerUpgradeResult, setPackageManagerUpgradeResult] =
     useState<PackageManagerUpgradeDto | null>(null)
-  const [mainPane, setMainPane] = useState<'connections' | 'serial-ports'>('connections')
+  const [mainPane, setMainPane] = useState<'connections' | 'serial-ports' | 'utilities'>(
+    'connections',
+  )
+  const [utilitiesTarget, setUtilitiesTarget] = useState<string | undefined>(undefined)
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -1144,6 +1148,11 @@ export default function App() {
       setSettingsOpen(false)
       setMainPane('serial-ports')
     },
+    openUtilities: target => {
+      setSettingsOpen(false)
+      setUtilitiesTarget(target)
+      setMainPane('utilities')
+    },
     showConnectionCatalog: () => {
       setSettingsOpen(false)
       setMainPane('connections')
@@ -1223,6 +1232,14 @@ export default function App() {
               </>
             ) : mainPane === 'serial-ports' ? (
               <SerialPortsView />
+            ) : mainPane === 'utilities' ? (
+              <UtilitiesView
+                initialTarget={utilitiesTarget}
+                onClose={() => {
+                  setUtilitiesTarget(undefined)
+                  setMainPane('connections')
+                }}
+              />
             ) : (
               <>
                 <ConnectionTable />

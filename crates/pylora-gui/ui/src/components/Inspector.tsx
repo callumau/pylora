@@ -1,5 +1,6 @@
 import { Tabs } from '@/components/primitives'
 import {
+  Activity,
   ArrowDownToLine,
   ArrowUpFromLine,
   Check,
@@ -112,6 +113,15 @@ function rdpClientLabel(client: string | null | undefined): string | null {
   return client
 }
 
+function sanitizedEndpoint(connection: ConnectionDto): string {
+  const sanitize = (value: string) => value.trim().replace(/[\s\r\n\t]+/g, '')
+  const host = sanitize(connection.host)
+  if (!host) return ''
+  const rawUser = connection.resolvedUsername ?? connection.username ?? ''
+  const user = rawUser.includes('{{') ? '' : sanitize(rawUser)
+  return user ? `${user}@${host}:${connection.port}` : `${host}:${connection.port}`
+}
+
 const TAB_LABELS: { id: InspectorTabId; label: string }[] = [
   { id: 'details', label: 'Details' },
   { id: 'git', label: 'Git' },
@@ -128,6 +138,7 @@ export default function Inspector({ width }: { width: number }) {
     openConnectionEditor,
     openInspectorTab,
     openVaultModal,
+    openUtilities,
     inspectorTab,
     confirm,
   } = useWorkspace()
@@ -471,6 +482,20 @@ export default function Inspector({ width }: { width: number }) {
                     .catch(() => notify('Could not access the clipboard', 'error'))
                 }
               }}
+              onCopyEndpoint={() => {
+                const endpoint = sanitizedEndpoint(selected)
+                if (!endpoint) {
+                  notify('This connection has no host to copy', 'error')
+                  return
+                }
+                if (navigator.clipboard) {
+                  void navigator.clipboard
+                    .writeText(endpoint)
+                    .then(() => notify(`Copied ${endpoint}`, 'success'))
+                    .catch(() => notify('Could not access the clipboard', 'error'))
+                }
+              }}
+              onDiagnostics={() => openUtilities(selected.host)}
             />
           </Tabs.Content>
 
@@ -753,6 +778,8 @@ function DetailsTab({
   onApproveSecret,
   onProbe,
   onCopy,
+  onCopyEndpoint,
+  onDiagnostics,
 }: {
   connection: ConnectionDto
   locked: boolean
@@ -766,6 +793,8 @@ function DetailsTab({
   onApproveSecret: () => void
   onProbe: () => void
   onCopy: () => void
+  onCopyEndpoint: () => void
+  onDiagnostics: () => void
 }) {
   const security = sshSecurityLabel(connection.sshCipherTier)
   const serial = serialSummary(connection)
@@ -946,6 +975,34 @@ function DetailsTab({
         <KeyValueRow label="Folder" mono>
           {connection.folderPath}
         </KeyValueRow>
+      </div>
+
+      <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
+        <p className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Quick actions</p>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={onCopyEndpoint}
+            title="Copy sanitized host endpoint (never includes secrets)"
+          >
+            <ClipboardCopy size={12} />
+            Copy Endpoint
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={onDiagnostics}
+            title="Open Network Utilities pre-filled for this host"
+          >
+            <Activity size={12} />
+            Diagnostics
+          </Button>
+        </div>
+        <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
+          Copies the sanitized user@host:port endpoint and opens ping, traceroute, TCP and DNS
+          checks for this host.
+        </p>
       </div>
 
       {connection.sshTunnels && connection.sshTunnels.length > 0 ? (

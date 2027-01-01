@@ -20,6 +20,7 @@ export const en = {
   'nav.searchLabel': 'Search connections',
   'nav.local': 'Local',
   'nav.serialPorts': 'Serial Ports',
+  'nav.networkUtilities': 'Network Utilities',
   'nav.discovered': 'Discovered (SSH)',
   'nav.identities': 'Identities',
   'nav.tags': 'Tags',

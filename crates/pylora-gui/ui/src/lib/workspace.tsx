@@ -57,8 +57,9 @@ export interface WorkspaceValue {
   openConnectionEditor: (connection?: ConnectionDto | null, folderId?: string | null) => void
   openIdentities: () => void
   openSettings: (section?: SettingsSectionId) => void
-  mainPane: 'connections' | 'serial-ports'
+  mainPane: 'connections' | 'serial-ports' | 'utilities'
   openSerialPorts: () => void
+  openUtilities: (target?: string) => void
   showConnectionCatalog: () => void
   openVaultModal: (kind: VaultModalKind) => void
   openBulkSshProbe: (scope: BulkSshProbeScope) => void

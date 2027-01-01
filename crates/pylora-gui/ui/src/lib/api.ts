@@ -16,6 +16,7 @@ import type {
   DiscoveredDto,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
+  DnsLookupResultDto,
   ExternalUpdateStatusDto,
   GitAuthMode,
   GitRemoteTestResult,
@@ -28,6 +29,7 @@ import type {
   McpSettingsDto,
   NotificationTone,
   PackageManagerUpgradeDto,
+  PingSampleDto,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
@@ -35,6 +37,8 @@ import type {
   SecretCatalogItemDto,
   SerialPortDto,
   SettingsPatchInput,
+  TcpCheckResultDto,
+  TracerouteResultDto,
   UpdateCheckDto,
   VaultRecipientDto,
 } from './types'
@@ -197,6 +201,29 @@ export const api = {
     send<SerialPortDto[]>('list_serial_ports', {
       includeInactive: args.includeInactive ?? false,
     }),
+
+  netPingOnce: (target: string, seq: number, timeoutMs?: number | null) =>
+    send<PingSampleDto>('net_ping_once', {
+      target,
+      seq,
+      timeoutMs: timeoutMs ?? null,
+    }),
+
+  netTraceroute: (target: string, maxHops?: number | null, timeoutMs?: number | null) =>
+    send<TracerouteResultDto>('net_traceroute', {
+      target,
+      maxHops: maxHops ?? null,
+      timeoutMs: timeoutMs ?? null,
+    }),
+
+  netTcpPortCheck: (host: string, port: number, timeoutMs?: number | null) =>
+    send<TcpCheckResultDto>('net_tcp_port_check', {
+      host,
+      port,
+      timeoutMs: timeoutMs ?? null,
+    }),
+
+  netDnsLookup: (host: string) => send<DnsLookupResultDto>('net_dns_lookup', { host }),
 
   launchSerialPort: (input: LaunchSerialPortInput) =>
     send<AppSnapshot>('launch_serial_port', {

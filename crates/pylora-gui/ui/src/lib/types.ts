@@ -113,6 +113,45 @@ export interface SerialPortDto {
   detectedStopBits: number | null
 }
 
+export interface PingSampleDto {
+  seq: number
+  timestamp_ms: number
+  target: string
+  reachable: boolean
+  rtt_ms: number | null
+  ttl: number | null
+  error: string | null
+}
+
+export interface TracerouteHopDto {
+  hop: number
+  host: string | null
+  ip: string | null
+  rtt_ms: (number | null)[]
+  timed_out: boolean
+}
+
+export interface TracerouteResultDto {
+  target: string
+  max_hops: number
+  hops: TracerouteHopDto[]
+  elapsed_ms: number
+}
+
+export interface TcpCheckResultDto {
+  host: string
+  port: number
+  reachable: boolean
+  rtt_ms: number | null
+  error: string | null
+}
+
+export interface DnsLookupResultDto {
+  host: string
+  addresses: string[]
+  elapsed_ms: number
+}
+
 export interface VaultRecipientDto {
   recipientId: string
   publicKeyFingerprint: string
