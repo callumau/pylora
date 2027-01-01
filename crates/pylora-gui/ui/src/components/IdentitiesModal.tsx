@@ -1,5 +1,4 @@
-import * as Popover from '@radix-ui/react-popover'
-import * as Tabs from '@radix-ui/react-tabs'
+import { Popover, Tabs } from '@/components/primitives'
 import {
   Check,
   ChevronDown,

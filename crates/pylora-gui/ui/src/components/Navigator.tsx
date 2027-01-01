@@ -1,4 +1,4 @@
-import * as ContextMenu from '@radix-ui/react-context-menu'
+import { ContextMenu } from '@/components/primitives'
 import {
   Check,
   ChevronDown,

@@ -1,6 +1,4 @@
-import * as Dialog from '@radix-ui/react-dialog'
-import * as SelectPrimitive from '@radix-ui/react-select'
-import * as TooltipPrimitive from '@radix-ui/react-tooltip'
+import { Dialog, Select as SelectPrimitive, Tooltip as TooltipPrimitive } from '@/components/primitives'
 import { AlertCircle, Check, ChevronDown, ChevronRight, X } from 'lucide-react'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import { cn } from '@/lib/utils'
