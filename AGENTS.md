@@ -143,7 +143,7 @@ cargo audit
 
 All code changes MUST be tracked cleanly in Git for easy revert, bisect, and regression testing:
 
-1. **Branch per task/session:** Create a dedicated branch off `main` (e.g., `feat/<topic>`, `fix/<topic>`, `chore/<topic>`) before making edits; avoid accumulating uncommitted work directly on `main`.
+1. **Branch per task/session:** Create a dedicated branch off `main` (e.g., `feat/<topic>`, `fix/<topic>`, `chore/<topic>`) before making edits; never commit or push directly to `main` (protected by a GitHub ruleset).
 2. **Commit all logical units of work:** Commit frequently with clear, focused commit messages so every feature, fix, or refactor can be reverted or bisected independently. Never leave finished work uncommitted in the working tree.
-3. **Review & verify before merging:** Once the session's changes pass all verification checks and independent review, merge the branch into `main` (and delete the merged branch when no longer needed).
-4. **Push to remote:** Push `main` to `origin` after merging (or when requested by the user) so GitHub stays in sync.
+3. **Open a Pull Request & verify CI:** Push the feature branch to `origin` and open a Pull Request into `main`. Wait for required CI/CodeQL checks and independent review to pass before merging.
+4. **Clean up after merge:** Delete the merged branch on `origin` and locally once the PR is merged into `main`.
