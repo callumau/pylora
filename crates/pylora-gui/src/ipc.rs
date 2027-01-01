@@ -1753,9 +1753,10 @@ pub fn launch_connection(
 
 /// Sign in to or unlock a secret provider without exposing secrets over IPC.
 ///
-/// 1Password uses `op whoami` in the background so the native desktop app
-/// approval/biometric prompt is triggered; Bitwarden still opens `bw unlock`
-/// in the configured terminal because its CLI has no desktop approval socket.
+/// 1Password uses `op user get --me` in the background so the native desktop
+/// app approval/biometric prompt is triggered without touching vaults or
+/// items; Bitwarden still opens `bw unlock` in the configured terminal
+/// because its CLI has no desktop approval socket.
 #[tauri::command]
 pub async fn unlock_secret_provider(
     state: State<'_, SharedState>,
@@ -1776,24 +1777,24 @@ pub async fn unlock_secret_provider(
     }
 }
 
-/// Wait up to 60 seconds for a background `op whoami` to trigger and pass
-/// 1Password desktop approval. Only the exit status is inspected.
+/// Wait up to 60 seconds for a background `op user get --me` to trigger and
+/// pass 1Password desktop approval. Only the exit status is inspected; stdout
+/// and stderr are discarded.
 fn sign_in_to_one_password() -> Result<(), String> {
     const TIMEOUT: Duration = Duration::from_secs(60);
     const INTEGRATION_HINT: &str =
         "Enable 1Password → Settings → Developer → Integrate with 1Password CLI, then try again.";
-    let mut command = Command::new("op");
-    command
-        .args(["whoami", "--format=json"])
+    let mut cmd = Command::new("op");
+    cmd.args(["user", "get", "--me", "--format=json"])
         .env_remove("PYLORA_VAULT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|error| match error.kind() {
+    let mut child = cmd.spawn().map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => {
             format!("The 1Password CLI ('op') is not installed. Install it and {INTEGRATION_HINT}")
         }
-        _ => format!("Could not run 'op whoami': {error}. {INTEGRATION_HINT}"),
+        _ => format!("Could not run 'op user get --me': {error}. {INTEGRATION_HINT}"),
     })?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -1816,7 +1817,7 @@ fn sign_in_to_one_password() -> Result<(), String> {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "Could not wait for 'op whoami': {error}. {INTEGRATION_HINT}"
+                    "Could not wait for 'op user get --me': {error}. {INTEGRATION_HINT}"
                 ));
             }
         }
