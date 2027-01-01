@@ -876,7 +876,7 @@ mod tests {
     fn askpass_handoff_wrappers_reuse_the_new_tab_ipc() {
         use std::path::Path;
 
-        use secrecy::SecretString;
+        use pylora_core::SecretString;
 
         // A raw ssh spec is wrapped in `pylora exec` with a handoff file, so the
         // askpass material is in argv and the new-tab IPC can be reused.

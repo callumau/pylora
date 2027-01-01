@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use secrecy::SecretString;
-use uuid::Uuid;
+use pylora_core::SecretString;
+use pylora_core::Uuid;
 
 use pylora_core::{ConnectionEntry, FolderEntry, ProtocolKind, SecretRef, resolve_template};
 use pylora_vault::crypto::{

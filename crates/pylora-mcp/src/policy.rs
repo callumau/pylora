@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use pylora_core::ConnectionEntry;
-use uuid::Uuid;
+use pylora_core::Uuid;
 
 use crate::McpError;
 use crate::guard::{NetworkFilterConfig, SshCommandGuard, SshMode};

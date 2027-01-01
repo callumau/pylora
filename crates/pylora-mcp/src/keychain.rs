@@ -5,7 +5,7 @@
 //! the GUI can be opened by the MCP connector without re-entering a password.
 //! Only reads are performed here; the connector never writes or deletes keys.
 
-use uuid::Uuid;
+use pylora_core::Uuid;
 
 use pylora_vault::crypto::VaultMasterKey;
 

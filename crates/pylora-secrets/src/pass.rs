@@ -12,9 +12,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
-use secrecy::SecretString;
-use secrecy::zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout};
 
@@ -255,7 +255,7 @@ fn first_line(stdout: Vec<u8>) -> Result<SecretString, CoreError> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
     use crate::test_support::{TempDir, as_str, mock_cli};

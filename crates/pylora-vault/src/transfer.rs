@@ -26,12 +26,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pylora_core::Uuid;
 use pylora_core::{
     ConnectionEntry, FolderEntry, ProtocolKind, validate_hostname, validate_identity_file,
     validate_jump_host, validate_username,
 };
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::crypto::VaultMasterKey;
 use crate::repo::VaultRepository;
@@ -943,8 +943,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use pylora_core::SecretString;
     use pylora_core::{AuthMethod, SecretRef};
-    use secrecy::SecretString;
 
     use super::*;
     use crate::crypto::Argon2Params;

@@ -17,7 +17,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use uuid::Uuid;
+use pylora_core::Uuid;
 
 use pylora_core::{IdentityEntry, validate_identity_custom_field};
 

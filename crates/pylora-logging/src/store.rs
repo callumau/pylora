@@ -13,8 +13,8 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{LoggingError, SecretRedactor, VtCleaner};
 
@@ -1370,7 +1370,8 @@ fn session_artifacts_exist(dir: &Path, session_id: &str) -> bool {
 
 /// Six random hex characters used to disambiguate a reused session id.
 fn random_hex_suffix() -> String {
-    let bytes = Uuid::new_v4().into_bytes();
+    let bytes = Uuid::new_v4();
+    let bytes = &bytes.as_bytes()[..3];
     format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
 }
 

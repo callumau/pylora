@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use base64::Engine as _;
 use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -403,7 +402,7 @@ fn decrypt_wrapped_vmk(
 }
 
 fn b64_encode(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    pylora_core::base64::encode_standard(bytes)
 }
 
 fn decode_material_value(value: &Value, expected_len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -458,13 +457,13 @@ fn decode_key_material(raw: &str, expected_len: usize) -> Result<Zeroizing<Vec<u
     }
     let cleaned: Zeroizing<String> =
         Zeroizing::new(trimmed.chars().filter(|ch| !ch.is_whitespace()).collect());
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes()) {
+    if let Ok(bytes) = pylora_core::base64::decode_standard(cleaned.as_bytes()) {
         let bytes = Zeroizing::new(bytes);
         if bytes.len() == expected_len {
             return Ok(bytes);
         }
     }
-    if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned.as_bytes()) {
+    if let Ok(bytes) = pylora_core::base64::decode_url_safe_no_pad(cleaned.as_bytes()) {
         let bytes = Zeroizing::new(bytes);
         if bytes.len() == expected_len {
             return Ok(bytes);
@@ -553,10 +552,10 @@ fn find_field_value<'a>(value: &'a Value, predicate: &dyn Fn(&str) -> bool) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_core::Uuid;
     use pylora_vault::crypto::wrap_vmk_for_recipient;
     use pylora_vault::{ManifestSignatureStatus, VaultRepository};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use uuid::Uuid;
 
     struct TempDir(std::path::PathBuf);
 

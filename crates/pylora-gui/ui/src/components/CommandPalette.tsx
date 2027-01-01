@@ -1,4 +1,4 @@
-import * as Dialog from '@radix-ui/react-dialog'
+import { Dialog } from '@/components/primitives'
 import {
   Download,
   FileTerminal,

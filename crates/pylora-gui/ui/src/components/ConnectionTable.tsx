@@ -1,5 +1,4 @@
-import * as ContextMenu from '@radix-ui/react-context-menu'
-import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
+import { ContextMenu, DropdownMenu } from '@/components/primitives'
 import {
   ArrowDownToLine,
   Filter,

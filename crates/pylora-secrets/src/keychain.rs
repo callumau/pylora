@@ -8,8 +8,8 @@
 use std::io::ErrorKind;
 use std::process::{Command, Output};
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
-use secrecy::SecretString;
 
 use crate::{
     COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, run_with_timeout, secret_from_stdout,
@@ -451,7 +451,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        use secrecy::ExposeSecret;
+        use pylora_core::ExposeSecret;
 
         static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

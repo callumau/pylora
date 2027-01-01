@@ -1,5 +1,4 @@
-import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import * as Popover from '@radix-ui/react-popover'
+import { DropdownMenu, Popover } from '@/components/primitives'
 import {
   Bell,
   Check,

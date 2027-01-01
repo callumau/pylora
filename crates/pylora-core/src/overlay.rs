@@ -7,17 +7,27 @@
 //! 4. shared vault folder/root default
 
 use std::collections::BTreeMap;
-
-use thiserror::Error;
+use std::fmt;
 
 /// Failure while resolving a `{{ var.name }}` template.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayError {
-    #[error("unresolved template variable '{0}'")]
     UnresolvedVariable(String),
-    #[error("malformed template expression")]
     MalformedTemplate,
 }
+
+impl fmt::Display for OverlayError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnresolvedVariable(name) => {
+                write!(formatter, "unresolved template variable '{name}'")
+            }
+            Self::MalformedTemplate => write!(formatter, "malformed template expression"),
+        }
+    }
+}
+
+impl std::error::Error for OverlayError {}
 
 /// The four variable scopes, ordered lowest to highest precedence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

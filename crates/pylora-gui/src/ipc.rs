@@ -20,10 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use secrecy::SecretString;
+use pylora_core::SecretString;
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use pylora_core::{

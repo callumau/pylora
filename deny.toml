@@ -73,6 +73,10 @@ deny = [
     { name = "openssl-sys" },
     { name = "libgit2-sys" },
     { name = "libssh2-sys" },
+    # Replaced by first-party `pylora_core::SecretString` (zeroize-backed).
+    { name = "secrecy" },
+    # Legacy OpenSSL license clause is incompatible with GPL-3.0-only.
+    { name = "aws-lc-sys" },
 ]
 
 [sources]

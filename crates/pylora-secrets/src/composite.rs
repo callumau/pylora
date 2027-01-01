@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef};
-use secrecy::SecretString;
 
 use crate::{
     BitwardenProvider, DashlaneProvider, DopplerProvider, InfisicalProvider, KeePassXcProvider,
@@ -104,7 +104,7 @@ impl SecretProvider for CompositeSecretProvider {
 
 #[cfg(test)]
 mod tests {
-    use secrecy::{ExposeSecret, SecretString};
+    use pylora_core::{ExposeSecret, SecretString};
 
     use super::*;
 

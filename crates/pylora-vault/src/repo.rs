@@ -13,10 +13,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use secrecy::{ExposeSecret, SecretString};
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use pylora_core::{
@@ -2047,7 +2047,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use secrecy::SecretString;
+    use pylora_core::SecretString;
 
     use super::*;
     use crate::crypto::wrap_vmk_for_recipient;

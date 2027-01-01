@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use pylora_core::Uuid;
 use pylora_core::{ConnectionEntry, FolderEntry, ProtocolKind};
 use pylora_git::GitRepo;
 use pylora_mcp::{McpConfig, McpPolicy, McpServer};
 use pylora_vault::VaultRepository;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 struct TempDir(PathBuf);
 
@@ -570,8 +570,8 @@ known-literal-token-12345\n";
 
 #[test]
 fn encrypted_vault_unlocks_with_config_passphrase() {
+    use pylora_core::SecretString;
     use pylora_vault::crypto::{Argon2Params, VaultMasterKey};
-    use secrecy::SecretString;
 
     let dir = TempDir::new("encrypted");
     let vault = dir.0.join("vault");

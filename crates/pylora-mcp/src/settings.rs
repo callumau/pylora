@@ -9,8 +9,8 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::guard::SshMode;
 use crate::policy::McpPolicy;

@@ -12,9 +12,9 @@ use ml_kem::{
     B32, Ciphertext, Decapsulate, Key, KeyExport, MlKem1024, Seed,
     ml_kem_1024::{DecapsulationKey, EncapsulationKey},
 };
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 

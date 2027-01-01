@@ -9,10 +9,10 @@
 use std::io::ErrorKind;
 use std::process::{Command, Output};
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef};
-use secrecy::SecretString;
-use secrecy::zeroize::Zeroizing;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::{
     COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout,
@@ -227,8 +227,8 @@ fn dashlane_target(secret_ref: &SecretRef) -> Result<(String, Option<String>), C
 
 #[cfg(all(test, unix))]
 mod tests {
+    use pylora_core::ExposeSecret;
     use pylora_core::ValidationError;
-    use secrecy::ExposeSecret;
 
     use super::*;
     use crate::test_support::{TempDir, as_str, mock_cli};
