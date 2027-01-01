@@ -426,6 +426,7 @@ function ContinuousPingPanel({
   const [error, setError] = useState<string | null>(null)
   const [favorites, setFavorites] = useState<string[]>(() => readStoredTargets(PING_FAVORITES_KEY))
   const [recents, setRecents] = useState<string[]>(() => readStoredTargets(PING_RECENTS_KEY))
+  const [targetListOpen, setTargetListOpen] = useState(false)
 
   const runTokenRef = useRef(0)
   const seqRef = useRef(0)
@@ -438,17 +439,29 @@ function ContinuousPingPanel({
   intervalRef.current = parsePingInterval(intervalValue) ?? { auto: false, ms: 1000 }
 
   const trimmedTarget = target.trim()
-  const isFavorite =
-    trimmedTarget !== '' &&
-    favorites.some(item => item.toLowerCase() === trimmedTarget.toLowerCase())
+  const targetFilter = trimmedTarget.toLowerCase()
+  const isFavoriteTarget = (value: string) =>
+    favorites.some(item => item.toLowerCase() === value.toLowerCase())
+  const isFavorite = trimmedTarget !== '' && isFavoriteTarget(trimmedTarget)
+  const filteredFavorites = favorites.filter(
+    item => targetFilter === '' || item.toLowerCase().includes(targetFilter),
+  )
+  const filteredRecents = recents
+    .filter(item => !isFavoriteTarget(item))
+    .filter(item => targetFilter === '' || item.toLowerCase().includes(targetFilter))
 
-  const toggleFavorite = () => {
-    if (!trimmedTarget) return
-    const next = isFavorite
-      ? favorites.filter(item => item.toLowerCase() !== trimmedTarget.toLowerCase())
-      : [trimmedTarget, ...favorites]
+  const toggleFavoriteTarget = (value: string) => {
+    const targetValue = value.trim()
+    if (!targetValue) return
+    const next = isFavoriteTarget(targetValue)
+      ? favorites.filter(item => item.toLowerCase() !== targetValue.toLowerCase())
+      : [targetValue, ...favorites]
     setFavorites(next)
     writeStoredTargets(PING_FAVORITES_KEY, next)
+  }
+
+  const toggleFavorite = () => {
+    toggleFavoriteTarget(trimmedTarget)
   }
 
   const rememberRecent = (value: string) => {
@@ -579,22 +592,38 @@ function ContinuousPingPanel({
           <Field label="Target" htmlFor={`utilities-ping-target-${fieldId}`}>
             <div className="flex items-center gap-1.5">
               <div className="relative min-w-0 flex-1">
-                <input
-                  id={`utilities-ping-target-${fieldId}`}
-                  value={target}
-                  onChange={event => selectTarget(event.target.value)}
-                  placeholder="example.com or 1.1.1.1"
-                  className={cn(inputClass, 'mono pr-8')}
-                  spellCheck={false}
-                  autoComplete="off"
-                />
-                <Popover.Root>
-                  <Popover.Trigger
-                    className="focus-ring absolute right-1.5 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    aria-label="Saved ping targets"
-                    title="Favorites and recent targets"
-                  >
-                    <ChevronDown size={13} />
+                <Popover.Root
+                  open={targetListOpen}
+                  onOpenChange={open => {
+                    setTargetListOpen(open)
+                  }}
+                >
+                  <Popover.Trigger asChild>
+                    <div
+                      className="relative min-w-0 flex-1"
+                      onClick={event => {
+                        if (targetListOpen) event.preventDefault()
+                        setTargetListOpen(true)
+                      }}
+                    >
+                      <input
+                        id={`utilities-ping-target-${fieldId}`}
+                        value={target}
+                        onChange={event => {
+                          selectTarget(event.target.value)
+                          setTargetListOpen(true)
+                        }}
+                        onFocus={() => setTargetListOpen(true)}
+                        placeholder="example.com or 1.1.1.1"
+                        className={cn(inputClass, 'mono pr-8')}
+                        spellCheck={false}
+                        autoComplete="off"
+                      />
+                      <ChevronDown
+                        size={13}
+                        className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+                      />
+                    </div>
                   </Popover.Trigger>
                   <Popover.Portal>
                     <Popover.Content
@@ -605,62 +634,103 @@ function ContinuousPingPanel({
                       <p className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                         ★ Favorites
                       </p>
-                      {favorites.length === 0 ? (
+                      {filteredFavorites.length === 0 ? (
                         <p className="px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
-                          Star a target to pin it here.
+                          {favorites.length === 0
+                            ? 'Star a target to pin it here.'
+                            : 'No matching favorites.'}
                         </p>
                       ) : (
-                        favorites.map(item => (
-                          <Popover.Close
-                            key={`favorite-${item}`}
-                            asChild
-                            className="focus-ring flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                            onClick={() => selectTarget(item)}
-                          >
-                            <button type="button">
-                              <Star
-                                size={12}
-                                className="shrink-0 text-[var(--amber)]"
-                                fill="currentColor"
-                              />
-                              <span className="mono min-w-0 flex-1 truncate">{item}</span>
-                            </button>
-                          </Popover.Close>
-                        ))
+                        filteredFavorites.map(item => {
+                          const favorited = isFavoriteTarget(item)
+                          return (
+                            <div
+                              key={`favorite-${item}`}
+                              className="flex h-8 items-center gap-1 rounded-sm pr-1 hover:bg-[var(--bg-hover)]"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  selectTarget(item)
+                                  setTargetListOpen(false)
+                                }}
+                                className="focus-ring flex h-8 min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)]"
+                              >
+                                <span className="mono min-w-0 flex-1 truncate">{item}</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={
+                                  favorited
+                                    ? `Remove ${item} from favorites`
+                                    : `Star ${item} as favorite`
+                                }
+                                aria-pressed={favorited}
+                                title={favorited ? 'Remove from favorites' : 'Star as favorite'}
+                                onClick={() => toggleFavoriteTarget(item)}
+                                className={cn(
+                                  'focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-[var(--bg-surface)]',
+                                  favorited
+                                    ? 'text-[var(--amber)]'
+                                    : 'text-[var(--text-muted)] hover:text-[var(--amber)]',
+                                )}
+                              >
+                                <Star size={12} fill={favorited ? 'currentColor' : 'none'} />
+                              </button>
+                            </div>
+                          )
+                        })
                       )}
                       <div className="my-1 h-px bg-[var(--border-color)]" />
                       <p className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                         Recent
                       </p>
-                      {recents.filter(
-                        item =>
-                          !favorites.some(
-                            favorite => favorite.toLowerCase() === item.toLowerCase(),
-                          ),
-                      ).length === 0 ? (
+                      {filteredRecents.length === 0 ? (
                         <p className="px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
-                          No recent targets yet.
+                          {recents.length === 0
+                            ? 'No recent targets yet.'
+                            : 'No matching recent targets.'}
                         </p>
                       ) : (
-                        recents
-                          .filter(
-                            item =>
-                              !favorites.some(
-                                favorite => favorite.toLowerCase() === item.toLowerCase(),
-                              ),
-                          )
-                          .map(item => (
-                            <Popover.Close
+                        filteredRecents.map(item => {
+                          const favorited = isFavoriteTarget(item)
+                          return (
+                            <div
                               key={`recent-${item}`}
-                              asChild
-                              className="focus-ring flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                              onClick={() => selectTarget(item)}
+                              className="flex h-8 items-center gap-1 rounded-sm pr-1 hover:bg-[var(--bg-hover)]"
                             >
-                              <button type="button">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  selectTarget(item)
+                                  setTargetListOpen(false)
+                                }}
+                                className="focus-ring flex h-8 min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)]"
+                              >
                                 <span className="mono min-w-0 flex-1 truncate">{item}</span>
                               </button>
-                            </Popover.Close>
-                          ))
+                              <button
+                                type="button"
+                                aria-label={
+                                  favorited
+                                    ? `Remove ${item} from favorites`
+                                    : `Star ${item} as favorite`
+                                }
+                                aria-pressed={favorited}
+                                title={favorited ? 'Remove from favorites' : 'Star as favorite'}
+                                onClick={() => toggleFavoriteTarget(item)}
+                                className={cn(
+                                  'focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-[var(--bg-surface)]',
+                                  favorited
+                                    ? 'text-[var(--amber)]'
+                                    : 'text-[var(--text-muted)] hover:text-[var(--amber)]',
+                                )}
+                              >
+                                <Star size={12} fill={favorited ? 'currentColor' : 'none'} />
+                              </button>
+                            </div>
+                          )
+                        })
                       )}
                     </Popover.Content>
                   </Popover.Portal>

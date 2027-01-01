@@ -358,36 +358,34 @@ fn spawn_traceroute_command(
     #[cfg(unix)]
     {
         let seconds = timeout_ms.div_ceil(1000).max(1);
-        let mut traceroute = Command::new("traceroute");
-        traceroute
-            .arg("-n")
-            .arg("-m")
-            .arg(max_hops.to_string())
-            .arg("-w")
-            .arg(seconds.to_string())
-            .arg("--")
-            .arg(target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        match traceroute.spawn() {
+        let traceroute_args = [
+            "-n".to_owned(),
+            "-m".to_owned(),
+            max_hops.to_string(),
+            "-w".to_owned(),
+            seconds.to_string(),
+            "--".to_owned(),
+            target.to_owned(),
+        ];
+        let tracepath_args = [
+            "-n".to_owned(),
+            "-m".to_owned(),
+            max_hops.to_string(),
+            target.to_owned(),
+        ];
+        let use_stdbuf = binary_on_path("stdbuf");
+        match spawn_unix_traceroute("traceroute", &traceroute_args, use_stdbuf) {
             Ok(child) => Ok(child),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let mut tracepath = Command::new("tracepath");
-                tracepath
-                    .arg("-n")
-                    .arg("-m")
-                    .arg(max_hops.to_string())
-                    .arg(target)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                tracepath.spawn().map_err(|fallback_error| {
-                    CoreError::Adapter(format!(
-                        "failed to spawn traceroute or tracepath for '{target}': {fallback_error}"
-                    ))
-                })
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => spawn_unix_traceroute(
+                "tracepath",
+                &tracepath_args,
+                use_stdbuf,
+            )
+            .map_err(|fallback_error| {
+                CoreError::Adapter(format!(
+                    "failed to spawn traceroute or tracepath for '{target}': {fallback_error}"
+                ))
+            }),
             Err(error) => Err(CoreError::Adapter(format!(
                 "failed to spawn traceroute for '{target}': {error}"
             ))),
@@ -401,6 +399,46 @@ fn spawn_traceroute_command(
             "traceroute is not supported on this platform".to_owned(),
         ))
     }
+}
+
+/// Whether `binary` is an executable file on `PATH`.
+#[cfg(unix)]
+fn binary_on_path(binary: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(binary);
+        std::fs::metadata(&candidate)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// Spawn `traceroute`/`tracepath` with line-buffered stdout on Unix.
+///
+/// libc block-buffers stdout when it is a pipe, which delays hop lines until
+/// the process exits. Wrapping in `stdbuf -oL` makes each hop arrive live.
+#[cfg(unix)]
+fn spawn_unix_traceroute(
+    program: &str,
+    args: &[String],
+    use_stdbuf: bool,
+) -> std::io::Result<std::process::Child> {
+    let mut command = if use_stdbuf && binary_on_path(program) {
+        let mut command = Command::new("stdbuf");
+        command.arg("-oL").arg(program);
+        command
+    } else {
+        Command::new(program)
+    };
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command.spawn()
 }
 
 /// Parse Linux/macOS `traceroute`/`tracepath` and Windows `tracert` output.

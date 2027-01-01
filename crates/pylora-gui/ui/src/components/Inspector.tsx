@@ -753,8 +753,8 @@ export default function Inspector({ width }: { width: number }) {
               sessions={inspector.sessions}
               allSessions={inspector.allVaultSessions}
               locked={snapshot.activeVault.locked}
-              onOpenFolder={() => {
-                void run(api.openLogsFolder())
+              onOpenFolder={sessionId => {
+                void run(api.openLogsFolder(sessionId))
               }}
               onOpen={(sessionId, artifact) => {
                 void run(api.openSessionLog(sessionId, artifact))
@@ -1181,7 +1181,7 @@ function LogsTab({
   sessions: SessionDto[]
   allSessions: SessionDto[]
   locked: boolean
-  onOpenFolder: () => void
+  onOpenFolder: (sessionId?: string) => void
   onOpen: (sessionId: string, artifact: 'log' | 'raw' | 'cast') => void
 }) {
   const [searchQuery, setSearchQuery] = useState('')
@@ -1455,8 +1455,8 @@ function LogsTab({
                         variant="ghost"
                         size="xs"
                         className="h-6 px-1.5 text-[10.5px]"
-                        onClick={onOpenFolder}
-                        title="Open logs folder"
+                        onClick={() => onOpenFolder(match.sessionId)}
+                        title="Reveal this log file"
                       >
                         <FolderOpen size={11} />
                         Folder
@@ -1587,7 +1587,7 @@ function LogsTab({
             variant="secondary"
             size="xs"
             className="shrink-0 whitespace-nowrap"
-            onClick={onOpenFolder}
+            onClick={() => onOpenFolder()}
           >
             <ExternalLink size={12} />
             Open folder

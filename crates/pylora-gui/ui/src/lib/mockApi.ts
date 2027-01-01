@@ -4293,9 +4293,25 @@ export async function mockInvoke(
     case 'list_discovered_containers':
       return MOCK_DISCOVERED_CONTAINERS.map(device => ({ ...device }))
 
-    case 'open_logs_folder':
+    case 'open_logs_folder': {
+      const sessionId = optionalStringArg(args, 'sessionId')
+      if (sessionId) {
+        const session = active().sessions.find(row => row.id === sessionId)
+        if (!session) {
+          setNotice(`Unknown session '${sessionId}'`, 'error')
+          return snapshot()
+        }
+        if (!session.logPath) {
+          setNotice(`Session '${sessionId}' has no .log artifact`, 'error')
+          return snapshot()
+        }
+        const name = session.logPath.split('/').pop() ?? session.logPath
+        setNotice(`Revealed '${name}'`, 'success')
+        return snapshot()
+      }
       setNotice(`Opened ${active().logDir}`, 'success')
       return snapshot()
+    }
 
     case 'refresh_sessions':
       return snapshot()

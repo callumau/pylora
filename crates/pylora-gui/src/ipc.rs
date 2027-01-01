@@ -1755,31 +1755,11 @@ pub fn launch_connection(
 /// terminal, so unlock secrets never cross the Pylora IPC boundary.
 #[tauri::command(async)]
 pub fn unlock_secret_provider(state: State<'_, SharedState>, scheme: String) -> Result<(), String> {
-    let spec = match scheme.as_str() {
-        "op" => pylora_core::LaunchSpec {
-            program: "op".to_owned(),
-            args: vec!["signin".to_owned()],
-            env: BTreeMap::new(),
-        },
-        "bw" => pylora_core::LaunchSpec {
-            program: "bw".to_owned(),
-            args: vec!["unlock".to_owned()],
-            env: BTreeMap::new(),
-        },
-        other => return Err(format!("unsupported secret provider scheme: {other}")),
-    };
     let preferred = {
         let state = lock(&state)?;
         state.preferred_terminal()
     };
-    let title = match scheme.as_str() {
-        "op" => "1Password unlock",
-        "bw" => "Bitwarden unlock",
-        _ => "Secret provider unlock",
-    };
-    pylora_launcher::launch_in_terminal(&spec, Some(title), preferred)
-        .map(|_| ())
-        .map_err(|error| format!("failed to launch {scheme} unlock: {error}"))
+    crate::state::launch_provider_unlock_terminal(preferred, &scheme)
 }
 
 /// Launch one discovered host without importing it.
@@ -3013,15 +2993,20 @@ fn log_search_match_dto(matched: LogSearchMatch) -> LogSearchMatchDto {
 }
 
 /// Open this vault's log directory in the OS file manager.
+///
+/// When `session_id` is supplied, reveal that session's exact `.log` file.
 #[tauri::command]
-pub fn open_logs_folder(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+pub fn open_logs_folder(
+    state: State<'_, SharedState>,
+    session_id: Option<String>,
+) -> Result<AppSnapshot, String> {
     let mut state = lock(&state)?;
     if state.locked {
         state.status =
             StatusMessage::error("Cannot open logs folder: vault is locked — unlock it first");
         return Ok(snapshot(&state));
     }
-    state.open_logs_folder();
+    state.open_logs_folder(session_id.as_deref());
     Ok(snapshot(&state))
 }
 

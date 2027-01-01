@@ -55,6 +55,7 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
     externalUpdate,
     externalUpdateDismissed,
     restartApp,
+    notify,
   } = useWorkspace()
   const availableUpdate =
     updateState?.status === 'available' && updateState.available && !updateState.available.skipped
@@ -151,8 +152,32 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
             {provider.name}
           </span>
         </span>
-        <span className="mono shrink-0 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
-          {provider.scheme}
+        <span className="flex shrink-0 items-center gap-1.5">
+          {provider.label.trim().toLowerCase() === 'locked' &&
+          (provider.id === 'op' || provider.id === 'bw') ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              className="h-6 shrink-0 px-2 text-[11px]"
+              title={`Open ${provider.name} unlock in your terminal`}
+              onClick={() => {
+                void api
+                  .unlockSecretProvider(provider.id)
+                  .then(() =>
+                    notify(`Opened ${provider.name} unlock in your terminal`, 'success'),
+                  )
+                  .catch((cause: unknown) =>
+                    notify(cause instanceof Error ? cause.message : String(cause), 'error'),
+                  )
+              }}
+            >
+              <Unlock size={11} />
+              Unlock
+            </Button>
+          ) : null}
+          <span className="mono shrink-0 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+            {provider.scheme}
+          </span>
         </span>
       </div>
       <p className="mt-1 text-[12px] leading-snug text-[var(--text-muted)]">

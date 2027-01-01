@@ -3015,10 +3015,11 @@ impl AppState {
 
     /// Open this vault's log directory in the OS file manager (non-blocking).
     ///
-    /// The directory is created owner-only (`0700`) and, unless it already sits
-    /// outside the vault working tree, refused: logs are never written inside a
-    /// Git vault.
-    pub fn open_logs_folder(&mut self) {
+    /// When `session_id` is supplied, reveal that session's exact `.log` file
+    /// instead of the directory. The directory is created owner-only (`0700`)
+    /// and, unless it already sits outside the vault working tree, refused:
+    /// logs are never written inside a Git vault.
+    pub fn open_logs_folder(&mut self, session_id: Option<&str>) {
         if self.locked {
             self.status =
                 StatusMessage::error("Cannot open logs folder: vault is locked — unlock it first");
@@ -3036,6 +3037,26 @@ impl AppState {
             && let Err(error) = store.assert_outside_vault(&self.vault_root)
         {
             self.status = StatusMessage::error(format!("Refusing to open log directory: {error}"));
+            return;
+        }
+
+        if let Some(session_id) = session_id {
+            let path = match store.clean_log_path(self.active_vault.id, session_id) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.status =
+                        StatusMessage::error(format!("Cannot locate session log: {error}"));
+                    return;
+                }
+            };
+            match reveal_file_in_manager(&path) {
+                Ok(message) => {
+                    self.status = StatusMessage::success(message);
+                }
+                Err(error) => {
+                    self.status = StatusMessage::error(error);
+                }
+            }
             return;
         }
 
@@ -8307,7 +8328,26 @@ impl AppState {
             Ok(prepared) => prepared,
             Err(failure) => {
                 self.launch_runtime_overrides.clear();
+                let op_locked = self.is_op_locked_failure(&failure);
+                let signin_outcome = if op_locked {
+                    Some(launch_provider_unlock_terminal(
+                        self.preferred_terminal(),
+                        "op",
+                    ))
+                } else {
+                    None
+                };
                 let SecretResolutionFailure { summary, details } = failure;
+                let summary = match signin_outcome {
+                    Some(Ok(())) => {
+                        "1Password is locked — opened 'op signin' in your terminal; sign in and retry"
+                            .to_owned()
+                    }
+                    Some(Err(error)) => {
+                        format!("1Password is locked and 'op signin' could not be opened: {error}")
+                    }
+                    None => summary,
+                };
                 let status = if summary.starts_with("Shared vault secret") {
                     StatusMessage::error(summary)
                 } else {
@@ -8327,6 +8367,24 @@ impl AppState {
             Ok(message) => StatusMessage::success(message),
             Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
         };
+    }
+
+    /// Whether a launch-time secret failure means 1Password needs sign-in.
+    fn is_op_locked_failure(&self, failure: &SecretResolutionFailure) -> bool {
+        let haystack = format!(
+            "{} {}",
+            failure.summary,
+            failure.details.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        let mentions_op = haystack.contains("op://") || haystack.contains("1password");
+        if !mentions_op {
+            return false;
+        }
+        haystack.contains("not signed in")
+            || haystack.contains("locked")
+            || haystack.contains("account")
+            || matches!(&self.onepassword, ProviderStatus::Locked)
     }
 
     /// Approve one `(secret_ref, host)` pair for this vault locally.
@@ -11093,6 +11151,102 @@ fn log_dir_display(custom_dir: Option<&Path>, vault_id: Uuid) -> String {
             .display()
             .to_string(),
         Err(error) => format!("unavailable: {error}"),
+    }
+}
+
+/// Launch a secret provider's CLI unlock/sign-in flow in the terminal.
+pub(crate) fn launch_provider_unlock_terminal(
+    preferred: Option<TerminalKind>,
+    scheme: &str,
+) -> Result<(), String> {
+    let (spec, title) = match scheme {
+        "op" => (
+            pylora_core::LaunchSpec {
+                program: "op".to_owned(),
+                args: vec!["signin".to_owned()],
+                env: BTreeMap::new(),
+            },
+            "1Password unlock",
+        ),
+        "bw" => (
+            pylora_core::LaunchSpec {
+                program: "bw".to_owned(),
+                args: vec!["unlock".to_owned()],
+                env: BTreeMap::new(),
+            },
+            "Bitwarden unlock",
+        ),
+        other => return Err(format!("unsupported secret provider scheme: {other}")),
+    };
+    pylora_launcher::launch_in_terminal(&spec, Some(title), preferred)
+        .map(|_| ())
+        .map_err(|error| format!("failed to launch {scheme} unlock: {error}"))
+}
+
+/// Spawn a detached file-manager helper without inheriting vault secrets.
+fn spawn_file_manager(command: &mut Command) -> std::io::Result<Child> {
+    command
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+/// Reveal one log file in the platform's file manager.
+fn reveal_file_in_manager(path: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("open");
+        command.arg("-R").arg(path);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot reveal {}: {error}", path.display()))?;
+        Ok(format!("Revealed {}", path.display()))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let selector = format!("/select,{}", path.display());
+        let mut command = Command::new("explorer.exe");
+        command.arg(selector);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot reveal {}: {error}", path.display()))?;
+        Ok(format!("Revealed {}", path.display()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: [(&str, &[&str]); 3] = [
+            ("nautilus", &["--select"]),
+            ("dolphin", &["--select"]),
+            ("thunar", &[]),
+        ];
+        for (program, flags) in candidates {
+            let mut command = Command::new(program);
+            command.args(flags).arg(path);
+            if spawn_file_manager(&mut command).is_ok() {
+                return Ok(format!("Revealed {}", path.display()));
+            }
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Cannot determine the folder containing {}", path.display()))?;
+        let mut command = Command::new("xdg-open");
+        command.arg(parent);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot open {}: {error}", parent.display()))?;
+        Ok(format!("Opened {}", parent.display()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Cannot determine the folder containing {}", path.display()))?;
+        let mut command = Command::new(FILE_MANAGER);
+        command.arg(parent);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot open {}: {error}", parent.display()))?;
+        Ok(format!("Opened {}", parent.display()))
     }
 }
 
@@ -17915,7 +18069,7 @@ mod tests {
             state.status.text
         );
 
-        state.open_logs_folder();
+        state.open_logs_folder(None);
         assert!(
             state.status.text.contains("locked"),
             "{}",

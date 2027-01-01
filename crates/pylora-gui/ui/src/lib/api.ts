@@ -404,7 +404,8 @@ export const api = {
 
   listDiscoveredContainers: () => send<DiscoveredDto[]>('list_discovered_containers'),
 
-  openLogsFolder: () => send('open_logs_folder'),
+  openLogsFolder: (sessionId?: string) =>
+    send('open_logs_folder', { sessionId: sessionId ?? null }),
 
   refreshSessions: () => send('refresh_sessions'),
 

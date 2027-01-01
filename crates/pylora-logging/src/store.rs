@@ -917,6 +917,22 @@ impl SessionLogStore {
         Ok(matches)
     }
 
+    /// Resolve one session's clean `.log` path through the validated vault
+    /// listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoggingError::InvalidSessionId`] for an unsafe id,
+    /// [`LoggingError::Io`] when the session or clean transcript is missing
+    /// or escapes `<base_dir>/<vault_id>`.
+    pub fn clean_log_path(
+        &self,
+        vault_id: Uuid,
+        session_id: &str,
+    ) -> Result<PathBuf, LoggingError> {
+        self.locate_clean_log(vault_id, session_id)
+    }
+
     /// Resolve one session's clean `.log` through the validated vault listing.
     fn locate_clean_log(&self, vault_id: Uuid, session_id: &str) -> Result<PathBuf, LoggingError> {
         validate_session_id(session_id)?;
