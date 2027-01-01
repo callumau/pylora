@@ -17,6 +17,7 @@ import {
   SquareTerminal,
   Terminal,
   Trash2,
+  Unlock,
   UserPlus,
 } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
@@ -1824,6 +1825,34 @@ export default function SettingsView({
                         >
                           {provider.label}
                         </span>
+                        {provider.label.trim().toLowerCase() === 'locked' &&
+                        (provider.id === 'op' || provider.id === 'bw') ? (
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            className="h-6 shrink-0 px-2 text-[11px]"
+                            title={`Open ${provider.name} unlock in your terminal`}
+                            onClick={() => {
+                              void api
+                                .unlockSecretProvider(provider.id)
+                                .then(() =>
+                                  notify(
+                                    `Opened ${provider.name} unlock in your terminal`,
+                                    'success',
+                                  ),
+                                )
+                                .catch((cause: unknown) =>
+                                  notify(
+                                    cause instanceof Error ? cause.message : String(cause),
+                                    'error',
+                                  ),
+                                )
+                            }}
+                          >
+                            <Unlock size={11} />
+                            Unlock
+                          </Button>
+                        ) : null}
                         <span className="mono w-[104px] truncate text-right text-[10.5px] text-[var(--text-muted)]">
                           {provider.scheme}
                         </span>

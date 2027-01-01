@@ -1,23 +1,30 @@
+import { listen } from '@tauri-apps/api/event'
 import {
   Activity,
+  ChevronDown,
   Download,
   Globe,
   Loader2,
   Network,
   Pause,
   Play,
+  Plus,
+  Star,
   Trash2,
+  X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import { api } from '@/lib/api'
+import { useEffect, useId, useRef, useState } from 'react'
+import { api, isTauri } from '@/lib/api'
 import type {
   DnsLookupResultDto,
   PingSampleDto,
   TcpCheckResultDto,
+  TracerouteHopDto,
   TracerouteResultDto,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
+import { Popover } from '@/components/primitives'
 import {
   Badge,
   Button,
@@ -31,12 +38,57 @@ import {
 type UtilitiesTab = 'ping' | 'traceroute' | 'tcp-dns'
 type Tone = 'green' | 'amber' | 'red' | 'muted'
 
-const INTERVAL_OPTIONS = [
-  { value: '500', label: '500 ms' },
-  { value: '1000', label: '1 s' },
-  { value: '2000', label: '2 s' },
-  { value: '5000', label: '5 s' },
+const PING_FAVORITES_KEY = 'pylora:ping-favorites'
+const PING_RECENTS_KEY = 'pylora:ping-recents'
+
+const INTERVAL_PRESETS = [
+  { value: 'auto', label: 'Auto' },
+  { value: '250ms', label: '250ms' },
+  { value: '1s', label: '1s' },
+  { value: '2s', label: '2s' },
+  { value: '5s', label: '5s' },
 ]
+
+interface PingInterval {
+  auto: boolean
+  ms: number
+}
+
+function parsePingInterval(raw: string): PingInterval | null {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed) return null
+  if (trimmed === 'auto') return { auto: true, ms: 0 }
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s)$/.exec(trimmed)
+  if (!match) return null
+  const amount = Number(match[1])
+  if (!Number.isFinite(amount) || amount <= 0) return null
+  const ms = match[2] === 's' ? amount * 1000 : amount
+  return { auto: false, ms: Math.min(60_000, Math.max(10, Math.round(ms))) }
+}
+
+function readStoredTargets(key: string): string[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (value): value is string => typeof value === 'string' && value.trim() !== '',
+    )
+  } catch {
+    return []
+  }
+}
+
+function writeStoredTargets(key: string, values: string[]): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(key, JSON.stringify(values))
+  } catch {
+    // Storage may be unavailable or full; saved targets stay in memory.
+  }
+}
 
 const MAX_HOP_OPTIONS = [
   { value: '15', label: '15 hops' },
@@ -366,20 +418,50 @@ function ContinuousPingPanel({
   target: string
   onTargetChange: (value: string) => void
 }) {
-  const [intervalValue, setIntervalValue] = useState('1000')
+  const fieldId = useId()
+  const [intervalValue, setIntervalValue] = useState('1s')
   const [running, setRunning] = useState(false)
   const [samples, setSamples] = useState<PingSampleDto[]>([])
   const [elapsedMs, setElapsedMs] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const [favorites, setFavorites] = useState<string[]>(() => readStoredTargets(PING_FAVORITES_KEY))
+  const [recents, setRecents] = useState<string[]>(() => readStoredTargets(PING_RECENTS_KEY))
 
   const runTokenRef = useRef(0)
   const seqRef = useRef(0)
   const targetRef = useRef(target)
-  const intervalRef = useRef(1000)
+  const intervalRef = useRef<PingInterval>({ auto: false, ms: 1000 })
   const elapsedAccumRef = useRef(0)
   const skipElapsedCleanupRef = useRef(false)
+  const lastStartedTargetRef = useRef<string | null>(null)
   targetRef.current = target
-  intervalRef.current = Number(intervalValue) || 1000
+  intervalRef.current = parsePingInterval(intervalValue) ?? { auto: false, ms: 1000 }
+
+  const trimmedTarget = target.trim()
+  const isFavorite =
+    trimmedTarget !== '' &&
+    favorites.some(item => item.toLowerCase() === trimmedTarget.toLowerCase())
+
+  const toggleFavorite = () => {
+    if (!trimmedTarget) return
+    const next = isFavorite
+      ? favorites.filter(item => item.toLowerCase() !== trimmedTarget.toLowerCase())
+      : [trimmedTarget, ...favorites]
+    setFavorites(next)
+    writeStoredTargets(PING_FAVORITES_KEY, next)
+  }
+
+  const rememberRecent = (value: string) => {
+    if (!value) return
+    setRecents(current => {
+      const next = [
+        value,
+        ...current.filter(item => item.toLowerCase() !== value.toLowerCase()),
+      ].slice(0, 8)
+      writeStoredTargets(PING_RECENTS_KEY, next)
+      return next
+    })
+  }
 
   useEffect(() => {
     if (!running) return
@@ -428,9 +510,13 @@ function ContinuousPingPanel({
         return
       }
       if (cancelled || runTokenRef.current !== token) return
-      timer = window.setTimeout(() => {
-        void tick()
-      }, intervalRef.current)
+      const interval = intervalRef.current
+      timer = window.setTimeout(
+        () => {
+          void tick()
+        },
+        interval.auto ? 50 : interval.ms,
+      )
     }
 
     void tick()
@@ -449,39 +535,192 @@ function ContinuousPingPanel({
     elapsedAccumRef.current = 0
     setElapsedMs(0)
     setError(null)
+    lastStartedTargetRef.current = null
+  }
+
+  const startPing = () => {
+    const trimmed = target.trim()
+    if (!trimmed) {
+      setError('Enter a target hostname or IP address')
+      return
+    }
+    if (!parsePingInterval(intervalValue)) {
+      setError('Enter "auto", or an interval like 250ms or 1s')
+      return
+    }
+    const previousTarget = lastStartedTargetRef.current
+    if (previousTarget !== null && previousTarget !== trimmed) {
+      runTokenRef.current += 1
+      setSamples([])
+      seqRef.current = 0
+      elapsedAccumRef.current = 0
+      setElapsedMs(0)
+      setError(null)
+    }
+    lastStartedTargetRef.current = trimmed
+    rememberRecent(trimmed)
+    setRunning(true)
   }
 
   const stats = pingStats(samples)
   const exportCsv = () => {
-    downloadCsv(
-      `pylora-ping-${safeTargetSlug(target)}.csv`,
-      pingCsv(samples),
-    )
+    downloadCsv(`pylora-ping-${safeTargetSlug(target)}.csv`, pingCsv(samples))
+  }
+
+  const selectTarget = (value: string) => {
+    onTargetChange(value)
+    setError(null)
   }
 
   return (
     <div className="space-y-3">
       <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
-        <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_150px_auto] md:items-end">
-          <Field label="Target" htmlFor="utilities-ping-target">
+        <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_230px_auto] md:items-end">
+          <Field label="Target" htmlFor={`utilities-ping-target-${fieldId}`}>
+            <div className="flex items-center gap-1.5">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  id={`utilities-ping-target-${fieldId}`}
+                  value={target}
+                  onChange={event => selectTarget(event.target.value)}
+                  placeholder="example.com or 1.1.1.1"
+                  className={cn(inputClass, 'mono pr-8')}
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+                <Popover.Root>
+                  <Popover.Trigger
+                    className="focus-ring absolute right-1.5 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    aria-label="Saved ping targets"
+                    title="Favorites and recent targets"
+                  >
+                    <ChevronDown size={13} />
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      align="start"
+                      sideOffset={4}
+                      className="z-[80] max-h-[320px] w-[280px] overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-1.5 shadow-[var(--shadow-panel)] outline-none"
+                    >
+                      <p className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        ★ Favorites
+                      </p>
+                      {favorites.length === 0 ? (
+                        <p className="px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
+                          Star a target to pin it here.
+                        </p>
+                      ) : (
+                        favorites.map(item => (
+                          <Popover.Close
+                            key={`favorite-${item}`}
+                            asChild
+                            className="focus-ring flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                            onClick={() => selectTarget(item)}
+                          >
+                            <button type="button">
+                              <Star
+                                size={12}
+                                className="shrink-0 text-[var(--amber)]"
+                                fill="currentColor"
+                              />
+                              <span className="mono min-w-0 flex-1 truncate">{item}</span>
+                            </button>
+                          </Popover.Close>
+                        ))
+                      )}
+                      <div className="my-1 h-px bg-[var(--border-color)]" />
+                      <p className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Recent
+                      </p>
+                      {recents.filter(
+                        item =>
+                          !favorites.some(
+                            favorite => favorite.toLowerCase() === item.toLowerCase(),
+                          ),
+                      ).length === 0 ? (
+                        <p className="px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
+                          No recent targets yet.
+                        </p>
+                      ) : (
+                        recents
+                          .filter(
+                            item =>
+                              !favorites.some(
+                                favorite => favorite.toLowerCase() === item.toLowerCase(),
+                              ),
+                          )
+                          .map(item => (
+                            <Popover.Close
+                              key={`recent-${item}`}
+                              asChild
+                              className="focus-ring flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                              onClick={() => selectTarget(item)}
+                            >
+                              <button type="button">
+                                <span className="mono min-w-0 flex-1 truncate">{item}</span>
+                              </button>
+                            </Popover.Close>
+                          ))
+                      )}
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
+              </div>
+              <button
+                type="button"
+                onClick={toggleFavorite}
+                disabled={!trimmedTarget}
+                aria-label={isFavorite ? 'Remove target from favorites' : 'Star target as favorite'}
+                aria-pressed={isFavorite}
+                title={
+                  !trimmedTarget
+                    ? 'Enter a target first'
+                    : isFavorite
+                      ? 'Remove from favorites'
+                      : 'Star as favorite'
+                }
+                className={cn(
+                  'focus-ring inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                  isFavorite
+                    ? 'border-[var(--amber-border)] bg-[var(--amber-tint)] text-[var(--amber)]'
+                    : 'border-[var(--border-color)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:border-[var(--amber-border)] hover:text-[var(--amber)]',
+                )}
+              >
+                <Star size={14} fill={isFavorite ? 'currentColor' : 'none'} />
+              </button>
+            </div>
+          </Field>
+          <Field label="Interval" htmlFor={`utilities-ping-interval-${fieldId}`}>
             <input
-              id="utilities-ping-target"
-              value={target}
-              onChange={event => onTargetChange(event.target.value)}
-              placeholder="example.com or 1.1.1.1"
+              id={`utilities-ping-interval-${fieldId}`}
+              value={intervalValue}
+              onChange={event => setIntervalValue(event.target.value)}
+              placeholder="auto, 1s, 250ms"
               className={cn(inputClass, 'mono')}
               spellCheck={false}
               autoComplete="off"
             />
-          </Field>
-          <Field label="Interval" htmlFor="utilities-ping-interval">
-            <Select
-              id="utilities-ping-interval"
-              value={intervalValue}
-              onValueChange={setIntervalValue}
-              options={INTERVAL_OPTIONS}
-              ariaLabel="Ping interval"
-            />
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {INTERVAL_PRESETS.map(preset => {
+                const active =
+                  intervalValue.trim().toLowerCase() === preset.value.toLowerCase()
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setIntervalValue(preset.value)}
+                    className={cn(
+                      'focus-ring inline-flex h-6 items-center rounded-full border px-2 text-[10.5px] font-medium transition-colors',
+                      active
+                        ? 'border-[var(--accent-border)] bg-[var(--accent-tint)] text-[var(--accent)]'
+                        : 'border-[var(--border-color)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {preset.label}
+                  </button>
+                )
+              })}
+            </div>
           </Field>
           <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
             {running ? (
@@ -490,7 +729,7 @@ function ContinuousPingPanel({
                 Pause
               </Button>
             ) : (
-              <Button variant="primary" size="sm" onClick={() => setRunning(true)}>
+              <Button variant="primary" size="sm" onClick={startPing}>
                 <Play size={13} />
                 Start
               </Button>
@@ -527,7 +766,11 @@ function ContinuousPingPanel({
             </span>
           ) : null}
         </div>
-        {error ? <div className="mt-2"><FormError message={error} /></div> : null}
+        {error ? (
+          <div className="mt-2">
+            <FormError message={error} />
+          </div>
+        ) : null}
       </div>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
@@ -623,6 +866,12 @@ function ContinuousPingPanel({
   )
 }
 
+interface RouteChangeNotice {
+  id: number
+  time: string
+  message: string
+}
+
 function TraceroutePanel({
   target,
   onTargetChange,
@@ -632,9 +881,16 @@ function TraceroutePanel({
 }) {
   const [maxHops, setMaxHops] = useState('15')
   const [result, setResult] = useState<TracerouteResultDto | null>(null)
+  const [liveHops, setLiveHops] = useState<TracerouteHopDto[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [monitor, setMonitor] = useState(false)
+  const [changedHops, setChangedHops] = useState<Set<number>>(new Set())
+  const [routeNotices, setRouteNotices] = useState<RouteChangeNotice[]>([])
   const requestRef = useRef(0)
+  const inFlightRef = useRef(false)
+  const previousIpsRef = useRef<Map<number, string | null>>(new Map())
+  const noticeSeqRef = useRef(0)
 
   const runTraceroute = async () => {
     const trimmed = target.trim()
@@ -642,21 +898,92 @@ function TraceroutePanel({
       setError('Enter a target hostname or IP address')
       return
     }
+    if (inFlightRef.current) return
     const token = ++requestRef.current
+    inFlightRef.current = true
     setLoading(true)
     setError(null)
+    setLiveHops([])
+    let unlisten: (() => void) | null = null
+    if (isTauri()) {
+      try {
+        unlisten = await listen<TracerouteHopDto>('net-traceroute-hop', event => {
+          if (requestRef.current !== token) return
+          const hop = event.payload
+          setLiveHops(current => {
+            const next = current.filter(row => row.hop !== hop.hop)
+            next.push(hop)
+            return next.sort((left, right) => left.hop - right.hop)
+          })
+        })
+      } catch {
+        unlisten = null
+      }
+    }
     try {
       const next = await api.netTraceroute(trimmed, Number(maxHops), 2000)
       if (requestRef.current !== token) return
+      const previous = previousIpsRef.current
+      const changed = new Set<number>()
+      const notices: string[] = []
+      const nextIps = new Map<number, string | null>()
+      for (const hop of next.hops) {
+        const address = hop.ip ?? hop.host ?? null
+        nextIps.set(hop.hop, address)
+        if (previous.size === 0) continue
+        const before = previous.get(hop.hop)
+        if (before !== undefined && before !== address) {
+          changed.add(hop.hop)
+          notices.push(`Hop ${hop.hop} changed: ${before ?? '*'} → ${address ?? '*'}`)
+        }
+      }
+      if (previous.size > 0) {
+        for (const [hopNumber, before] of previous) {
+          if (!nextIps.has(hopNumber) && before !== null) {
+            changed.add(hopNumber)
+            notices.push(`Hop ${hopNumber} no longer present (was ${before})`)
+          }
+        }
+      }
+      previousIpsRef.current = nextIps
+      setChangedHops(changed)
+      if (notices.length > 0) {
+        const time = new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        })
+        setRouteNotices(current =>
+          [
+            ...notices.map(message => ({ id: ++noticeSeqRef.current, time, message })),
+            ...current,
+          ].slice(0, 20),
+        )
+      }
       setResult(next)
+      setLiveHops([])
     } catch (cause) {
       if (requestRef.current !== token) return
       setError(cause instanceof Error ? cause.message : String(cause))
       setResult(null)
     } finally {
-      if (requestRef.current === token) setLoading(false)
+      unlisten?.()
+      if (requestRef.current === token) {
+        inFlightRef.current = false
+        setLoading(false)
+      }
     }
   }
+
+  useEffect(() => {
+    if (!monitor) return
+    const timer = window.setInterval(() => {
+      if (!inFlightRef.current) void runTraceroute()
+    }, 5000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [monitor, target, maxHops])
 
   const exportCsv = () => {
     if (!result) return
@@ -671,10 +998,11 @@ function TraceroutePanel({
     : []
   const peakRtt = allRtts.length > 0 ? Math.max(...allRtts) : 0
   const scaleMax = Math.max(20, peakRtt)
+  const displayHops = loading && liveHops.length > 0 ? liveHops : (result?.hops ?? liveHops)
 
   return (
-    <div className="space-y-3">
-      <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className="shrink-0 rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
         <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_140px_auto] md:items-end">
           <Field label="Target" htmlFor="utilities-traceroute-target">
             <input
@@ -697,7 +1025,12 @@ function TraceroutePanel({
             />
           </Field>
           <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
-            <Button variant="primary" size="sm" onClick={() => void runTraceroute()} disabled={loading}>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => void runTraceroute()}
+              disabled={loading}
+            >
               {loading ? (
                 <Loader2 size={13} className="animate-spin" />
               ) : (
@@ -711,7 +1044,25 @@ function TraceroutePanel({
             </Button>
           </div>
         </div>
-        {error ? <div className="mt-2"><FormError message={error} /></div> : null}
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[var(--border-color)] pt-2.5">
+          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={monitor}
+              onChange={event => setMonitor(event.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+            />
+            Monitor path changes
+          </label>
+          <span className="text-[10.5px] text-[var(--text-muted)]">
+            Re-checks every 5s and flags hops whose IP changes.
+          </span>
+        </div>
+        {error ? (
+          <div className="mt-2">
+            <FormError message={error} />
+          </div>
+        ) : null}
         {result ? (
           <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[var(--border-color)] pt-2.5 text-[11.5px] text-[var(--text-muted)]">
             <span>
@@ -728,30 +1079,62 @@ function TraceroutePanel({
         ) : null}
       </div>
 
-      <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
-        <div className="flex items-center justify-between border-b border-[var(--border-color)] px-3 py-2">
-          <span className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Hops</span>
-          {result ? (
+      {routeNotices.length > 0 ? (
+        <div className="shrink-0 overflow-hidden rounded-lg border border-[var(--amber-border)] bg-[var(--amber-tint)]">
+          <div className="flex items-center justify-between border-b border-[var(--amber-border)]/60 px-3 py-1.5">
+            <span className="text-[11.5px] font-semibold text-[var(--amber)]">
+              Route change notices
+            </span>
+            <button
+              type="button"
+              onClick={() => setRouteNotices([])}
+              className="focus-ring rounded px-1.5 text-[10.5px] text-[var(--amber)] hover:underline"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="max-h-[112px] overflow-y-auto px-3 py-1.5">
+            {routeNotices.map(notice => (
+              <p key={notice.id} className="mono text-[11px] leading-relaxed text-[var(--amber)]">
+                <span className="opacity-75">{notice.time}</span> · {notice.message}
+              </p>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-color)] px-3 py-2">
+          <span className="flex items-center gap-2 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+            Hops
+            {loading && liveHops.length > 0 ? (
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-normal text-[var(--accent)]">
+                <Loader2 size={11} className="animate-spin" />
+                live
+              </span>
+            ) : null}
+          </span>
+          {displayHops.length > 0 ? (
             <span className="mono text-[10.5px] text-[var(--text-muted)]">
-              {result.hops.length} hop{result.hops.length === 1 ? '' : 's'}
+              {displayHops.length} hop{displayHops.length === 1 ? '' : 's'}
             </span>
           ) : null}
         </div>
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 px-4 py-10 text-[12px] text-[var(--text-muted)]">
+        {loading && displayHops.length === 0 ? (
+          <div className="flex flex-1 items-center justify-center gap-2 px-4 py-10 text-[12px] text-[var(--text-muted)]">
             <Loader2 size={14} className="animate-spin text-[var(--accent)]" />
             Tracing route…
           </div>
-        ) : !result ? (
+        ) : !result && displayHops.length === 0 ? (
           <p className="px-3 py-8 text-center text-[12px] text-[var(--text-muted)]">
             Run a traceroute to map each hop and its round-trip latency.
           </p>
-        ) : result.hops.length === 0 ? (
+        ) : displayHops.length === 0 ? (
           <p className="px-3 py-8 text-center text-[12px] text-[var(--text-muted)]">
             No hops were returned for this target.
           </p>
         ) : (
-          <div className="max-h-[420px] overflow-y-auto">
+          <div className="min-h-0 flex-1 overflow-auto">
             <table className="w-full text-left text-[11.5px]">
               <thead className="sticky top-0 bg-[var(--bg-panel)] text-[10.5px] uppercase tracking-wider text-[var(--text-muted)]">
                 <tr className="border-b border-[var(--border-color)]">
@@ -762,7 +1145,7 @@ function TraceroutePanel({
                 </tr>
               </thead>
               <tbody>
-                {result.hops.map(hop => {
+                {displayHops.map(hop => {
                   const validRtts = hop.rtt_ms.filter(
                     (value): value is number => value !== null,
                   )
@@ -775,15 +1158,25 @@ function TraceroutePanel({
                   const width =
                     avgRtt === null ? 0 : Math.min(100, (avgRtt / scaleMax) * 100)
                   const label = hop.host ?? hop.ip ?? '*'
+                  const changed = changedHops.has(hop.hop)
                   return (
                     <tr
                       key={hop.hop}
-                      className="border-b border-[var(--border-color)]/50 last:border-b-0"
+                      className={cn(
+                        'border-b border-[var(--border-color)]/50 last:border-b-0',
+                        changed && 'bg-[var(--amber-tint)]/60',
+                      )}
                     >
                       <td className="mono px-3 py-1.5 text-[var(--text-muted)]">{hop.hop}</td>
                       <td className="px-3 py-1.5">
-                        <div className="mono truncate text-[var(--text-primary)]" title={label}>
-                          {label}
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="mono min-w-0 truncate text-[var(--text-primary)]"
+                            title={label}
+                          >
+                            {label}
+                          </span>
+                          {changed ? <Badge tone="amber">Changed</Badge> : null}
                         </div>
                         {hop.host && hop.ip && hop.host !== hop.ip ? (
                           <div className="mono truncate text-[10.5px] text-[var(--text-muted)]">
@@ -1062,6 +1455,11 @@ function TcpDnsPanel({
   )
 }
 
+interface PingTab {
+  id: number
+  target: string
+}
+
 export default function UtilitiesView({
   initialTarget,
   onClose,
@@ -1071,16 +1469,51 @@ export default function UtilitiesView({
 }) {
   const { showConnectionCatalog } = useWorkspace()
   const [tab, setTab] = useState<UtilitiesTab>('ping')
-  const [pingTarget, setPingTarget] = useState(initialTarget ?? '')
+  const [pingTabs, setPingTabs] = useState<PingTab[]>(() => [
+    { id: 1, target: initialTarget ?? '' },
+  ])
+  const [activePingTabId, setActivePingTabId] = useState(1)
+  const nextPingTabId = useRef(2)
+  const activePingTabRef = useRef(activePingTabId)
+  activePingTabRef.current = activePingTabId
   const [tracerouteTarget, setTracerouteTarget] = useState(initialTarget ?? '')
   const [networkHost, setNetworkHost] = useState(initialTarget ?? '')
 
   useEffect(() => {
     if (initialTarget === undefined) return
-    setPingTarget(initialTarget)
     setTracerouteTarget(initialTarget)
     setNetworkHost(initialTarget)
+    const activeId = activePingTabRef.current
+    setPingTabs(tabs =>
+      tabs.map(pingTab =>
+        pingTab.id === activeId ? { ...pingTab, target: initialTarget } : pingTab,
+      ),
+    )
   }, [initialTarget])
+
+  const addPingTab = () => {
+    const id = nextPingTabId.current
+    nextPingTabId.current += 1
+    setPingTabs(tabs => [...tabs, { id, target: '' }])
+    setActivePingTabId(id)
+  }
+
+  const closePingTab = (id: number) => {
+    if (pingTabs.length <= 1) return
+    const index = pingTabs.findIndex(pingTab => pingTab.id === id)
+    const next = pingTabs.filter(pingTab => pingTab.id !== id)
+    setPingTabs(next)
+    if (activePingTabId === id) {
+      const fallback = next[Math.min(Math.max(index, 0), next.length - 1)]
+      if (fallback) setActivePingTabId(fallback.id)
+    }
+  }
+
+  const updatePingTarget = (id: number, value: string) => {
+    setPingTabs(tabs =>
+      tabs.map(pingTab => (pingTab.id === id ? { ...pingTab, target: value } : pingTab)),
+    )
+  }
 
   const tabs: { id: UtilitiesTab; label: string; icon: typeof Activity }[] = [
     { id: 'ping', label: 'Continuous Ping', icon: Activity },
@@ -1116,10 +1549,7 @@ export default function UtilitiesView({
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
               )}
             >
-              <Icon
-                size={13}
-                className={active ? 'text-[var(--accent)]' : undefined}
-              />
+              <Icon size={13} className={active ? 'text-[var(--accent)]' : undefined} />
               {entry.label}
               {active ? (
                 <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[var(--accent)]" />
@@ -1128,10 +1558,77 @@ export default function UtilitiesView({
           )
         })}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <div className="mx-auto max-w-[1050px]">
+      <div
+        className={cn(
+          'min-h-0 flex-1',
+          tab === 'traceroute' ? 'flex flex-col p-4' : 'overflow-y-auto p-4',
+        )}
+      >
+        <div
+          className={cn(
+            'mx-auto w-full max-w-[1050px]',
+            tab === 'traceroute' && 'flex min-h-0 flex-1 flex-col',
+          )}
+        >
           {tab === 'ping' ? (
-            <ContinuousPingPanel target={pingTarget} onTargetChange={setPingTarget} />
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-1.5">
+                {pingTabs.map((pingTab, index) => {
+                  const active = pingTab.id === activePingTabId
+                  const label = pingTab.target.trim() || `Ping ${index + 1}`
+                  return (
+                    <div
+                      key={pingTab.id}
+                      className={cn(
+                        'inline-flex h-8 max-w-[240px] items-center gap-1 rounded-md border pl-2.5 pr-1 transition-colors',
+                        active
+                          ? 'border-[var(--accent-border)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-color)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setActivePingTabId(pingTab.id)}
+                        className="focus-ring mono min-w-0 flex-1 truncate text-left text-[11.5px] font-medium"
+                        title={label}
+                      >
+                        {label}
+                      </button>
+                      {pingTabs.length > 1 ? (
+                        <button
+                          type="button"
+                          aria-label={`Close ping tab ${index + 1}`}
+                          onClick={() => closePingTab(pingTab.id)}
+                          className="focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <X size={11} />
+                        </button>
+                      ) : null}
+                    </div>
+                  )
+                })}
+                <button
+                  type="button"
+                  aria-label="Add ping tab"
+                  title="New ping tab"
+                  onClick={addPingTab}
+                  className="focus-ring inline-flex h-8 w-8 items-center justify-center rounded-md border border-dashed border-[var(--border-color)] text-[var(--text-muted)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--accent)]"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+              {pingTabs.map(pingTab => (
+                <div
+                  key={pingTab.id}
+                  className={pingTab.id === activePingTabId ? 'block' : 'hidden'}
+                >
+                  <ContinuousPingPanel
+                    target={pingTab.target}
+                    onTargetChange={value => updatePingTarget(pingTab.id, value)}
+                  />
+                </div>
+              ))}
+            </div>
           ) : tab === 'traceroute' ? (
             <TraceroutePanel
               target={tracerouteTarget}

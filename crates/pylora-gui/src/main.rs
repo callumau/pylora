@@ -77,6 +77,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             ipc::get_snapshot,
             ipc::probe_providers,
+            ipc::unlock_secret_provider,
             ipc::list_secret_items,
             ipc::set_search,
             ipc::set_protocol_filter,

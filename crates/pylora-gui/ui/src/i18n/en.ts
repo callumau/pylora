@@ -21,6 +21,7 @@ export const en = {
   'nav.local': 'Local',
   'nav.serialPorts': 'Serial Ports',
   'nav.networkUtilities': 'Network Utilities',
+  'nav.containers': 'Containers & WSL',
   'nav.discovered': 'Discovered (SSH)',
   'nav.identities': 'Identities',
   'nav.tags': 'Tags',

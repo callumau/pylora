@@ -38,6 +38,7 @@ import IdentitiesModal from '@/components/IdentitiesModal'
 import BulkSshProbeModal from '@/components/BulkSshProbeModal'
 import SettingsView from '@/components/SettingsView'
 import SerialPortsView from '@/components/SerialPortsView'
+import ContainersView from '@/components/ContainersView'
 import UtilitiesView from '@/components/UtilitiesView'
 import TourModal from '@/components/TourModal'
 import UpdateModal from '@/components/UpdateModal'
@@ -272,7 +273,7 @@ export default function App() {
   const [upgradingPackageManager, setUpgradingPackageManager] = useState(false)
   const [packageManagerUpgradeResult, setPackageManagerUpgradeResult] =
     useState<PackageManagerUpgradeDto | null>(null)
-  const [mainPane, setMainPane] = useState<'connections' | 'serial-ports' | 'utilities'>(
+  const [mainPane, setMainPane] = useState<'connections' | 'serial-ports' | 'utilities' | 'containers'>(
     'connections',
   )
   const [utilitiesTarget, setUtilitiesTarget] = useState<string | undefined>(undefined)
@@ -1153,6 +1154,10 @@ export default function App() {
       setUtilitiesTarget(target)
       setMainPane('utilities')
     },
+    openContainers: () => {
+      setSettingsOpen(false)
+      setMainPane('containers')
+    },
     showConnectionCatalog: () => {
       setSettingsOpen(false)
       setMainPane('connections')
@@ -1240,6 +1245,8 @@ export default function App() {
                   setMainPane('connections')
                 }}
               />
+            ) : mainPane === 'containers' ? (
+              <ContainersView />
             ) : (
               <>
                 <ConnectionTable />

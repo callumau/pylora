@@ -106,6 +106,8 @@ export default function ConnectionTable() {
   const {
     snapshot,
     run,
+    runCaptured,
+    notify,
     launchConnection,
     launchDiscovered,
     openConnectionEditor,
@@ -257,7 +259,13 @@ export default function ConnectionTable() {
         className={menuItemClass}
         disabled={connection.protocol !== 'SSH'}
         onSelect={() => {
-          void run(api.probeSshCiphers(connection.id))
+          void (async () => {
+            const outcome = await runCaptured(api.probeSshCiphers(connection.id))
+            if (outcome.error) notify(outcome.error, 'error')
+            else if (outcome.snapshot?.notice.message) {
+              notify(outcome.snapshot.notice.message, outcome.snapshot.notice.tone)
+            }
+          })()
         }}
       >
         <Radar size={15} className="text-[var(--text-muted)]" />
@@ -328,7 +336,13 @@ export default function ConnectionTable() {
           className={menuItemClass}
           disabled={connection.protocol !== 'SSH'}
           onSelect={() => {
-            void run(api.probeSshCiphers(connection.id))
+            void (async () => {
+              const outcome = await runCaptured(api.probeSshCiphers(connection.id))
+              if (outcome.error) notify(outcome.error, 'error')
+              else if (outcome.snapshot?.notice.message) {
+                notify(outcome.snapshot.notice.message, outcome.snapshot.notice.tone)
+              }
+            })()
           }}
         >
           <Radar size={15} className="text-[var(--text-muted)]" />

@@ -10,6 +10,7 @@ import {
   Eye,
   FileTerminal,
   FileText,
+  FolderOpen,
   GitBranch,
   GitCommitHorizontal,
   History,
@@ -132,6 +133,7 @@ export default function Inspector({ width }: { width: number }) {
   const {
     snapshot,
     run,
+    runCaptured,
     launchConnection,
     launchDiscovered,
     notify,
@@ -472,7 +474,16 @@ export default function Inspector({ width }: { width: number }) {
                 })
               }}
               onProbe={() => {
-                void run(api.probeSshCiphers(selected.id))
+                void (async () => {
+                  const outcome = await runCaptured(api.probeSshCiphers(selected.id))
+                  if (outcome.error) {
+                    notify(outcome.error, 'error')
+                    return
+                  }
+                  if (outcome.snapshot?.notice.message) {
+                    notify(outcome.snapshot.notice.message, outcome.snapshot.notice.tone)
+                  }
+                })()
               }}
               onCopy={() => {
                 if (navigator.clipboard) {
@@ -736,6 +747,7 @@ export default function Inspector({ width }: { width: number }) {
           <Tabs.Content value="logs" className="space-y-3 p-3">
             <LogsTab
               key={selected.id}
+              connectionId={selected.id}
               logDir={inspector.logDir}
               layout={inspector.logLayout}
               sessions={inspector.sessions}
@@ -1154,6 +1166,7 @@ function HighlightedSnippet({ text, query }: { text: string; query: string }) {
 }
 
 function LogsTab({
+  connectionId,
   logDir,
   layout,
   sessions,
@@ -1162,6 +1175,7 @@ function LogsTab({
   onOpenFolder,
   onOpen,
 }: {
+  connectionId: string
   logDir: string
   layout: string
   sessions: SessionDto[]
@@ -1171,6 +1185,7 @@ function LogsTab({
   onOpen: (sessionId: string, artifact: 'log' | 'raw' | 'cast') => void
 }) {
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchScope, setSearchScope] = useState<'connection' | 'vault'>('connection')
   const [searchResults, setSearchResults] = useState<LogSearchMatchDto[]>([])
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
@@ -1215,7 +1230,12 @@ function LogsTab({
     setSearching(true)
     const timer = window.setTimeout(() => {
       void api
-        .searchSessionLogs(query, false, 100)
+        .searchSessionLogs(
+          query,
+          false,
+          100,
+          searchScope === 'connection' ? connectionId : undefined,
+        )
         .then(results => {
           if (cancelled) return
           setSearchResults(results)
@@ -1234,7 +1254,7 @@ function LogsTab({
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [searchQuery, locked])
+  }, [searchQuery, locked, searchScope, connectionId])
 
   const loadLog = async (
     sessionId: string,
@@ -1314,6 +1334,29 @@ function LogsTab({
             </span>
           ) : null}
         </div>
+        <div className="mt-2 flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-0.5">
+          {(
+            [
+              ['connection', 'This connection'],
+              ['vault', 'All vault logs'],
+            ] as const
+          ).map(([scope, label]) => (
+            <button
+              key={scope}
+              type="button"
+              onClick={() => setSearchScope(scope)}
+              aria-pressed={searchScope === scope}
+              className={cn(
+                'focus-ring h-7 flex-1 rounded px-2 text-[11.5px] font-medium transition-colors',
+                searchScope === scope
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <div className="relative mt-2">
           <Search
             size={13}
@@ -1323,7 +1366,13 @@ function LogsTab({
             value={searchQuery}
             onChange={event => setSearchQuery(event.target.value)}
             disabled={locked}
-            placeholder={locked ? 'Unlock the vault to search transcripts' : 'Search all session logs…'}
+            placeholder={
+              locked
+                ? 'Unlock the vault to search transcripts'
+                : searchScope === 'connection'
+                  ? 'Search this connection’s logs…'
+                  : 'Search all session logs…'
+            }
             aria-label="Search session logs"
             spellCheck={false}
             className={cn(inputClass, 'h-8 pl-8 pr-8 text-[12px]')}
@@ -1349,34 +1398,71 @@ function LogsTab({
             <div className="mt-2 max-h-[220px] divide-y divide-[var(--border-color)]/60 overflow-auto rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)]">
               {searchResults.map((match, index) => {
                 const label = sessionLabel(match.sessionId, match.connectionName)
+                const viewMatch = () => {
+                  const offset = Math.max(0, match.lineNumber - 12)
+                  void loadLog(match.sessionId, label, offset, false, match.lineNumber)
+                }
                 return (
-                  <button
+                  <div
                     key={`${match.sessionId}-${match.lineNumber}-${index}`}
-                    type="button"
-                    onClick={() => {
-                      const offset = Math.max(0, match.lineNumber - 12)
-                      void loadLog(match.sessionId, label, offset, false, match.lineNumber)
-                    }}
-                    className="focus-ring block w-full px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                    className="px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    <span className="flex items-center gap-1.5">
-                      <span
-                        className="min-w-0 truncate text-[11.5px] font-semibold text-[var(--text-primary)]"
-                        title={label}
-                      >
-                        {label}
-                      </span>
-                      <span className="mono shrink-0 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1 text-[11.5px] text-[var(--text-muted)]">
-                        L{match.lineNumber}
-                      </span>
-                    </span>
-                    <span
-                      className="mono mt-0.5 block truncate text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
-                      title={match.line}
+                    <button
+                      type="button"
+                      onClick={viewMatch}
+                      className="focus-ring block w-full text-left"
                     >
-                      <HighlightedSnippet text={match.line} query={searchQuery} />
-                    </span>
-                  </button>
+                      <span className="flex items-center gap-1.5">
+                        <span
+                          className="min-w-0 truncate text-[11.5px] font-semibold text-[var(--text-primary)]"
+                          title={label}
+                        >
+                          {label}
+                        </span>
+                        <span className="mono shrink-0 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1 text-[11.5px] text-[var(--text-muted)]">
+                          L{match.lineNumber}
+                        </span>
+                      </span>
+                      <span
+                        className="mono mt-0.5 block truncate text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
+                        title={match.line}
+                      >
+                        <HighlightedSnippet text={match.line} query={searchQuery} />
+                      </span>
+                    </button>
+                    <div className="mt-1 flex flex-wrap items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-1.5 text-[10.5px]"
+                        onClick={viewMatch}
+                        title="View inline"
+                      >
+                        <Eye size={11} />
+                        View
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-1.5 text-[10.5px]"
+                        onClick={() => onOpen(match.sessionId, 'log')}
+                        title="Open .log in the system handler"
+                      >
+                        <FileText size={11} />
+                        Open .log
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-1.5 text-[10.5px]"
+                        onClick={onOpenFolder}
+                        title="Open logs folder"
+                      >
+                        <FolderOpen size={11} />
+                        Folder
+                      </Button>
+                    </div>
+                  </div>
                 )
               })}
             </div>

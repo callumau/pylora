@@ -2547,6 +2547,20 @@ export async function mockInvoke(
       return snapshot()
     }
 
+    case 'unlock_secret_provider': {
+      const scheme = stringArg(args, 'scheme')
+      if (scheme !== 'op' && scheme !== 'bw') {
+        throw new Error(`unsupported secret provider scheme: ${scheme}`)
+      }
+      setNotice(
+        scheme === 'op'
+          ? 'Opened 1Password unlock in your terminal'
+          : 'Opened Bitwarden unlock in your terminal',
+        'success',
+      )
+      return undefined
+    }
+
     case 'set_search': {
       db.searchQuery = stringArg(args, 'query')
       syncSelection()
@@ -4240,9 +4254,23 @@ export async function mockInvoke(
       if (!query) return []
       const caseSensitive = boolArg(args, 'caseSensitive')
       const maxMatches = Math.min(200, Math.max(1, numberArg(args, 'maxMatches') ?? 100))
+      const connectionId = optionalStringArg(args, 'connectionId')
+      let connectionName: string | null = null
+      if (connectionId) {
+        const connection = active().connections.find(conn => conn.id === connectionId)
+        if (!connection) throw new Error(`unknown connection id: ${connectionId}`)
+        connectionName = connection.name
+      }
       const queryLower = query.toLowerCase()
       const matches: LogSearchMatchDto[] = []
       for (const session of active().sessions) {
+        if (
+          connectionName &&
+          session.connectionName !== connectionName &&
+          !sessionBelongsTo(session.id, connectionName)
+        ) {
+          continue
+        }
         const lines = mockSessionLogLines(session)
         for (let index = 0; index < lines.length; index += 1) {
           const line = lines[index]

@@ -125,6 +125,8 @@ export const api = {
 
   probeProviders: () => send('probe_providers'),
 
+  unlockSecretProvider: (scheme: string) => send<void>('unlock_secret_provider', { scheme }),
+
   setSearch: (query: string) => send('set_search', { query }),
 
   setProtocolFilter: (filter: ProtocolFilterId) => send('set_protocol_filter', { filter }),
@@ -387,11 +389,17 @@ export const api = {
       maxLines: maxLines ?? null,
     }),
 
-  searchSessionLogs: (query: string, caseSensitive?: boolean, maxMatches?: number) =>
+  searchSessionLogs: (
+    query: string,
+    caseSensitive?: boolean,
+    maxMatches?: number,
+    connectionId?: string,
+  ) =>
     send<LogSearchMatchDto[]>('search_session_logs', {
       query,
       caseSensitive: caseSensitive ?? null,
       maxMatches: maxMatches ?? null,
+      connectionId: connectionId ?? null,
     }),
 
   listDiscoveredContainers: () => send<DiscoveredDto[]>('list_discovered_containers'),
