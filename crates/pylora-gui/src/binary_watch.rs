@@ -507,14 +507,15 @@ mod tests {
         );
 
         std::fs::write(&target, b"v2-replacement").expect("recreate");
-        #[cfg(unix)]
-        {
-            assert!(watch.check().updated_on_disk);
-        }
-        #[cfg(not(unix))]
-        {
-            assert!(!watch.check().updated_on_disk);
-            assert!(watch.check().updated_on_disk);
+        // Filesystems such as ext4 may reuse a just-freed inode immediately
+        // after `remove_file` (when no process holds the old file open), in
+        // which case the watcher debounces across two consecutive checks.
+        let status = watch.check();
+        if !status.updated_on_disk {
+            assert!(
+                watch.check().updated_on_disk,
+                "recreated binary must latch once its file stamp stabilizes"
+            );
         }
     }
 
