@@ -5,8 +5,9 @@
 //! The secret comes back over the stdout pipe in a zeroizing
 //! [`SecretString`]; `argv`, env, `Debug` and error messages never carry it.
 
-use std::io::ErrorKind;
-use std::process::Command;
+use std::io::{self, ErrorKind};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef};
@@ -66,6 +67,36 @@ impl OnePasswordProvider {
         &self.binary
     }
 
+    /// Run `op` with desktop biometric unlock enabled. On Linux a
+    /// "connection reset" failure from the desktop integration is retried
+    /// once through the user systemd manager.
+    fn run_op(&self, args: &[&str], timeout: Duration) -> io::Result<Output> {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(args).env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
+        let output = run_with_timeout(&mut cmd, timeout)?;
+        #[cfg(target_os = "linux")]
+        if !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .to_ascii_lowercase()
+                .contains("connection reset")
+        {
+            let mut fallback = Command::new("systemd-run");
+            fallback
+                .args([
+                    "--user",
+                    "--wait",
+                    "--pipe",
+                    "--collect",
+                    "--setenv=OP_BIOMETRIC_UNLOCK_ENABLED=true",
+                    "--",
+                    self.binary.as_str(),
+                ])
+                .args(args);
+            return run_with_timeout(&mut fallback, timeout);
+        }
+        Ok(output)
+    }
+
     /// Probe the CLI: missing binary, signed out, or connected.
     ///
     /// Runs `<bin> account list --format=json` with stdin detached. A zero exit
@@ -74,10 +105,7 @@ impl OnePasswordProvider {
     /// and as [`ProviderStatus::Unavailable`] otherwise.
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(["account", "list", "--format=json"])
-            .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
-        let output = match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
+        let output = match self.run_op(&["account", "list", "--format=json"], STATUS_TIMEOUT) {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return ProviderStatus::CliMissing {
@@ -126,11 +154,9 @@ impl OnePasswordProvider {
     /// Returns [`CoreError::Adapter`] when the CLI is missing, exits non-zero,
     /// or reports something other than a JSON item array.
     pub fn list_items(&self) -> Result<Vec<SecretCatalogItem>, CoreError> {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(["item", "list", "--format=json"])
-            .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
-        let output =
-            run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
+        let output = self
+            .run_op(&["item", "list", "--format=json"], COMMAND_TIMEOUT)
+            .map_err(|error| match error.kind() {
                 ErrorKind::NotFound => {
                     CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
                 }
@@ -187,11 +213,12 @@ impl SecretProvider for OnePasswordProvider {
         }
         let reference = secret_ref.as_uri();
 
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(["read", "--no-newline", "--", reference.as_str()])
-            .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true");
-        let output =
-            run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
+        let output = self
+            .run_op(
+                &["read", "--no-newline", "--", reference.as_str()],
+                COMMAND_TIMEOUT,
+            )
+            .map_err(|error| match error.kind() {
                 ErrorKind::NotFound => {
                     CoreError::Adapter(format!("'{}' CLI is not installed", self.binary))
                 }
