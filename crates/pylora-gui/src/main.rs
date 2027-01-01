@@ -12,7 +12,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
+mod binary_watch;
 mod dialogs;
+mod install_info;
 mod ipc;
 mod palette;
 mod settings;
@@ -35,6 +37,7 @@ fn main() {
     // the same state the IPC handlers use — the broker runs on its own
     // threads and re-resolves credentials only while a session waits.
     let shared = Arc::new(Mutex::new(state));
+    let binary_watch = binary_watch::BinaryWatchState::capture_current();
     #[cfg(unix)]
     {
         let resolver_shared = Arc::clone(&shared);
@@ -70,6 +73,7 @@ fn main() {
             Ok(())
         })
         .manage(ipc::SharedState(shared))
+        .manage(binary_watch)
         .invoke_handler(tauri::generate_handler![
             ipc::get_snapshot,
             ipc::probe_providers,
@@ -152,6 +156,10 @@ fn main() {
             ipc::get_mcp_builtin_filters,
             ipc::check_for_updates,
             ipc::install_verified_update,
+            ipc::get_install_info,
+            ipc::run_package_manager_upgrade,
+            ipc::check_external_update,
+            ipc::restart_app,
             ipc::skip_update_version,
             ipc::tour_action,
         ])

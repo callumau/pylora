@@ -39,8 +39,13 @@ use pylora_vault::{
     VaultRepository,
 };
 
+use crate::binary_watch::{BinaryWatchState, ExternalUpdateStatusDto};
 use crate::dialogs::{
     ConnectionFormState, IdentityFormState, auth_method_label, identity_auth_label,
+};
+use crate::install_info::{
+    InstallInfoDto, PackageManagerUpgradeDto, detect_install_info_cached,
+    run_package_manager_upgrade as run_upgrade,
 };
 use crate::settings::{FONT_FAMILIES, GitSyncMode, PasswordManagerChoice};
 use crate::state::{
@@ -2826,6 +2831,33 @@ pub async fn install_verified_update(
         ));
     }
     crate::updater::install_verified_update(app, pending).await
+}
+
+/// Describe how this installation was deployed and whether it can self-upgrade.
+#[tauri::command]
+pub async fn get_install_info() -> Result<InstallInfoDto, String> {
+    let info = detect_install_info_cached().await;
+    Ok(InstallInfoDto::from(&info))
+}
+
+/// Run the allowlisted package-manager upgrade for this installation.
+#[tauri::command]
+pub async fn run_package_manager_upgrade() -> Result<PackageManagerUpgradeDto, String> {
+    run_upgrade().await
+}
+
+/// Check whether the on-disk binary was replaced outside the in-app updater.
+#[tauri::command]
+pub fn check_external_update(
+    watch: State<'_, BinaryWatchState>,
+) -> Result<ExternalUpdateStatusDto, String> {
+    Ok(watch.check())
+}
+
+/// Restart the desktop shell after a package-manager or external upgrade.
+#[tauri::command]
+pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    app.restart()
 }
 
 /// Persist a skipped update version (`None` clears the skip).

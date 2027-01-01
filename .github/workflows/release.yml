@@ -93,6 +93,21 @@ jobs:
             exit 1
           fi
 
+          EXPECTED_VER="${TAG_NAME#v}"
+          CARGO_VER="$(
+            grep -E '^version\s*=\s*"' Cargo.toml \
+              | head -n 1 \
+              | sed -E 's/.*"([^"]+)".*/\1/'
+          )"
+          TAURI_VER="$(jq -r '.version' crates/pylora-gui/tauri.conf.json)"
+          UI_VER="$(jq -r '.version' crates/pylora-gui/ui/package.json)"
+          if [[ "${CARGO_VER}" != "${EXPECTED_VER}" \
+             || "${TAURI_VER}" != "${EXPECTED_VER}" \
+             || "${UI_VER}" != "${EXPECTED_VER}" ]]; then
+            echo "::error::Version mismatch for release ${TAG_NAME}: Cargo.toml=${CARGO_VER}, tauri.conf.json=${TAURI_VER}, ui/package.json=${UI_VER}. Bump all manifests to ${EXPECTED_VER} before releasing."
+            exit 1
+          fi
+
           IS_PRERELEASE="false"
           if [[ "${TAG_NAME}" == v0.* ]] || [[ "${TAG_NAME}" == *-* ]]; then
             IS_PRERELEASE="true"
@@ -481,3 +496,14 @@ jobs:
               --generate-notes \
               ${PRERELEASE_FLAG}
           fi
+
+          {
+            echo "## Draft release ${TAG_NAME} prepared"
+            echo ""
+            echo "Per ADR-0005, PQC manifest and Tauri updater signing keys stay offline."
+            echo "Run the offline signing & publish script before publishing this draft so \`update-manifest.json\`, \`update-manifest.sig\`, and \`latest.json\` are attached:"
+            echo ""
+            echo '```bash'
+            echo "./scripts/release-sign-and-publish.sh --tag ${TAG_NAME}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

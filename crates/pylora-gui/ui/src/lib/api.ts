@@ -15,13 +15,16 @@ import type {
   AppSnapshot,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
+  ExternalUpdateStatusDto,
   GitAuthMode,
   GitRemoteTestResult,
+  InstallInfoDto,
   GitSyncModeId,
   LaunchSerialPortInput,
   ManifestSignatureStatusDto,
   McpSettingsDto,
   NotificationTone,
+  PackageManagerUpgradeDto,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
@@ -360,6 +363,15 @@ export const api = {
 
   getMcpBuiltinFilters: () =>
     send<BuiltinFilterRuleDto[]>('get_mcp_builtin_filters'),
+
+  getInstallInfo: () => send<InstallInfoDto>('get_install_info'),
+
+  runPackageManagerUpgrade: () =>
+    send<PackageManagerUpgradeDto>('run_package_manager_upgrade'),
+
+  checkExternalUpdate: () => send<ExternalUpdateStatusDto>('check_external_update'),
+
+  restartApp: () => send<void>('restart_app'),
 
   checkForUpdates: () => send<UpdateCheckDto>('check_for_updates'),
 

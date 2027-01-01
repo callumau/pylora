@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2027-01-01
+
+### Added
+- Cross-platform package-manager installation detection (`WinGet`, `Scoop`, `Homebrew` cask/formula, `Pacman`/AUR with `paru`/`yay`, Debian/Ubuntu `dpkg`, Fedora/RHEL/openSUSE `rpm`, `Cargo`, `AppImage`, and standalone macOS/Windows bundles) surfaced immediately in **Settings → Updates**.
+- Safe in-app package-manager upgrade execution for user-space / natively-elevating managers (`Homebrew`, `WinGet`, `Scoop`, `Cargo`) with bounded output capture, plus exact copyable upgrade commands for elevated Linux package managers (`pacman`/AUR, `apt`, `dnf`/`zypper`).
+- External on-disk binary replacement detection while Pylora is running (tracking inode/mtime/size, `/proc/self/exe` replacement, macOS `Info.plist`, and Homebrew/Scoop stable symlinks) with a non-intrusive *"New version installed — restart to apply"* banner and **Restart Now** action.
+- Graceful GitHub Releases fallback for package-manager update checks when `update-manifest.json` is absent (HTTP 404), while keeping strict fail-closed Hybrid PQC (`ML-DSA-87 + Ed25519`) verification for all in-app binary installs and any present manifest.
+- Release workflow version-consistency guard verifying `Cargo.toml`, `tauri.conf.json`, and `ui/package.json` match the release tag, plus an offline-signing reminder summary.
+
+## [0.1.10] - 2027-01-01
+
+### Added
+- Update check settings toggles, daily failure notification throttling, and configurable supply-chain soak cooldown.
+- Collapsible MCP network filter presets, tag/regex command input, and searchable allowlist dropdowns.
+- Individual notification dismissal and date formatting on older notification timestamps.
+
+### Fixed
+- Parallelized secret provider probes on startup, fixed startup snapshot race, and surfaced referenced provider health.
+- Cross-platform CI scoping, Windows askpass `cfg` gating, and `cargo-deny` supply-chain fixes.
+
 ## [0.1.9] - 2026-12-29
 
 ### Fixed

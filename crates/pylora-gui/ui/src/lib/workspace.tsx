@@ -1,5 +1,14 @@
 import { createContext, useContext } from 'react'
-import type { AppSnapshot, BulkSshProbeScope, ConnectionDto, ToneId, UpdateCheckDto } from './types'
+import type {
+  AppSnapshot,
+  BulkSshProbeScope,
+  ConnectionDto,
+  ExternalUpdateStatusDto,
+  InstallInfoDto,
+  PackageManagerUpgradeDto,
+  ToneId,
+  UpdateCheckDto,
+} from './types'
 
 export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'updates' | 'providers' | 'mcp'
 
@@ -61,6 +70,13 @@ export interface WorkspaceValue {
   checkingUpdates: boolean
   checkForUpdates: (opts?: { silent?: boolean }) => Promise<UpdateCheckDto | null>
   openUpdateModal: () => void
+  installInfo: InstallInfoDto | null
+  externalUpdate: ExternalUpdateStatusDto | null
+  externalUpdateDismissed: boolean
+  upgradingPackageManager: boolean
+  packageManagerUpgradeResult: PackageManagerUpgradeDto | null
+  runPackageManagerUpgrade: () => Promise<PackageManagerUpgradeDto | null>
+  restartApp: () => Promise<void>
 }
 
 export const WorkspaceContext = createContext<WorkspaceValue | null>(null)
