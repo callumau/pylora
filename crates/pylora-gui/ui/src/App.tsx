@@ -326,7 +326,14 @@ export default function App() {
         api
           .probeProviders()
           .then(probed => {
-            if (!cancelled) applySnapshot(probed, probeSequence)
+            if (cancelled) return
+            if (runSeq.current === probeSequence) {
+              setSnapshot(probed)
+            } else {
+              setSnapshot(current =>
+                current ? { ...current, providers: probed.providers } : probed,
+              )
+            }
           })
           .catch(() => undefined)
       })

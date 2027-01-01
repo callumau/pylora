@@ -1487,7 +1487,10 @@ export default function SettingsView({
                         <span className="min-w-0 flex-1 truncate text-[12px] font-medium">
                           {provider.name}
                         </span>
-                        <span className={cn('text-[11px]', toneClass(provider.tone))}>
+                        <span
+                          className={cn('text-[11px]', toneClass(provider.tone))}
+                          title={provider.detail || provider.label}
+                        >
                           {provider.label}
                         </span>
                         <span className="mono w-[104px] truncate text-right text-[10.5px] text-[var(--text-muted)]">

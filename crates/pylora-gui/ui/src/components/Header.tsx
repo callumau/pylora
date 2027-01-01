@@ -79,12 +79,56 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
       return next
     })
   }
-  const activeProviders = providers.items.filter(
-    provider => provider.tone === 'success' || provider.tone === 'warning',
+  const referencedSchemes = new Set<string>()
+  const addSecretScheme = (secretRef: string | null | undefined) => {
+    if (!secretRef || !secretRef.includes('://')) return
+    referencedSchemes.add(`${secretRef.split('://')[0].toLowerCase()}://`)
+  }
+  for (const connection of snapshot.connections) {
+    addSecretScheme(connection.secretRef)
+    addSecretScheme(connection.pendingSecretRef)
+  }
+  for (const identity of snapshot.identities.vaultIdentities) {
+    addSecretScheme(identity.secretRef)
+    addSecretScheme(identity.resolvedSecretRef)
+  }
+  for (const identity of snapshot.identities.personalIdentities) {
+    addSecretScheme(identity.secretRef)
+    addSecretScheme(identity.resolvedSecretRef)
+  }
+  const passwordManager = snapshot.settings.passwordManager
+  if (passwordManager !== 'auto') {
+    const passwordManagerSchemes: Record<string, string> = {
+      keychain: 'keychain://',
+      'one-password': 'op://',
+      bitwarden: 'bw://',
+      keepassxc: 'keepassxc://',
+      pass: 'pass://',
+      keeper: 'keeper://',
+      'proton-pass': 'protonpass://',
+      dashlane: 'dashlane://',
+      doppler: 'doppler://',
+      infisical: 'infisical://',
+    }
+    const scheme =
+      passwordManagerSchemes[passwordManager] ??
+      providers.items.find(provider => provider.id === passwordManager)?.scheme
+    if (scheme) referencedSchemes.add(scheme.toLowerCase())
+  }
+  const isActiveProvider = (provider: (typeof providers.items)[number]) =>
+    provider.tone === 'success' ||
+    provider.tone === 'warning' ||
+    referencedSchemes.has(provider.scheme.toLowerCase())
+  const activeProviders = providers.items.filter(isActiveProvider)
+  const unconfiguredProviders = providers.items.filter(provider => !isActiveProvider(provider))
+  const referencedProviders = providers.items.filter(provider =>
+    referencedSchemes.has(provider.scheme.toLowerCase()),
   )
-  const inactiveProviders = providers.items.filter(
-    provider => provider.tone !== 'success' && provider.tone !== 'warning',
-  )
+  const providersButtonTone = referencedProviders.some(provider => provider.tone === 'error')
+    ? 'error'
+    : referencedProviders.some(provider => provider.tone === 'warning')
+      ? 'warning'
+      : providers.passwordManagerTone
   // Collapsed by default when anything is active; expanded when the popover
   // would otherwise be blank. An explicit toggle wins until reopened.
   const [inactiveOverride, setInactiveOverride] = useState<boolean | null>(null)
@@ -467,7 +511,7 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
               <span
                 className={cn(
                   'h-[7px] w-[7px] rounded-full',
-                  toneDotClass(providers.passwordManagerTone),
+                  toneDotClass(providersButtonTone),
                 )}
               />
               <span className="hidden md:inline">Providers</span>
@@ -500,7 +544,7 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
               </div>
               <div className="mt-3 space-y-2">
                 {activeProviders.map(providerCard)}
-                {inactiveProviders.length > 0 ? (
+                {unconfiguredProviders.length > 0 ? (
                   <>
                     {activeProviders.length > 0 ? (
                       <button
@@ -515,11 +559,11 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
                           <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
                         )}
                         <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                          Inactive ({inactiveProviders.length})
+                          Unconfigured ({unconfiguredProviders.length})
                         </span>
                       </button>
                     ) : null}
-                    {inactiveExpanded ? inactiveProviders.map(providerCard) : null}
+                    {inactiveExpanded ? unconfiguredProviders.map(providerCard) : null}
                   </>
                 ) : null}
               </div>

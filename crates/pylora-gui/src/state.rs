@@ -6675,7 +6675,7 @@ impl AppState {
                 let (label, status, tone) = match self.password_manager_probe(choice) {
                     Some(probe) => (
                         status_label(probe),
-                        provider_detail(probe),
+                        provider_detail_for(choice.scheme(), probe),
                         provider_tone(probe),
                     ),
                     None => (
@@ -6697,7 +6697,7 @@ impl AppState {
             name: "SSH Agent",
             scheme: "ssh-agent://",
             label: status_label(&self.ssh_agent),
-            status: provider_detail(&self.ssh_agent),
+            status: provider_detail_for("ssh-agent://", &self.ssh_agent),
             tone: provider_tone(&self.ssh_agent),
         });
         rows
@@ -10917,19 +10917,38 @@ fn secret_provider() -> CompositeSecretProvider {
 /// [`AppState::apply_provider_probes`].
 #[must_use]
 pub fn probe_all_providers_blocking() -> ProviderProbes {
-    ProviderProbes {
-        keychain: KeychainProvider::default().status(),
-        onepassword: OnePasswordProvider::default().status(),
-        bitwarden: BitwardenProvider::default().status(),
-        keepassxc: KeePassXcProvider::default().status(),
-        pass: PassProvider::default().status(),
-        keeper: KeeperProvider::default().status(),
-        protonpass: ProtonPassProvider::default().status(),
-        dashlane: DashlaneProvider::default().status(),
-        doppler: DopplerProvider::default().status(),
-        infisical: InfisicalProvider::default().status(),
-        ssh_agent: SshAgentProvider::default().status(),
-    }
+    std::thread::scope(|scope| {
+        let keychain = scope.spawn(|| KeychainProvider::default().status());
+        let onepassword = scope.spawn(|| OnePasswordProvider::default().status());
+        let bitwarden = scope.spawn(|| BitwardenProvider::default().status());
+        let keepassxc = scope.spawn(|| KeePassXcProvider::default().status());
+        let pass = scope.spawn(|| PassProvider::default().status());
+        let keeper = scope.spawn(|| KeeperProvider::default().status());
+        let protonpass = scope.spawn(|| ProtonPassProvider::default().status());
+        let dashlane = scope.spawn(|| DashlaneProvider::default().status());
+        let doppler = scope.spawn(|| DopplerProvider::default().status());
+        let infisical = scope.spawn(|| InfisicalProvider::default().status());
+        let ssh_agent = scope.spawn(|| SshAgentProvider::default().status());
+
+        let join = |handle: std::thread::ScopedJoinHandle<'_, ProviderStatus>| match handle.join() {
+            Ok(status) => status,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+
+        ProviderProbes {
+            keychain: join(keychain),
+            onepassword: join(onepassword),
+            bitwarden: join(bitwarden),
+            keepassxc: join(keepassxc),
+            pass: join(pass),
+            keeper: join(keeper),
+            protonpass: join(protonpass),
+            dashlane: join(dashlane),
+            doppler: join(doppler),
+            infisical: join(infisical),
+            ssh_agent: join(ssh_agent),
+        }
+    })
 }
 
 /// The `pylora` CLI sitting next to the current executable, if any.
@@ -11534,11 +11553,19 @@ fn redact_url_credentials(message: &str) -> String {
 }
 
 /// Provider status including the actionable detail shown in Settings.
-fn provider_detail(status: &ProviderStatus) -> String {
+fn provider_detail_for(scheme: &str, status: &ProviderStatus) -> String {
     match status {
         ProviderStatus::Connected { detail } => format!("Connected — {detail}"),
-        ProviderStatus::Locked => "Locked".to_owned(),
-        ProviderStatus::CliMissing { binary } => format!("{binary} missing"),
+        ProviderStatus::Locked => match scheme {
+            "op://" => {
+                "Locked or signed out — unlock the 1Password app (with CLI integration enabled) or run 'op signin'"
+                    .to_owned()
+            }
+            "bw://" => "Locked — run 'bw unlock' and export BW_SESSION".to_owned(),
+            "ssh-agent://" => "SSH agent has no keys loaded — run 'ssh-add'".to_owned(),
+            _ => "Locked or signed out — sign in or unlock this provider".to_owned(),
+        },
+        ProviderStatus::CliMissing { binary } => format!("'{binary}' CLI not found on PATH"),
         ProviderStatus::Unavailable(reason) => format!("Unavailable — {reason}"),
     }
 }
@@ -14320,15 +14347,18 @@ mod tests {
         assert_eq!(rows.len(), PasswordManagerChoice::ALL.len());
         assert_eq!(rows[0].name, "OS Keychain");
         assert_eq!(rows[0].scheme, "keychain://");
-        assert_eq!(rows[0].status, "secret-tool missing");
+        assert_eq!(rows[0].status, "'secret-tool' CLI not found on PATH");
         assert_eq!(rows[0].tone, Tone::Error);
         assert_eq!(rows[1].name, "1Password");
-        assert_eq!(rows[1].status, "op missing");
+        assert_eq!(rows[1].status, "'op' CLI not found on PATH");
         assert_eq!(rows[2].name, "Bitwarden");
         assert_eq!(rows[2].status, "Unavailable — not probed");
         assert_eq!(rows[2].tone, Tone::Error);
         assert_eq!(rows[3].name, "KeePassXC");
-        assert_eq!(rows[3].status, "Locked");
+        assert_eq!(
+            rows[3].status,
+            "Locked or signed out — sign in or unlock this provider"
+        );
         assert_eq!(rows[3].tone, Tone::Warning);
         assert_eq!(rows[4].name, "pass");
         assert_eq!(rows[4].status, "Connected — pass store ready");
