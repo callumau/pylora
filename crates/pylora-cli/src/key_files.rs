@@ -698,12 +698,11 @@ mod tests {
     #[test]
     fn rejects_symlinked_and_malformed_key_files() {
         let dir = TempDir::new("reject");
-        let target = recipient_key_file(&dir, "alice", 3);
-        let link = dir.0.join("link.json");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
         #[cfg(unix)]
         {
+            let target = recipient_key_file(&dir, "alice", 3);
+            let link = dir.0.join("link.json");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
             let error = RecipientSecretKey::from_file(&link)
                 .err()
                 .expect("symlink rejected");
