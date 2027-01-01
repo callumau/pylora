@@ -26,6 +26,9 @@
 | `cargo audit` advisories | 0 | **0** | Clean |
 | `cargo deny check` (`advisories`, `bans`, `licenses`, `sources`) | PASS | **PASS** | Clean |
 | `npm audit` vulnerabilities | 0 | **0** | Clean |
+| Rust workspace deps with `default-features = false` | 5 / 16 | **12 / 12 (100%)** | **All explicit** |
+| npm `ignore-scripts=true` enforced (`.npmrc`) | No | **Yes** | **Blocks postinstall attacks** |
+| `deny.toml` explicit bans | 4 | **6** (`+secrecy`, `+aws-lc-sys`) | **Regression-locked** |
 
 ### Per-Crate Direct Third-Party Dependency Count (Rust)
 
@@ -120,3 +123,12 @@
 ### Build-Time `devDependencies` (7 packages, 0 bytes shipped to runtime)
 
 `vite`, `@vitejs/plugin-react`, `tailwindcss`, `@tailwindcss/vite`, `typescript`, `@types/react`, `@types/react-dom` — strictly build/typecheck tooling; never bundled into the production Tauri binary.
+
+---
+
+## 5. Additional Supply-Chain Hardening Applied
+
+1. **Zero implicit Rust default features:** Every third-party crate in root `[workspace.dependencies]` (12/12) plus `regex` in `pylora-mcp` (`std`, `unicode-case`, `unicode-perl`) now sets `default-features = false` with an explicit minimal feature list so future upstream default features cannot silently enter the build.
+2. **npm lifecycle script execution blocked:** Added `crates/pylora-gui/ui/.npmrc` with `ignore-scripts=true` (verified 0 installed packages require install hooks; `npm ci`, `npm run typecheck`, `npm test`, `npm run build`, and `npm audit` all pass).
+3. **Policy lock-in (`deny.toml`):** Added explicit bans on `secrecy` (replaced by `pylora_core::SecretString`) and `aws-lc-sys` (legacy OpenSSL license clause incompatible with `GPL-3.0-only`).
+4. **Independent security reviews:** Both the Rust first-party replacements (`secret.rs`, `base64.rs`, `uuid.rs`, error enums) and the zero-Radix UI primitives (`primitives.tsx`) underwent independent adversarial review; all findings (braced/URN UUID parse parity, Dialog opener focus capture/restore, StrictMode/Menu->Modal focus race, descriptionless Modal `aria-describedby`) were fixed and re-verified.
