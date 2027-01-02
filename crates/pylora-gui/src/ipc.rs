@@ -33,6 +33,7 @@ use pylora_core::{
     AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
     FolderEntry, IdentityAuthMethod, IdentityEntry, ProtocolKind, RdpClientKind, SecretRef,
     SerialConfig, SerialFlowControl, SerialParity, SshTunnel, TunnelKind, validate_serial_config,
+    validate_ssh_tunnel,
 };
 use pylora_git::GitRepo;
 use pylora_launcher::{DockerDiscovery, KubernetesDiscovery, PodmanDiscovery, WslDiscovery};
@@ -235,16 +236,20 @@ pub struct ConnectionDto {
     pub command_uses_shared_defaults: bool,
 }
 
-/// One SSH port-forwarding tunnel rendered by the inspector.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One SSH port-forwarding tunnel rendered by the inspector and edited in the connection modal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshTunnelDto {
     /// `local`, `remote` or `dynamic`.
     pub kind: String,
+    #[serde(default)]
     pub bind_address: Option<String>,
     pub bind_port: u16,
+    #[serde(default)]
     pub target_host: Option<String>,
+    #[serde(default)]
     pub target_port: Option<u16>,
+    #[serde(default)]
     pub label: Option<String>,
 }
 
@@ -706,6 +711,8 @@ pub struct SaveConnectionInput {
     pub proxy_command: Option<String>,
     #[serde(default)]
     pub init_script: Option<String>,
+    #[serde(default)]
+    pub ssh_tunnels: Option<Vec<SshTunnelDto>>,
 }
 
 /// Full identity payload sent by the Identities modal.
@@ -3465,6 +3472,16 @@ fn connection_from_input(
     if let Some(init_script) = input.init_script {
         connection.init_script = non_empty(&init_script);
     }
+    if protocol == ProtocolKind::Ssh {
+        if let Some(tunnels) = input.ssh_tunnels {
+            connection.ssh_tunnels = tunnels
+                .iter()
+                .map(ssh_tunnel_from_dto)
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+    } else {
+        connection.ssh_tunnels.clear();
+    }
     Ok(connection)
 }
 
@@ -3765,6 +3782,34 @@ fn serial_config_from_dto(dto: &SerialConfigDto) -> Result<SerialConfig, String>
     validate_serial_config(&config)
         .map_err(|error| format!("Invalid serial configuration: {error}"))?;
     Ok(config)
+}
+
+fn ssh_tunnel_from_dto(dto: &SshTunnelDto) -> Result<SshTunnel, String> {
+    let kind = match dto.kind.trim().to_ascii_lowercase().as_str() {
+        "local" => TunnelKind::Local,
+        "remote" => TunnelKind::Remote,
+        "dynamic" => TunnelKind::Dynamic,
+        other => return Err(format!("Unsupported SSH tunnel kind '{other}'")),
+    };
+    let bind_address = dto.bind_address.as_deref().and_then(non_empty);
+    let (target_host, target_port) = match kind {
+        TunnelKind::Dynamic => (None, None),
+        TunnelKind::Local | TunnelKind::Remote => (
+            dto.target_host.as_deref().and_then(non_empty),
+            dto.target_port,
+        ),
+    };
+    let label = dto.label.as_deref().and_then(non_empty);
+    let tunnel = SshTunnel {
+        kind,
+        bind_address,
+        bind_port: dto.bind_port,
+        target_host,
+        target_port,
+        label,
+    };
+    validate_ssh_tunnel(&tunnel).map_err(|error| format!("Invalid SSH tunnel: {error}"))?;
+    Ok(tunnel)
 }
 
 fn ssh_tunnel_dto(locked: bool, tunnel: &SshTunnel) -> SshTunnelDto {
@@ -4871,6 +4916,62 @@ mod tests {
         )
         .expect("decode bad serial");
         assert!(connection_from_input(&state, bad_serial).is_err());
+
+        let tunnel_input: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "bastion-tunnel",
+                "protocol": "ssh",
+                "host": "bastion.example.com",
+                "port": 22,
+                "loggingEnabled": true,
+                "sshTunnels": [
+                    {
+                        "kind": "local",
+                        "bindAddress": "127.0.0.1",
+                        "bindPort": 5432,
+                        "targetHost": "10.0.0.12",
+                        "targetPort": 5432,
+                        "label": "Postgres"
+                    },
+                    {
+                        "kind": "dynamic",
+                        "bindAddress": "127.0.0.1",
+                        "bindPort": 1080,
+                        "label": "SOCKS proxy"
+                    }
+                ]
+            }"#,
+        )
+        .expect("decode ssh tunnel input");
+        let tunneled = connection_from_input(&state, tunnel_input).expect("tunneled connection");
+        assert_eq!(tunneled.ssh_tunnels.len(), 2);
+        assert_eq!(tunneled.ssh_tunnels[0].kind, TunnelKind::Local);
+        assert_eq!(tunneled.ssh_tunnels[0].bind_port, 5432);
+        assert_eq!(tunneled.ssh_tunnels[1].kind, TunnelKind::Dynamic);
+        assert_eq!(tunneled.ssh_tunnels[1].target_host, None);
+        state
+            .save_connection_entry(&tunneled)
+            .expect("save tunneled");
+
+        let bad_tunnel_input: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "bad-tunnel",
+                "protocol": "ssh",
+                "host": "bastion.example.com",
+                "loggingEnabled": true,
+                "sshTunnels": [
+                    {
+                        "kind": "local",
+                        "bindAddress": "0.0.0.0",
+                        "bindPort": 5432,
+                        "targetHost": "10.0.0.12",
+                        "targetPort": 5432
+                    }
+                ]
+            }"#,
+        )
+        .expect("decode bad tunnel input");
+        assert!(connection_from_input(&state, bad_tunnel_input).is_err());
 
         apply_settings_patch(
             &mut state,

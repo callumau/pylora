@@ -1,4 +1,15 @@
-import { ChevronDown, ChevronRight, KeyRound, Loader2, Pencil, Plus, ShieldCheck, X } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronRight,
+  KeyRound,
+  Loader2,
+  Network,
+  Pencil,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
 import type {
@@ -7,6 +18,7 @@ import type {
   ProtocolId,
   SaveConnectionInput,
   SerialConfigDto,
+  SshTunnelDto,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
@@ -29,6 +41,35 @@ const AUTH_MODES: { id: AuthMode; label: string }[] = [
   { id: 'password', label: 'Password' },
 ]
 
+interface TunnelRowState {
+  kind: 'local' | 'remote' | 'dynamic'
+  bindAddress: string
+  bindPort: string
+  targetHost: string
+  targetPort: string
+  label: string
+}
+
+const TUNNEL_KIND_OPTIONS = [
+  { value: 'local', label: 'Local (-L)' },
+  { value: 'remote', label: 'Remote (-R)' },
+  { value: 'dynamic', label: 'SOCKS5 (-D)' },
+]
+
+function tunnelRowsFromDto(tunnels?: SshTunnelDto[]): TunnelRowState[] {
+  if (!tunnels) return []
+  return tunnels.map(tunnel => ({
+    kind: tunnel.kind === 'remote' || tunnel.kind === 'dynamic' ? tunnel.kind : 'local',
+    bindAddress:
+      tunnel.bindAddress && tunnel.bindAddress !== '[locked]' ? tunnel.bindAddress : '127.0.0.1',
+    bindPort: String(tunnel.bindPort),
+    targetHost:
+      tunnel.targetHost && tunnel.targetHost !== '[locked]' ? tunnel.targetHost : '',
+    targetPort: tunnel.targetPort ? String(tunnel.targetPort) : '',
+    label: tunnel.label ?? '',
+  }))
+}
+
 interface FormState {
   name: string
   protocol: ProtocolId
@@ -47,6 +88,7 @@ interface FormState {
   rdpClient: string
   proxyCommand: string
   initScript: string
+  sshTunnels: TunnelRowState[]
 }
 
 const DEFAULT_SERIAL_CONFIG: SerialConfigDto = {
@@ -96,6 +138,7 @@ export default function ConnectionModal({
   const [authMode, setAuthMode] = useState<AuthMode>('ssh-key')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [tunnelsOpen, setTunnelsOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [form, setForm] = useState<FormState>({
     name: '',
@@ -115,6 +158,7 @@ export default function ConnectionModal({
     rdpClient: '',
     proxyCommand: '',
     initScript: '',
+    sshTunnels: [],
   })
 
   useEffect(() => {
@@ -147,10 +191,13 @@ export default function ConnectionModal({
         proxyCommand:
           connection.proxyCommand === '[locked]' ? '' : (connection.proxyCommand ?? ''),
         initScript: connection.initScript === '[locked]' ? '' : (connection.initScript ?? ''),
+        sshTunnels: tunnelRowsFromDto(connection.sshTunnels),
       })
+      setTunnelsOpen(Boolean(connection.sshTunnels && connection.sshTunnels.length > 0))
       setAdvancedOpen(Boolean(connection.proxyCommand || connection.initScript))
     } else {
       setAuthMode('ssh-key')
+      setTunnelsOpen(false)
       setAdvancedOpen(false)
       setForm({
         name: '',
@@ -170,6 +217,7 @@ export default function ConnectionModal({
         rdpClient: '',
         proxyCommand: '',
         initScript: '',
+        sshTunnels: [],
       })
     }
   }, [editor, snapshot.settings.defaultLogging, snapshot.currentOsUser])
@@ -202,6 +250,47 @@ export default function ConnectionModal({
 
   const removeTag = (tag: string) => {
     setForm(current => ({ ...current, tags: current.tags.filter(row => row !== tag) }))
+  }
+
+  const addTunnel = () => {
+    setError(null)
+    setTunnelsOpen(true)
+    setForm(current => ({
+      ...current,
+      sshTunnels: [
+        ...current.sshTunnels,
+        {
+          kind: 'local',
+          bindAddress: '127.0.0.1',
+          bindPort: '8080',
+          targetHost: '127.0.0.1',
+          targetPort: '8080',
+          label: '',
+        },
+      ],
+    }))
+  }
+
+  const updateTunnel = <K extends keyof TunnelRowState>(
+    index: number,
+    key: K,
+    value: TunnelRowState[K],
+  ) => {
+    setError(null)
+    setForm(current => ({
+      ...current,
+      sshTunnels: current.sshTunnels.map((row, idx) =>
+        idx === index ? { ...row, [key]: value } : row,
+      ),
+    }))
+  }
+
+  const removeTunnel = (index: number) => {
+    setError(null)
+    setForm(current => ({
+      ...current,
+      sshTunnels: current.sshTunnels.filter((_, idx) => idx !== index),
+    }))
   }
 
   const identityOptions = [
@@ -292,6 +381,48 @@ export default function ConnectionModal({
       pendingTag && !form.tags.some(tag => tag.toLowerCase() === pendingTag.toLowerCase())
         ? [...form.tags, pendingTag]
         : [...form.tags]
+    const sshTunnels: SshTunnelDto[] = []
+    if (form.protocol === 'ssh') {
+      for (let i = 0; i < form.sshTunnels.length; i += 1) {
+        const row = form.sshTunnels[i]
+        const bindPort = Number.parseInt(row.bindPort, 10)
+        if (!Number.isFinite(bindPort) || bindPort < 1 || bindPort > 65535) {
+          setError(`Port forward #${i + 1}: bind port must be between 1 and 65535.`)
+          return
+        }
+        const bindAddress = row.bindAddress.trim() || '127.0.0.1'
+        if (row.kind === 'dynamic') {
+          sshTunnels.push({
+            kind: 'dynamic',
+            bindAddress,
+            bindPort,
+            targetHost: null,
+            targetPort: null,
+            label: row.label.trim() || null,
+          })
+        } else {
+          const targetHost = row.targetHost.trim()
+          const targetPort = Number.parseInt(row.targetPort, 10)
+          if (!targetHost) {
+            setError(`Port forward #${i + 1}: target host is required.`)
+            return
+          }
+          if (!Number.isFinite(targetPort) || targetPort < 1 || targetPort > 65535) {
+            setError(`Port forward #${i + 1}: target port must be between 1 and 65535.`)
+            return
+          }
+          sshTunnels.push({
+            kind: row.kind,
+            bindAddress,
+            bindPort,
+            targetHost,
+            targetPort,
+            label: row.label.trim() || null,
+          })
+        }
+      }
+    }
+
     const payload: SaveConnectionInput = {
       id: editing?.id ?? null,
       name,
@@ -306,6 +437,7 @@ export default function ConnectionModal({
       rdpClient: form.protocol === 'rdp' ? form.rdpClient.trim() || null : null,
       proxyCommand: form.proxyCommand.trim() || null,
       initScript: form.initScript.trim() || null,
+      sshTunnels: form.protocol === 'ssh' ? sshTunnels : null,
       // `jump_host` is no longer editable, but existing vaults keep their value.
       jumpHost:
         editing && editing.jumpHost && editing.jumpHost !== '[locked]' ? editing.jumpHost : null,
@@ -796,6 +928,134 @@ export default function ConnectionModal({
             label="Session logging"
           />
         </div>
+
+        {form.protocol === 'ssh' ? (
+          <div className="rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] sm:col-span-2">
+            <button
+              type="button"
+              aria-expanded={tunnelsOpen}
+              onClick={() => setTunnelsOpen(open => !open)}
+              className="flex w-full items-start justify-between gap-2 px-3 py-2.5 text-left"
+            >
+              <span className="min-w-0">
+                <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                  {tunnelsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <Network size={12} className="text-[var(--text-muted)]" />
+                  Port forwards (SSH tunnels)
+                  {form.sshTunnels.length > 0 ? (
+                    <span className="mono rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                      {form.sshTunnels.length}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-muted)]">
+                  Forward local (-L), remote (-R), or SOCKS5 (-D) ports through this SSH session.
+                  Bind address is restricted to loopback (127.0.0.1, ::1, or localhost).
+                </span>
+              </span>
+            </button>
+            {tunnelsOpen ? (
+              <div className="space-y-2.5 border-t border-[var(--border-color)] p-3">
+                {form.sshTunnels.length === 0 ? (
+                  <p className="text-[11.5px] text-[var(--text-muted)]">
+                    No port forwards configured yet.
+                  </p>
+                ) : (
+                  form.sshTunnels.map((row, index) => (
+                    <div
+                      key={index}
+                      className="space-y-2 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="w-40">
+                          <Select
+                            value={row.kind}
+                            onValueChange={value =>
+                              updateTunnel(
+                                index,
+                                'kind',
+                                value as 'local' | 'remote' | 'dynamic',
+                              )
+                            }
+                            options={TUNNEL_KIND_OPTIONS}
+                            ariaLabel={`Tunnel ${index + 1} type`}
+                          />
+                        </div>
+                        <input
+                          value={row.label}
+                          onChange={event => updateTunnel(index, 'label', event.target.value)}
+                          placeholder="Optional label (e.g. Postgres)"
+                          aria-label={`Tunnel ${index + 1} label`}
+                          className={cn(inputClass, 'h-8 flex-1 text-[12px]')}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => removeTunnel(index)}
+                          aria-label={`Remove port forward ${index + 1}`}
+                          className="focus-ring rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--red)]"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                        <input
+                          value={row.bindAddress}
+                          onChange={event =>
+                            updateTunnel(index, 'bindAddress', event.target.value)
+                          }
+                          placeholder="127.0.0.1"
+                          aria-label={`Tunnel ${index + 1} bind address`}
+                          className={cn(inputClass, 'mono h-8 text-[12px]')}
+                          spellCheck={false}
+                        />
+                        <input
+                          value={row.bindPort}
+                          onChange={event => updateTunnel(index, 'bindPort', event.target.value)}
+                          placeholder="Bind port"
+                          aria-label={`Tunnel ${index + 1} bind port`}
+                          inputMode="numeric"
+                          className={cn(inputClass, 'mono h-8 text-[12px]')}
+                        />
+                        {row.kind !== 'dynamic' ? (
+                          <>
+                            <input
+                              value={row.targetHost}
+                              onChange={event =>
+                                updateTunnel(index, 'targetHost', event.target.value)
+                              }
+                              placeholder="Target host"
+                              aria-label={`Tunnel ${index + 1} target host`}
+                              className={cn(inputClass, 'mono h-8 text-[12px]')}
+                              spellCheck={false}
+                            />
+                            <input
+                              value={row.targetPort}
+                              onChange={event =>
+                                updateTunnel(index, 'targetPort', event.target.value)
+                              }
+                              placeholder="Target port"
+                              aria-label={`Tunnel ${index + 1} target port`}
+                              inputMode="numeric"
+                              className={cn(inputClass, 'mono h-8 text-[12px]')}
+                            />
+                          </>
+                        ) : (
+                          <p className="col-span-2 self-center text-[11px] text-[var(--text-muted)]">
+                            Dynamic SOCKS5 proxy on bind address:port.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+                <Button variant="secondary" size="xs" onClick={addTunnel}>
+                  <Plus size={12} />
+                  Add port forward
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] sm:col-span-2">
           <button

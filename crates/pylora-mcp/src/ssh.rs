@@ -181,9 +181,13 @@ impl McpServer {
             .map_err(|_| McpError::Tool("stderr reader thread panicked".to_owned()))?;
 
         // Preserve the full captured stream in the local 0600 session log.
-        let _ = log_writer.write_chunk(&stdout_bytes);
-        if !stderr_bytes.is_empty() {
-            let _ = log_writer.write_chunk(&stderr_bytes);
+        if let Err(err) = log_writer.write_chunk(&stdout_bytes) {
+            eprintln!("pylora mcp: warning: failed to write ssh_exec stdout log: {err}");
+        }
+        if !stderr_bytes.is_empty()
+            && let Err(err) = log_writer.write_chunk(&stderr_bytes)
+        {
+            eprintln!("pylora mcp: warning: failed to write ssh_exec stderr log: {err}");
         }
         let log_summary = log_writer.finish()?;
         let log_path = log_summary.clean_path.or(log_summary.raw_path);
@@ -975,7 +979,9 @@ fn run_session_reader(
             Ok(0) => break,
             Ok(read) => {
                 let chunk = &buffer[..read];
-                let _ = log_writer.write_chunk(chunk);
+                if let Err(err) = log_writer.write_chunk(chunk) {
+                    eprintln!("pylora mcp: warning: failed to write PTY session log chunk: {err}");
+                }
                 let mut lines = Vec::new();
                 cleaner.process(chunk, &mut lines);
                 if !lines.is_empty() {
@@ -1003,7 +1009,9 @@ fn run_session_reader(
         }
         push_output(&state, &rendered);
     }
-    let _ = log_writer.finish();
+    if let Err(err) = log_writer.finish() {
+        eprintln!("pylora mcp: warning: failed to finalise PTY session log: {err}");
+    }
     alive.store(false, Ordering::SeqCst);
     let (lock, condvar) = &*state;
     if let Ok(mut guard) = lock.lock() {
