@@ -104,7 +104,11 @@ impl McpSettings {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        serde_json::from_str(&contents).map_err(|error| format!("{}: {error}", path.display()))
+        let mut settings: Self = serde_json::from_str(&contents)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        // Non-local MCP transports are never permitted regardless of on-disk JSON.
+        settings.local_only = true;
+        Ok(settings)
     }
 
     /// Persist settings to an explicit path with owner-only permissions.
@@ -126,7 +130,9 @@ impl McpSettings {
             ));
         }
         create_private_dir(parent)?;
-        let contents = serde_json::to_string_pretty(self)
+        let mut enforced = self.clone();
+        enforced.local_only = true;
+        let contents = serde_json::to_string_pretty(&enforced)
             .map_err(|error| format!("cannot serialize MCP settings: {error}"))?;
         let file_name = path
             .file_name()

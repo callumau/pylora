@@ -390,6 +390,36 @@ impl McpServer {
         }
     }
 
+    fn check_net_target_scope(&self, target: &str) -> Result<(), McpError> {
+        if !self.policy().has_scope_allowlist() {
+            return Ok(());
+        }
+        let catalog = self.load_catalog()?;
+        let target_trimmed = target.trim();
+        for connection in &catalog.connections {
+            let folder_name = self.folder_name_for(&catalog, connection);
+            if self
+                .policy()
+                .check_connection_scope(connection, folder_name.as_deref())
+                .is_err()
+            {
+                continue;
+            }
+            if connection.host.eq_ignore_ascii_case(target_trimmed) {
+                return Ok(());
+            }
+            if let Ok(layers) = self.layers_for(&catalog, connection)
+                && let Ok(resolved) = pylora_core::resolve_template(&connection.host, &layers)
+                && resolved.eq_ignore_ascii_case(target_trimmed)
+            {
+                return Ok(());
+            }
+        }
+        Err(McpError::PolicyDenied(format!(
+            "network target '{target_trimmed}' does not match any connection in the configured scope allowlist"
+        )))
+    }
+
     fn dispatch_net(
         &self,
         name: &str,
@@ -399,6 +429,7 @@ impl McpServer {
         match name {
             "net_ping" => {
                 let target = arg_str(arguments, "target")?;
+                self.check_net_target_scope(target)?;
                 let count = arg_opt_u64(arguments, "count")?.unwrap_or(4);
                 if !(1..=20).contains(&count) {
                     return Err(McpError::InvalidParams(
@@ -406,9 +437,9 @@ impl McpServer {
                     ));
                 }
                 let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
-                if !(1..=60_000).contains(&timeout_ms) {
+                if !(200..=10_000).contains(&timeout_ms) {
                     return Err(McpError::InvalidParams(
-                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                        "argument 'timeout_ms' must be between 200 and 10000".to_owned(),
                     ));
                 }
                 let count = u32::try_from(count).map_err(|_| {
@@ -420,6 +451,7 @@ impl McpServer {
             }
             "net_traceroute" => {
                 let target = arg_str(arguments, "target")?;
+                self.check_net_target_scope(target)?;
                 let max_hops = arg_opt_u64(arguments, "max_hops")?.unwrap_or(15);
                 if !(1..=30).contains(&max_hops) {
                     return Err(McpError::InvalidParams(
@@ -427,9 +459,9 @@ impl McpServer {
                     ));
                 }
                 let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
-                if !(1..=60_000).contains(&timeout_ms) {
+                if !(200..=10_000).contains(&timeout_ms) {
                     return Err(McpError::InvalidParams(
-                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                        "argument 'timeout_ms' must be between 200 and 10000".to_owned(),
                     ));
                 }
                 let max_hops = u8::try_from(max_hops).map_err(|_| {
@@ -441,6 +473,7 @@ impl McpServer {
             }
             "net_tcp_port_check" => {
                 let host = arg_str(arguments, "host")?;
+                self.check_net_target_scope(host)?;
                 let port = arguments
                     .get("port")
                     .and_then(serde_json::Value::as_u64)
@@ -453,9 +486,9 @@ impl McpServer {
                     ));
                 }
                 let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(1_000);
-                if !(1..=60_000).contains(&timeout_ms) {
+                if !(100..=5_000).contains(&timeout_ms) {
                     return Err(McpError::InvalidParams(
-                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                        "argument 'timeout_ms' must be between 100 and 5000".to_owned(),
                     ));
                 }
                 let port = u16::try_from(port).map_err(|_| {
@@ -467,6 +500,7 @@ impl McpServer {
             }
             "net_dns_lookup" => {
                 let host = arg_str(arguments, "host")?;
+                self.check_net_target_scope(host)?;
                 Ok(serde_json::to_value(netutil::dns_lookup(host)?)?)
             }
             other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),

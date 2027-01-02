@@ -55,17 +55,6 @@ multiple-versions = "warn"
 # private (`publish = false`); every third-party dependency stays checksum-pinned.
 wildcards = "deny"
 allow-wildcard-paths = true
-skip = [
-    { name = "pylora-cli" },
-    { name = "pylora-core" },
-    { name = "pylora-git" },
-    { name = "pylora-gui" },
-    { name = "pylora-launcher" },
-    { name = "pylora-logging" },
-    { name = "pylora-mcp" },
-    { name = "pylora-secrets" },
-    { name = "pylora-vault" },
-]
 deny = [
     # Never link C-FFI TLS / git / ssh stacks. System `git` and RustCrypto
     # keep the dependency tree pure-Rust and auditable.

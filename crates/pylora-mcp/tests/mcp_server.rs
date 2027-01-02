@@ -995,3 +995,66 @@ fn network_utility_tools_available_read_only_and_validate_inputs() {
         );
     }
 }
+
+#[test]
+fn security_audit_remediations_block_scope_escapes_and_secret_smuggling() {
+    let (_dir, mut server, _vault) = setup_vault("sec-remediations", writable_policy());
+
+    // 1. Plaintext secret keys in connection.extra or folder.defaults are rejected.
+    let bad_conn = call_tool(
+        &mut server,
+        1,
+        "connection_add",
+        json!({
+            "name": "bad-extra",
+            "protocol": "ssh",
+            "host": "10.0.0.1",
+            "extra": { "api_token": "super-secret-plaintext" }
+        }),
+    );
+    assert_eq!(bad_conn["result"]["isError"], true);
+
+    let bad_folder = call_tool(
+        &mut server,
+        2,
+        "folder_create",
+        json!({
+            "name": "bad-defaults",
+            "defaults": { "db_password": "plaintext-password" }
+        }),
+    );
+    assert_eq!(bad_folder["result"]["isError"], true);
+
+    // 2. Explicit discover_ssh_config path outside ~/.ssh is refused.
+    let outside = call_tool(
+        &mut server,
+        3,
+        "discover_ssh_config",
+        json!({ "path": "/etc/hosts" }),
+    );
+    assert_eq!(outside["result"]["isError"], true);
+    assert!(
+        tool_error_text(&outside).contains("outside ~/.ssh"),
+        "expected outside ~/.ssh denial"
+    );
+
+    // 3. Scope allowlist blocks net_* against out-of-scope targets and folder mutations.
+    let scoped_policy = McpPolicy {
+        allow_write: true,
+        allowed_tags: BTreeSet::from(["allowed".to_owned()]),
+        ..McpPolicy::default()
+    };
+    let (_dir2, mut scoped, _vault2) = setup_vault("sec-scoped", scoped_policy);
+    let net_denied = call_tool(
+        &mut scoped,
+        4,
+        "net_dns_lookup",
+        json!({ "host": "169.254.169.254" }),
+    );
+    assert_eq!(net_denied["result"]["isError"], true);
+    assert!(tool_error_text(&net_denied).contains("scope allowlist"));
+
+    let folder_denied = call_tool(&mut scoped, 5, "folder_create", json!({ "name": "escape" }));
+    assert_eq!(folder_denied["result"]["isError"], true);
+    assert!(tool_error_text(&folder_denied).contains("policy denied"));
+}

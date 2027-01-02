@@ -24,7 +24,8 @@ impl McpServer {
     fn tool_discover_ssh_config(&self, args: &Value) -> Result<Value, McpError> {
         let devices = match arg_opt_str(args, "path")? {
             Some(path) if !path.trim().is_empty() => {
-                SshConfigDiscovery::discover_from_path(std::path::Path::new(path.trim()))?
+                let candidate = validate_ssh_config_path(std::path::Path::new(path.trim()))?;
+                SshConfigDiscovery::discover_from_path(&candidate)?
             }
             _ => SshConfigDiscovery::default().discover()?,
         };
@@ -391,6 +392,33 @@ fn profile_json(profile: &pylora_launcher::SshCryptoProfile) -> Value {
         "pubkey_accepted_algorithms": profile.pubkey_accepted_algorithms,
         "warning": profile.warning,
     })
+}
+
+fn validate_ssh_config_path(raw: &std::path::Path) -> Result<std::path::PathBuf, McpError> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            McpError::PolicyDenied("cannot resolve user home directory for ~/.ssh".to_owned())
+        })?;
+    let ssh_dir = std::fs::canonicalize(home.join(".ssh")).map_err(|_| {
+        McpError::PolicyDenied(
+            "explicit SSH config path requires an existing ~/.ssh directory".to_owned(),
+        )
+    })?;
+    let canonical = std::fs::canonicalize(raw).map_err(|error| {
+        McpError::Tool(format!(
+            "cannot resolve SSH config path '{}': {error}",
+            raw.display()
+        ))
+    })?;
+    if !canonical.starts_with(&ssh_dir) {
+        return Err(McpError::PolicyDenied(format!(
+            "refusing SSH config path outside ~/.ssh: '{}'",
+            raw.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 fn tier_rank(tier: Option<&str>) -> u8 {

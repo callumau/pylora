@@ -868,6 +868,146 @@ fn resolve_registry_path(path: PathBuf) -> PathBuf {
     }
 }
 
+/// One persisted `(canonical_vault_root, secret_ref_uri, host)` approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ApprovedSecretHostEntry {
+    vault_root: String,
+    secret_ref: String,
+    host: String,
+}
+
+/// Canonical string form of a vault root used to key local approvals.
+#[must_use]
+pub fn canonical_vault_root_str(root: &Path) -> String {
+    normalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Default per-user path for `approved-secret-hosts.json` (beside the vault
+/// registry, outside every Git working tree).
+#[must_use]
+pub fn default_approved_secret_hosts_path() -> Option<PathBuf> {
+    OverlayStore::default_xdg()
+        .ok()
+        .and_then(|store| store.base_dir().parent().map(Path::to_path_buf))
+        .map(|dir| dir.join("approved-secret-hosts.json"))
+}
+
+/// Locally approved secret-to-host bindings for shared/remote vaults.
+///
+/// Persisted as `approved-secret-hosts.json` (`0600`, symlink-safe) beside the
+/// vault registry, outside every Git working tree, so a vault-authored
+/// `secret_ref` can never silently resolve against a host the operator has
+/// not approved. When no file path is configured the approvals live in
+/// memory only (in-memory demo state and unit tests).
+#[derive(Debug, Clone, Default)]
+pub struct ApprovedSecretHosts {
+    path: Option<PathBuf>,
+    entries: std::collections::BTreeSet<(String, String, String)>,
+}
+
+impl ApprovedSecretHosts {
+    /// Load persisted approvals from `path`, failing closed to an empty set
+    /// when the file is missing, symlinked, or malformed.
+    #[must_use]
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let mut hosts = Self {
+            path,
+            entries: std::collections::BTreeSet::new(),
+        };
+        let Some(path) = hosts.path.as_deref() else {
+            return hosts;
+        };
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return hosts;
+        }
+        let Ok(contents) = fs::read_to_string(path) else {
+            return hosts;
+        };
+        if let Ok(entries) = serde_json::from_str::<Vec<ApprovedSecretHostEntry>>(&contents) {
+            hosts.entries = entries
+                .into_iter()
+                .map(|entry| (entry.vault_root, entry.secret_ref, entry.host))
+                .collect();
+        }
+        hosts
+    }
+
+    /// Load approvals from the default per-user config location.
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::load(default_approved_secret_hosts_path())
+    }
+
+    /// Whether `(vault_root, secret_ref, host)` is locally approved.
+    #[must_use]
+    pub fn is_approved(&self, vault_root: &str, secret_ref: &str, host: &str) -> bool {
+        self.entries.contains(&(
+            vault_root.to_owned(),
+            secret_ref.to_owned(),
+            host.to_owned(),
+        ))
+    }
+
+    /// Record and persist one `(vault_root, secret_ref, host)` approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the file or parent is symlinked or cannot be
+    /// persisted with owner-only permissions.
+    pub fn approve(
+        &mut self,
+        vault_root: &str,
+        secret_ref: &str,
+        host: &str,
+    ) -> Result<(), String> {
+        let mut entries = self.entries.clone();
+        entries.insert((
+            vault_root.to_owned(),
+            secret_ref.to_owned(),
+            host.to_owned(),
+        ));
+        self.persist_entries(&entries)?;
+        self.entries = entries;
+        Ok(())
+    }
+
+    fn persist_entries(
+        &self,
+        entries: &std::collections::BTreeSet<(String, String, String)>,
+    ) -> Result<(), String> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return Err(format!(
+                "refusing to write approved secret hosts through a symlink: {}",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_private_dir(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let entries = entries
+            .iter()
+            .map(|(vault_root, secret_ref, host)| ApprovedSecretHostEntry {
+                vault_root: vault_root.clone(),
+                secret_ref: secret_ref.clone(),
+                host: host.clone(),
+            })
+            .collect::<Vec<_>>();
+        let contents = serde_json::to_string_pretty(&entries)
+            .map_err(|error| format!("cannot serialize approved secret hosts: {error}"))?;
+        write_private_atomic(path, format!("{contents}\n").as_bytes())
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Reject `path` when its final component is a symlink (a missing path is
 /// left for callers to handle as absence).
 pub(crate) fn reject_if_symlink(path: &Path) -> Result<(), VaultError> {

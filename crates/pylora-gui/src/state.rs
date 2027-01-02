@@ -51,13 +51,13 @@ use pylora_vault::crypto::{
     Argon2Params, HybridKemKeypair, HybridKemPublicKey, VaultMasterKey, recipient_key_fingerprint,
 };
 use pylora_vault::{
-    GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay, MAX_NOTIFICATIONS,
-    ManifestSignatureStatus, NotificationEntry, NotificationStore, NotificationTone, OverlayStore,
-    PersonalIdentityStore, RecipientInfo, ResolvedIdentity, VaultError, VaultRegistry,
-    VaultRepository, export_to_csv, export_to_json, import_into_vault, parse_import_csv,
-    parse_import_json, resolve_identity, resolve_identity_with_personal, sha3_256_hex,
+    ApprovedSecretHosts, GitAuthConfig, IdentityLocalOverride, ImportReport, LocalOverlay,
+    MAX_NOTIFICATIONS, ManifestSignatureStatus, NotificationEntry, NotificationStore,
+    NotificationTone, OverlayStore, PersonalIdentityStore, RecipientInfo, ResolvedIdentity,
+    VaultError, VaultRegistry, VaultRepository, export_to_csv, export_to_json, import_into_vault,
+    parse_import_csv, parse_import_json, resolve_identity, resolve_identity_with_personal,
+    sha3_256_hex,
 };
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::dialogs::{
@@ -752,104 +752,6 @@ pub fn folder_path(folders: &[FolderEntry], folder_id: Uuid) -> String {
     }
     names.reverse();
     names.join(" / ")
-}
-
-/// One persisted `(canonical_vault_root, secret_ref_uri, host)` approval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ApprovedSecretHostEntry {
-    vault_root: String,
-    secret_ref: String,
-    host: String,
-}
-
-/// Locally approved secret-to-host bindings for shared/remote vaults.
-///
-/// Persisted as `approved-secret-hosts.json` (`0600`, symlink-safe) beside the
-/// vault registry, outside every Git working tree, so a vault-authored
-/// `secret_ref` can never silently resolve against a host the operator has
-/// not approved. When no file path is configured the approvals live in
-/// memory only (in-memory demo state and unit tests).
-#[derive(Debug, Clone, Default)]
-struct ApprovedSecretHosts {
-    path: Option<PathBuf>,
-    entries: BTreeSet<(String, String, String)>,
-}
-
-impl ApprovedSecretHosts {
-    fn load(path: Option<PathBuf>) -> Self {
-        let mut hosts = Self {
-            path,
-            entries: BTreeSet::new(),
-        };
-        let Some(path) = hosts.path.as_deref() else {
-            return hosts;
-        };
-        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
-            return hosts;
-        }
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            return hosts;
-        };
-        if let Ok(entries) = serde_json::from_str::<Vec<ApprovedSecretHostEntry>>(&contents) {
-            hosts.entries = entries
-                .into_iter()
-                .map(|entry| (entry.vault_root, entry.secret_ref, entry.host))
-                .collect();
-        }
-        hosts
-    }
-
-    fn is_approved(&self, vault_root: &str, secret_ref: &str, host: &str) -> bool {
-        self.entries.contains(&(
-            vault_root.to_owned(),
-            secret_ref.to_owned(),
-            host.to_owned(),
-        ))
-    }
-
-    fn approve(&mut self, vault_root: &str, secret_ref: &str, host: &str) -> Result<(), String> {
-        let mut entries = self.entries.clone();
-        entries.insert((
-            vault_root.to_owned(),
-            secret_ref.to_owned(),
-            host.to_owned(),
-        ));
-        // Persist the candidate set first; the in-memory allow-list only
-        // changes once the durable write succeeded, so a failed persist can
-        // never mint an approval that vanishes on the next start.
-        self.persist_entries(&entries)?;
-        self.entries = entries;
-        Ok(())
-    }
-
-    fn persist_entries(&self, entries: &BTreeSet<(String, String, String)>) -> Result<(), String> {
-        let Some(path) = self.path.as_deref() else {
-            return Ok(());
-        };
-        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
-            return Err(format!(
-                "refusing to write approved secret hosts through a symlink: {}",
-                path.display()
-            ));
-        }
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            create_private_dir(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-        }
-        let entries = entries
-            .iter()
-            .map(|(vault_root, secret_ref, host)| ApprovedSecretHostEntry {
-                vault_root: vault_root.clone(),
-                secret_ref: secret_ref.clone(),
-                host: host.clone(),
-            })
-            .collect::<Vec<_>>();
-        let contents = serde_json::to_string_pretty(&entries)
-            .map_err(|error| format!("cannot serialize approved secret hosts: {error}"))?;
-        write_private_file(path, &format!("{contents}\n"))
-    }
 }
 
 /// Locally approved vault-defined command digests (proxy command, init script,

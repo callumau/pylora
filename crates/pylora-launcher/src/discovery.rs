@@ -208,6 +208,11 @@ pub struct SshConfigHost {
     pub dynamic_forwards: Vec<String>,
 }
 
+/// Maximum bytes read from a single SSH config file (1 MiB).
+const MAX_SSH_CONFIG_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum total bytes accumulated across root + `Include` files (4 MiB).
+const MAX_SSH_CONFIG_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 struct IncludeState {
     visited: HashSet<PathBuf>,
@@ -215,9 +220,31 @@ struct IncludeState {
     output: String,
 }
 
+/// Read a regular file into a UTF-8 string up to `max_bytes`.
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("SSH config exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
+}
+
 /// Read `path` and expand `Include` directives inline, bounded by safety guards.
 fn load_ssh_config(path: &Path) -> Result<String, CoreError> {
-    let root = match fs::read_to_string(path) {
+    let root = match read_regular_file_bounded(path, MAX_SSH_CONFIG_FILE_BYTES) {
         Ok(content) => content,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
         Err(error) => {
@@ -238,6 +265,9 @@ fn load_ssh_config(path: &Path) -> Result<String, CoreError> {
 
 fn append_config_lines(content: &str, base_dir: &Path, depth: usize, state: &mut IncludeState) {
     for line in content.lines() {
+        if state.output.len() >= MAX_SSH_CONFIG_TOTAL_BYTES {
+            return;
+        }
         let trimmed = line.trim();
         if !trimmed.is_empty()
             && !trimmed.starts_with('#')
@@ -257,13 +287,25 @@ fn append_config_lines(content: &str, base_dir: &Path, depth: usize, state: &mut
             }
             continue;
         }
+        if state
+            .output
+            .len()
+            .saturating_add(line.len())
+            .saturating_add(1)
+            > MAX_SSH_CONFIG_TOTAL_BYTES
+        {
+            return;
+        }
         state.output.push_str(line);
         state.output.push('\n');
     }
 }
 
 fn include_file(candidate: &Path, depth: usize, parent_base: &Path, state: &mut IncludeState) {
-    if depth > MAX_INCLUDE_DEPTH || state.included_files >= MAX_INCLUDE_FILES {
+    if depth > MAX_INCLUDE_DEPTH
+        || state.included_files >= MAX_INCLUDE_FILES
+        || state.output.len() >= MAX_SSH_CONFIG_TOTAL_BYTES
+    {
         return;
     }
     let Ok(canonical) = fs::canonicalize(candidate) else {
@@ -272,7 +314,7 @@ fn include_file(candidate: &Path, depth: usize, parent_base: &Path, state: &mut 
     if !state.visited.insert(canonical) {
         return;
     }
-    let Ok(content) = fs::read_to_string(candidate) else {
+    let Ok(content) = read_regular_file_bounded(candidate, MAX_SSH_CONFIG_FILE_BYTES) else {
         return;
     };
     state.included_files += 1;

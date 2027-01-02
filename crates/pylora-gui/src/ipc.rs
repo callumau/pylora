@@ -3178,8 +3178,9 @@ pub fn get_mcp_settings() -> Result<pylora_mcp::McpSettings, String> {
 /// Persist local-only MCP connector settings (owner-only `mcp-settings.json`).
 #[tauri::command]
 pub fn save_mcp_settings(
-    settings: pylora_mcp::McpSettings,
+    mut settings: pylora_mcp::McpSettings,
 ) -> Result<pylora_mcp::McpSettings, String> {
+    settings.local_only = true;
     pylora_mcp::save_mcp_settings(&settings)?;
     Ok(settings)
 }

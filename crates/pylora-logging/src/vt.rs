@@ -339,6 +339,29 @@ impl VtCleaner {
         self.reset();
     }
 
+    /// Materialise the active cursor line on the primary screen without
+    /// mutating or emitting it. Returns an empty string while on the alternate
+    /// screen buffer.
+    ///
+    /// Useful for detecting interactive prompts (e.g. `Switch(config)# `) that
+    /// arrive without a trailing newline.
+    #[must_use]
+    pub fn current_line(&self) -> String {
+        if self.is_alt {
+            return String::new();
+        }
+        let Some(row) = self.screen.rows.get(self.screen.cursor_row) else {
+            return String::new();
+        };
+        if self.carry.is_empty() {
+            row.materialize()
+        } else {
+            let mut combined = self.carry.clone();
+            combined.push_str(&row.materialize());
+            combined
+        }
+    }
+
     /// Forget caller-local clean-line indices after the caller consumed them
     /// (streaming writers drain their per-chunk line buffer).
     pub fn release_line_refs(&mut self) {
@@ -1379,5 +1402,18 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "100k combining marks took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn current_line_exposes_unterminated_prompt_for_live_guards() {
+        let mut cleaner = VtCleaner::with_size(80, 24).with_streaming(true);
+        let mut lines = Vec::new();
+        cleaner.process(b"\x1b[32mSwitch(config)# \x1b[0m", &mut lines);
+        assert!(lines.is_empty(), "prompt without newline is not emitted");
+        assert_eq!(cleaner.current_line().trim(), "Switch(config)#");
+
+        cleaner.process(b"\r\nSwitch# ", &mut lines);
+        cleaner.release_line_refs();
+        assert_eq!(cleaner.current_line().trim(), "Switch#");
     }
 }

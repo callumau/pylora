@@ -1540,10 +1540,15 @@ const NETWORK_BLOCKED: [&str; 24] = [
 ];
 
 /// Mutating/destructive OS command prefixes for general `ReadOnly` mode.
-const OS_BLOCKED: [&str; 28] = [
+const OS_BLOCKED: [&str; 43] = [
     "rm",
+    "mv",
     "mkfs",
     "dd",
+    "truncate",
+    "kill",
+    "pkill",
+    "killall",
     "poweroff",
     "halt",
     "init",
@@ -1553,6 +1558,13 @@ const OS_BLOCKED: [&str; 28] = [
     "userdel",
     "usermod",
     "passwd",
+    "su",
+    "mount",
+    "umount",
+    "swapon",
+    "swapoff",
+    "crontab",
+    "visudo",
     "iptables",
     "nft",
     "ufw",
@@ -1564,11 +1576,14 @@ const OS_BLOCKED: [&str; 28] = [
     "tee",
     "sed -i",
     "systemctl stop",
+    "systemctl start",
     "systemctl restart",
+    "systemctl reload",
+    "systemctl enable",
     "systemctl disable",
     "systemctl mask",
-    "shutdown",
-    "reboot",
+    "systemctl daemon-reload",
+    "systemctl isolate",
 ];
 
 /// Shells and scripting interpreters blocked in general `ReadOnly` mode.
@@ -1742,6 +1757,15 @@ impl SshCommandGuard {
                 "blocked by SSH read-only guard: destructive OS command '{command}'"
             ));
         }
+        if first == "sed" && has_sed_in_place_flag(&tokens) {
+            return Err("blocked by SSH read-only guard: sed in-place editing".to_owned());
+        }
+        if first == "find" && has_find_mutating_flag(&tokens) {
+            return Err(
+                "blocked by SSH read-only guard: find mutating or command-executing flag"
+                    .to_owned(),
+            );
+        }
         Ok(())
     }
 
@@ -1777,13 +1801,23 @@ impl SshCommandGuard {
             if let Some(reason) = network_command_denied(&command, raw_command) {
                 return Err(format!("blocked by SSH network-read-only guard: {reason}"));
             }
-            for stage in stages {
-                let pipe = normalize_network_text(stage);
+            for raw_stage in stages {
+                let raw_stage = raw_stage.trim();
+                if raw_stage.contains(['\'', '"', '\\']) {
+                    return Err(
+                        "blocked by SSH network-read-only guard: shell quoting/escaping characters are forbidden in pipe stage"
+                            .to_owned(),
+                    );
+                }
+                let pipe = normalize_network_text(raw_stage);
                 if pipe.is_empty() || !self.network_pipe_allowed(&pipe) {
                     return Err(format!(
                         "blocked by SSH network-read-only guard: pipe stage '{}' is not an allowed safe filter",
                         pipe
                     ));
+                }
+                if let Some(reason) = network_pipe_denied(&pipe, raw_stage) {
+                    return Err(format!("blocked by SSH network-read-only guard: {reason}"));
                 }
             }
         }
@@ -1897,9 +1931,20 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
             "r",
             "n",
         ];
+        const IP_VALUE_OPTIONS: &[&str] = &["-n", "-netns", "-f", "-family", "-l", "-loops", "-rc"];
         let mut index = 1;
         while index < tokens.len() && tokens[index].starts_with('-') {
+            let opt = tokens[index];
+            if matches!(opt, "-b" | "-batch" | "--batch" | "-force" | "--force")
+                || opt.starts_with("-b=")
+                || opt.starts_with("-batch=")
+            {
+                return Some(format!("ip option '{opt}' is not permitted"));
+            }
             index += 1;
+            if IP_VALUE_OPTIONS.contains(&opt) && index < tokens.len() {
+                index += 1;
+            }
         }
         if let Some(object) = tokens.get(index).copied()
             && IP_OBJECTS.contains(&object)
@@ -1933,7 +1978,8 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
         }
     }
     if first == "iptables" {
-        const IPTABLES_WRITE_FLAGS: &[&str] = &["-Z", "-F", "-D", "-A", "-I", "-R", "-P", "-X"];
+        const IPTABLES_WRITE_FLAGS: &[&str] =
+            &["-Z", "-F", "-D", "-A", "-I", "-R", "-P", "-X", "-N", "-E"];
         const IPTABLES_WRITE_LONG: &[&str] = &[
             "--zero",
             "--flush",
@@ -1943,6 +1989,8 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
             "--replace",
             "--policy",
             "--delete-chain",
+            "--new-chain",
+            "--rename-chain",
         ];
         for token in &raw_tokens {
             if IPTABLES_WRITE_FLAGS
@@ -2147,13 +2195,78 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
         }
     }
     if first == "dmesg"
-        && tokens
-            .iter()
-            .any(|token| matches!(*token, "-c" | "--clear" | "-n"))
+        && tokens.iter().any(|token| {
+            matches!(
+                *token,
+                "-c" | "--clear"
+                    | "--read-clear"
+                    | "-n"
+                    | "-d"
+                    | "-e"
+                    | "--console-off"
+                    | "--console-on"
+            ) || token.starts_with("--console-level")
+        })
     {
-        return Some("dmesg buffer-clearing option is not permitted".to_owned());
+        return Some(
+            "dmesg buffer-clearing or console-mutating option is not permitted".to_owned(),
+        );
     }
     None
+}
+
+/// Hard-deny mutating or command-executing arguments inside a pipe stage.
+///
+/// Prevents a Linux host from turning a network-device pipe filter such as
+/// `| find ...` into `| find / -exec ... +` or `| find / -delete`.
+fn network_pipe_denied(pipe: &str, raw_stage: &str) -> Option<String> {
+    let tokens: Vec<&str> = pipe.split_whitespace().collect();
+    let first = tokens.first().copied().unwrap_or_default();
+    if first == "find" {
+        for token in tokens.iter().skip(1) {
+            if token.starts_with('-') {
+                return Some(format!(
+                    "pipe filter 'find' does not permit option '{token}'"
+                ));
+            }
+        }
+    }
+    network_command_denied(pipe, raw_stage)
+}
+
+/// Whether a `sed` invocation requests in-place file modification (`-i`,
+/// `--in-place`, or bundled short flags such as `-ni` / `-ei`).
+fn has_sed_in_place_flag(tokens: &[String]) -> bool {
+    for token in tokens.iter().skip(1) {
+        if token == "--" {
+            break;
+        }
+        if token == "--in-place" || token.starts_with("--in-place=") {
+            return true;
+        }
+        if token.starts_with('-') && !token.starts_with("--") && token[1..].contains('i') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a `find` invocation uses mutating or command-executing actions.
+fn has_find_mutating_flag(tokens: &[String]) -> bool {
+    tokens.iter().skip(1).any(|token| {
+        matches!(
+            token.as_str(),
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fls"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+        )
+    })
 }
 
 /// Whether a lowercased option token is an unambiguous prefix (GNU
@@ -2294,6 +2407,62 @@ fn normalize_command_tokens(segment: &str) -> Vec<String> {
             "nice" => {
                 tokens.remove(0);
                 strip_wrapper_options(&mut tokens, &["-n", "--adjustment"]);
+            }
+            "timeout" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &["-k", "--kill-after", "-s", "--signal"]);
+                // Drop the positional duration argument.
+                if !tokens.is_empty() {
+                    tokens.remove(0);
+                }
+            }
+            "stdbuf" => {
+                tokens.remove(0);
+                strip_wrapper_options(
+                    &mut tokens,
+                    &["-i", "--input", "-o", "--output", "-e", "--error"],
+                );
+            }
+            "setsid" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &[]);
+            }
+            "strace" | "ltrace" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &["-e", "-o", "-p", "-s", "-u", "-E"]);
+            }
+            "ionice" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &["-c", "--class", "-n", "--classdata", "-p"]);
+            }
+            "chrt" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &[]);
+                // Drop the positional priority argument when numeric.
+                if tokens
+                    .first()
+                    .is_some_and(|tok| tok.chars().all(|c| c.is_ascii_digit()))
+                {
+                    tokens.remove(0);
+                }
+            }
+            "taskset" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &["-c", "--cpu-list"]);
+                if !tokens.is_empty() {
+                    tokens.remove(0);
+                }
+            }
+            "pkexec" => {
+                tokens.remove(0);
+                strip_wrapper_options(&mut tokens, &["--user"]);
+            }
+            "runuser" => {
+                tokens.remove(0);
+                strip_wrapper_options(
+                    &mut tokens,
+                    &["-u", "--user", "-g", "--group", "-s", "--shell"],
+                );
             }
             "do" => {
                 tokens.remove(0);
@@ -3052,5 +3221,71 @@ mod tests {
                 "{command:?} must be blocked"
             );
         }
+    }
+
+    #[test]
+    fn network_read_only_blocks_find_pipe_code_exec_and_hardened_linux_flags() {
+        let guard = SshCommandGuard::new(SshMode::NetworkReadOnly, Vec::new());
+        for command in [
+            "uname | find /tmp -maxdepth 0 -exec id +",
+            "uname | find /tmp -delete",
+            "uname | find /tmp -fprint /tmp/out",
+            "ps aux | find / -ok rm {} +",
+            "show version | include 'quoted'",
+            "show version | include \"quoted\"",
+            "show version | include \\escaped",
+            "ip -s -b /tmp/batch",
+            "ip -br -netns ns1 link set eth0 down",
+            "dmesg -C",
+            "dmesg -D",
+            "dmesg --console-off",
+            "dmesg --console-level=1",
+            "iptables -L -N evilchain",
+            "iptables -L -E old new",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked in NetworkReadOnly"
+            );
+        }
+        // Safe network-device `| find <pattern>` remains allowed.
+        assert!(guard.check_command("show version | find uptime").is_ok());
+    }
+
+    #[test]
+    fn read_only_blocks_wrapper_sed_find_and_mutating_os_bypasses() {
+        let guard = SshCommandGuard::new(SshMode::ReadOnly, Vec::new());
+        for command in [
+            "timeout 5 rm -rf /tmp/x",
+            "stdbuf -oL rm -rf /tmp/x",
+            "setsid rm -rf /tmp/x",
+            "strace -o /tmp/t rm -rf /tmp/x",
+            "ionice -c 3 rm -rf /tmp/x",
+            "pkexec rm -rf /tmp/x",
+            "runuser -u root -- rm -rf /tmp/x",
+            "su - root",
+            "sed --in-place 's/a/b/' /etc/hosts",
+            "sed --in-place=.bak 's/a/b/' /etc/hosts",
+            "sed -ni 's/a/b/' /etc/hosts",
+            "find /tmp -delete",
+            "find /tmp -exec rm -rf {} +",
+            "find /tmp -execdir sh -c id +",
+            "mv /etc/hosts /tmp/x",
+            "truncate -s 0 /var/log/syslog",
+            "kill -9 1",
+            "pkill sshd",
+            "crontab -r",
+            "systemctl start evil",
+            "systemctl reload sshd",
+            "systemctl enable evil",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked in ReadOnly"
+            );
+        }
+        // Read-only find and sed without in-place remain allowed.
+        assert!(guard.check_command("find /var/log -name '*.log'").is_ok());
+        assert!(guard.check_command("sed -n '1,10p' /etc/hosts").is_ok());
     }
 }

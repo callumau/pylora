@@ -206,10 +206,55 @@ impl McpServer {
         }))
     }
 
+    fn folder_in_scope(&self, folder: &FolderEntry) -> bool {
+        if !self.policy().has_scope_allowlist() {
+            return true;
+        }
+        let id_str = folder.id.to_string();
+        self.policy().allowed_folders.iter().any(|allowed| {
+            allowed.eq_ignore_ascii_case(&id_str) || allowed.eq_ignore_ascii_case(&folder.name)
+        })
+    }
+
+    fn require_folder_write_scope(&self, folder: Option<&FolderEntry>) -> Result<(), McpError> {
+        if !self.policy().has_scope_allowlist() {
+            return Ok(());
+        }
+        if !self.policy().allowed_connections.is_empty() || !self.policy().allowed_tags.is_empty() {
+            return Err(McpError::PolicyDenied(
+                "folder mutations are not allowed while tag or connection scope allowlists are configured"
+                    .to_owned(),
+            ));
+        }
+        match folder {
+            Some(folder) if self.folder_in_scope(folder) => Ok(()),
+            Some(folder) => Err(McpError::PolicyDenied(format!(
+                "folder '{}' is outside the configured --allow-folder scope",
+                folder.name
+            ))),
+            None => Err(McpError::PolicyDenied(
+                "creating new folders is not allowed while a scope allowlist is configured"
+                    .to_owned(),
+            )),
+        }
+    }
+
     fn tool_folder_list(&self) -> Result<Value, McpError> {
         let catalog = self.load_catalog()?;
         let mut folders = Vec::with_capacity(catalog.folders.len());
         for folder in &catalog.folders {
+            if self.policy().has_scope_allowlist() && !self.folder_in_scope(folder) {
+                let has_scoped_connection = catalog.connections.iter().any(|connection| {
+                    connection.folder_id == Some(folder.id)
+                        && self
+                            .policy()
+                            .check_connection_scope(connection, Some(folder.name.as_str()))
+                            .is_ok()
+                });
+                if !has_scoped_connection {
+                    continue;
+                }
+            }
             let connection_count = catalog
                 .connections
                 .iter()
@@ -230,6 +275,7 @@ impl McpServer {
 
     fn tool_folder_create(&self, args: &Value) -> Result<Value, McpError> {
         self.policy().require_write()?;
+        self.require_folder_write_scope(None)?;
         let catalog = self.load_catalog()?;
         let name = normalize_folder_name(arg_str(args, "name")?, &catalog.folders, None)?;
         let parent_id = match args.get("parent_id").or_else(|| args.get("parent")) {
@@ -269,6 +315,7 @@ impl McpServer {
             .find(|folder| folder.id == id)
             .cloned()
             .ok_or_else(|| McpError::Tool(format!("folder not found: {id}")))?;
+        self.require_folder_write_scope(Some(&existing))?;
         let mut updated = existing.clone();
         if let Some(raw) = arg_opt_str(args, "name")?.or(match args.get("new_name") {
             Some(Value::String(value)) => Some(value.as_str()),
@@ -313,6 +360,7 @@ impl McpServer {
                 .find(|folder| folder.id == parent_id)
                 .and_then(|folder| folder.parent_id);
         }
+        self.require_folder_write_scope(Some(&updated))?;
         let path = self.save_folder(&updated)?;
         self.commit_paths(&[path], &format!("vault: update folder {}", updated.name))?;
         Ok(serde_json::to_value(&updated)?)
@@ -328,6 +376,7 @@ impl McpServer {
             .find(|folder| folder.id == id)
             .cloned()
             .ok_or_else(|| McpError::Tool(format!("folder not found: {id}")))?;
+        self.require_folder_write_scope(Some(&folder))?;
         if catalog
             .folders
             .iter()
@@ -924,6 +973,15 @@ fn parse_defaults(value: Option<&Value>) -> Result<BTreeMap<String, String>, Mcp
                 "invalid folder default variable".to_owned(),
             ));
         }
+        // Zero plaintext secrets in Git: reject secret-bearing variable names
+        // unless their value is a valid secret reference URI.
+        if pylora_core::SecretRef::parse(text).is_err() {
+            pylora_core::validate_identity_custom_field(
+                key,
+                &pylora_core::FieldValue::Text(text.to_owned()),
+            )
+            .map_err(|error| McpError::Tool(format!("Invalid folder default '{key}': {error}")))?;
+        }
         defaults.insert(key.clone(), text.to_owned());
     }
     Ok(defaults)
@@ -1149,6 +1207,17 @@ fn parse_connection_input(
             .as_object()
             .ok_or_else(|| McpError::InvalidParams("extra must be an object".to_owned()))?;
         for (key, value) in extra {
+            if let Some(text) = value.as_str()
+                && pylora_core::SecretRef::parse(text).is_err()
+            {
+                pylora_core::validate_identity_custom_field(
+                    key,
+                    &pylora_core::FieldValue::Text(text.to_owned()),
+                )
+                .map_err(|error| {
+                    McpError::Tool(format!("Invalid connection extra field '{key}': {error}"))
+                })?;
+            }
             connection.extra.insert(key.clone(), value.clone());
         }
     }
