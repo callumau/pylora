@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interface Layout &amp; Key Features — Pylora Documentation</title>
+  <meta name="description" content="Visual tour of the Pylora desktop interface: 3-pane layout, SSH port forwards, session logging, network utilities, serial ports, containers, and themes.">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button id="menu-toggle" class="btn-ghost menu-toggle" type="button" aria-label="Toggle navigation">Menu</button>
+      <a class="brand" href="index.html"><span class="brand-mark">&gt;_</span><span>Pylora Docs</span></a>
+      <span class="version-pill">v0.1.x Alpha</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="search-trigger" class="btn-ghost" type="button">Search <span class="kbd">Ctrl K</span></button>
+      <button id="theme-toggle" class="btn-ghost" type="button">Light</button>
+      <a class="btn-ghost" href="https://github.com/callumau/pylora" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a class="nav-link" href="index.html">Overview</a>
+        <a class="nav-link" href="getting-started.html">Getting Started</a>
+        <a class="nav-link active" href="interface.html">Interface &amp; Features</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Teams &amp; Security</div>
+        <a class="nav-link" href="teams-and-secrets.html">Multi-Team &amp; Secrets</a>
+        <a class="nav-link" href="security.html">Security &amp; Hardening</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Automation &amp; AI</div>
+        <a class="nav-link" href="mcp-ai.html">MCP &amp; AI Best Practices</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <p class="eyebrow">Interface Guide</p>
+      <h1>Interface Layout &amp; Key Features</h1>
+      <p class="lead">
+        Pylora uses a fast, keyboard-first 3-pane desktop layout with resizable splitters, 12 bundled themes, and instant access to Git history, session logs, and local network diagnostics.
+      </p>
+
+      <h2 id="workspace-layout">The 3-Pane Workspace</h2>
+      <figure class="figure">
+        <img src="assets/screenshots/workspace-overview.png" alt="Pylora 3-pane desktop layout">
+        <figcaption class="figure-caption">
+          <span>Left: Navigator sidebar · Centre: Connection Catalogue · Right: Connection Inspector · Top: Header &amp; Command Palette · Bottom: Status bar.</span>
+          <span>Click to zoom</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Region</th>
+              <th>What lives here</th>
+              <th>Key actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Top Header</strong></td>
+              <td>Active vault &amp; branch indicator, global Command Palette (<span class="kbd">Ctrl</span>+<span class="kbd">K</span>), <strong>+ New</strong> connection button, lock/auto-lock countdown pill, notifications, provider status pill, and Settings.</td>
+              <td>Switch/create/clone vaults, lock or unlock encrypted vaults immediately, open Command Palette.</td>
+            </tr>
+            <tr>
+              <td><strong>Left Navigator</strong></td>
+              <td><strong>Vaults &amp; Folders</strong> tree (drag-and-drop capable), <strong>Discovered (SSH)</strong> from <code>~/.ssh/config</code>, <strong>Identities</strong>, filterable <strong>Tags</strong>, and <strong>Local</strong> tools (Serial Ports, Network Utilities, Containers &amp; WSL).</td>
+              <td>Filter by folder or tag, drag connections between folders, switch to local tools without leaving the window.</td>
+            </tr>
+            <tr>
+              <td><strong>Centre Catalogue</strong></td>
+              <td>Filterable table of connections showing protocol badge (SSH/RDP/VNC/Serial), host &amp; port, resolved username (with green dot when overridden locally), tags, and quick <strong>Launch</strong> button.</td>
+              <td>Multi-select for bulk actions (move, tag, bulk SSH probe), filter by protocol pills (All / SSH / RDP / VNC), press <span class="kbd">Enter</span> to launch.</td>
+            </tr>
+            <tr>
+              <td><strong>Right Inspector</strong></td>
+              <td>Three tabs for the selected connection: <strong>Details</strong> (host, resolved overlay values, secret approval banner, SSH security probe, port forwards, quick endpoint copy &amp; diagnostics), <strong>Git</strong> (commit history, diffs, revert/restore), and <strong>Logs</strong> (searchable session transcripts).</td>
+              <td>Approve shared-vault secret bindings, inspect exact launch parameters, diff/revert vault commits, search and open session logs.</td>
+            </tr>
+            <tr>
+              <td><strong>Status Bar</strong></td>
+              <td>Active vault &amp; branch, connected password manager and SSH Agent status, and keyboard shortcut hints.</td>
+              <td>Quick visual health check of vault and credential provider connectivity.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="port-forwards">SSH Port Forwards (Tunnels)</h2>
+      <p>
+        Configure <strong>Local (<code>-L</code>)</strong>, <strong>Remote (<code>-R</code>)</strong>, and <strong>Dynamic SOCKS5 (<code>-D</code>)</strong> tunnels directly inside the <strong>Add / Edit Connection</strong> modal.
+      </p>
+      <figure class="figure">
+        <img src="assets/screenshots/connection-modal-tunnels.png" alt="Edit Connection modal showing SSH Port Forwards editor">
+        <figcaption class="figure-caption">
+          <span>Adding SOCKS5 (-D) and Local (-L) port forwards directly in the Connection modal.</span>
+          <span>Click to zoom</span>
+        </figcaption>
+      </figure>
+      <ul>
+        <li><strong>Loopback-enforced safety:</strong> Pylora validates tunnel bind addresses strictly to loopback (<code>127.0.0.1</code>, <code>::1</code>, or <code>localhost</code>) so a shared vault cannot silently expose forwarded services on <code>0.0.0.0</code>.</li>
+        <li><strong>Visible in the Inspector:</strong> Configured tunnels appear in the Inspector's <em>Port forwards</em> card with colour-coded badges before you launch.</li>
+      </ul>
+
+      <h2 id="session-logging">Session Logging &amp; VT100 Transcripts</h2>
+      <p>
+        When <strong>Session logging</strong> is enabled on a connection (or globally in <strong>Settings → Logging</strong>), Pylora wraps the session inside your external terminal via <code>pylora record</code> — preserving 100% native terminal feel while capturing clean audit artefacts:
+      </p>
+      <ul>
+        <li><strong><code>.raw</code> (lossless PTY byte stream):</strong> Unmodified output preserved for exact replay or re-rendering.</li>
+        <li><strong><code>.log</code> (clean readable transcript):</strong> Processed through Pylora's built-in VT100/ANSI state machine (handling <code>\r</code>, backspace, line-erase, alternate screen, and cursor jumps) so logs are free of raw escape-sequence corruption.</li>
+        <li><strong><code>.cast</code> (optional asciicast v2):</strong> Timed playback capture for incident reviews and training.</li>
+        <li><strong>Automatic secret redaction &amp; isolation:</strong> Known resolved secrets are scrubbed from <code>.log</code> and <code>.cast</code> before hitting disk, and all logs are stored strictly outside Git vaults with owner-only (<code>0600</code> / <code>0700</code>) permissions.</li>
+      </ul>
+
+      <h2 id="local-tools">Built-In Local Tools</h2>
+      <p>Access three local operator utilities directly from the bottom of the left Navigator:</p>
+
+      <h3>Network Utilities</h3>
+      <figure class="figure">
+        <img src="assets/screenshots/utilities-view.png" alt="Pylora Network Utilities showing Continuous Ping with live latency plot, Traceroute, and TCP and DNS tabs">
+        <figcaption class="figure-caption">
+          <span>Network Utilities: multi-tab Continuous Ping with live latency sparkline, min/avg/max/jitter/loss telemetry, CSV export, Traceroute, and TCP/DNS checks.</span>
+          <span>Click to zoom</span>
+        </figcaption>
+      </figure>
+
+      <ul>
+        <li><strong>Serial Ports:</strong> Auto-discovers local USB-to-serial / UART adapters (<code>/dev/ttyUSB*</code>, <code>/dev/ttyACM*</code>, <code>/dev/cu.*</code>, <code>COM*</code>), supports baud-rate/line-parameter probing, and launches via <code>tio</code>, <code>picocom</code>, <code>minicom</code>, <code>screen</code>, or <code>cu</code>.</li>
+        <li><strong>Containers &amp; WSL:</strong> Discovers running <strong>Docker</strong>, <strong>Podman</strong>, <strong>Kubernetes</strong> pods, and <strong>WSL</strong> distributions so you can exec straight into a container shell in your preferred terminal.</li>
+        <li><strong>SSH Security Probing:</strong> Click <strong>Check</strong> on any SSH connection (or run a <strong>Bulk SSH Probe</strong> across a vault/folder) to inspect offered ciphers, key-exchange algorithms, and legacy compatibility.</li>
+      </ul>
+
+      <h2 id="shortcuts-themes">Keyboard Shortcuts &amp; Themes</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Shortcut</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">K</span> / <span class="kbd">⌘</span>+<span class="kbd">K</span></td><td>Open the Command Palette (jump to any connection, folder, or action)</td></tr>
+            <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">F</span></td><td>Focus the connection search box</td></tr>
+            <tr><td><span class="kbd">Enter</span></td><td>Launch the selected connection</td></tr>
+            <tr><td><span class="kbd">Esc</span></td><td>Close active modal, palette, or return from Settings / Local views</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Open <strong>Settings → Appearance</strong> to switch live between <strong>12 bundled themes</strong> (Pylora Dark, Catppuccin Mocha &amp; Latte, Tokyo Night, Dracula, Nord, Gruvbox Dark, One Dark, Solarized Dark, Kanagawa, Rosé Pine, and GitHub Light) or customise font family, base size, and background/text hex colours.
+      </p>
+
+      <nav class="page-nav" aria-label="Page navigation">
+        <a href="getting-started.html">
+          <span class="dir">← Previous</span>
+          <span class="title">Getting Started &amp; Initial Setup</span>
+        </a>
+        <a class="next" href="teams-and-secrets.html">
+          <span class="dir">Next →</span>
+          <span class="title">Multi-Team Setup &amp; Secrets</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <a href="#workspace-layout">The 3-Pane Workspace</a>
+      <a href="#port-forwards">SSH Port Forwards</a>
+      <a href="#session-logging">Session Logging</a>
+      <a href="#local-tools">Built-In Local Tools</a>
+      <a href="#shortcuts-themes">Shortcuts &amp; Themes</a>
+    </aside>
+  </div>
+  <script src="assets/docs.js"></script>
+</body>
+</html>

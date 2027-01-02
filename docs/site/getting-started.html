@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting Started — Pylora Documentation</title>
+  <meta name="description" content="Install Pylora, configure your external terminal emulator, create your first Git vault, import SSH config, and launch connections.">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button id="menu-toggle" class="btn-ghost menu-toggle" type="button" aria-label="Toggle navigation">Menu</button>
+      <a class="brand" href="index.html"><span class="brand-mark">&gt;_</span><span>Pylora Docs</span></a>
+      <span class="version-pill">v0.1.x Alpha</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="search-trigger" class="btn-ghost" type="button">Search <span class="kbd">Ctrl K</span></button>
+      <button id="theme-toggle" class="btn-ghost" type="button">Light</button>
+      <a class="btn-ghost" href="https://github.com/callumau/pylora" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a class="nav-link" href="index.html">Overview</a>
+        <a class="nav-link active" href="getting-started.html">Getting Started</a>
+        <a class="nav-link" href="interface.html">Interface &amp; Features</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Teams &amp; Security</div>
+        <a class="nav-link" href="teams-and-secrets.html">Multi-Team &amp; Secrets</a>
+        <a class="nav-link" href="security.html">Security &amp; Hardening</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Automation &amp; AI</div>
+        <a class="nav-link" href="mcp-ai.html">MCP &amp; AI Best Practices</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <p class="eyebrow">Start Here</p>
+      <h1>Getting Started &amp; Initial Setup</h1>
+      <p class="lead">
+        Go from zero to an encrypted, Git-backed connection vault launching straight into your favourite terminal in under five minutes.
+      </p>
+
+      <h2 id="prerequisites">1. Prerequisites</h2>
+      <ul>
+        <li><strong>System <code>git</code></strong> installed and on your <code>PATH</code> (Pylora invokes the native <code>git</code> binary so your SSH config, YubiKey, GPG signing, and corporate proxies work out of the box).</li>
+        <li><strong>An external terminal emulator</strong> for SSH/Serial/Container sessions — Ghostty, Alacritty, Kitty, WezTerm, Foot, Windows Terminal, GNOME Terminal, Konsole, or macOS Terminal.</li>
+        <li><strong>Optional native clients</strong> for graphical or serial protocols:
+          <ul>
+            <li><strong>RDP:</strong> FreeRDP (<code>xfreerdp3</code> / <code>xfreerdp</code>), Windows Remote Desktop (<code>mstsc</code>), or Remmina.</li>
+            <li><strong>VNC:</strong> TigerVNC (<code>vncviewer</code>).</li>
+            <li><strong>Serial / UART:</strong> <code>tio</code>, <code>picocom</code>, <code>minicom</code>, <code>screen</code>, or <code>cu</code>.</li>
+          </ul>
+        </li>
+      </ul>
+
+      <h2 id="install">2. Installing Pylora</h2>
+      <p>Download a signed release binary for Linux, macOS, or Windows from <a href="https://github.com/callumau/pylora/releases" target="_blank" rel="noopener">GitHub Releases</a>, or build directly from source with Rust (Edition 2024) and Node.js 22:</p>
+      <pre><code>git clone https://github.com/callumau/pylora.git
+cd pylora
+npm --prefix crates/pylora-gui/ui ci
+npm --prefix crates/pylora-gui/ui run build
+cargo build --workspace --release --locked</code></pre>
+      <p>This produces both the headless CLI binary (<code>target/release/pylora</code>) and the desktop app (<code>target/release/pylora-gui</code>).</p>
+
+      <h2 id="first-vault">3. Create Your First Vault</h2>
+      <p>Every Pylora vault is a standard Git repository containing one canonical JSON (or encrypted <code>.enc</code>) file per connection, folder, and identity.</p>
+
+      <ol class="steps">
+        <li>
+          <strong>Create a vault in the GUI or CLI:</strong> Open Pylora and click the vault switcher in the top-left header to create a new vault (or clone an existing Git vault). From the CLI:
+          <pre><code># Create an encrypted personal vault (prompts safely via stdin)
+printf '%s\n' 'your-strong-passphrase' | pylora vault init ~/vaults/personal \
+  --name "Personal" --encrypted --passphrase-stdin</code></pre>
+        </li>
+        <li>
+          <strong>Select your preferred terminal:</strong> Open <strong>Settings → Terminal</strong> and pick your default emulator (e.g. Ghostty). Pylora auto-detects installed terminals on your machine.
+        </li>
+        <li>
+          <strong>Check secret providers:</strong> Open <strong>Settings → Secrets &amp; Providers</strong> (or run <code>pylora status</code>) to confirm which backends are available (OS Keychain, SSH Agent, 1Password, Bitwarden, KeePassXC, <code>pass</code>, etc.).
+        </li>
+        <li>
+          <strong>Optional — Import existing hosts:</strong> Click <strong>Discovered (SSH)</strong> in the left sidebar to import entries from <code>~/.ssh/config</code>, or use <strong>Import</strong> / <code>pylora import --format csv|json</code> to bring in an existing fleet catalogue.
+        </li>
+      </ol>
+
+      <div class="callout tip">
+        <div class="callout-title">Encrypted Vault Unlock Caching</div>
+        <p>
+          When you unlock an encrypted vault in Pylora, you can optionally cache the unwrapped Vault Master Key (VMK) in your OS Keychain and configure an <strong>Auto-Lock After Inactivity</strong> timer (default 15 minutes) in <strong>Settings → Secrets &amp; Providers</strong>.
+        </p>
+      </div>
+
+      <h2 id="first-connection">4. Add &amp; Launch Your First Connection</h2>
+      <ol class="steps">
+        <li>Click <strong>+ New</strong> in the top bar (or press <span class="kbd">Ctrl</span>+<span class="kbd">K</span> and choose <em>New connection</em>).</li>
+        <li>Choose the protocol (<strong>SSH</strong>, <strong>RDP</strong>, <strong>VNC</strong>, or <strong>Serial</strong>), enter a name, host, port, and folder.</li>
+        <li>Pick an authentication mode: <strong>Identity</strong> (reusable shared or personal profile), <strong>SSH Key</strong>, <strong>SSH Agent</strong>, or <strong>Password</strong> (via a secret reference like <code>op://vault/item/password</code> — never a raw password).</li>
+        <li>Toggle <strong>Session logging</strong> if you want Pylora to capture a lossless <code>.raw</code> stream plus a clean VT100 <code>.log</code> transcript outside the vault.</li>
+        <li>Click <strong>Launch</strong> (or press <span class="kbd">Enter</span>). Pylora resolves templates and credentials at launch time, hands them to SSH over a one-shot <code>0600</code> <code>SSH_ASKPASS</code> socket, and opens your chosen terminal.</li>
+      </ol>
+
+      <h2 id="cli-quickstart">5. Headless CLI Quickstart</h2>
+      <p>Everything in Pylora works without the GUI — ideal for scripts, terminal-centric workflows, or SSH jump boxes:</p>
+      <pre><code># Check detected secret providers &amp; system tools
+pylora status
+
+# Discover local ~/.ssh/config hosts and USB serial ports
+pylora discover --all
+
+# Preview the exact command Pylora will execute without launching
+pylora connect --vault ~/vaults/personal --dry-run prod-bastion
+
+# Launch with session recording enabled and a runtime variable override
+pylora connect --vault ~/vaults/personal --record --var user=alice prod-bastion
+
+# Verify vault cryptographic integrity &amp; manifest signature
+pylora vault verify ~/vaults/personal</code></pre>
+
+      <nav class="page-nav" aria-label="Page navigation">
+        <a href="index.html">
+          <span class="dir">← Previous</span>
+          <span class="title">Overview</span>
+        </a>
+        <a class="next" href="interface.html">
+          <span class="dir">Next →</span>
+          <span class="title">Interface Layout &amp; Key Features</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <a href="#prerequisites">1. Prerequisites</a>
+      <a href="#install">2. Installing Pylora</a>
+      <a href="#first-vault">3. Create Your First Vault</a>
+      <a href="#first-connection">4. Add &amp; Launch</a>
+      <a href="#cli-quickstart">5. Headless CLI Quickstart</a>
+    </aside>
+  </div>
+  <script src="assets/docs.js"></script>
+</body>
+</html>

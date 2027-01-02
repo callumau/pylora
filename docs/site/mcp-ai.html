@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP &amp; AI Best Practices — Pylora Documentation</title>
+  <meta name="description" content="Safely connect AI assistants to Pylora via MCP over stdio with read-only allowlists, PTY config-mode prompt guards, granular scope allowlists, and redacted audit logs.">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button id="menu-toggle" class="btn-ghost menu-toggle" type="button" aria-label="Toggle navigation">Menu</button>
+      <a class="brand" href="index.html"><span class="brand-mark">&gt;_</span><span>Pylora Docs</span></a>
+      <span class="version-pill">v0.1.x Alpha</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="search-trigger" class="btn-ghost" type="button">Search <span class="kbd">Ctrl K</span></button>
+      <button id="theme-toggle" class="btn-ghost" type="button">Light</button>
+      <a class="btn-ghost" href="https://github.com/callumau/pylora" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a class="nav-link" href="index.html">Overview</a>
+        <a class="nav-link" href="getting-started.html">Getting Started</a>
+        <a class="nav-link" href="interface.html">Interface &amp; Features</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Teams &amp; Security</div>
+        <a class="nav-link" href="teams-and-secrets.html">Multi-Team &amp; Secrets</a>
+        <a class="nav-link" href="security.html">Security &amp; Hardening</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Automation &amp; AI</div>
+        <a class="nav-link active" href="mcp-ai.html">MCP &amp; AI Best Practices</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <p class="eyebrow">Automation &amp; AI</p>
+      <h1>MCP &amp; AI Agent Best Practices</h1>
+      <p class="lead">
+        Pylora includes a local-only Model Context Protocol (MCP) server (<code>pylora mcp</code>) over stdio JSON-RPC so AI assistants like Claude Desktop, Cursor, Antigravity, or Paseo can inspect catalogues, run diagnostics, and triage devices — <strong>without ever seeing your credentials or accidentally mutating production</strong>.
+      </p>
+
+      <div class="callout info">
+        <div class="callout-title">Secure by Default</div>
+        <p>
+          The MCP connector is <strong>disabled by default</strong> and never listens on a network socket. Even once enabled, it starts strictly <strong>read-only</strong> (<code>allow_write = false</code>, <code>allow_ssh = false</code>) with SSH guarded by <code>network-read-only</code> strict allowlisting.
+        </p>
+      </div>
+
+      <h2 id="pipeline">Defence-in-Depth MCP Pipeline</h2>
+      <div class="diagram-wrap" aria-label="Pylora MCP safety pipeline">
+        <svg viewBox="0 0 800 156" fill="none" xmlns="http://www.w3.org/2000/svg" role="img">
+          <defs>
+            <marker id="mcp-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+            </marker>
+          </defs>
+          <rect x="8" y="24" width="124" height="106" rx="9" fill="#131820" stroke="#58a6ff" stroke-width="1.5"/>
+          <text x="20" y="48" fill="#58a6ff" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">1. AI CLIENT</text>
+          <text x="20" y="70" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Claude / Cursor</text>
+          <text x="20" y="88" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Local stdio</text>
+          <text x="20" y="104" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">JSON-RPC 2.0</text>
+
+          <rect x="156" y="24" width="142" height="106" rx="9" fill="#131820" stroke="#3fb950" stroke-width="1.5"/>
+          <text x="168" y="48" fill="#3fb950" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">2. POLICY GATES</text>
+          <text x="168" y="70" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Capability + Scope</text>
+          <text x="168" y="88" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Write / SSH opt-in</text>
+          <text x="168" y="104" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Vault/Folder/Tag allow</text>
+
+          <rect x="322" y="24" width="150" height="106" rx="9" fill="#131820" stroke="#d29922" stroke-width="1.5"/>
+          <text x="334" y="48" fill="#d29922" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">3. SSH GUARD</text>
+          <text x="334" y="70" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Read-Only Allowlist</text>
+          <text x="334" y="88" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Line-buffered PTY guard</text>
+          <text x="334" y="104" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Config-mode blocker</text>
+
+          <rect x="496" y="24" width="132" height="106" rx="9" fill="#131820" stroke="#a371f7" stroke-width="1.5"/>
+          <text x="508" y="48" fill="#a371f7" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">4. EXECUTION</text>
+          <text x="508" y="70" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">SSH_ASKPASS</text>
+          <text x="508" y="88" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Zero secrets in argv</text>
+          <text x="508" y="104" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">Timeout enforced</text>
+
+          <rect x="652" y="24" width="140" height="106" rx="9" fill="#131820" stroke="#f85149" stroke-width="1.5"/>
+          <text x="664" y="48" fill="#f85149" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">5. OUTPUT</text>
+          <text x="664" y="70" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Redact + Log</text>
+          <text x="664" y="88" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">VT100 + secret scrub</text>
+          <text x="664" y="104" fill="#919cb0" font-family="system-ui,sans-serif" font-size="11">64 KiB cap + 0600 log</text>
+
+          <path d="M 132 77 L 154 77" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#mcp-arr)"/>
+          <path d="M 298 77 L 320 77" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#mcp-arr)"/>
+          <path d="M 472 77 L 494 77" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#mcp-arr)"/>
+          <path d="M 628 77 L 650 77" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#mcp-arr)"/>
+        </svg>
+      </div>
+
+      <h2 id="setup">Configuring the MCP Connector</h2>
+      <p>
+        Configure persistent defaults visually in <strong>Settings → MCP Connector</strong> (saved owner-only in <code>mcp-settings.json</code>), then paste the generated <code>mcpServers</code> block into your AI client.
+      </p>
+
+      <figure class="figure">
+        <img src="assets/screenshots/settings-mcp.png" alt="Pylora MCP Connector settings showing disabled-by-default toggles, Network Read-Only SSH Guard Mode, Block Config-Mode Prompts, and vendor presets">
+        <figcaption class="figure-caption">
+          <span>Settings → MCP Connector: opt-in switches, Network Read-Only strict allowlist mode, PTY config-mode prompt guard, and built-in vendor/Linux filter presets.</span>
+          <span>Click to zoom</span>
+        </figcaption>
+      </figure>
+
+      <h3>Recommended Read-Only Client Config (<code>mcpServers</code>)</h3>
+      <pre><code>{
+  "mcpServers": {
+    "pylora": {
+      "command": "pylora",
+      "args": [
+        "mcp",
+        "--enable",
+        "--allow-ssh",
+        "--ssh-mode", "network-read-only",
+        "--allow-tag", "lab"
+      ]
+    }
+  }
+}</code></pre>
+      <p>
+        Notice that <code>--allow-write</code> is omitted (catalog mutations stay blocked), <code>--ssh-mode network-read-only</code> enforces strict read-only allowlisting, and <code>--allow-tag lab</code> restricts the AI strictly to hosts tagged <code>lab</code>.
+      </p>
+
+      <h2 id="best-practices">Best Practices to Avoid Issues with AI Agents</h2>
+
+      <h3>1. Prefer <code>network-read-only</code> (Allowlist) Over <code>read-only</code> (Denylist)</h3>
+      <p>Pylora offers three SSH guard modes. Understanding the difference is critical:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Mode</th>
+              <th>Mechanism</th>
+              <th>When to use</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>network-read-only</code> <span class="badge green">Recommended</span></td>
+              <td><strong>Strict allowlist</strong> — only explicitly approved read-only commands across Cisco/Arista, Juniper JunOS, Huawei/H3C, MikroTik, FortiOS/PAN-OS, and read-only Linux/firewall/Docker/K8s presets (plus safe pipe filters like <code>| include</code>, <code>| section</code>) are permitted. Everything else is rejected.</td>
+              <td>Production troubleshooting, network triage, log inspection, and any shared environment.</td>
+            </tr>
+            <tr>
+              <td><code>read-only</code> <span class="badge amber">Moderate</span></td>
+              <td><strong>Denylist</strong> — blocks known destructive/config commands (<code>conf t</code>, <code>rm</code>, <code>dd</code>, <code>mkfs</code>, <code>reboot</code>, <code>systemctl stop/restart</code>, shell redirections <code>&gt;</code>/<code>&gt;&gt;</code>, etc.) while permitting general read-only shell commands.</td>
+              <td>Staging Linux servers where you need flexible read-only shell inspection not covered by fixed presets.</td>
+            </tr>
+            <tr>
+              <td><code>full</code> <span class="badge red">High Risk</span></td>
+              <td>Applies only your <code>custom_deny_patterns</code>.</td>
+              <td>Isolated, disposable lab hosts only — never enable globally or on production vaults.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>2. Keep PTY Config-Mode Prompt Guard Enabled</h3>
+      <p>
+        Interactive SSH sessions buffer input line-by-line (so an agent cannot bypass inspection by sending <code>conf</code> followed by <code> t\n</code>). In addition, keep <strong>Block Config-Mode Prompts (PTY Prompt Guard)</strong> enabled: if a network device ever enters a configuration prompt (Cisco/Arista/FortiOS/JunOS/Huawei), Pylora blocks all further commands except recovery/exit commands (<code>end</code>, <code>exit</code>, <code>quit</code>).
+      </p>
+
+      <h3>3. Scope Every Agent to the Smallest Possible Blast Radius</h3>
+      <ul>
+        <li>Never grant an AI client access to all vaults by default. Use <code>--allow-vault &lt;uuid&gt;</code>, <code>--allow-folder &lt;name-or-id&gt;</code>, <code>--allow-tag &lt;tag&gt;</code>, or <code>--allow-connection &lt;uuid&gt;</code>.</li>
+        <li>Remember: Pylora MCP does not prompt interactively per tool call — the policy flags and allowlists <em>are</em> your security boundary.</li>
+        <li>When an explicit <code>--allow-connection</code> allowlist is configured, Pylora automatically refuses <code>connection_add</code> so the AI cannot add new targets outside your approved list.</li>
+      </ul>
+
+      <h3>4. Add Custom Deny Patterns for Sensitive Read Commands</h3>
+      <p>
+        Even read-only commands can sometimes print sensitive data (for example, <code>show running-config</code> on a router with Type-7 secrets, or reading <code>/etc/shadow</code>). Add organisation-specific regexes under <strong>Custom Deny Patterns</strong> in <strong>Settings → MCP Connector</strong> — custom deny rules are always evaluated <em>first</em> in every mode, including <code>full</code>.
+      </p>
+
+      <h3>5. Never Feed Credentials to LLMs &amp; Guard Against Prompt Injection</h3>
+      <ul>
+        <li>Pylora intentionally omits any <code>get_credentials</code> MCP tool: secret values are never returned to the AI, only opaque <code>SecretRef</code> metadata.</li>
+        <li>All SSH output is passed through Pylora's VT100 cleaner and secret redactor before returning to the model, and capped at <code>max_output_bytes</code> (default 64 KiB).</li>
+        <li><strong>Watch for indirect prompt injection:</strong> Remote hosts, MOTD banners, or log files can contain adversarial text trying to trick an AI into running commands. Keeping <code>network-read-only</code> and tight scope allowlists ensures even a prompt-injected agent cannot modify configuration or pivot to unapproved hosts.</li>
+      </ul>
+
+      <h3>6. Use a Git Branch Whenever Enabling <code>--allow-write</code></h3>
+      <p>
+        When using an AI to automate fleet onboarding (e.g., <em>"import these 40 switches, probe SSH ciphers, tag by subnet, and sort folders"</em>), check out a dedicated Git branch in your vault first, run the MCP workflow, inspect <code>git diff</code> carefully, and only merge once you've verified every change.
+      </p>
+
+      <h3>7. Review Local Audit Logs</h3>
+      <p>
+        Every <code>ssh_exec</code> and interactive <code>ssh_session_*</code> call executed by an AI agent is recorded in your local <code>0600</code> Pylora session logs (visible in the Inspector's <strong>Logs</strong> tab) so you always have a complete, human-readable audit trail of what the AI ran and saw.
+      </p>
+
+      <h2 id="tools">Available MCP Tools (32 Tools)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Tools</th>
+              <th>Gate</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Help &amp; Read-Only Catalogue</strong></td>
+              <td><code>mcp_help</code>, <code>vault_list</code>, <code>vault_info</code>, <code>vault_status</code>, <code>folder_list</code>, <code>connection_list</code>, <code>connection_get</code></td>
+              <td><code>--enable</code></td>
+            </tr>
+            <tr>
+              <td><strong>Discovery &amp; Network Diagnostics</strong></td>
+              <td><code>discover_ssh_config</code>, <code>discover_serial</code>, <code>ssh_probe</code>, <code>ssh_probe_bulk</code>, <code>net_ping</code>, <code>net_traceroute</code>, <code>net_tcp_port_check</code>, <code>net_dns_lookup</code></td>
+              <td><code>--enable</code> (probes respect allowlists)</td>
+            </tr>
+            <tr>
+              <td><strong>Mutating Catalogue &amp; Git</strong></td>
+              <td><code>vault_commit</code>, <code>folder_create</code>, <code>folder_update</code>, <code>folder_delete</code>, <code>connection_add</code>, <code>connection_bulk_add</code>, <code>connection_update</code>, <code>connection_move</code>, <code>connection_delete</code>, <code>catalog_sort</code></td>
+              <td><code>--enable --allow-write</code></td>
+            </tr>
+            <tr>
+              <td><strong>SSH &amp; Terminal</strong></td>
+              <td><code>ssh_exec</code>, <code>ssh_session_open</code>, <code>ssh_session_send</code>, <code>ssh_session_read</code>, <code>ssh_session_list</code>, <code>ssh_session_close</code>, <code>open_terminal</code></td>
+              <td><code>--enable --allow-ssh</code> + SSH Guard</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <nav class="page-nav" aria-label="Page navigation">
+        <a href="security.html">
+          <span class="dir">← Previous</span>
+          <span class="title">Security &amp; Hardening</span>
+        </a>
+        <a class="next" href="index.html">
+          <span class="dir">Back to Start</span>
+          <span class="title">Overview</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <a href="#pipeline">Defence-in-Depth Pipeline</a>
+      <a href="#setup">Configuring MCP</a>
+      <a href="#best-practices">AI Safety Best Practices</a>
+      <a href="#tools">Available MCP Tools</a>
+    </aside>
+  </div>
+  <script src="assets/docs.js"></script>
+</body>
+</html>
