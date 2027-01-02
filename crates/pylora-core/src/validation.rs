@@ -93,6 +93,10 @@ pub enum ValidationError {
         field: &'static str,
         value: String,
     },
+    InvalidField {
+        field: &'static str,
+        reason: String,
+    },
     UnexpectedField {
         field: &'static str,
     },
@@ -167,6 +171,9 @@ impl fmt::Display for ValidationError {
             }
             Self::InvalidValue { field, value } => {
                 write!(formatter, "{field} has unsupported value '{value}'")
+            }
+            Self::InvalidField { field, reason } => {
+                write!(formatter, "{field} is invalid: {reason}")
             }
             Self::UnexpectedField { field } => {
                 write!(formatter, "{field} must not be set")

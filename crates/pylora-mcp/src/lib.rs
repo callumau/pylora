@@ -8,6 +8,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod ai_terminal;
+pub mod ai_terminal_session;
 pub mod catalog;
 pub mod guard;
 mod keychain;
@@ -32,6 +34,18 @@ use pylora_vault::{
     ManifestSignatureStatus, OverlayStore, VaultCatalog, VaultError, VaultRepository,
 };
 
+pub use ai_terminal::{
+    AiAssistantResponse, AiExecutionPolicy, AiProviderKind, AiProviderStatus, AiStepRecord,
+    AiTerminalSettings, ClassifiedCommandSuggestion, CommandClassification, CommandGuardVerdict,
+    DeviceProfile, HostAiTerminalOverride, ProviderInvocation, RawCommandSuggestion,
+    ai_terminal_settings_path, build_provider_invocation, build_redacted_user_prompt,
+    build_system_prompt, classify_ai_command, detect_ai_providers, load_ai_terminal_settings,
+    parse_ai_response, run_provider_invocation, save_ai_terminal_settings,
+};
+pub use ai_terminal_session::{
+    AiUpdateKind, InteractiveTerminalManager, OpenTerminalRequest, TerminalEvent,
+    TerminalEventSink, TerminalSessionInfo, TerminalTargetKind,
+};
 pub use guard::{
     BuiltinFilterKind, BuiltinFilterRule, BuiltinFilterRuleView, NetworkFilterConfig,
     SshCommandGuard, SshMode, builtin_network_filters,

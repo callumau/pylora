@@ -9,6 +9,10 @@
  */
 
 import type {
+  AiExecutionPolicyId,
+  AiProviderStatusDto,
+  AiTerminalSettingsBundleDto,
+  AiTerminalSettingsDto,
   ApplyBulkSshProbeItemInput,
   BuiltinFilterRuleDto,
   AppSnapshot,
@@ -16,6 +20,7 @@ import type {
   BulkSshProbeResultDto,
   BindingDto,
   CommitDto,
+  DeviceProfileId,
   ExternalUpdateStatusDto,
   ConnectionDto,
   DiscoveredDto,
@@ -55,6 +60,8 @@ import type {
   SettingsPatchInput,
   TcpCheckResultDto,
   TagDto,
+  TerminalEventDto,
+  TerminalSessionInfoDto,
   ThemePaletteDto,
   ThemePresetDto,
   ToneId,
@@ -773,6 +780,9 @@ interface MockDb {
   updateDelayHours: number
   updateChannel: UpdateChannelId
   skippedUpdateVersion: string | null
+  sshKeepaliveIntervalSecs: number
+  ptyAntiIdleEnabled: boolean
+  keepaliveMaxIdleMins: number
   mcpSettings: McpSettingsDto
   tour: { open: boolean; step: number }
 }
@@ -1410,6 +1420,9 @@ function initialDb(): MockDb {
     updateDelayHours: 24,
     updateChannel: 'stable',
     skippedUpdateVersion: null,
+    sshKeepaliveIntervalSecs: 30,
+    ptyAntiIdleEnabled: false,
+    keepaliveMaxIdleMins: 60,
     mcpSettings: {
       enabled: false,
       local_only: true,
@@ -1863,6 +1876,19 @@ function connectionDto(vault: VaultState, conn: ConnRow): ConnectionDto {
     resolvedCustomCommand: resolvedCommands?.resolvedCustomCommand ?? null,
     commandApprovalDigest: resolvedCommands?.commandApprovalDigest ?? null,
     commandUsesSharedDefaults: resolvedCommands?.commandUsesSharedDefaults ?? false,
+    sshKeepaliveSecs:
+      conn.extra.ssh_keepalive_secs !== undefined
+        ? Number.parseInt(conn.extra.ssh_keepalive_secs, 10)
+        : null,
+    ptyAntiIdle:
+      conn.extra.pty_anti_idle === 'true' || conn.extra.pty_anti_idle === 'false'
+        ? conn.extra.pty_anti_idle
+        : 'inherit',
+    keepaliveMaxIdleMins:
+      conn.extra.keepalive_max_idle_mins !== undefined
+        ? Number.parseInt(conn.extra.keepalive_max_idle_mins, 10)
+        : null,
+    sshForwardAgent: conn.extra.ssh_forward_agent === 'true',
   }
 }
 
@@ -2250,6 +2276,9 @@ function settingsDto(): SettingsDto {
     updateDelayHours: db.updateDelayHours,
     updateChannel: db.updateChannel,
     skippedUpdateVersion: db.skippedUpdateVersion,
+    sshKeepaliveIntervalSecs: db.sshKeepaliveIntervalSecs,
+    ptyAntiIdleEnabled: db.ptyAntiIdleEnabled,
+    keepaliveMaxIdleMins: db.keepaliveMaxIdleMins,
   }
 }
 
@@ -2500,6 +2529,10 @@ export async function mockInvoke(
   rawArgs?: Record<string, unknown>,
 ): Promise<
   | AppSnapshot
+  | AiTerminalSettingsBundleDto
+  | TerminalSessionInfoDto
+  | TerminalSessionInfoDto[]
+  | { runId: string }
   | GitRemoteTestResult
   | DiscoveredDto[]
   | SerialPortDto[]
@@ -2748,6 +2781,122 @@ export async function mockInvoke(
         forceNew
           ? `Opening new session '${connection.name}' in ${target}${overrideNote}`
           : `Launching '${connection.name}' into ${target}${overrideNote}`,
+        'success',
+      )
+      return snapshot()
+    }
+
+    case 'launch_sftp': {
+      const id = stringArg(args, 'id')
+      const connection = vault.connections.find(conn => conn.id === id)
+      if (!connection) {
+        setNotice('SFTP launch failed: connection not found', 'error')
+        return snapshot()
+      }
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before launching SFTP', 'warning')
+        return snapshot()
+      }
+      if (connection.protocol !== 'ssh') {
+        setNotice('SFTP launch is only supported for SSH connections', 'error')
+        return snapshot()
+      }
+      const pending = pendingSecretApproval(vault, connection)
+      if (pending) {
+        setNotice(
+          `Shared vault secret '${pending.secretRef}' is not approved for host '${pending.host}'; approve it before launching`,
+          'error',
+        )
+        return snapshot()
+      }
+      const target = db.preferredTerminal
+        ? AVAILABLE_TERMINALS.find(terminal => terminal.id === db.preferredTerminal)?.label ?? 'Ghostty'
+        : 'Ghostty'
+      setNotice(`Launching SFTP for '${connection.name}' into ${target}`, 'success')
+      return snapshot()
+    }
+
+    case 'duplicate_connection': {
+      const id = stringArg(args, 'id')
+      if (vault.locked) {
+        setNotice('Vault is locked — unlock it before duplicating a connection', 'error')
+        return snapshot()
+      }
+      const source = vault.connections.find(conn => conn.id === id)
+      if (!source) {
+        setNotice('Duplicate failed: connection not found', 'error')
+        return snapshot()
+      }
+      const copy: ConnRow = {
+        ...source,
+        id: newId(),
+        name: `${source.name} (Copy)`,
+        tags: [...source.tags],
+        extra: { ...source.extra },
+        sshTunnels: source.sshTunnels ? source.sshTunnels.map(t => ({ ...t })) : undefined,
+        serialConfig: source.serialConfig ? { ...source.serialConfig } : null,
+      }
+      vault.connections.push(copy)
+      db.selectedConnectionId = copy.id
+      db.showDiscovered = false
+      pushCommit(
+        vault,
+        `connections: duplicate ${source.name} -> ${copy.name}`,
+        [copy.id],
+        `connections/${copy.id}.json`,
+      )
+      setNotice(`Duplicated '${source.name}' as '${copy.name}'`, 'success')
+      return snapshot()
+    }
+
+    case 'quick_connect': {
+      const protocol = stringArg(args, 'protocol').trim().toLowerCase()
+      const host = stringArg(args, 'host').trim()
+      if (!host) {
+        setNotice('Quick Connect failed: host cannot be empty', 'error')
+        return snapshot()
+      }
+      if (protocol !== 'ssh' && protocol !== 'rdp' && protocol !== 'vnc') {
+        setNotice(`Quick Connect failed: unsupported protocol '${protocol}'`, 'error')
+        return snapshot()
+      }
+      const rawPort = args?.port
+      const port = typeof rawPort === 'number' && rawPort > 0 ? rawPort : defaultPort(protocol)
+      const username = typeof args?.username === 'string' && args.username.trim() ? args.username.trim() : null
+      const saveToVault = boolArg(args, 'saveToVault')
+      const displayName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : host
+      if (saveToVault) {
+        if (vault.locked) {
+          setNotice('Vault is locked — unlock it before saving a Quick Connect entry', 'error')
+          return snapshot()
+        }
+        const entry: ConnRow = {
+          id: newId(),
+          name: displayName,
+          protocol,
+          host,
+          port,
+          username,
+          folderId: null,
+          tags: ['quick-connect'],
+          authMethod: protocol === 'ssh' ? 'ssh-agent' : null,
+          identityId: null,
+          secretRef: null,
+          jumpHost: null,
+          identityFile: null,
+          loggingEnabled: db.defaultLogging,
+          extra: {},
+        }
+        vault.connections.push(entry)
+        db.selectedConnectionId = entry.id
+        db.showDiscovered = false
+        pushCommit(vault, `connections: add ${entry.name}`, [entry.id], `connections/${entry.id}.json`)
+      }
+      const endpoint = username ? `${username}@${host}:${port}` : `${host}:${port}`
+      setNotice(
+        saveToVault
+          ? `Saved and launched Quick Connect ${protocol.toUpperCase()} → ${endpoint}`
+          : `Launched Quick Connect ${protocol.toUpperCase()} → ${endpoint}`,
         'success',
       )
       return snapshot()
@@ -3006,6 +3155,28 @@ export async function mockInvoke(
         connection.sshTunnels = input.sshTunnels ?? []
       } else if (input.protocol !== 'ssh') {
         connection.sshTunnels = []
+      }
+      if (input.protocol === 'ssh') {
+        if (input.sshKeepaliveSecs !== null && input.sshKeepaliveSecs !== undefined) {
+          connection.extra.ssh_keepalive_secs = String(input.sshKeepaliveSecs)
+        } else {
+          delete connection.extra.ssh_keepalive_secs
+        }
+        if (input.ptyAntiIdle === 'true' || input.ptyAntiIdle === 'false') {
+          connection.extra.pty_anti_idle = input.ptyAntiIdle
+        } else {
+          delete connection.extra.pty_anti_idle
+        }
+        if (input.keepaliveMaxIdleMins !== null && input.keepaliveMaxIdleMins !== undefined) {
+          connection.extra.keepalive_max_idle_mins = String(input.keepaliveMaxIdleMins)
+        } else {
+          delete connection.extra.keepalive_max_idle_mins
+        }
+        if (input.sshForwardAgent) {
+          connection.extra.ssh_forward_agent = 'true'
+        } else {
+          delete connection.extra.ssh_forward_agent
+        }
       }
       if (!existing) vault.connections.push(connection)
       db.selectedConnectionId = connection.id
@@ -4424,6 +4595,20 @@ export async function mockInvoke(
         const skipped = patch.skippedUpdateVersion?.trim() ?? ''
         db.skippedUpdateVersion = skipped || null
       }
+      if (patch.sshKeepaliveIntervalSecs !== undefined) {
+        const secs = Math.round(patch.sshKeepaliveIntervalSecs)
+        if (secs !== 0 && (secs < 5 || secs > 300)) {
+          setNotice('SSH keep-alive interval must be 0 (off) or between 5 and 300 seconds', 'error')
+          return snapshot()
+        }
+        db.sshKeepaliveIntervalSecs = secs
+      }
+      if (patch.ptyAntiIdleEnabled !== undefined) {
+        db.ptyAntiIdleEnabled = patch.ptyAntiIdleEnabled
+      }
+      if (patch.keepaliveMaxIdleMins !== undefined) {
+        db.keepaliveMaxIdleMins = Math.min(1440, Math.max(0, Math.round(patch.keepaliveMaxIdleMins)))
+      }
       if (themeChanged) setNotice(`Theme: ${presetFor(db.themePreset).label}`, 'success')
       else setNotice('Settings saved', 'success')
       return snapshot()
@@ -4571,6 +4756,308 @@ export async function mockInvoke(
     case 'list_secret_items':
       return snapshot()
 
+    case 'get_ai_terminal_settings':
+      return mockAiTerminalBundle()
+
+    case 'save_ai_terminal_settings': {
+      const incoming = payloadArg<AiTerminalSettingsDto>(args, 'settings')
+      if (incoming && typeof incoming === 'object') {
+        mockAiSettings = {
+          provider: incoming.provider ?? 'pi',
+          binaryOverride: incoming.binaryOverride?.trim() || null,
+          model: incoming.model?.trim() || null,
+          thinking: incoming.thinking?.trim() || null,
+          defaultPolicy: incoming.defaultPolicy ?? 'auto-read-only-strict',
+          maxAutoSteps: Math.min(15, Math.max(1, Math.round(incoming.maxAutoSteps ?? 5))),
+          includeTerminalContextByDefault: incoming.includeTerminalContextByDefault !== false,
+          perHostOverrides: { ...(incoming.perHostOverrides ?? {}) },
+        }
+      }
+      return mockAiTerminalBundle()
+    }
+
+    case 'terminal_open_local': {
+      const sessionId = `term-${newId()}`
+      const info: TerminalSessionInfoDto = {
+        sessionId,
+        title: 'Local Shell',
+        kind: 'local',
+        connectionId: null,
+        hostLabel: 'localhost (bash)',
+        policy: mockAiSettings.defaultPolicy,
+        deviceProfile: 'linux',
+        inConfigMode: false,
+        keepaliveIntervalSecs: 0,
+        keepaliveMaxIdleMins: 0,
+        keepalivePausedIdle: false,
+        exited: false,
+        exitCode: null,
+      }
+      mockTerminalSessions.set(sessionId, { info, lineBuf: '' })
+      window.setTimeout(() => {
+        emitMockTerminalEvent({
+          event: 'output',
+          sessionId,
+          data: '\x1b[36mPylora Local Terminal\x1b[0m — interactive PTY ready.\r\n\x1b[32moperator@workstation\x1b[0m:\x1b[34m~\x1b[0m$ ',
+        })
+      }, 30)
+      return { ...info }
+    }
+
+    case 'terminal_open_ssh': {
+      const connectionId = stringArg(args, 'connectionId')
+      if (vault.locked) throw new Error('Vault is locked — unlock it before opening an SSH terminal')
+      const connection = vault.connections.find(conn => conn.id === connectionId)
+      if (!connection) throw new Error('Connection not found')
+      if (connection.protocol !== 'ssh') {
+        throw new Error('AI-Assisted Terminal currently supports SSH connections and local shells')
+      }
+      const pending = pendingSecretApproval(vault, connection)
+      if (pending) {
+        throw new Error(
+          `Shared vault secret '${pending.secretRef}' is not approved for host '${pending.host}'; approve it first`,
+        )
+      }
+      const override = mockAiSettings.perHostOverrides[connection.id]
+      const isSwitch = /switch|sw|router|core|edge|huawei|cisco/i.test(
+        `${connection.name} ${connection.host} ${connection.tags.join(' ')}`,
+      )
+      const deviceProfile: DeviceProfileId =
+        override?.deviceProfile ?? (isSwitch ? 'cisco-arista' : 'linux')
+      const keepaliveEnabled =
+        connection.extra.pty_anti_idle === 'true' ||
+        (connection.extra.pty_anti_idle !== 'false' && (db.ptyAntiIdleEnabled || isSwitch))
+      const keepaliveSecs = keepaliveEnabled
+        ? (connection.extra.ssh_keepalive_secs
+            ? Number.parseInt(connection.extra.ssh_keepalive_secs, 10)
+            : db.sshKeepaliveIntervalSecs) || 30
+        : 0
+      const maxIdleMins = connection.extra.keepalive_max_idle_mins
+        ? Number.parseInt(connection.extra.keepalive_max_idle_mins, 10)
+        : db.keepaliveMaxIdleMins
+      const sessionId = `term-${newId()}`
+      const user =
+        connection.username && !connection.username.includes('{{')
+          ? connection.username
+          : 'alice'
+      const info: TerminalSessionInfoDto = {
+        sessionId,
+        title: connection.name,
+        kind: 'ssh',
+        connectionId: connection.id,
+        hostLabel: `${user}@${connection.host}:${connection.port}`,
+        policy: override?.policy ?? mockAiSettings.defaultPolicy,
+        deviceProfile,
+        inConfigMode: false,
+        keepaliveIntervalSecs: keepaliveSecs,
+        keepaliveMaxIdleMins: maxIdleMins,
+        keepalivePausedIdle: false,
+        exited: false,
+        exitCode: null,
+      }
+      mockTerminalSessions.set(sessionId, { info, lineBuf: '' })
+      window.setTimeout(() => {
+        const banner = isSwitch
+          ? `\x1b[36mConnected to ${connection.name} (${connection.host})\x1b[0m — Switch VTY anti-idle active (${keepaliveSecs}s, idle cap ${maxIdleMins}m)\r\n${connection.name}# `
+          : `\x1b[36mConnected via SSH to ${user}@${connection.host}:${connection.port}\x1b[0m (PQC hybrid KEX)\r\n\x1b[32m${user}@${connection.name}\x1b[0m:\x1b[34m~\x1b[0m$ `
+        emitMockTerminalEvent({ event: 'output', sessionId, data: banner })
+      }, 35)
+      return { ...info }
+    }
+
+    case 'terminal_list_sessions':
+      return [...mockTerminalSessions.values()].map(entry => ({ ...entry.info }))
+
+    case 'terminal_write': {
+      const sessionId = stringArg(args, 'sessionId')
+      const data = stringArg(args, 'data')
+      const entry = mockTerminalSessions.get(sessionId)
+      if (!entry) throw new Error(`terminal session '${sessionId}' not found`)
+      if (data.includes('\r') || data.includes('\n')) {
+        const cmd = (entry.lineBuf + data.replace(/[\r\n]+/g, '')).trim()
+        entry.lineBuf = ''
+        const isSwitch =
+          entry.info.deviceProfile === 'cisco-arista' ||
+          entry.info.deviceProfile === 'huawei-h3c' ||
+          entry.info.deviceProfile === 'network-device'
+        let reply = ''
+        if (/^conf(igure)?(\s+t(erminal)?)?$/i.test(cmd)) {
+          entry.info.inConfigMode = true
+          emitMockTerminalEvent({
+            event: 'status',
+            sessionId,
+            exited: false,
+            exitCode: null,
+            inConfigMode: true,
+            keepaliveActive: entry.info.keepaliveIntervalSecs > 0,
+            keepalivePausedIdle: false,
+            idleSecs: 0,
+          })
+          reply = `\r\nEnter configuration commands, one per line.\r\n${entry.info.title}(config)# `
+        } else if (cmd === 'end' || cmd === 'exit') {
+          if (entry.info.inConfigMode) {
+            entry.info.inConfigMode = false
+            emitMockTerminalEvent({
+              event: 'status',
+              sessionId,
+              exited: false,
+              exitCode: null,
+              inConfigMode: false,
+              keepaliveActive: entry.info.keepaliveIntervalSecs > 0,
+              keepalivePausedIdle: false,
+              idleSecs: 0,
+            })
+          }
+          reply = isSwitch ? `\r\n${entry.info.title}# ` : `\r\n\x1b[32moperator@${entry.info.title}\x1b[0m:~$ `
+        } else {
+          const prompt = isSwitch
+            ? `${entry.info.title}${entry.info.inConfigMode ? '(config)' : ''}# `
+            : `\x1b[32moperator@${entry.info.title}\x1b[0m:~$ `
+          reply = `\r\n[ok] executed: ${cmd}\r\n${prompt}`
+        }
+        emitMockTerminalEvent({ event: 'output', sessionId, data: `${data.replace(/\r/g, '')}${reply}` })
+      } else {
+        entry.lineBuf += data
+        emitMockTerminalEvent({ event: 'output', sessionId, data })
+      }
+      return undefined
+    }
+
+    case 'terminal_resize':
+      return undefined
+
+    case 'terminal_close': {
+      const sessionId = stringArg(args, 'sessionId')
+      mockTerminalSessions.delete(sessionId)
+      return undefined
+    }
+
+    case 'terminal_update_session_policy': {
+      const sessionId = stringArg(args, 'sessionId')
+      const policy = stringArg(args, 'policy') as AiExecutionPolicyId
+      const deviceProfile = stringArg(args, 'deviceProfile') as DeviceProfileId
+      const persistForHost = boolArg(args, 'persistForHost')
+      const entry = mockTerminalSessions.get(sessionId)
+      if (!entry) throw new Error(`terminal session '${sessionId}' not found`)
+      entry.info.policy = policy
+      entry.info.deviceProfile = deviceProfile
+      if (persistForHost && entry.info.connectionId) {
+        mockAiSettings.perHostOverrides[entry.info.connectionId] = { policy, deviceProfile }
+      }
+      return { ...entry.info }
+    }
+
+    case 'terminal_ai_prompt': {
+      const sessionId = stringArg(args, 'sessionId')
+      const prompt = stringArg(args, 'prompt').trim()
+      const entry = mockTerminalSessions.get(sessionId)
+      if (!entry) throw new Error(`terminal session '${sessionId}' not found`)
+      const runId = `run-${newId()}`
+      const isSwitch =
+        entry.info.deviceProfile === 'cisco-arista' ||
+        entry.info.deviceProfile === 'huawei-h3c' ||
+        entry.info.deviceProfile === 'network-device'
+      const autoExplore =
+        entry.info.policy !== 'suggest-only' && !entry.info.inConfigMode
+      window.setTimeout(() => {
+        emitMockTerminalEvent({
+          event: 'ai-update',
+          sessionId,
+          runId,
+          kind: 'thinking',
+          summary: `Consulting ${mockAiProviders().find(p => p.id === mockAiSettings.provider)?.label ?? 'pi.dev'}…`,
+          command: null,
+          output: null,
+          suggestions: [],
+          stepNumber: null,
+          error: null,
+        })
+      }, 40)
+      window.setTimeout(() => {
+        if (autoExplore) {
+          const inspectCmd = isSwitch ? 'show ip interface brief' : 'cat /etc/os-release && uname -r'
+          const inspectOut = isSwitch
+            ? 'Interface              IP-Address      OK? Method Status                Protocol\nGigabitEthernet0/1     10.20.0.1       YES manual up                    up\nGigabitEthernet0/2     10.20.1.1       YES manual up                    down'
+            : 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\n6.1.0-28-amd64'
+          emitMockTerminalEvent({
+            event: 'output',
+            sessionId,
+            data: `${inspectCmd}\r\n${inspectOut.replace(/\n/g, '\r\n')}\r\n${isSwitch ? `${entry.info.title}# ` : `\x1b[32moperator@${entry.info.title}\x1b[0m:~$ `}`,
+          })
+          emitMockTerminalEvent({
+            event: 'ai-update',
+            sessionId,
+            runId,
+            kind: 'step-auto',
+            summary: isSwitch
+              ? 'Checked switch interface state (read-only allowlist).'
+              : 'Detected Debian 12 via read-only inspection before proposing package changes.',
+            command: inspectCmd,
+            output: inspectOut,
+            suggestions: [],
+            stepNumber: 1,
+            error: null,
+          })
+        }
+      }, 280)
+      window.setTimeout(() => {
+        const denyHit = db.mcpSettings.custom_deny_patterns.some(pat =>
+          pat.trim() !== '' && prompt.toLowerCase().includes(pat.toLowerCase()),
+        )
+        const suggestions = isSwitch
+          ? [
+              {
+                command: 'show interfaces GigabitEthernet0/2 counters errors',
+                explanation: 'Read-only check for CRC/input errors on the down uplink port.',
+                verdict: 'read-only' as const,
+                autoRunnable: entry.info.policy !== 'suggest-only',
+                guardReason: 'Permitted by strict network read-only allowlist',
+              },
+              {
+                command: 'configure terminal',
+                explanation: 'Enter configuration mode only if you plan to bounce or reconfigure Gi0/2.',
+                verdict: denyHit ? ('blocked-by-deny-list' as const) : ('needs-approval' as const),
+                autoRunnable: false,
+                guardReason: 'Configuration mode requires explicit operator approval',
+              },
+            ]
+          : [
+              {
+                command: 'apt list --upgradable',
+                explanation: 'Preview pending security and package updates without modifying the host.',
+                verdict: 'read-only' as const,
+                autoRunnable: entry.info.policy === 'auto-read-only-general',
+                guardReason: 'Read-only package list query',
+              },
+              {
+                command: 'sudo apt update && sudo apt upgrade -y',
+                explanation: 'Refresh package indexes and apply pending updates (requires your approval).',
+                verdict: 'needs-approval' as const,
+                autoRunnable: false,
+                guardReason: 'Package upgrades modify host state and fall outside the read-only allowlist',
+              },
+            ]
+        emitMockTerminalEvent({
+          event: 'ai-update',
+          sessionId,
+          runId,
+          kind: 'suggestions',
+          summary: isSwitch
+            ? 'Gi0/2 shows protocol down. Review the read-only diagnostics or approve configuration changes below:'
+            : 'Host is Debian 12 (bookworm). Read-only check completed; review and approve the update commands below:',
+          command: null,
+          output: null,
+          suggestions,
+          stepNumber: null,
+          error: null,
+        })
+      }, 650)
+      return { runId }
+    }
+
+    case 'terminal_ai_cancel':
+      return undefined
+
     default:
       throw new Error(`mock IPC: unknown command '${command}'`)
   }
@@ -4644,3 +5131,101 @@ export async function mockListSecretItems(scheme: string): Promise<SecretCatalog
   if (!items) throw new Error(`mock IPC: unknown secret provider '${scheme}'`)
   return items.map(item => ({ ...item }))
 }
+
+// ---------------------------------------------------------------------------
+// Mock AI-Assisted Terminal state & event bus (browser preview only)
+// ---------------------------------------------------------------------------
+
+const mockTerminalListeners = new Set<(event: TerminalEventDto) => void>()
+
+export function subscribeMockTerminalEvents(
+  listener: (event: TerminalEventDto) => void,
+): () => void {
+  mockTerminalListeners.add(listener)
+  return () => {
+    mockTerminalListeners.delete(listener)
+  }
+}
+
+function emitMockTerminalEvent(event: TerminalEventDto): void {
+  for (const listener of mockTerminalListeners) listener(event)
+}
+
+let mockAiSettings: AiTerminalSettingsDto = {
+  provider: 'pi',
+  binaryOverride: null,
+  model: null,
+  thinking: 'medium',
+  defaultPolicy: 'auto-read-only-strict',
+  maxAutoSteps: 5,
+  includeTerminalContextByDefault: true,
+  perHostOverrides: {},
+}
+
+function mockAiProviders(): AiProviderStatusDto[] {
+  return [
+    {
+      id: 'pi',
+      label: 'pi.dev (pi)',
+      binary: mockAiSettings.provider === 'pi' && mockAiSettings.binaryOverride ? mockAiSettings.binaryOverride : 'pi',
+      installed: true,
+      resolvedPath: '/home/operator/.pi/agent/bin/pi',
+      hint: 'Runs in isolated --print --no-tools --no-mcp mode; Pylora owns all execution.',
+    },
+    {
+      id: 'claude',
+      label: 'Claude CLI',
+      binary: 'claude',
+      installed: true,
+      resolvedPath: '/usr/local/bin/claude',
+      hint: 'Runs in non-interactive -p mode with tools disabled.',
+    },
+    {
+      id: 'codex',
+      label: 'Codex CLI',
+      binary: 'codex',
+      installed: false,
+      resolvedPath: null,
+      hint: 'Runs in ephemeral read-only mode; commands execute only through Pylora.',
+    },
+    {
+      id: 'gemini',
+      label: 'Gemini CLI',
+      binary: 'gemini',
+      installed: false,
+      resolvedPath: null,
+      hint: 'Runs in headless -p prompt mode; commands execute only through Pylora.',
+    },
+    {
+      id: 'opencode',
+      label: 'OpenCode CLI',
+      binary: 'opencode',
+      installed: false,
+      resolvedPath: null,
+      hint: 'Runs via `opencode run`; commands execute only through Pylora.',
+    },
+    {
+      id: 'ollama',
+      label: 'Ollama (Local)',
+      binary: 'ollama',
+      installed: true,
+      resolvedPath: '/usr/bin/ollama',
+      hint: 'Local offline models via `ollama run <model>` (set a model name such as qwen2.5-coder).',
+    },
+  ]
+}
+
+function mockAiTerminalBundle(): AiTerminalSettingsBundleDto {
+  return {
+    settings: {
+      ...mockAiSettings,
+      perHostOverrides: { ...mockAiSettings.perHostOverrides },
+    },
+    providers: mockAiProviders(),
+  }
+}
+
+const mockTerminalSessions = new Map<
+  string,
+  { info: TerminalSessionInfoDto; lineBuf: string }
+>()

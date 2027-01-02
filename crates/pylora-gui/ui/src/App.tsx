@@ -33,6 +33,7 @@ import Inspector from '@/components/Inspector'
 import StatusBar from '@/components/StatusBar'
 import CommandPalette from '@/components/CommandPalette'
 import ConnectionModal, { type ConnectionEditorState } from '@/components/ConnectionModal'
+import QuickConnectModal from '@/components/QuickConnectModal'
 import VaultModals, { ConfirmDialog } from '@/components/VaultModals'
 import IdentitiesModal from '@/components/IdentitiesModal'
 import BulkSshProbeModal from '@/components/BulkSshProbeModal'
@@ -40,6 +41,7 @@ import SettingsView from '@/components/SettingsView'
 import SerialPortsView from '@/components/SerialPortsView'
 import ContainersView from '@/components/ContainersView'
 import UtilitiesView from '@/components/UtilitiesView'
+import TerminalView from '@/components/TerminalView'
 import TourModal from '@/components/TourModal'
 import UpdateModal from '@/components/UpdateModal'
 import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
@@ -257,6 +259,7 @@ export default function App() {
     typeof window === 'undefined' ? 1400 : window.innerWidth,
   )
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [quickConnectOpen, setQuickConnectOpen] = useState(false)
   const [identitiesOpen, setIdentitiesOpen] = useState(false)
   const [connectionEditor, setConnectionEditor] = useState<ConnectionEditorState | null>(null)
   const [vaultModal, setVaultModal] = useState<VaultModalKind | null>(null)
@@ -273,9 +276,12 @@ export default function App() {
   const [upgradingPackageManager, setUpgradingPackageManager] = useState(false)
   const [packageManagerUpgradeResult, setPackageManagerUpgradeResult] =
     useState<PackageManagerUpgradeDto | null>(null)
-  const [mainPane, setMainPane] = useState<'connections' | 'serial-ports' | 'utilities' | 'containers'>(
-    'connections',
-  )
+  const [mainPane, setMainPane] = useState<
+    'connections' | 'terminal' | 'serial-ports' | 'utilities' | 'containers'
+  >('connections')
+  const [pendingTerminalOpen, setPendingTerminalOpen] = useState<
+    { kind: 'local' } | { kind: 'ssh'; connectionId: string } | null
+  >(null)
   const [utilitiesTarget, setUtilitiesTarget] = useState<string | undefined>(undefined)
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
@@ -1141,10 +1147,21 @@ export default function App() {
     launchDiscovered,
     notify,
     openPalette: () => setPaletteOpen(true),
+    openQuickConnect: () => setQuickConnectOpen(true),
     openConnectionEditor,
     openIdentities: () => setIdentitiesOpen(true),
     openSettings,
     mainPane,
+    openLocalTerminal: () => {
+      setSettingsOpen(false)
+      setPendingTerminalOpen({ kind: 'local' })
+      setMainPane('terminal')
+    },
+    openAiSshTerminal: connectionId => {
+      setSettingsOpen(false)
+      setPendingTerminalOpen({ kind: 'ssh', connectionId })
+      setMainPane('terminal')
+    },
     openSerialPorts: () => {
       setSettingsOpen(false)
       setMainPane('serial-ports')
@@ -1235,6 +1252,12 @@ export default function App() {
                   onClose={() => setSettingsOpen(false)}
                 />
               </>
+            ) : mainPane === 'terminal' ? (
+              <TerminalView
+                pendingOpenRequest={pendingTerminalOpen}
+                onClearPendingRequest={() => setPendingTerminalOpen(null)}
+                onClose={() => setMainPane('connections')}
+              />
             ) : mainPane === 'serial-ports' ? (
               <SerialPortsView />
             ) : mainPane === 'utilities' ? (
@@ -1275,6 +1298,7 @@ export default function App() {
             }
           />
           <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+          <QuickConnectModal open={quickConnectOpen} onClose={() => setQuickConnectOpen(false)} />
           <ConnectionModal editor={connectionEditor} onClose={() => setConnectionEditor(null)} />
           <VaultModals modal={vaultModal} onClose={() => setVaultModal(null)} />
           <ConfirmDialog options={confirmState} onClose={() => setConfirmState(null)} />

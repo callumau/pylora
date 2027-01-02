@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Unlock,
   X,
+  Zap,
 } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '@/lib/api'
@@ -48,6 +49,7 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
     snapshot,
     run,
     openPalette,
+    openQuickConnect,
     openConnectionEditor,
     openVaultModal,
     openSettings,
@@ -359,6 +361,16 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={openQuickConnect}
+          title="Quick Connect (ad-hoc SSH, RDP or VNC)"
+        >
+          <Zap size={14} className="text-[var(--accent)]" />
+          <span className="hidden xl:inline">Quick Connect</span>
+        </Button>
+
         <Button variant="primary" size="sm" onClick={() => openConnectionEditor(null)}>
           <Plus size={15} />
           New

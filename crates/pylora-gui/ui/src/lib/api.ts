@@ -9,10 +9,15 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import type {
+  AiExecutionPolicyId,
+  AiTerminalSettingsBundleDto,
+  AiTerminalSettingsDto,
   ApplyBulkSshProbeItemInput,
   BuiltinFilterRuleDto,
   AppSnapshot,
+  DeviceProfileId,
   DiscoveredDto,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
@@ -31,6 +36,7 @@ import type {
   PackageManagerUpgradeDto,
   PingSampleDto,
   ProtocolFilterId,
+  QuickConnectInput,
   SaveConnectionInput,
   SaveIdentityInput,
   SaveSerialPortToVaultInput,
@@ -38,6 +44,8 @@ import type {
   SerialPortDto,
   SettingsPatchInput,
   TcpCheckResultDto,
+  TerminalEventDto,
+  TerminalSessionInfoDto,
   TracerouteResultDto,
   UpdateCheckDto,
   VaultRecipientDto,
@@ -45,6 +53,21 @@ import type {
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+export async function subscribeTerminalEvents(
+  listener: (event: TerminalEventDto) => void,
+): Promise<() => void> {
+  if (isTauri()) {
+    return listen<TerminalEventDto>('terminal:event', event => {
+      listener(event.payload)
+    })
+  }
+  if (import.meta.env.DEV) {
+    const { subscribeMockTerminalEvents } = await import('./mockApi')
+    return subscribeMockTerminalEvents(listener)
+  }
+  return () => {}
 }
 
 async function send<T = AppSnapshot>(
@@ -164,6 +187,29 @@ export const api = {
           ? runtimeOverrides
           : null,
     }),
+
+  launchSftp: (id: string, runtimeOverrides?: Record<string, string>) =>
+    send('launch_sftp', {
+      id,
+      runtimeOverrides:
+        runtimeOverrides && Object.keys(runtimeOverrides).length > 0
+          ? runtimeOverrides
+          : null,
+    }),
+
+  duplicateConnection: (id: string) => mutation('duplicate_connection', { id }),
+
+  quickConnect: (input: QuickConnectInput) => {
+    const args = {
+      protocol: input.protocol,
+      host: input.host,
+      port: input.port ?? null,
+      username: input.username ?? null,
+      saveToVault: input.saveToVault ?? false,
+      name: input.name ?? null,
+    }
+    return input.saveToVault ? mutation('quick_connect', args) : send('quick_connect', args)
+  },
 
   launchDiscovered: (index: number) => send('launch_discovered', { index }),
 
@@ -418,6 +464,69 @@ export const api = {
 
   getMcpBuiltinFilters: () =>
     send<BuiltinFilterRuleDto[]>('get_mcp_builtin_filters'),
+
+  getAiTerminalSettings: () =>
+    send<AiTerminalSettingsBundleDto>('get_ai_terminal_settings'),
+
+  saveAiTerminalSettings: (settings: AiTerminalSettingsDto) =>
+    send<AiTerminalSettingsBundleDto>('save_ai_terminal_settings', { settings }),
+
+  terminalOpenLocal: (cols?: number, rows?: number) =>
+    send<TerminalSessionInfoDto>('terminal_open_local', {
+      cols: cols ?? null,
+      rows: rows ?? null,
+    }),
+
+  terminalOpenSsh: (
+    connectionId: string,
+    cols?: number,
+    rows?: number,
+    runtimeOverrides?: Record<string, string>,
+  ) =>
+    send<TerminalSessionInfoDto>('terminal_open_ssh', {
+      connectionId,
+      cols: cols ?? null,
+      rows: rows ?? null,
+      runtimeOverrides:
+        runtimeOverrides && Object.keys(runtimeOverrides).length > 0
+          ? runtimeOverrides
+          : null,
+    }),
+
+  terminalListSessions: () =>
+    send<TerminalSessionInfoDto[]>('terminal_list_sessions'),
+
+  terminalWrite: (sessionId: string, data: string) =>
+    send<void>('terminal_write', { sessionId, data }),
+
+  terminalResize: (sessionId: string, cols: number, rows: number) =>
+    send<void>('terminal_resize', { sessionId, cols, rows }),
+
+  terminalClose: (sessionId: string) =>
+    send<void>('terminal_close', { sessionId }),
+
+  terminalUpdateSessionPolicy: (
+    sessionId: string,
+    policy: AiExecutionPolicyId,
+    deviceProfile: DeviceProfileId,
+    persistForHost = false,
+  ) =>
+    send<TerminalSessionInfoDto>('terminal_update_session_policy', {
+      sessionId,
+      policy,
+      deviceProfile,
+      persistForHost,
+    }),
+
+  terminalAiPrompt: (sessionId: string, prompt: string, includeContext = true) =>
+    send<{ runId: string }>('terminal_ai_prompt', {
+      sessionId,
+      prompt,
+      includeContext,
+    }),
+
+  terminalAiCancel: (sessionId: string) =>
+    send<void>('terminal_ai_cancel', { sessionId }),
 
   getInstallInfo: () => send<InstallInfoDto>('get_install_info'),
 

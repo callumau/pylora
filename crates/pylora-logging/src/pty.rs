@@ -11,8 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -25,6 +26,28 @@ use crate::{LoggingError, SessionLogPaths, SessionLogWriter};
 const DEFAULT_COLS: u16 = 80;
 /// Height used when the caller does not know the terminal size.
 const DEFAULT_ROWS: u16 = 24;
+
+/// Anti-idle NUL-byte keep-alive configuration for a recorded PTY.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PtyKeepaliveConfig {
+    /// Seconds between PTY anti-idle NUL (`0x00`) bytes (`0` disables).
+    pub interval_secs: u16,
+    /// Stop sending anti-idle bytes after this many idle seconds without
+    /// operator stdin activity (`0` means no idle cap).
+    pub max_idle_secs: u64,
+}
+
+/// Whether an anti-idle NUL byte is due, given elapsed activity and send times.
+#[must_use]
+pub fn should_send_keepalive(
+    idle_secs: u64,
+    since_last_send_secs: u64,
+    config: PtyKeepaliveConfig,
+) -> bool {
+    config.interval_secs > 0
+        && since_last_send_secs >= u64::from(config.interval_secs)
+        && (config.max_idle_secs == 0 || idle_secs < config.max_idle_secs)
+}
 
 /// A command to run under a recorded PTY.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +64,8 @@ pub struct PtyRecordConfig {
     /// handoff). Never carries a secret: the handoff holds a socket path and a
     /// one-time token, and the password stays in memory.
     pub extra_env: BTreeMap<String, String>,
+    /// PTY anti-idle keep-alive settings.
+    pub keepalive: PtyKeepaliveConfig,
 }
 
 /// What the user chose after a session ended and its output stayed on screen.
@@ -93,9 +118,31 @@ fn normalize_term(term: Option<&str>) -> Option<&'static str> {
 
 pub fn run_pty_recorded(
     config: &PtyRecordConfig,
-    mut writer: SessionLogWriter,
+    writer: SessionLogWriter,
     forward_to_stdout: bool,
 ) -> Result<PtyRecordOutcome, LoggingError> {
+    let (exit_code, paths) = run_pty_internal(config, Some(writer), forward_to_stdout)?;
+    let paths = paths.ok_or_else(|| LoggingError::Pty("session log paths missing".to_owned()))?;
+    Ok(PtyRecordOutcome { exit_code, paths })
+}
+
+/// Run `config` inside a PTY with no session log writer, forwarding it to this
+/// terminal so anti-idle keep-alive works even when logging is disabled.
+///
+/// # Errors
+///
+/// Returns [`LoggingError::Pty`] when the PTY cannot be created or the child
+/// cannot be spawned, or [`LoggingError::Io`] when the PTY or stdout cannot be
+/// read from or written to.
+pub fn run_pty_passthrough(config: &PtyRecordConfig) -> Result<u32, LoggingError> {
+    run_pty_internal(config, None, true).map(|(exit_code, _)| exit_code)
+}
+
+fn run_pty_internal(
+    config: &PtyRecordConfig,
+    mut writer: Option<SessionLogWriter>,
+    forward_to_stdout: bool,
+) -> Result<(u32, Option<SessionLogPaths>), LoggingError> {
     let size = PtySize {
         rows: if config.rows == 0 {
             DEFAULT_ROWS
@@ -155,11 +202,29 @@ pub fn run_pty_recorded(
         None
     };
 
-    if interactive {
+    let session_start = Instant::now();
+    let last_user_activity_secs = Arc::new(AtomicU64::new(0));
+    let mut keepalive = None;
+    if interactive || config.keepalive.interval_secs > 0 {
         let pty_writer = master
             .take_writer()
             .map_err(|error| LoggingError::Pty(error.to_string()))?;
-        spawn_stdin_forwarder(pty_writer);
+        let pty_writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pty_writer));
+        if interactive {
+            spawn_stdin_forwarder(
+                Arc::clone(&pty_writer),
+                Arc::clone(&last_user_activity_secs),
+                session_start,
+            );
+        }
+        if config.keepalive.interval_secs > 0 {
+            keepalive = Some(spawn_keepalive(
+                Arc::clone(&pty_writer),
+                Arc::clone(&last_user_activity_secs),
+                session_start,
+                config.keepalive,
+            ));
+        }
     }
 
     let master = Arc::new(Mutex::new(master));
@@ -178,13 +243,19 @@ pub fn run_pty_recorded(
             break;
         }
         let chunk = &buffer[..read];
-        writer.write_chunk(chunk)?;
+        if let Some(writer) = writer.as_mut() {
+            writer.write_chunk(chunk)?;
+        }
         if forward_to_stdout {
             stdout.write_all(chunk)?;
             stdout.flush()?;
         }
     }
 
+    if let Some((stop, handle)) = keepalive {
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
     let status = child.wait()?;
     // Stop the resize monitor and restore the user's terminal first.
     #[cfg(unix)]
@@ -199,15 +270,18 @@ pub fn run_pty_recorded(
     // Record the child's exit code in the session's `meta.json`; a code that
     // does not fit `i32` stays unknown instead of being truncated.
     let exit_code = i32::try_from(status.exit_code()).ok();
-    let summary = writer.finish_with_exit_code(exit_code)?;
-    Ok(PtyRecordOutcome {
-        exit_code: status.exit_code(),
-        paths: SessionLogPaths {
-            raw_path: summary.raw_path,
-            clean_path: summary.clean_path,
-            cast_path: summary.cast_path,
-        },
-    })
+    let paths = match writer {
+        Some(writer) => {
+            let summary = writer.finish_with_exit_code(exit_code)?;
+            Some(SessionLogPaths {
+                raw_path: summary.raw_path,
+                clean_path: summary.clean_path,
+                cast_path: summary.cast_path,
+            })
+        }
+        None => None,
+    };
+    Ok((status.exit_code(), paths))
 }
 
 /// Spawn a background monitor that polls the outer terminal size and
@@ -454,11 +528,50 @@ fn parse_terminal_size(output: &str) -> Option<(u16, u16)> {
     Some((cols, rows))
 }
 
+/// Periodically write anti-idle NUL bytes to the PTY while operator activity
+/// stays within the configured idle cap.
+fn spawn_keepalive(
+    pty_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    last_user_activity_secs: Arc<AtomicU64>,
+    session_start: Instant,
+    config: PtyKeepaliveConfig,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut last_send = 0_u64;
+        while !thread_stop.load(Ordering::Relaxed) {
+            let now = session_start.elapsed().as_secs();
+            let last_activity = last_user_activity_secs.load(Ordering::Relaxed);
+            if should_send_keepalive(
+                now.saturating_sub(last_activity),
+                now.saturating_sub(last_send),
+                config,
+            ) {
+                let Ok(mut writer) = pty_writer.lock() else {
+                    break;
+                };
+                if writer.write_all(&[0x00]).is_err() || writer.flush().is_err() {
+                    break;
+                }
+                drop(writer);
+                last_send = now;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    (stop, handle)
+}
+
 /// Pipe this terminal's stdin into the PTY until EOF or a write error.
 ///
 /// The thread is detached: the main loop stops at PTY EOF, so joining could
 /// block forever on a stdin that never closes.
-fn spawn_stdin_forwarder(mut pty_writer: Box<dyn Write + Send>) {
+fn spawn_stdin_forwarder(
+    pty_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    last_user_activity_secs: Arc<AtomicU64>,
+    session_start: Instant,
+) {
     let _ = std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
         let mut buffer = [0_u8; 1024];
@@ -466,14 +579,20 @@ fn spawn_stdin_forwarder(mut pty_writer: Box<dyn Write + Send>) {
             match stdin.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    if pty_writer.write_all(&buffer[..read]).is_err() {
+                    let Ok(mut writer) = pty_writer.lock() else {
+                        break;
+                    };
+                    if writer.write_all(&buffer[..read]).is_err() {
                         break;
                     }
                     // Deliver each keystroke at once: without this, Tab and
                     // arrow keys sit in the buffer and completion feels laggy.
-                    if pty_writer.flush().is_err() {
+                    if writer.flush().is_err() {
                         break;
                     }
+                    drop(writer);
+                    last_user_activity_secs
+                        .store(session_start.elapsed().as_secs(), Ordering::Relaxed);
                 }
             }
         }
@@ -566,7 +685,38 @@ mod tests {
             cols: 80,
             rows: 24,
             extra_env: BTreeMap::new(),
+            keepalive: PtyKeepaliveConfig::default(),
         }
+    }
+
+    #[test]
+    fn keepalive_schedule_honours_interval_and_idle_cap() {
+        let disabled = PtyKeepaliveConfig {
+            interval_secs: 0,
+            max_idle_secs: 0,
+        };
+        assert!(!should_send_keepalive(0, 600, disabled));
+
+        let config = PtyKeepaliveConfig {
+            interval_secs: 30,
+            max_idle_secs: 60,
+        };
+        // Disabled until the interval has elapsed.
+        assert!(!should_send_keepalive(0, 29, config));
+        // Sends while activity is inside the idle cap.
+        assert!(should_send_keepalive(10, 30, config));
+        assert!(should_send_keepalive(59, 30, config));
+        // Pauses at and after the idle cap.
+        assert!(!should_send_keepalive(60, 30, config));
+        assert!(!should_send_keepalive(120, 30, config));
+        // Operator activity resets the idle timer, so sending resumes.
+        assert!(should_send_keepalive(0, 30, config));
+
+        let unlimited = PtyKeepaliveConfig {
+            interval_secs: 30,
+            max_idle_secs: 0,
+        };
+        assert!(should_send_keepalive(86_400, 30, unlimited));
     }
 
     #[test]
@@ -698,6 +848,7 @@ mod tests {
             cols: 0,
             rows: 0,
             extra_env: BTreeMap::new(),
+            keepalive: PtyKeepaliveConfig::default(),
         };
         let outcome = run_pty_recorded(&config, writer, false).expect("record");
 
@@ -811,6 +962,7 @@ mod tests {
             cols: 80,
             rows: 24,
             extra_env: BTreeMap::new(),
+            keepalive: PtyKeepaliveConfig::default(),
         };
         assert!(matches!(
             run_pty_recorded(&config, writer, false),

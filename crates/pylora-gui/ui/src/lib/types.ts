@@ -293,6 +293,14 @@ export interface ConnectionDto {
   commandApprovalDigest: string | null
   /** Whether a command template expanded from shared folder defaults. */
   commandUsesSharedDefaults: boolean
+  /** Per-connection SSH ServerAliveInterval override (`null` inherits global, `0` disables). */
+  sshKeepaliveSecs?: number | null
+  /** Per-connection switch/PTY anti-idle NUL override (`'inherit' | 'true' | 'false'`). */
+  ptyAntiIdle?: 'inherit' | 'true' | 'false' | null
+  /** Per-connection max idle minutes before pausing keep-alive (`null` inherits global). */
+  keepaliveMaxIdleMins?: number | null
+  /** Opt-in SSH agent forwarding (`ForwardAgent=yes`). */
+  sshForwardAgent?: boolean
 }
 
 export interface DiscoveredDto {
@@ -532,6 +540,12 @@ export interface SettingsDto {
   updateChannel: UpdateChannelId
   /** Version the user chose to skip, if any. */
   skippedUpdateVersion: string | null
+  /** Default SSH ServerAliveInterval in seconds (`0` disables, `5..=300`). */
+  sshKeepaliveIntervalSecs: number
+  /** Whether switch/network-device PTY anti-idle NUL keep-alive is enabled by default. */
+  ptyAntiIdleEnabled: boolean
+  /** Pause PTY anti-idle keep-alive after this many idle minutes (`0` = never pause). */
+  keepaliveMaxIdleMins: number
 }
 
 export type SshModeId = 'network-read-only' | 'read-only' | 'full'
@@ -642,6 +656,19 @@ export interface SaveConnectionInput {
   proxyCommand?: string | null
   initScript?: string | null
   sshTunnels?: SshTunnelDto[] | null
+  sshKeepaliveSecs?: number | null
+  ptyAntiIdle?: 'inherit' | 'true' | 'false' | null
+  keepaliveMaxIdleMins?: number | null
+  sshForwardAgent?: boolean
+}
+
+export interface QuickConnectInput {
+  protocol: 'ssh' | 'rdp' | 'vnc'
+  host: string
+  port?: number | null
+  username?: string | null
+  saveToVault?: boolean
+  name?: string | null
 }
 
 export interface SaveIdentityInput {
@@ -713,4 +740,110 @@ export interface SettingsPatchInput {
   updateDelayHours?: number
   updateChannel?: UpdateChannelId
   skippedUpdateVersion?: string | null
+  sshKeepaliveIntervalSecs?: number
+  ptyAntiIdleEnabled?: boolean
+  keepaliveMaxIdleMins?: number
 }
+
+export type AiProviderId = 'pi' | 'claude' | 'codex' | 'gemini' | 'opencode' | 'ollama'
+
+export type AiExecutionPolicyId =
+  | 'suggest-only'
+  | 'auto-read-only-strict'
+  | 'auto-read-only-general'
+  | 'auto-approve'
+
+export type DeviceProfileId =
+  | 'auto'
+  | 'linux'
+  | 'network-device'
+  | 'cisco-arista'
+  | 'huawei-h3c'
+  | 'juniper-junos'
+  | 'mikrotik-router-os'
+  | 'forti-os-pan-os'
+
+export type CommandGuardVerdictId = 'read-only' | 'needs-approval' | 'blocked-by-deny-list'
+
+export interface HostAiTerminalOverrideDto {
+  policy: AiExecutionPolicyId | null
+  deviceProfile: DeviceProfileId
+}
+
+export interface AiTerminalSettingsDto {
+  provider: AiProviderId
+  binaryOverride: string | null
+  model: string | null
+  thinking: string | null
+  defaultPolicy: AiExecutionPolicyId
+  maxAutoSteps: number
+  includeTerminalContextByDefault: boolean
+  perHostOverrides: Record<string, HostAiTerminalOverrideDto>
+}
+
+export interface AiProviderStatusDto {
+  id: AiProviderId
+  label: string
+  binary: string
+  installed: boolean
+  resolvedPath: string | null
+  hint: string
+}
+
+export interface AiTerminalSettingsBundleDto {
+  settings: AiTerminalSettingsDto
+  providers: AiProviderStatusDto[]
+}
+
+export interface TerminalSessionInfoDto {
+  sessionId: string
+  title: string
+  kind: 'local' | 'ssh'
+  connectionId: string | null
+  hostLabel: string | null
+  policy: AiExecutionPolicyId
+  deviceProfile: DeviceProfileId
+  inConfigMode: boolean
+  keepaliveIntervalSecs: number
+  keepaliveMaxIdleMins: number
+  keepalivePausedIdle: boolean
+  exited: boolean
+  exitCode: number | null
+}
+
+export interface ClassifiedCommandSuggestionDto {
+  command: string
+  explanation: string
+  verdict: CommandGuardVerdictId
+  autoRunnable: boolean
+  guardReason: string
+}
+
+export type TerminalEventDto =
+  | {
+      event: 'output'
+      sessionId: string
+      data: string
+    }
+  | {
+      event: 'status'
+      sessionId: string
+      exited: boolean
+      exitCode: number | null
+      inConfigMode: boolean
+      keepaliveActive: boolean
+      keepalivePausedIdle: boolean
+      idleSecs: number
+    }
+  | {
+      event: 'ai-update'
+      sessionId: string
+      runId: string
+      kind: 'thinking' | 'step-auto' | 'suggestions' | 'done' | 'error'
+      summary: string | null
+      command: string | null
+      output: string | null
+      suggestions: ClassifiedCommandSuggestionDto[]
+      stepNumber: number | null
+      error: string | null
+    }

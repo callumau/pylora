@@ -19,7 +19,8 @@ use pylora_core::{
     FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchContext,
     LaunchSpec, ProtocolAdapter, ProtocolKind, SecretProvider, SecretRef, SerialConfig,
     TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, VaultManifest,
-    resolve_template, resolved_command_payload, validate_serial_config,
+    resolve_template, resolved_command_payload, validate_hostname, validate_serial_config,
+    validate_username,
 };
 use pylora_core::{ExposeSecret, SecretString};
 use pylora_git::{CommitSummary, GitError, GitRepo, GitSshAuth, StatusEntry};
@@ -3397,7 +3398,7 @@ impl AppState {
         };
         let mut targets: Vec<BulkSshProbeTarget> = Vec::new();
         for conn in &self.connections {
-            if !matches!(conn.protocol, ProtocolKind::Ssh) {
+            if !matches!(&conn.protocol, ProtocolKind::Ssh) {
                 continue;
             }
             if folder_id.is_some()
@@ -3451,7 +3452,7 @@ impl AppState {
             .iter()
             .find(|conn| conn.id == connection_id)
             .ok_or_else(|| "Probe failed: connection not found".to_owned())?;
-        if !matches!(conn.protocol, ProtocolKind::Ssh) {
+        if !matches!(&conn.protocol, ProtocolKind::Ssh) {
             return Err("Probe failed: connection is not SSH".to_owned());
         }
         let host = resolve_template(&conn.host, &self.variable_layers(conn))
@@ -7898,6 +7899,51 @@ impl AppState {
         })
     }
 
+    /// Effective SSH keep-alive interval for `conn`: its own valid extra value,
+    /// otherwise the global settings default.
+    fn effective_ssh_keepalive_secs(&self, conn: &ConnectionEntry) -> u16 {
+        conn.extra
+            .get("ssh_keepalive_secs")
+            .and_then(parse_keepalive_secs_value)
+            .unwrap_or(self.settings.ssh_keepalive_interval_secs)
+    }
+
+    /// Effective PTY anti-idle configuration for `conn`: `(enabled, interval_secs, max_idle_mins)`.
+    fn effective_pty_anti_idle(&self, conn: &ConnectionEntry) -> (bool, u16, u32) {
+        let enabled = match conn
+            .extra
+            .get("pty_anti_idle")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("true") => true,
+            Some("false") => false,
+            _ => self.settings.pty_anti_idle_enabled,
+        };
+        let mut interval_secs = self.effective_ssh_keepalive_secs(conn);
+        if interval_secs == 0 && enabled {
+            interval_secs = 30;
+        }
+        let max_idle_mins = conn
+            .extra
+            .get("keepalive_max_idle_mins")
+            .and_then(parse_max_idle_mins_value)
+            .unwrap_or(self.settings.keepalive_max_idle_mins);
+        (enabled, interval_secs, max_idle_mins)
+    }
+
+    /// Clone `conn` with the effective keep-alive interval injected when the
+    /// connection has no explicit `ssh_keepalive_secs` extra value.
+    fn connection_with_effective_keepalive(&self, conn: &ConnectionEntry) -> ConnectionEntry {
+        let mut effective = conn.clone();
+        if !effective.extra.contains_key("ssh_keepalive_secs") {
+            effective.extra.insert(
+                "ssh_keepalive_secs".to_owned(),
+                serde_json::Value::String(self.effective_ssh_keepalive_secs(conn).to_string()),
+            );
+        }
+        effective
+    }
+
     /// Build the launch spec for a connection (SSH wrapped in Ghostty).
     ///
     /// # Errors
@@ -7908,9 +7954,12 @@ impl AppState {
         let layers = self.variable_layers(conn);
         let context = self.launch_context();
         match &conn.protocol {
-            ProtocolKind::Ssh => SshProtocolAdapter
-                .build_launch_spec_with_context(conn, &layers, &context)
-                .and_then(|inner| GhosttyAdapter.wrap_command(&inner, Some(&conn.name))),
+            ProtocolKind::Ssh => {
+                let effective = self.connection_with_effective_keepalive(conn);
+                SshProtocolAdapter
+                    .build_launch_spec_with_context(&effective, &layers, &context)
+                    .and_then(|inner| GhosttyAdapter.wrap_command(&inner, Some(&conn.name)))
+            }
             ProtocolKind::Rdp => RdpProtocolAdapter::detect().build_launch_spec(conn, &layers),
             ProtocolKind::Vnc => VncProtocolAdapter::detect().build_launch_spec(conn, &layers),
             ProtocolKind::Serial => SerialProtocolAdapter::detect()
@@ -7990,6 +8039,13 @@ impl AppState {
         }
         if !self.settings.logging.redact_secrets {
             args.push("--no-redact".to_owned());
+        }
+        let (pty_enabled, pty_interval, pty_max_idle) = self.effective_pty_anti_idle(conn);
+        if matches!(&conn.protocol, ProtocolKind::Ssh) && pty_enabled {
+            args.push("--keepalive-secs".to_owned());
+            args.push(pty_interval.to_string());
+            args.push("--keepalive-max-idle-mins".to_owned());
+            args.push(pty_max_idle.to_string());
         }
         args.push("--".to_owned());
         args.push(inner.program.clone());
@@ -8673,6 +8729,338 @@ impl AppState {
         }
     }
 
+    /// Launch an SSH connection's SFTP session with one-off runtime overrides.
+    pub fn launch_sftp_with_overrides(
+        &mut self,
+        connection_id: Uuid,
+        runtime_overrides: BTreeMap<String, String>,
+    ) {
+        if self.locked {
+            self.status = StatusMessage::error(
+                "Launch blocked: vault is locked — unlock it before launching a connection",
+            );
+            return;
+        }
+        if let Err(error) = validate_runtime_overrides(&runtime_overrides) {
+            self.status = StatusMessage::error(format!("Launch failed: {error}"));
+            return;
+        }
+        self.launch_runtime_overrides = runtime_overrides;
+        let prepared = self.prepare_connection_auth(connection_id);
+        let (conn, secret) = match prepared {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                self.launch_runtime_overrides.clear();
+                let SecretResolutionFailure { summary, details } = failure;
+                let status = if summary.starts_with("Shared vault secret") {
+                    StatusMessage::error(summary)
+                } else {
+                    StatusMessage::error(format!("Launch failed: {summary}"))
+                };
+                self.status = match details {
+                    Some(details) => status.with_details(details),
+                    None => status,
+                };
+                return;
+            }
+        };
+
+        if !matches!(&conn.protocol, ProtocolKind::Ssh) {
+            self.launch_runtime_overrides.clear();
+            self.status =
+                StatusMessage::error("Launch failed: SFTP is only available for SSH connections");
+            return;
+        }
+
+        let outcome = (|| -> Result<String, CoreError> {
+            let layers = self.variable_layers(&conn);
+            let effective = self.connection_with_effective_keepalive(&conn);
+            let context = self.launch_context();
+            let mut spec = SshProtocolAdapter
+                .build_sftp_launch_spec_with_context(&effective, &layers, &context)?;
+            if !program_available(&spec.program) {
+                return Err(CoreError::Adapter(missing_client_hint(
+                    ProtocolKind::Ssh,
+                    &spec.program,
+                )));
+            }
+            if let Some(secret) = secret {
+                let pylora_bin = self.pylora_bin.as_deref().ok_or_else(|| {
+                    CoreError::Adapter(
+                        "SFTP password auto-login requires the 'pylora' CLI helper binary — \
+                         build it with `cargo build -p pylora-cli`"
+                            .to_owned(),
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    let expectation = Self::ssh_askpass_expectation(&conn, &layers)?;
+                    if !is_pylora_wrapper(&spec) {
+                        let mut args = vec![
+                            "exec".to_owned(),
+                            "--hold-on-error".to_owned(),
+                            "--".to_owned(),
+                            spec.program.clone(),
+                        ];
+                        args.extend(spec.args.iter().cloned());
+                        spec = LaunchSpec {
+                            program: pylora_bin.display().to_string(),
+                            args,
+                            env: spec.env.clone(),
+                        };
+                    }
+                    let (attached, _handoff) =
+                        attach_ssh_askpass_with_expectation(spec, secret, expectation)?;
+                    spec = attached;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
+                }
+            }
+            let outcome = launch_in_terminal(&spec, Some(&conn.name), self.preferred_terminal())?;
+            Ok(format!("{outcome}: {}", conn.name))
+        })();
+        self.launch_runtime_overrides.clear();
+        self.status = match outcome {
+            Ok(message) => StatusMessage::success(message),
+            Err(error) => StatusMessage::error(format!("Launch failed: {error}")),
+        };
+    }
+
+    /// Build a validated [`pylora_mcp::OpenTerminalRequest`] for an SSH
+    /// connection inside the integrated AI-assisted terminal.
+    ///
+    /// Enforces vault unlock, shared-vault `(secret_ref, host)` approval,
+    /// trusted-command approval, `SSH_ASKPASS` secret handoff (never in `argv`),
+    /// SSH transport keep-alive, and switch VTY anti-idle keep-alive settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a secret-free user-facing message when the vault is locked,
+    /// approvals are missing, the connection is not SSH, or spec construction fails.
+    pub fn prepare_embedded_ssh_request(
+        &mut self,
+        connection_id: Uuid,
+        cols: u16,
+        rows: u16,
+        runtime_overrides: BTreeMap<String, String>,
+        ai_settings: &pylora_mcp::AiTerminalSettings,
+    ) -> Result<pylora_mcp::OpenTerminalRequest, String> {
+        if self.locked {
+            return Err("Vault is locked — unlock it before opening an SSH terminal".to_owned());
+        }
+        validate_runtime_overrides(&runtime_overrides)?;
+        self.launch_runtime_overrides = runtime_overrides;
+        let prepared = self.prepare_connection_auth(connection_id);
+        let (conn, secret) = match prepared {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                self.launch_runtime_overrides.clear();
+                return Err(failure.summary);
+            }
+        };
+        if !matches!(&conn.protocol, ProtocolKind::Ssh) {
+            self.launch_runtime_overrides.clear();
+            return Err(
+                "AI-Assisted Terminal currently supports SSH connections and local shells"
+                    .to_owned(),
+            );
+        }
+
+        let result = (|| -> Result<pylora_mcp::OpenTerminalRequest, CoreError> {
+            let layers = self.variable_layers(&conn);
+            let effective = self.connection_with_effective_keepalive(&conn);
+            let context = self.launch_context();
+            let mut spec =
+                SshProtocolAdapter.build_launch_spec_with_context(&effective, &layers, &context)?;
+            if !program_available(&spec.program) {
+                return Err(CoreError::Adapter(missing_client_hint(
+                    ProtocolKind::Ssh,
+                    &spec.program,
+                )));
+            }
+            if let Some(secret) = secret {
+                let pylora_bin = self.pylora_bin.as_deref().ok_or_else(|| {
+                    CoreError::Adapter(
+                        "SSH password auto-login requires the 'pylora' CLI helper binary — \
+                         build it with `cargo build -p pylora-cli`"
+                            .to_owned(),
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    let expectation = Self::ssh_askpass_expectation(&conn, &layers)?;
+                    if !is_pylora_wrapper(&spec) {
+                        let mut args =
+                            vec!["exec".to_owned(), "--".to_owned(), spec.program.clone()];
+                        args.extend(spec.args.iter().cloned());
+                        spec = LaunchSpec {
+                            program: pylora_bin.display().to_string(),
+                            args,
+                            env: spec.env.clone(),
+                        };
+                    }
+                    let (attached, _handoff) =
+                        attach_ssh_askpass_with_expectation(spec, secret, expectation)?;
+                    spec = attached;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _handoff = attach_ssh_askpass(&mut spec, secret, pylora_bin)?;
+                }
+            }
+
+            let resolved_host = resolve_template(&conn.host, &layers)?;
+            let resolved_user = conn
+                .username
+                .as_deref()
+                .map(|tpl| resolve_template(tpl, &layers))
+                .transpose()?;
+            let port = conn.port.unwrap_or(22);
+            let host_label = match resolved_user {
+                Some(user) => format!("{user}@{resolved_host}:{port}"),
+                None => format!("{resolved_host}:{port}"),
+            };
+
+            let (anti_idle_enabled, interval_secs, max_idle_mins) =
+                self.effective_pty_anti_idle(&conn);
+            let keepalive = if anti_idle_enabled {
+                pylora_logging::PtyKeepaliveConfig {
+                    interval_secs,
+                    max_idle_secs: u64::from(max_idle_mins) * 60,
+                }
+            } else {
+                pylora_logging::PtyKeepaliveConfig::default()
+            };
+            let (policy, device_profile) = ai_settings.effective_for_host(Some(conn.id));
+
+            Ok(pylora_mcp::OpenTerminalRequest {
+                title: conn.name.clone(),
+                kind: pylora_mcp::TerminalTargetKind::Ssh,
+                connection_id: Some(conn.id),
+                host_label: Some(host_label),
+                spec,
+                cols,
+                rows,
+                policy,
+                device_profile,
+                keepalive,
+                cwd: None,
+            })
+        })();
+        self.launch_runtime_overrides.clear();
+        result.map_err(|error| error.to_string())
+    }
+
+    /// Duplicate one connection under a new id and `"<name> (Copy)"` name.
+    pub fn duplicate_connection(&mut self, connection_id: Uuid) -> Result<Uuid, String> {
+        if self.locked {
+            let message = "Unlock the vault first".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let Some(source) = self
+            .connections
+            .iter()
+            .find(|conn| conn.id == connection_id)
+            .cloned()
+        else {
+            let message = "connection not found".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        };
+        let mut copy = source;
+        copy.id = Uuid::new_v4();
+        copy.name = format!("{} (Copy)", copy.name);
+        self.save_connection_entry(&copy)?;
+        Ok(copy.id)
+    }
+
+    /// Quick-connect to a host by protocol without pre-creating a vault entry.
+    pub fn quick_connect(
+        &mut self,
+        protocol: ProtocolKind,
+        host: String,
+        port: Option<u16>,
+        username: Option<String>,
+        save_to_vault: bool,
+        name: Option<String>,
+    ) -> Result<(), String> {
+        if !matches!(
+            &protocol,
+            ProtocolKind::Ssh | ProtocolKind::Rdp | ProtocolKind::Vnc
+        ) {
+            let message = "Quick connect supports SSH, RDP, and VNC connections".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        if let Err(error) = validate_hostname(&host) {
+            let message = format!("Invalid host: {error}");
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        if port == Some(0) {
+            let message = "Invalid port: port must be a port between 1 and 65535".to_owned();
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        if let Some(user) = username.as_deref()
+            && let Err(error) = validate_username(user)
+        {
+            let message = format!("Invalid username: {error}");
+            self.status = StatusMessage::error(&message);
+            return Err(message);
+        }
+        let connection_name = name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| host.clone());
+        let connection = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: connection_name,
+            folder_id: None,
+            protocol,
+            host,
+            port,
+            username,
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            auth_method: None,
+            identity_id: None,
+            tags: Vec::new(),
+            logging_enabled: self.settings.logging.enabled,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
+            ssh_tunnels: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+        if save_to_vault {
+            if self.locked {
+                let message = "Unlock the vault first".to_owned();
+                self.status = StatusMessage::error(&message);
+                return Err(message);
+            }
+            self.save_connection_entry(&connection)?;
+        }
+        match self.launch_with_autologin(&connection, None) {
+            Ok(message) => {
+                self.status = StatusMessage::success(message);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("Launch failed: {error}");
+                self.status = StatusMessage::error(&message);
+                Err(message)
+            }
+        }
+    }
+
     /// Build the protocol spec, attach auto-login, then open or spawn it.
     ///
     /// SSH keeps its interactive terminal (inside `pylora record` when logging
@@ -8688,15 +9076,40 @@ impl AppState {
         match &conn.protocol {
             ProtocolKind::Ssh => {
                 let context = self.launch_context();
-                let mut spec =
-                    SshProtocolAdapter.build_launch_spec_with_context(conn, &layers, &context)?;
+                let effective = self.connection_with_effective_keepalive(conn);
+                let mut spec = SshProtocolAdapter
+                    .build_launch_spec_with_context(&effective, &layers, &context)?;
                 if !program_available(&spec.program) {
                     return Err(CoreError::Adapter(missing_client_hint(
                         ProtocolKind::Ssh,
                         &spec.program,
                     )));
                 }
-                spec = self.wrap_with_session_recording(conn, spec);
+                spec = self.wrap_with_session_recording(&effective, spec);
+                let (pty_enabled, pty_interval, pty_max_idle) =
+                    self.effective_pty_anti_idle(&effective);
+                let wrapper = is_pylora_wrapper(&spec);
+                if !wrapper
+                    && pty_enabled
+                    && let Some(pylora_bin) = self.pylora_bin.as_deref()
+                {
+                    let mut args = vec![
+                        "exec".to_owned(),
+                        "--hold-on-error".to_owned(),
+                        "--keepalive-secs".to_owned(),
+                        pty_interval.to_string(),
+                        "--keepalive-max-idle-mins".to_owned(),
+                        pty_max_idle.to_string(),
+                        "--".to_owned(),
+                        spec.program.clone(),
+                    ];
+                    args.extend(spec.args.iter().cloned());
+                    spec = LaunchSpec {
+                        program: pylora_bin.display().to_string(),
+                        args,
+                        env: spec.env.clone(),
+                    };
+                }
                 if let Some(secret) = secret {
                     let pylora_bin = self.pylora_bin.as_deref().ok_or_else(|| {
                         CoreError::Adapter(
@@ -10950,6 +11363,36 @@ fn manifest_signature_status_id(status: &ManifestSignatureStatus) -> &'static st
         ManifestSignatureStatus::Verified { .. } => "verified",
         ManifestSignatureStatus::VerifiedUnpinned { .. } => "unpinned",
     }
+}
+
+fn parse_keepalive_secs_value(value: &serde_json::Value) -> Option<u16> {
+    let text = value.as_str()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let secs = text.parse::<u16>().ok()?;
+    (secs == 0 || (5..=300).contains(&secs)).then_some(secs)
+}
+
+fn parse_max_idle_mins_value(value: &serde_json::Value) -> Option<u32> {
+    let text = value.as_str()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mins = text.parse::<u32>().ok()?;
+    (mins <= 1440).then_some(mins)
+}
+
+fn is_pylora_wrapper(spec: &LaunchSpec) -> bool {
+    Path::new(&spec.program)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        == Some("pylora")
+        && matches!(
+            spec.args.first().map(String::as_str),
+            Some("exec" | "record")
+        )
+        && spec.args.iter().any(|arg| arg == "--")
 }
 
 /// Validate one-off runtime variable overrides at the IPC/launch boundary.

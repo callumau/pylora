@@ -169,29 +169,11 @@ impl SshProtocolAdapter {
         if conn.port == Some(0) {
             return Err(pylora_core::ValidationError::InvalidPort { field: "port" }.into());
         }
+        parse_pty_anti_idle(conn)?;
+        parse_keepalive_max_idle_mins(conn)?;
 
-        let kex = match ssh_algorithm_override(conn, "ssh_kex")? {
-            Some(value) => value,
-            None => default_ssh_kex_algorithms(),
-        };
-        let mut args = vec!["-o".to_owned(), format!("KexAlgorithms={kex}")];
-
-        if let Some(ciphers) = ssh_algorithm_override(conn, "ssh_ciphers")? {
-            args.push("-o".to_owned());
-            args.push(format!("Ciphers={ciphers}"));
-        }
-        if let Some(host_key) = ssh_algorithm_override(conn, "ssh_host_key_algorithms")? {
-            args.push("-o".to_owned());
-            args.push(format!("HostKeyAlgorithms={host_key}"));
-        }
-        if let Some(pubkey) = ssh_algorithm_override(conn, "ssh_pubkey_accepted_algorithms")? {
-            args.push("-o".to_owned());
-            args.push(format!("PubkeyAcceptedAlgorithms={pubkey}"));
-        }
-        if let Some(strict) = ssh_strict_host_key_checking(conn)? {
-            args.push("-o".to_owned());
-            args.push(format!("StrictHostKeyChecking={strict}"));
-        }
+        let mut args = Vec::new();
+        append_ssh_transport_options(&mut args, conn)?;
 
         if let Some(port) = conn.port {
             args.push("-p".to_owned());
@@ -283,6 +265,228 @@ impl SshProtocolAdapter {
             env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
         })
     }
+
+    /// Build an `sftp` launch spec without tunnels or an init command.
+    ///
+    /// Uses the uppercase `-P` port flag required by `sftp` and applies the
+    /// same validation, algorithm overrides, keep-alive, forward-agent, and
+    /// trusted `ProxyCommand` gate as SSH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when templates, host/user validation, or trusted
+    /// command approval fail.
+    pub fn build_sftp_launch_spec_with_context(
+        &self,
+        conn: &ConnectionEntry,
+        layers: &VariableLayers,
+        context: &LaunchContext,
+    ) -> Result<LaunchSpec, CoreError> {
+        let host = resolve_template(&conn.host, layers)?;
+        validate_hostname(&host)?;
+        if conn.port == Some(0) {
+            return Err(pylora_core::ValidationError::InvalidPort { field: "port" }.into());
+        }
+        parse_pty_anti_idle(conn)?;
+        parse_keepalive_max_idle_mins(conn)?;
+
+        let mut args = Vec::new();
+        append_ssh_transport_options(&mut args, conn)?;
+
+        if let Some(port) = conn.port {
+            args.push("-P".to_owned());
+            args.push(port.to_string());
+        }
+
+        if let Some(jump) = conn.jump_host.as_deref() {
+            let jump = resolve_template(jump, layers)?;
+            validate_jump_host(&jump)?;
+            args.push("-J".to_owned());
+            args.push(jump);
+        }
+
+        if let Some(key) = conn.identity_file.as_deref() {
+            let key = resolve_template(key, layers)?;
+            validate_identity_file(&key)?;
+            args.push("-i".to_owned());
+            args.push(key);
+        }
+
+        if let Some(proxy_template) = conn.proxy_command.as_deref() {
+            let proxy = resolve_template(proxy_template, layers)?;
+            validate_proxy_command(&proxy)?;
+            let request = TrustedCommandRequest::from_resolved_payload(
+                context.vault_id,
+                conn,
+                TrustedCommandKind::ProxyCommand,
+                proxy.clone(),
+            );
+            context.require_command(&request)?;
+            args.push("-o".to_owned());
+            args.push(format!("ProxyCommand={proxy}"));
+        }
+
+        let username = conn
+            .username
+            .as_deref()
+            .map(|template| resolve_template(template, layers))
+            .transpose()?;
+        if let Some(user) = &username {
+            validate_username(user)?;
+        }
+
+        args.push("--".to_owned());
+        args.push(match username {
+            Some(user) => format!("{user}@{host}"),
+            None => host,
+        });
+
+        Ok(LaunchSpec {
+            program: "sftp".to_owned(),
+            args,
+            env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+        })
+    }
+}
+
+fn invalid_field(field: &'static str, reason: impl Into<String>) -> CoreError {
+    pylora_core::ValidationError::InvalidField {
+        field,
+        reason: reason.into(),
+    }
+    .into()
+}
+
+fn parse_decimal_u16(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_decimal_u32(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Parse the optional per-connection SSH keep-alive interval in seconds.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Validation`] for malformed or out-of-range values.
+pub fn parse_ssh_keepalive_secs(conn: &ConnectionEntry) -> Result<Option<u16>, CoreError> {
+    const FIELD: &str = "ssh_keepalive_secs";
+    let Some(value) = conn.extra.get(FIELD) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(invalid_field(FIELD, "must be a string"));
+    };
+    let Some(secs) = parse_decimal_u16(text) else {
+        return Err(invalid_field(FIELD, "must be an integer"));
+    };
+    if secs != 0 && !(5..=300).contains(&secs) {
+        return Err(invalid_field(FIELD, "must be 0 or between 5 and 300"));
+    }
+    Ok(Some(secs))
+}
+
+/// Parse the opt-in SSH agent-forwarding flag; absent or `"false"` is off.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Validation`] for any value other than `"true"` or
+/// `"false"`.
+pub fn parse_ssh_forward_agent(conn: &ConnectionEntry) -> Result<bool, CoreError> {
+    const FIELD: &str = "ssh_forward_agent";
+    let Some(value) = conn.extra.get(FIELD) else {
+        return Ok(false);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(invalid_field(FIELD, "must be a string"));
+    };
+    match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(invalid_field(FIELD, "must be 'true' or 'false'")),
+    }
+}
+
+fn parse_pty_anti_idle(conn: &ConnectionEntry) -> Result<Option<&'static str>, CoreError> {
+    const FIELD: &str = "pty_anti_idle";
+    let Some(value) = conn.extra.get(FIELD) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(invalid_field(FIELD, "must be a string"));
+    };
+    match text {
+        "inherit" => Ok(Some("inherit")),
+        "true" => Ok(Some("true")),
+        "false" => Ok(Some("false")),
+        _ => Err(invalid_field(FIELD, "must be 'inherit', 'true' or 'false'")),
+    }
+}
+
+fn parse_keepalive_max_idle_mins(conn: &ConnectionEntry) -> Result<Option<u32>, CoreError> {
+    const FIELD: &str = "keepalive_max_idle_mins";
+    let Some(value) = conn.extra.get(FIELD) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(invalid_field(FIELD, "must be a string"));
+    };
+    let Some(mins) = parse_decimal_u32(text) else {
+        return Err(invalid_field(FIELD, "must be an integer"));
+    };
+    if mins > 1440 {
+        return Err(invalid_field(FIELD, "must be between 0 and 1440"));
+    }
+    Ok(Some(mins))
+}
+
+fn append_ssh_transport_options(
+    args: &mut Vec<String>,
+    conn: &ConnectionEntry,
+) -> Result<(), CoreError> {
+    let kex = match ssh_algorithm_override(conn, "ssh_kex")? {
+        Some(value) => value,
+        None => default_ssh_kex_algorithms(),
+    };
+    args.push("-o".to_owned());
+    args.push(format!("KexAlgorithms={kex}"));
+
+    if let Some(ciphers) = ssh_algorithm_override(conn, "ssh_ciphers")? {
+        args.push("-o".to_owned());
+        args.push(format!("Ciphers={ciphers}"));
+    }
+    if let Some(host_key) = ssh_algorithm_override(conn, "ssh_host_key_algorithms")? {
+        args.push("-o".to_owned());
+        args.push(format!("HostKeyAlgorithms={host_key}"));
+    }
+    if let Some(pubkey) = ssh_algorithm_override(conn, "ssh_pubkey_accepted_algorithms")? {
+        args.push("-o".to_owned());
+        args.push(format!("PubkeyAcceptedAlgorithms={pubkey}"));
+    }
+    if let Some(strict) = ssh_strict_host_key_checking(conn)? {
+        args.push("-o".to_owned());
+        args.push(format!("StrictHostKeyChecking={strict}"));
+    }
+    if let Some(secs) = parse_ssh_keepalive_secs(conn)?
+        && secs > 0
+    {
+        args.push("-o".to_owned());
+        args.push(format!("ServerAliveInterval={secs}"));
+        args.push("-o".to_owned());
+        args.push("ServerAliveCountMax=3".to_owned());
+    }
+    if parse_ssh_forward_agent(conn)? {
+        args.push("-o".to_owned());
+        args.push("ForwardAgent=yes".to_owned());
+    }
+    Ok(())
 }
 
 fn bracket_ipv6(address: &str) -> String {
@@ -1524,5 +1728,230 @@ mod tests {
             .build_launch_spec(&conn, &VariableLayers::default())
             .expect_err("missing custom command");
         assert!(matches!(error, CoreError::Adapter(_)));
+    }
+
+    #[test]
+    fn ssh_keepalive_args_and_zero_disable() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.extra
+            .insert("ssh_keepalive_secs".to_owned(), "30".into());
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("keepalive spec");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ServerAliveInterval=30"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ServerAliveCountMax=3"]),
+            "{:?}",
+            spec.args
+        );
+
+        conn.extra
+            .insert("ssh_keepalive_secs".to_owned(), "0".into());
+        let disabled = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("disabled keepalive spec");
+        assert!(
+            !disabled
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("ServerAliveInterval=")),
+            "{:?}",
+            disabled.args
+        );
+    }
+
+    #[test]
+    fn reject_invalid_ssh_keepalive_and_extra_values() {
+        for value in ["1", "4", "301", "abc", "-5", "30 "] {
+            let mut conn = connection("example.com", Some("alice"));
+            conn.extra
+                .insert("ssh_keepalive_secs".to_owned(), value.into());
+            let error = parse_ssh_keepalive_secs(&conn).expect_err("invalid keepalive");
+            assert!(
+                matches!(
+                    error,
+                    CoreError::Validation(pylora_core::ValidationError::InvalidField {
+                        field: "ssh_keepalive_secs",
+                        ..
+                    })
+                ),
+                "{value:?} produced {error:?}"
+            );
+            assert!(
+                SshProtocolAdapter
+                    .build_launch_spec(&conn, &VariableLayers::default())
+                    .is_err()
+            );
+        }
+        for (field, value) in [
+            ("pty_anti_idle", "maybe"),
+            ("keepalive_max_idle_mins", "1441"),
+            ("keepalive_max_idle_mins", "nope"),
+        ] {
+            let mut conn = connection("example.com", Some("alice"));
+            conn.extra.insert(field.to_owned(), value.into());
+            let error = SshProtocolAdapter
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .expect_err("invalid extra field");
+            assert!(matches!(error, CoreError::Validation(_)), "{field}");
+        }
+    }
+
+    #[test]
+    fn ssh_forward_agent_is_opt_in_and_off_by_default() {
+        let mut conn = connection("example.com", Some("alice"));
+        assert!(!parse_ssh_forward_agent(&conn).expect("default"));
+        let default_spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("default spec");
+        assert!(
+            !default_spec
+                .args
+                .iter()
+                .any(|arg| arg == "ForwardAgent=yes"),
+            "{:?}",
+            default_spec.args
+        );
+
+        conn.extra
+            .insert("ssh_forward_agent".to_owned(), "true".into());
+        assert!(parse_ssh_forward_agent(&conn).expect("opt in"));
+        let enabled_spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("forward agent spec");
+        assert!(
+            enabled_spec
+                .args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ForwardAgent=yes"]),
+            "{:?}",
+            enabled_spec.args
+        );
+
+        conn.extra
+            .insert("ssh_forward_agent".to_owned(), "yes".into());
+        assert!(matches!(
+            parse_ssh_forward_agent(&conn),
+            Err(CoreError::Validation(
+                pylora_core::ValidationError::InvalidField {
+                    field: "ssh_forward_agent",
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn builds_sftp_spec_with_port_jump_and_keepalive_but_no_tunnels_or_init_script() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.port = Some(2222);
+        conn.jump_host = Some("ops@bastion.example.com:22".to_owned());
+        conn.identity_file = Some("~/.ssh/id_ed25519".to_owned());
+        conn.extra
+            .insert("ssh_keepalive_secs".to_owned(), "45".into());
+        conn.extra
+            .insert("ssh_forward_agent".to_owned(), "true".into());
+        conn.init_script = Some("tmux attach".to_owned());
+        conn.ssh_tunnels = vec![pylora_core::SshTunnel {
+            kind: TunnelKind::Local,
+            bind_address: Some("127.0.0.1".to_owned()),
+            bind_port: 5432,
+            target_host: Some("db.internal".to_owned()),
+            target_port: Some(5432),
+            label: None,
+        }];
+
+        let spec = SshProtocolAdapter
+            .build_sftp_launch_spec_with_context(
+                &conn,
+                &VariableLayers::default(),
+                &LaunchContext::default(),
+            )
+            .expect("sftp spec");
+        assert_eq!(spec.program, "sftp");
+        assert!(
+            spec.args.windows(2).any(|pair| pair == ["-P", "2222"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-J", "ops@bastion.example.com:22"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-i", "~/.ssh/id_ed25519"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ServerAliveInterval=45"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ForwardAgent=yes"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(!spec.args.iter().any(|arg| arg == "-L"), "{:?}", spec.args);
+        assert!(!spec.args.iter().any(|arg| arg == "-N"), "{:?}", spec.args);
+        assert!(
+            !spec.args.iter().any(|arg| arg == "tmux attach"),
+            "{:?}",
+            spec.args
+        );
+        assert_eq!(spec.args[spec.args.len() - 2], "--");
+        assert_eq!(spec.args[spec.args.len() - 1], "alice@example.com");
+    }
+
+    #[test]
+    fn sftp_proxy_command_requires_trusted_approval() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.proxy_command = Some("nc %h %p".to_owned());
+        let error = SshProtocolAdapter
+            .build_sftp_launch_spec_with_context(
+                &conn,
+                &VariableLayers::default(),
+                &LaunchContext::default(),
+            )
+            .expect_err("unapproved proxy command");
+        assert!(matches!(
+            error,
+            CoreError::UntrustedCommandRequired {
+                kind: TrustedCommandKind::ProxyCommand,
+                ..
+            }
+        ));
+
+        let vault_id = Uuid::from_u128(0x789);
+        let mut context = LaunchContext::new(vault_id);
+        assert!(context.approve_connection_command(&conn, TrustedCommandKind::ProxyCommand));
+        let spec = SshProtocolAdapter
+            .build_sftp_launch_spec_with_context(&conn, &VariableLayers::default(), &context)
+            .expect("approved sftp spec");
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ProxyCommand=nc %h %p"]),
+            "{:?}",
+            spec.args
+        );
     }
 }

@@ -1,9 +1,10 @@
-import { Tabs } from '@/components/primitives'
+import { DropdownMenu, Tabs } from '@/components/primitives'
 import {
   Activity,
   ArrowDownToLine,
   ArrowUpFromLine,
   Check,
+  ChevronDown,
   CircleDot,
   ClipboardCopy,
   ExternalLink,
@@ -11,6 +12,7 @@ import {
   FileTerminal,
   FileText,
   FolderOpen,
+  FolderUp,
   GitBranch,
   GitCommitHorizontal,
   History,
@@ -29,6 +31,7 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   Undo2,
   Usb,
@@ -54,6 +57,8 @@ import {
   IconButton,
   inputClass,
   KeyValueRow,
+  menuContentClass,
+  menuItemClass,
   Tooltip,
 } from '@/components/ui'
 
@@ -137,6 +142,7 @@ export default function Inspector({ width }: { width: number }) {
     launchConnection,
     launchDiscovered,
     notify,
+    openAiSshTerminal,
     openConnectionEditor,
     openInspectorTab,
     openVaultModal,
@@ -248,17 +254,77 @@ export default function Inspector({ width }: { width: number }) {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button
-              variant="primary"
-              size="xs"
-              onClick={event => {
-                void launchConnection(selected.id, event.shiftKey, overridePayload())
-              }}
-              title="Launch (focuses existing session; Shift+Click for new)"
-            >
-              <Play size={12} />
-              Launch
-            </Button>
+            {selected.protocol === 'SSH' ? (
+              <div className="inline-flex items-center">
+                <Button
+                  variant="primary"
+                  size="xs"
+                  className="rounded-r-none border-r-0"
+                  onClick={event => {
+                    void launchConnection(selected.id, event.shiftKey, overridePayload())
+                  }}
+                  title="Launch in external terminal (Shift+Click for new)"
+                >
+                  <Play size={12} />
+                  Launch
+                </Button>
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <button
+                      type="button"
+                      aria-label="Launch options"
+                      title="Launch options (AI-Assisted Terminal, New Session, SFTP)"
+                      className="focus-ring inline-flex h-[26px] items-center justify-center rounded-r border border-[var(--accent-border)] bg-[var(--accent)] px-1.5 text-[var(--accent-fg)] transition-opacity hover:opacity-90"
+                    >
+                      <ChevronDown size={12} />
+                    </button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content align="end" sideOffset={4} className={menuContentClass}>
+                      <DropdownMenu.Item
+                        className={menuItemClass}
+                        disabled={snapshot.activeVault.locked}
+                        onSelect={() => openAiSshTerminal(selected.id)}
+                      >
+                        <Sparkles size={14} className="text-[var(--accent)]" />
+                        AI-Assisted Terminal
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        className={menuItemClass}
+                        onSelect={() => {
+                          void launchConnection(selected.id, true, overridePayload())
+                        }}
+                      >
+                        <Terminal size={14} className="text-[var(--text-muted)]" />
+                        Open New Session
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        className={menuItemClass}
+                        disabled={snapshot.activeVault.locked}
+                        onSelect={() => {
+                          void run(api.launchSftp(selected.id, overridePayload()))
+                        }}
+                      >
+                        <FolderUp size={14} className="text-[var(--text-muted)]" />
+                        Open SFTP Session
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+              </div>
+            ) : (
+              <Button
+                variant="primary"
+                size="xs"
+                onClick={event => {
+                  void launchConnection(selected.id, event.shiftKey, overridePayload())
+                }}
+                title="Launch (focuses existing session; Shift+Click for new)"
+              >
+                <Play size={12} />
+                Launch
+              </Button>
+            )}
             <Tooltip
               label={
                 snapshot.activeVault.locked ? 'Unlock the vault to edit' : 'Edit connection'
