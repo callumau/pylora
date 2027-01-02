@@ -47,7 +47,7 @@ transcripts of interactive sessions must never end up in a shared repo.
 When logging is enabled the external terminal is started as:
 
 ```text
-ghostty -e pylora record --session <id> -- <target-argv...>
+ghostty -e pylora record --vault-root <path> --vault-id <uuid> --session-id <id> [--keepalive-secs <n> --keepalive-max-idle-mins <m>] -- <target-argv...>
 ```
 
 `pylora record` allocates a PTY, spawns the real target (ssh/rdp/vnc client)
@@ -98,10 +98,10 @@ demos and incident review. `.cast` complements `.raw` (canonical bytes) and
 ### 4. Storage, permissions, lifetime
 
 ```text
-$XDG_STATE_HOME/pylora/logs/<vault-id>/<connection-id>/<UTC-timestamp>/
-    session.log     0600
-    session.raw     0600   always
-    session.cast    0600   only with --cast
+$XDG_STATE_HOME/pylora/logs/<vault-id>/<YYYY>/<MM>/<session-id>/   (default --layout year-month; or flat)
+    session.log     0600   clean VT100 + secret-redacted
+    session.raw     0600   lossless raw PTY bytes
+    session.cast    0600   only with --cast (secret-redacted)
     meta.json       0600   start/end, argv (secrets redacted), exit code, sizes
 ```
 
@@ -128,7 +128,7 @@ sequenceDiagram
     participant F as Log dir 0600 (outside vault)
 
     U->>G: Launch connection (logging on)
-    G->>R: pylora record --session SESSION_ID -- TARGET_ARGV
+    G->>R: pylora record --vault-root ROOT --vault-id ID --session-id SESSION_ID -- TARGET_ARGV
     R->>F: open session.raw + session.log (+ .cast)
     R->>T: spawn on allocated PTY
     T->>S: connect (SSH_ASKPASS / stdin secret handoff)

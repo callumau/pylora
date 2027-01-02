@@ -114,7 +114,8 @@ execution; execution additionally requires explicit per-command user approval
 ### 5. Crates (pure Rust, RustCrypto/audited only)
 
 `chacha20poly1305`, `argon2`, `hkdf`, `sha3`, `ml-kem`, `ml-dsa`,
-`x25519-dalek`, `ed25519-dalek`, `zeroize`, `secrecy`, `serde`, `serde_json`.
+`x25519-dalek`, `ed25519-dalek`, `zeroize`, `serde`, `serde_json` (plus
+first-party `pylora_core::SecretString` over `zeroize::Zeroizing`).
 No OpenSSL, no C-FFI (`deny.toml` bans `openssl`, `openssl-sys`). The VMK, the
 subkeys and every derived password live in `Zeroizing`/`SecretString`, and no
 secret type implements `Debug`, `Display` or `Serialize`.

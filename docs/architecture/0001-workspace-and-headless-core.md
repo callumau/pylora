@@ -49,14 +49,15 @@ nothing may depend on it.
 
 | Crate | Responsibility | May depend on |
 | :--- | :--- | :--- |
-| `pylora-core` | Domain models (connection, folder, vault, tag), layered variable resolution, validation, and **all** cross-cutting traits. | — (only `serde`, `zeroize`, `secrecy`, `thiserror`) |
-| `pylora-vault` | One-entity-per-file canonical JSON schema, canonicalization, PQC AEAD encryption at rest, manifest signing (see [[0002-pqc-vault-encryption]]). | `pylora-core` |
-| `pylora-git` | Safe wrapper over the **system** `git` binary: init, commit, diff, history, fetch/pull/push. | `pylora-core` |
-| `pylora-secrets` | `SecretProvider` implementations: 1Password (`op`), OS keychain, SSH agent. Holds no secret database. | `pylora-core` |
-| `pylora-launcher` | `ProtocolAdapter` (SSH/RDP/VNC), `TerminalAdapter` (Ghostty first), `DeviceDiscovery`, `SSH_ASKPASS` helper plumbing. | `pylora-core`, `pylora-secrets`, `pylora-logging` |
-| `pylora-logging` | PTY recording shim (`pylora record`) and the VT100/ANSI clean-log renderer (see [[0004-terminal-logging-and-vt100]]). | `pylora-core` |
-| `pylora-cli` | Headless CLI, self-invoked `SSH_ASKPASS` mode, PTY logger shim entry point. | every library crate |
-| `pylora-gui` | Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI desktop shell (see [[ui-layout]]). Presentation only. | every library crate |
+| `pylora-core` | Domain models (connection, folder, vault, tag), layered variable resolution, validation, `SecretString`, and **all** cross-cutting traits. | — (`serde`, `serde_json`, `zeroize`, `getrandom`, `sha3`) |
+| `pylora-vault` | One-entity-per-file canonical JSON schema, canonicalisation, PQC AEAD encryption at rest, manifest signing (see [[0002-pqc-vault-encryption]]). | `pylora-core` |
+| `pylora-git` | Safe wrapper over the **system** `git` binary: init, commit, diff, history, fetch/pull/push. | — (`std` only) |
+| `pylora-secrets` | `SecretProvider` implementations across 11 external providers, OS keychain, and SSH agent. Holds no secret database. | `pylora-core` |
+| `pylora-launcher` | `ProtocolAdapter` (SSH/SFTP/RDP/VNC/Serial/Containers), `TerminalAdapter` (9 terminals), `DeviceDiscovery`, `SSH_ASKPASS` helper plumbing. | `pylora-core` |
+| `pylora-logging` | PTY recording/keep-alive shim (`pylora record` / `pylora exec`) and the VT100/ANSI clean-log renderer (see [[0004-terminal-logging-and-vt100]]). | `pylora-core` |
+| `pylora-mcp` | Local stdio MCP server, SSH command guardrails, and headless AI-assisted terminal session engine (see [[0006-mcp-connector]]). | `pylora-core`, `pylora-vault`, `pylora-git`, `pylora-secrets`, `pylora-launcher`, `pylora-logging` |
+| `pylora-cli` | Headless CLI, self-invoked `SSH_ASKPASS` mode, PTY logger shim, and `pylora mcp` entry point. | every library crate |
+| `pylora-gui` | Tauri v2 + React + TypeScript + Tailwind CSS desktop shell with custom accessible primitives (see [[ui-layout]]). Presentation only. | every library crate |
 
 ### Dependency rules
 
@@ -115,12 +116,12 @@ flowchart TD
 Trait boundaries are the extension points; adding a protocol must not touch the
 vault format or the UI layout.
 
-| Trait | Contract | V1 implementations | Planned |
-| :--- | :--- | :--- | :--- |
-| `ProtocolAdapter` | Validate a connection, resolve target endpoint, build an argv vector, spawn the client. Never returns a shell string. | SSH, RDP, VNC | Serial/UART, SFTP, Docker, Kubernetes, Mosh |
-| `TerminalAdapter` | Detect a terminal binary, translate a launch request into argv, honour logging shim wrapping. | Ghostty | Alacritty, Kitty, Foot, WezTerm, Windows Terminal, iTerm2 |
-| `SecretProvider` | Resolve a secret reference URI to a `SecretString` handle; no persistence, no display. | 1Password, OS keychain, SSH agent | Bitwarden, pass, Vault |
-| `DeviceDiscovery` | Enumerate reachable devices for a protocol (mDNS/SSH config/serial ports) into candidate connections. | SSH config + known hosts | Serial/UART port scan, mDNS, network sweep |
+| Trait | Contract | Shipped implementations |
+| :--- | :--- | :--- |
+| `ProtocolAdapter` | Validate a connection, resolve target endpoint, build an argv vector, spawn the client. Never returns a shell string. | SSH (incl. SFTP), RDP (FreeRDP, `mstsc`, Remmina), VNC (TigerVNC), Serial/UART, Docker/Podman/Kubernetes/WSL |
+| `TerminalAdapter` | Detect a terminal binary, translate a launch request into argv, honour logging shim wrapping. | Ghostty, WezTerm, Kitty, Alacritty, Foot, Windows Terminal, macOS Terminal, GNOME Terminal, Konsole |
+| `SecretProvider` | Resolve a secret reference URI to a `SecretString` handle; no persistence, no display. | 1Password, Bitwarden, KeePassXC, `pass`, Keeper, Proton Pass, Dashlane, Doppler, Infisical, OS Keychain, SSH Agent |
+| `DeviceDiscovery` | Enumerate reachable devices for a protocol into candidate connections. | `~/.ssh/config`, local SSH keys, Serial/UART ports, Docker, Podman, Kubernetes, WSL |
 
 `DeviceDiscovery` exists in V1 even though only SSH is implemented, because
 Serial/UART discovery is the first planned extension and the UI already renders

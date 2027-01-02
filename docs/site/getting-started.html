@@ -111,8 +111,9 @@ printf '%s\n' 'your-strong-passphrase' | pylora vault init ~/vaults/personal \
       <pre><code># Check detected secret providers &amp; system tools
 pylora status
 
-# Discover local ~/.ssh/config hosts and USB serial ports
-pylora discover --all
+# Discover local ~/.ssh/config hosts, or all USB/hardware serial ports
+pylora discover
+pylora discover --serial --all
 
 # Preview the exact command Pylora will execute without launching
 pylora connect --vault ~/vaults/personal --dry-run prod-bastion

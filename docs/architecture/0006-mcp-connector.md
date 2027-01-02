@@ -19,9 +19,10 @@ Add a dedicated headless library crate `crates/pylora-mcp` and expose it via `py
 All sensitive capabilities are **opt-in** via persistent user MCP settings (`mcp-settings.json`, `0600`) and/or CLI flags on `pylora mcp`:
 - **Read-only by default:** Without `--allow-write` (or `allow_write: true`), mutating vault/catalog/Git tools are rejected.
 - **SSH disabled by default:** Without `--allow-ssh` (or `allow_ssh: true`), `ssh_exec` and interactive `ssh_session_*` tools are rejected.
-- **SSH Read-Only Command Guard (`ssh_mode: "read-only"` default vs `"full"`):**
-  - Sits directly between the AI and both `ssh_exec` and interactive `ssh_session_send` (with per-session line buffering so chunked inputs like `conf` + `t\n` cannot bypass inspection).
-  - In `read-only` mode, blocks network-device config/privileged modes (`conf t`, `configure terminal`, `configure`, `sys`, `system-view`, `edit`, `commit`, `write mem`, `copy run start`, `reload`, `erase`, `shutdown`, `reboot`), destructive/mutating OS commands (`rm`, `mkfs`, `dd`, `chmod`, `chown`, `passwd`, `iptables`, `systemctl stop/restart/disable`, package managers, etc.), shell redirections (`>`, `>>`), and any user-configured `custom_deny_patterns`.
+- **SSH Read-Only Command Guard (`ssh_mode: "network-read-only"` default vs `"read-only"` vs `"full"`):**
+  - Sits directly between the AI and `ssh_exec`, interactive `ssh_session_send` (with per-session line buffering so chunked inputs like `conf` + `t\n` cannot bypass inspection), and the integrated AI-Assisted Terminal's server-side command classifier.
+  - Default `network-read-only` is a strict default-deny allowlist covering built-in vendor presets (Cisco/Arista, Huawei/H3C, Juniper Junos, MikroTik RouterOS, FortiOS/PAN-OS, read-only Linux) and safe pipe filters (`| include`, `| section`, etc.), plus live PTY config-mode prompt blocking via `VtCleaner::current_line`.
+  - In `read-only` mode, blocks network-device config/privileged modes, destructive/mutating OS commands (`rm`, `mkfs`, `dd`, `chmod`, `chown`, `passwd`, `iptables`, `systemctl stop/restart/disable`, package managers, wrapper escapes, etc.), shell redirections (`>`, `>>`), and any user-configured `custom_deny_patterns`.
 - **Granular Scope Allowlists:** Users can allowlist down to:
   - Specific vaults (`allowed_vaults` / `--allow-vault <uuid>`)
   - Specific folders (`allowed_folders` / `--allow-folder <id-or-name>`)
@@ -40,12 +41,12 @@ When opening an encrypted vault, `pylora mcp` resolves the VMK in order:
 2. Explicit `--passphrase-stdin` (one-time passphrase read from a dedicated fd/env or before stdio loop)
 3. OS Keychain cached VMK handle (`service: "pylora-vault"`, `vmk-v1:<base64>`) stored by the Pylora GUI.
 
-### 4. Tool Surface
-- **Vault & Catalog:** `vault_list`, `vault_info`, `vault_status`, `vault_commit`, `folder_list`, `folder_create`, `folder_update`, `folder_delete`, `connection_list`, `connection_get`, `connection_add`, `connection_bulk_add`, `connection_update`, `connection_move`, `connection_delete`, `catalog_sort`
-- **Discovery & Probing:** `discover_ssh_config`, `discover_serial`, `ssh_probe`, `ssh_probe_bulk`
+### 4. Tool Surface (32 Tools)
+- **Vault & Catalogue:** `vault_list`, `vault_info`, `vault_status`, `vault_commit`, `folder_list`, `folder_create`, `folder_update`, `folder_delete`, `connection_list`, `connection_get`, `connection_add`, `connection_bulk_add`, `connection_update`, `connection_move`, `connection_delete`, `catalog_sort`
+- **Discovery, Probing & Network Diagnostics:** `discover_ssh_config`, `discover_serial`, `ssh_probe`, `ssh_probe_bulk`, `net_ping`, `net_traceroute`, `net_tcp_port_check`, `net_dns_lookup`
 - **AI SSH Sessions & Terminal:** `ssh_exec`, `ssh_session_open`, `ssh_session_send`, `ssh_session_read`, `ssh_session_list`, `ssh_session_close`, `open_terminal`, `mcp_help`
 
-*(Inspired by XPipe's MCP surface: we adopt `open_terminal` and `mcp_help`, intentionally omit `get_credentials` to preserve Pylora's zero-secret-to-LLM invariant, and defer SFTP remote file tools to Phase 2.)*
+*(Design note: `pylora mcp` intentionally omits any `get_credentials` tool to uphold Pylora's zero-secret-to-LLM invariant, and reuses the same `SshCommandGuard` and `McpSettings` rules for the desktop app's integrated AI-Assisted Terminal.)*
 
 ## Consequences
 - AI assistants can automate fleet onboarding ("add all X devices, probe them, sort by security tier/subnet, and commit to Git") while preserving every Pylora security invariant.

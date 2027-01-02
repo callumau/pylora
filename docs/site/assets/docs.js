@@ -72,6 +72,7 @@
     { title: 'Getting Started & Initial Setup', page: 'getting-started.html', desc: 'Install Pylora, pick your external terminal, create your first vault, import ~/.ssh/config, and launch.' },
     { title: 'Interface Layout & Key Features', page: 'interface.html', desc: '3-pane workspace, Command Palette (Ctrl+K), SSH Port Forwards (-L/-R/-D), Session Logs, Serial, Network Utilities, Containers & WSL.' },
     { title: 'SSH Port Forwards (Tunnels)', page: 'interface.html#port-forwards', desc: 'Configure Local (-L), Remote (-R), and SOCKS5 (-D) tunnels in the Connection modal with loopback validation.' },
+    { title: 'Switch & SSH Keep-Alive (Idle Timeout Cap)', page: 'interface.html#keep-alive', desc: 'Keep Cisco/Huawei switch VTY and SSH sessions open while active, pausing keep-alive after a configurable idle period.' },
     { title: 'Session Logging & VT100 Transcripts', page: 'interface.html#session-logging', desc: 'Lossless .raw streams, VT100-cleaned .log transcripts, asciicast v2 .cast, and automatic secret redaction.' },
     { title: 'Network Utilities, Serial & Containers', page: 'interface.html#local-tools', desc: 'Built-in Continuous Ping, Traceroute, TCP/DNS checks, USB Serial discovery, and Docker/Podman/K8s/WSL.' },
     { title: 'Multi-Team Setup & Secrets', page: 'teams-and-secrets.html', desc: 'Shared Git vaults, local overlays, {{ var.name }} precedence, Hybrid PQC multi-recipient keys, and 11 secret providers.' },
@@ -79,7 +80,8 @@
     { title: 'Rotating Team Keys & Offboarding', page: 'teams-and-secrets.html#key-rotation', desc: 'Remove a recipient and re-encrypt the vault master key (--rotate) safely.' },
     { title: 'Security Architecture', page: 'security.html', desc: 'Hybrid PQC (ML-KEM-1024 + X25519, ML-DSA-87 + Ed25519), XChaCha20-Poly1305 AAD, SSH_ASKPASS, zero argv leaks.' },
     { title: 'How to Keep Yourself Secure', page: 'security.html#keep-yourself-secure', desc: 'Operator security checklist: verifying releases, PR reviews on shared vaults, host keys, hardware keys, and local logs.' },
-    { title: 'MCP & AI Agents Guide', page: 'mcp-ai.html', desc: 'Connect Claude Desktop, Cursor, Antigravity, or Paseo to pylora mcp with read-only defaults and audit logs.' },
+    { title: 'Integrated AI-Assisted Terminal (pi.dev & AI CLIs)', page: 'mcp-ai.html#ai-terminal', desc: 'Local & SSH interactive terminal with pi.dev/Claude/Codex/Gemini/OpenCode/Ollama, read-only exploration, Autofill / Approve & Run cards, and per-host policies.' },
+    { title: 'MCP & AI Agents Guide', page: 'mcp-ai.html#mcp-overview', desc: 'Connect Claude Desktop, Cursor, Antigravity, or Paseo to pylora mcp with read-only defaults and audit logs.' },
     { title: 'MCP Best Practices & Read-Only Guard', page: 'mcp-ai.html#best-practices', desc: 'Avoid AI mistakes with network-read-only allowlists, PTY config-mode prompt guard, scope allowlists, and custom deny regexes.' },
   ]
 

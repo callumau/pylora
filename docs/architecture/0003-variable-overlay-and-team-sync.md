@@ -135,8 +135,9 @@ $XDG_STATE_HOME/pylora/logs/<vault-id>/          # 0600, never in a vault
 - Vault working trees get a Pylora-managed `.gitignore` entry for overlay and
   log paths as defence in depth; `pylora-vault` refuses to write overlay data
   inside a tracked path.
-- A "what would be committed?" inspection (`pylora git status --porcelain` plus
-  a secret-reference scan) is part of the sync flow, not an afterthought.
+- A "what would be committed?" inspection (`git status --porcelain` via
+  `pylora-git` plus vault-owned path allowlisting and a secret-reference scan)
+  is part of the sync flow, not an afterthought.
 
 ### 5. Shared-vault injection defence
 

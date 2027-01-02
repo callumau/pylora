@@ -84,7 +84,11 @@
             </tr>
             <tr>
               <td><strong>Minimal-Dependency Supply Chain</strong></td>
-              <td><code>#![deny(unsafe_code)]</code> across the Rust workspace, pure-Rust audited RustCrypto crates, zero C-FFI TLS/Git/SSH libraries (<code>openssl</code>, <code>libgit2</code>, <code>libssh2</code> banned in <code>deny.toml</code>), system <code>git</code>, <code>.npmrc ignore-scripts</code>, and CI <code>cargo-audit</code> + <code>cargo-deny</code> checks.</td>
+              <td><code>#![deny(unsafe_code)]</code> across the Rust workspace, pure-Rust RustCrypto crates for all vault cryptography, <code>rustls</code> for HTTPS updates, explicit <code>deny.toml</code> bans on <code>openssl</code>, <code>libgit2</code>, <code>libssh2</code>, and <code>aws-lc-sys</code>, system <code>git</code>, <code>.npmrc ignore-scripts</code>, and CI <code>cargo-deny</code> (RustSec advisories, licences, bans) plus local <code>cargo-audit</code> checks.</td>
+            </tr>
+            <tr>
+              <td><strong>Guarded AI-Assisted Terminal &amp; MCP</strong></td>
+              <td>AI CLIs (<code>pi.dev</code>, Claude, Codex, Gemini, OpenCode, Ollama) are invoked via <code>Command::arg</code> arrays with tool/MCP execution disabled where supported. Every suggested command is classified server-side by Pylora's <code>SshCommandGuard</code> (reusing MCP read-only allowlists, live config-mode prompt blocking, and custom deny patterns), terminal context is scrubbed through <code>SecretRedactor</code> before leaving the machine, and per-host risk policies stay local (<code>0600</code>) outside Git.</td>
             </tr>
             <tr>
               <td><strong>SSH Transport PQC Hygiene</strong></td>
