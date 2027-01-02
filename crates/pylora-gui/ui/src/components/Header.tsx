@@ -435,7 +435,12 @@ export default function Header({
           <span className="hidden xl:inline">Quick Connect</span>
         </Button>
 
-        <Button variant="primary" size="sm" onClick={() => openConnectionEditor(null)}>
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={() => openConnectionEditor(null)}
+          title="Add a new SSH, RDP, VNC or Serial connection to the active vault"
+        >
           <Plus size={15} />
           New
         </Button>

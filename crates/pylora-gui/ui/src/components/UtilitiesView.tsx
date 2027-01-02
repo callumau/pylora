@@ -632,13 +632,13 @@ function ContinuousPingPanel({
                       className="z-[80] max-h-[320px] w-[280px] overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-1.5 shadow-[var(--shadow-panel)] outline-none"
                     >
                       <p className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                        ★ Favorites
+                        ★ Favourites
                       </p>
                       {filteredFavorites.length === 0 ? (
                         <p className="px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
                           {favorites.length === 0
                             ? 'Star a target to pin it here.'
-                            : 'No matching favorites.'}
+                            : 'No matching favourites.'}
                         </p>
                       ) : (
                         filteredFavorites.map(item => {
@@ -662,11 +662,11 @@ function ContinuousPingPanel({
                                 type="button"
                                 aria-label={
                                   favorited
-                                    ? `Remove ${item} from favorites`
-                                    : `Star ${item} as favorite`
+                                    ? `Remove ${item} from favourites`
+                                    : `Star ${item} as favourite`
                                 }
                                 aria-pressed={favorited}
-                                title={favorited ? 'Remove from favorites' : 'Star as favorite'}
+                                title={favorited ? 'Remove from favourites' : 'Star as favourite'}
                                 onClick={() => toggleFavoriteTarget(item)}
                                 className={cn(
                                   'focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-[var(--bg-surface)]',
@@ -713,11 +713,11 @@ function ContinuousPingPanel({
                                 type="button"
                                 aria-label={
                                   favorited
-                                    ? `Remove ${item} from favorites`
-                                    : `Star ${item} as favorite`
+                                    ? `Remove ${item} from favourites`
+                                    : `Star ${item} as favourite`
                                 }
                                 aria-pressed={favorited}
-                                title={favorited ? 'Remove from favorites' : 'Star as favorite'}
+                                title={favorited ? 'Remove from favourites' : 'Star as favourite'}
                                 onClick={() => toggleFavoriteTarget(item)}
                                 className={cn(
                                   'focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-[var(--bg-surface)]',
@@ -740,14 +740,14 @@ function ContinuousPingPanel({
                 type="button"
                 onClick={toggleFavorite}
                 disabled={!trimmedTarget}
-                aria-label={isFavorite ? 'Remove target from favorites' : 'Star target as favorite'}
+                aria-label={isFavorite ? 'Remove target from favourites' : 'Star target as favourite'}
                 aria-pressed={isFavorite}
                 title={
                   !trimmedTarget
                     ? 'Enter a target first'
                     : isFavorite
-                      ? 'Remove from favorites'
-                      : 'Star as favorite'
+                      ? 'Remove from favourites'
+                      : 'Star as favourite'
                 }
                 className={cn(
                   'focus-ring inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-45',

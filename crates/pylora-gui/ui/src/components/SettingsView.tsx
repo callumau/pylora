@@ -1217,7 +1217,7 @@ export default function SettingsView({
             {section === 'logging' ? (
               <>
                 <Card className="p-4">
-                  <h3 className="mb-1 text-[13px] font-semibold">Artifacts</h3>
+                  <h3 className="mb-1 text-[13px] font-semibold">Artefacts</h3>
                   <SettingRow
                     title="Session logging"
                     description="Record launched sessions with the built-in session recorder."
@@ -2319,7 +2319,7 @@ export default function SettingsView({
                       </SettingRow>
                       <SettingRow
                         title="Allow Vault Writes"
-                        description="Permit catalog, folder, connection and Git commit tools (--allow-write)."
+                        description="Permit catalogue, folder, connection and Git commit tools (--allow-write)."
                       >
                         <Switch
                           checked={mcpSettings.allow_write}

@@ -1,4 +1,4 @@
-import { Play, Zap } from 'lucide-react'
+import { Lock, Play, Zap } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -65,7 +65,7 @@ export default function QuickConnectModal({
   open: boolean
   onClose: () => void
 }) {
-  const { snapshot, runCaptured, notify } = useWorkspace()
+  const { snapshot, runCaptured, notify, openVaultModal } = useWorkspace()
   const [protocol, setProtocol] = useState<QuickProtocol>('ssh')
   const [host, setHost] = useState('')
   const [port, setPort] = useState('22')
@@ -192,8 +192,11 @@ export default function QuickConnectModal({
         <div className="flex items-center gap-2 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
           <Zap size={13} className="shrink-0 text-[var(--accent)]" />
           <span>
-            Tip: paste <span className="mono text-[var(--text-primary)]">user@host:2222</span> into
-            the host box to split it automatically.
+            Tip: paste <span className="mono text-[var(--text-primary)]">user@host:2222</span> or{' '}
+            <span className="mono text-[var(--text-primary)]">ssh://</span> /{' '}
+            <span className="mono text-[var(--text-primary)]">rdp://</span> /{' '}
+            <span className="mono text-[var(--text-primary)]">vnc://</span> into the host box to
+            fill fields automatically.
           </span>
         </div>
 
@@ -237,7 +240,11 @@ export default function QuickConnectModal({
               spellCheck={false}
             />
           </Field>
-          <Field label="Port" htmlFor="quick-connect-port">
+          <Field
+            label="Port"
+            htmlFor="quick-connect-port"
+            hint="Leave blank for protocol default."
+          >
             <input
               id="quick-connect-port"
               value={port}
@@ -245,6 +252,7 @@ export default function QuickConnectModal({
                 setError(null)
                 setPort(event.target.value)
               }}
+              placeholder={String(defaultPortFor(protocol))}
               inputMode="numeric"
               className={cn(inputClass, 'mono')}
             />
@@ -270,7 +278,26 @@ export default function QuickConnectModal({
             />
           </div>
           {saveToVault ? (
-            <div className="mt-3 border-t border-[var(--border-color)] pt-2.5">
+            <div className="mt-3 space-y-2.5 border-t border-[var(--border-color)] pt-2.5">
+              {snapshot.activeVault.locked ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--amber-border)] bg-[var(--amber-tint)] px-2.5 py-2 text-[11.5px] text-[var(--amber)]">
+                  <span className="flex items-center gap-1.5">
+                    <Lock size={12} className="shrink-0" />
+                    Vault is locked — unlock it before saving a connection.
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    type="button"
+                    onClick={() => {
+                      onClose()
+                      openVaultModal('unlock')
+                    }}
+                  >
+                    Unlock vault
+                  </Button>
+                </div>
+              ) : null}
               <Field label="Connection name" htmlFor="quick-connect-name">
                 <input
                   id="quick-connect-name"

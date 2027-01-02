@@ -9079,7 +9079,7 @@ impl AppState {
             return Err(message);
         }
         if port == Some(0) {
-            let message = "Invalid port: port must be a port between 1 and 65535".to_owned();
+            let message = "Invalid port: must be between 1 and 65535".to_owned();
             self.status = StatusMessage::error(&message);
             return Err(message);
         }
@@ -10805,8 +10805,11 @@ impl AppState {
             return Err("Recipient ID must not be empty".to_owned());
         }
         self.verify_vault_registry(self.active_vault.id, self.vault_encrypted)?;
-        let fingerprint = recipient_key_fingerprint(public_key)
-            .map_err(|error| format!("Invalid recipient public key: {error}"))?;
+        let fingerprint = recipient_key_fingerprint(public_key).map_err(|error| {
+            format!(
+                "Invalid recipient public key — check that you pasted the full JSON public key ({error})"
+            )
+        })?;
         let mut repository = self.unlocked_repository()?;
         repository
             .add_recipient(recipient_id, public_key)
@@ -11527,7 +11530,9 @@ pub(crate) fn validate_runtime_overrides(
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
         {
-            return Err(format!("invalid runtime variable name '{key}'"));
+            return Err(format!(
+                "Invalid runtime variable name '{key}' — use letters, numbers, underscores, dots or hyphens"
+            ));
         }
         if value.len() > MAX_VALUE_LEN {
             return Err(format!(

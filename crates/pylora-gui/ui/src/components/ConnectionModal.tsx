@@ -519,7 +519,7 @@ export default function ConnectionModal({
     <Field
       label={label}
       htmlFor="connection-secret"
-      hint="Reference only — Pylora looks up the secret at launch; it is never stored here."
+      hint="Reference only — Pylora resolves it at launch and never stores the secret here. Shared vaults require a one-time local approval per host."
     >
       <div className="flex items-center gap-1.5">
         <input
@@ -1160,7 +1160,7 @@ export default function ConnectionModal({
                   <Field
                     label="Pause keep-alive after idle"
                     htmlFor="connection-keepalive-max-idle"
-                    hint="Allow the switch/host to disconnect after this idle time."
+                    hint="Pauses switch anti-idle NUL bytes after no keyboard activity so unattended switches still time out securely."
                   >
                     <Select
                       id="connection-keepalive-max-idle"

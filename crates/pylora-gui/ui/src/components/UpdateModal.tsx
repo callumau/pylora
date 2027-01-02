@@ -140,7 +140,7 @@ export default function UpdateModal({
                   </p>
                   <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
                     The signed update manifest (ML-DSA-87 + Ed25519) was verified in Rust before
-                    this dialog opened. The installer artifact&apos;s SHA3-256 digest and size will be
+                    this dialog opened. The installer artefact&apos;s SHA3-256 digest and size will be
                     verified after download before installation.
                   </p>
                 </div>
@@ -151,7 +151,7 @@ export default function UpdateModal({
                   <span className="mono truncate">{available.signerId}</span>
                 </p>
                 <p className="flex min-w-0 items-center gap-1.5">
-                  <span className="shrink-0 text-[var(--text-muted)]">Artifact size:</span>
+                  <span className="shrink-0 text-[var(--text-muted)]">Artefact size:</span>
                   <span className="mono truncate">{formatArtifactSize(available.sizeBytes)}</span>
                 </p>
                 <p className="flex min-w-0 items-center gap-1.5 sm:col-span-2">
@@ -377,11 +377,11 @@ export default function UpdateModal({
             <div className="space-y-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-canvas)] p-3.5">
               <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
                 In-app binary installation requires a configured Tauri minisign verification key.
-                You can download and verify the artifact manually below.
+                You can download and verify the artefact manually below.
               </p>
               <div>
                 <p className="text-[11px] font-medium text-[var(--text-muted)]">
-                  Verified artifact URL
+                  Verified artefact URL
                 </p>
                 <p className="mono mt-1 select-all break-all rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
                   {available.downloadUrl}

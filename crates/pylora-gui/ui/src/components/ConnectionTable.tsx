@@ -1040,7 +1040,7 @@ export default function ConnectionTable() {
               </p>
               <p className="mt-1 max-w-sm text-[12px] leading-relaxed text-[var(--text-muted)]">
                 {filtersActive
-                  ? 'Adjust the folder, tag, protocol or search filters to see more of the catalog.'
+                  ? 'Adjust the folder, tag, protocol or search filters to see more of the catalogue.'
                   : 'Add your first SSH, RDP, VNC or Serial connection. It becomes one file in this Git vault.'}
               </p>
             </div>

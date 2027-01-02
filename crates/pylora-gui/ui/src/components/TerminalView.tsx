@@ -1046,6 +1046,11 @@ export default function TerminalView({
                 <div className="w-[152px]">
                   <Select
                     ariaLabel="Target device profile"
+                    title={
+                      activeSession.connectionId
+                        ? 'Target OS or network device profile for AI read-only command allowlists. Applies to this tab now; click Save for host to remember locally.'
+                        : 'Target OS or network device profile for AI read-only command allowlists. Applies to this tab immediately.'
+                    }
                     value={activeSession.deviceProfile}
                     onValueChange={value =>
                       void updatePolicy(activeSession.policy, value as DeviceProfileId, false)
@@ -1056,6 +1061,11 @@ export default function TerminalView({
                 <div className="w-[214px] shrink-0">
                   <Select
                     ariaLabel="AI command execution policy"
+                    title={
+                      activeSession.connectionId
+                        ? 'Controls whether read-only commands may run automatically or require your approval. Applies to this tab now; click Save for host to remember locally.'
+                        : 'Controls whether read-only commands may run automatically or require your approval. Applies to this tab immediately.'
+                    }
                     value={activeSession.policy}
                     onValueChange={value =>
                       void updatePolicy(

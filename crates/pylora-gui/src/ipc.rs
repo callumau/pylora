@@ -93,10 +93,9 @@ pub struct AiPromptRunDto {
 fn lock<'a>(
     state: &'a State<'_, SharedState>,
 ) -> Result<std::sync::MutexGuard<'a, AppState>, String> {
-    state
-        .0
-        .lock()
-        .map_err(|_| "the application state is unavailable (poisoned lock)".to_owned())
+    state.0.lock().map_err(|_| {
+        "Pylora encountered an unexpected internal state error — please restart the app".to_owned()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2759,9 +2758,14 @@ pub fn add_vault_recipient(
     recipient_id: String,
     public_key_json: String,
 ) -> Result<AppSnapshot, String> {
-    let public_key: pylora_vault::crypto::HybridKemPublicKey =
-        serde_json::from_str(public_key_json.trim())
-            .map_err(|error| format!("Invalid recipient public key JSON: {error}"))?;
+    let public_key: pylora_vault::crypto::HybridKemPublicKey = serde_json::from_str(
+        public_key_json.trim(),
+    )
+    .map_err(|error| {
+        format!(
+            "Invalid recipient public key JSON — paste the full JSON recipient public key ({error})"
+        )
+    })?;
     let mut state = lock(&state)?;
     state.add_vault_recipient(&recipient_id, &public_key)?;
     Ok(snapshot(&state))
@@ -4023,7 +4027,7 @@ fn connection_from_input(
         }
         Some(other) => {
             return Err(format!(
-                "Invalid ptyAntiIdle value '{other}' (expected inherit, true or false)"
+                "Invalid switch anti-idle setting '{other}' (expected inherit, true or false)"
             ));
         }
     }

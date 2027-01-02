@@ -24,6 +24,7 @@ import {
   Network,
   Pencil,
   Play,
+  Plus,
   Radar,
   RefreshCcw,
   RefreshCw,
@@ -36,6 +37,7 @@ import {
   Undo2,
   Usb,
   X,
+  Zap,
 } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
@@ -145,6 +147,8 @@ export default function Inspector({ width }: { width: number }) {
     openAiSshTerminal,
     openConnectionEditor,
     openInspectorTab,
+    openQuickConnect,
+    openSettings,
     openVaultModal,
     openUtilities,
     inspectorTab,
@@ -425,14 +429,27 @@ export default function Inspector({ width }: { width: number }) {
         )
       }
       return (
-        <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
+        <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
           <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--bg-surface)] text-[var(--text-muted)]">
             <Terminal size={19} />
           </span>
-          <p className="text-[12.5px] font-medium">Nothing selected</p>
-          <p className="max-w-[220px] text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-            Pick a row in the table to see host details, Git history and session logs.
-          </p>
+          <div>
+            <p className="text-[12.5px] font-medium">Nothing selected</p>
+            <p className="mt-1 max-w-[230px] text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              Pick a row in the table to see host details, Git history and session logs, or start a
+              session right away.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <Button variant="primary" size="xs" onClick={() => openConnectionEditor(null)}>
+              <Plus size={12} />
+              New connection
+            </Button>
+            <Button variant="secondary" size="xs" onClick={openQuickConnect}>
+              <Zap size={12} className="text-[var(--accent)]" />
+              Quick Connect
+            </Button>
+          </div>
         </div>
       )
     }
@@ -484,6 +501,7 @@ export default function Inspector({ width }: { width: number }) {
             <DetailsTab
               connection={selected}
               locked={snapshot.activeVault.locked}
+              onUnlock={() => openVaultModal('unlock')}
               probing={probing}
               identityDisplay={selectedIdentityDisplay}
               overrideVariables={overrideVariables}
@@ -805,10 +823,20 @@ export default function Inspector({ width }: { width: number }) {
                   )
                 })
               ) : (
-                <p className="px-3 py-4 text-[11.5px] text-[var(--text-muted)]">
-                  No commits touched this connection yet. The vault-wide history is in the
-                  vault's Git History modal.
-                </p>
+                <div className="space-y-2 px-3 py-4">
+                  <p className="text-[11.5px] text-[var(--text-muted)]">
+                    No commits touched this connection yet. View every commit across this repository
+                    in the vault Git History modal.
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => openVaultModal('vault-git')}
+                  >
+                    <History size={12} />
+                    Open Vault Git History
+                  </Button>
+                </div>
               )}
             </div>
           </Tabs.Content>
@@ -828,6 +856,8 @@ export default function Inspector({ width }: { width: number }) {
               onOpen={(sessionId, artifact) => {
                 void run(api.openSessionLog(sessionId, artifact))
               }}
+              onOpenLoggingSettings={() => openSettings('logging')}
+              onOpenAllLogs={() => openVaultModal('vault-logs')}
             />
           </Tabs.Content>
         </div>
@@ -849,6 +879,7 @@ export default function Inspector({ width }: { width: number }) {
 function DetailsTab({
   connection,
   locked,
+  onUnlock,
   probing,
   identityDisplay,
   overrideVariables,
@@ -864,6 +895,7 @@ function DetailsTab({
 }: {
   connection: ConnectionDto
   locked: boolean
+  onUnlock: () => void
   probing: boolean
   identityDisplay: string
   overrideVariables: string[]
@@ -900,9 +932,14 @@ function DetailsTab({
   return (
     <>
       {locked ? (
-        <div className="flex items-center gap-2 rounded-lg border border-[var(--amber-border)] bg-[var(--amber-tint)] px-3 py-2 text-[11.5px] text-[var(--amber)]">
-          <Lock size={13} />
-          Vault locked — sensitive fields are masked.
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--amber-border)] bg-[var(--amber-tint)] px-3 py-2 text-[11.5px] text-[var(--amber)]">
+          <span className="flex items-center gap-2">
+            <Lock size={13} className="shrink-0" />
+            Vault locked — sensitive fields are masked.
+          </span>
+          <Button variant="secondary" size="xs" onClick={onUnlock}>
+            Unlock vault
+          </Button>
         </div>
       ) : null}
       {!locked &&
@@ -1041,6 +1078,7 @@ function DetailsTab({
                 type="button"
                 onClick={onProbe}
                 disabled={probing}
+                title="Probe this SSH host over the network to inspect offered ciphers, key-exchange and host-key algorithms"
                 className="focus-ring rounded px-1 text-[11.5px] font-medium text-[var(--accent)] hover:underline disabled:opacity-50"
               >
                 Check
@@ -1065,7 +1103,7 @@ function DetailsTab({
             variant="secondary"
             size="xs"
             onClick={onCopyEndpoint}
-            title="Copy sanitized host endpoint (never includes secrets)"
+            title="Copy sanitised host endpoint (never includes secrets)"
           >
             <ClipboardCopy size={12} />
             Copy Endpoint
@@ -1081,7 +1119,7 @@ function DetailsTab({
           </Button>
         </div>
         <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
-          Copies the sanitized user@host:port endpoint and opens ping, traceroute, TCP and DNS
+          Copies the sanitised user@host:port endpoint and opens ping, traceroute, TCP and DNS
           checks for this host.
         </p>
       </div>
@@ -1243,6 +1281,8 @@ function LogsTab({
   locked,
   onOpenFolder,
   onOpen,
+  onOpenLoggingSettings,
+  onOpenAllLogs,
 }: {
   connectionId: string
   logDir: string
@@ -1252,6 +1292,8 @@ function LogsTab({
   locked: boolean
   onOpenFolder: (sessionId?: string) => void
   onOpen: (sessionId: string, artifact: 'log' | 'raw' | 'cast') => void
+  onOpenLoggingSettings: () => void
+  onOpenAllLogs: () => void
 }) {
   const [searchQuery, setSearchQuery] = useState('')
   const [searchScope, setSearchScope] = useState<'connection' | 'vault'>('connection')
@@ -1726,7 +1768,7 @@ function LogsTab({
                     onClick={() => {
                       if (path) onOpen(session.id, label)
                     }}
-                    title={path ?? `No .${label} artifact`}
+                    title={path ?? `No .${label} artefact`}
                     className={cn(
                       'focus-ring mono inline-flex h-6 items-center gap-1 rounded border px-1.5 text-[11px] transition-colors',
                       path
@@ -1750,9 +1792,19 @@ function LogsTab({
           <div className="px-3 py-5 text-center">
             <p className="text-[13px] font-semibold">No sessions for this connection</p>
             <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-              Launch this connection with logging enabled; the raw output and readable transcript land in
-              the log directory. Every vault recording is in the vault's Session Logs modal.
+              Launch this connection with logging enabled; the raw output and readable transcript
+              land in the local log directory outside Git.
             </p>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+              <Button variant="secondary" size="xs" onClick={onOpenLoggingSettings}>
+                <SlidersHorizontal size={12} />
+                Logging Settings
+              </Button>
+              <Button variant="secondary" size="xs" onClick={onOpenAllLogs}>
+                <FileTerminal size={12} />
+                All Vault Logs
+              </Button>
+            </div>
           </div>
         )}
       </div>

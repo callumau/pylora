@@ -1026,6 +1026,7 @@ export default function App() {
 
   const overlayOpen =
     paletteOpen ||
+    quickConnectOpen ||
     identitiesOpen ||
     connectionEditor !== null ||
     vaultModal !== null ||
@@ -1290,7 +1291,7 @@ export default function App() {
       <I18nProvider locale={locale}>
       <div className="flex h-full items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-muted)]">
         <Loader2 size={18} className="animate-spin text-[var(--accent)]" />
-        <span className="text-[13px]">Loading vault catalog…</span>
+        <span className="text-[13px]">Loading vault catalogue…</span>
       </div>
       </I18nProvider>
     )

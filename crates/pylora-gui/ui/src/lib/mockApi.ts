@@ -532,7 +532,7 @@ const TOUR_STEPS: TourStepDto[] = [
   },
   {
     title: 'External Terminal & Native Client Handoff',
-    body: 'SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, Foot or Windows Terminal — while RDP and VNC go to FreeRDP, mstsc, Windows App, Remmina or TigerVNC. Pylora never embeds a terminal emulator: it launches the session in the app you already use.',
+    body: 'SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, Foot, Windows Terminal, macOS Terminal, GNOME Terminal or Konsole — while RDP, VNC and Serial hand off to FreeRDP, mstsc, Remmina, TigerVNC or your serial client. Need guided troubleshooting? Open any local shell or SSH host in the optional built-in AI-Assisted Terminal with Autofill and Approve & Run.',
   },
   {
     title: 'Live Session Logging & Git History',
