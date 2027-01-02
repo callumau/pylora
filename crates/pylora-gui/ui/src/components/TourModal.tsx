@@ -1,4 +1,4 @@
-import { FileTerminal, KeyRound, Layers3, Radar, Sparkles, Terminal } from 'lucide-react'
+import { FileTerminal, KeyRound, Layers3, Radar, Sparkles, Terminal, Zap } from 'lucide-react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
@@ -7,7 +7,7 @@ import { Button, Kbd, Modal } from '@/components/ui'
 const STEP_ICONS = [Layers3, KeyRound, Radar, Terminal, FileTerminal]
 
 export default function TourModal() {
-  const { snapshot, run } = useWorkspace()
+  const { snapshot, run, openQuickConnect } = useWorkspace()
   const tour = snapshot.tour
   const step = tour.steps[tour.step] ?? tour.steps[0]
   const Icon = STEP_ICONS[Math.min(tour.step, STEP_ICONS.length - 1)]
@@ -46,6 +46,21 @@ export default function TourModal() {
           >
             Back
           </Button>
+          {isLast ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                void (async () => {
+                  const next = await run(api.tourAction('dismiss'))
+                  if (next) openQuickConnect()
+                })()
+              }}
+            >
+              <Zap size={13} className="text-[var(--accent)]" />
+              Quick Connect
+            </Button>
+          ) : null}
           <Button
             variant="primary"
             size="sm"

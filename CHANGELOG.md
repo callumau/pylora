@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Integrated **AI-Assisted Terminal** (`@xterm/xterm` over Pylora's headless PTY) for both local shells (**Local → AI Terminal**) and SSH connections (right-click context menu and split **Launch** dropdown), with first-class `pi.dev` support plus extensible Claude, Codex, Gemini, OpenCode, and Ollama providers.
+- Interactive **Autofill**, **Approve & Run**, and **Skip** command cards backed by server-side `SshCommandGuard` classification, bounded `Auto Read-Only (Strict)` exploration, network device profiles, per-host local risk overrides (`ai-terminal-settings.json`, `0600`), live tab preservation across pane switches, and toolbar controls (**Reconnect**, **Copy**, **Clear**, **Font zoom**, **Clear feed**).
+- Switch/VTY anti-idle PTY keep-alive and OpenSSH `ServerAliveInterval` / `ServerAliveCountMax` with configurable `keepalive_max_idle_mins` so unattended sessions pause keep-alive and time out securely.
+- Opt-in SSH `ForwardAgent`, **SFTP** quick launch, **Duplicate Connection**, and **Quick Connect** modal (`user@host:port` shorthand with optional save to vault).
+
+### Security
+- Hardened SFTP auto-login to apply OpenSSH authentication method pinning (`KbdInteractiveAuthentication=no`, `PasswordAuthentication=no` / `PreferredAuthentications=password`) inside `insert_ssh_auth_hardening`.
+- Enforced `VaultRegistry` encrypted-vault downgrade and manifest-signer pinning across MCP (`open`, `vault_list`) and CLI (`connect`, `export`, `import`, `record`) paths, and fail-closed owner-only permission verification on immutable/read-only mounts.
+- Hardened `SshCommandGuard` across piped stages, shell variable expansions/assignments, wrapper options, sticky PTY config-mode prompts (across `--More--` pagers and multi-line Junos `[edit]`), and network-device secret redaction (`enable password`, `password`, `secret`, `snmp-server`/`snmp-agent community`).
+- Enforced shared-vault `(secret_ref, host)` approval in MCP SSH paths, uniform scope allowlists across MCP diagnostics/folders, `~/.ssh`-bounded SSH config discovery, streaming zeroizing JSON parsing for Keeper payloads, `0700` pre-creation on `git clone`, 1 MiB bounded `.gitignore` reads, and credential/option-host rejection on `git://` and `file://` URLs.
+
+### Performance & Supply Chain
+- Eliminated the 100 Hz idle accept spin in the session broker (blocking accept with clean `Drop` wakeup), switched PTY resize monitoring to a `Condvar` wait, added coalesced log flushing, cached compiled custom guard regexes, added streaming UTF-8 PTY decoding, and cached inactive-vault metadata/ML-DSA verification by mtime stamp.
+- Added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) and scoped `tauri-plugin-updater`'s `zip` feature to Windows-only, eliminating `zip` and duplicate `nix` crates on Linux and macOS.
+- Cut initial frontend JS bundle size by 82.7% (`798 kB` → `138 kB`) via `React.lazy` code-splitting and a dedicated lazy `xterm-vendor` chunk, isolated the 1-second auto-lock countdown from the root app tree, memoised `WorkspaceContext` and theme CSS updates, debounced catalogue search, and guarded background UI polls with `document.hidden`.
+
+### Documentation
+- Audited and updated `README.md`, `AGENTS.md`, `THREAT-MODEL.md`, ADRs, `docs/design/ui-layout.md`, and `docs/site/*.html` to match the live codebase accurately in Australian English.
+
 ## [0.1.11] - 2027-01-01
 
 ### Added

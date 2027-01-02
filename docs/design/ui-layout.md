@@ -1,5 +1,5 @@
 ---
-title: Pylora Desktop UI Layout (Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI)
+title: Pylora Desktop UI Layout (Tauri v2 + React + TypeScript + Tailwind CSS)
 tags:
   - pylora
   - design
@@ -12,16 +12,13 @@ created: 2026-12-06
 <!-- markdownlint-disable MD025 -- frontmatter `title` is the document title; the H1 keeps plain Markdown viewers readable -->
 
 
-# Pylora Desktop UI Layout — Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI Specification
+# Pylora Desktop UI Layout — Tauri v2 + React + TypeScript + Tailwind CSS Specification
 
-- **Date:** 2026-12-06
+- **Date:** 2026-12-06 (updated for custom zero-dependency primitives & AI-Assisted Terminal)
 - **Status:** active — living design document
-- **Related:** [[docs/README|Map of Content]] · [[0001-workspace-and-headless-core]] · [[0004-terminal-logging-and-vt100]]
+- **Related:** [Docs Index](../README.md) · [ADR-0001](../architecture/0001-workspace-and-headless-core.md) · [ADR-0004](../architecture/0004-terminal-logging-and-vt100.md)
 
-The desktop app is presentation only ([[0001-workspace-and-headless-core]]):
-Tauri v2 + React + TypeScript + Tailwind CSS + Radix UI, rendering state produced by `pylora-core`,
-`pylora-vault`, `pylora-git`, `pylora-secrets` and `pylora-launcher`. No
-business rule may live in a view.
+The desktop app is presentation only: Tauri v2 + React + TypeScript + Tailwind CSS with first-party accessible UI primitives (`primitives.tsx`, zero third-party UI primitive dependencies) and `@xterm/xterm` for the optional integrated AI-Assisted Terminal, rendering state produced by `pylora-core`, `pylora-vault`, `pylora-git`, `pylora-secrets`, `pylora-launcher`, `pylora-logging`, and `pylora-mcp`. No business rule may live in a view.
 
 ## Rendered Excalidraw Wireframe
 
@@ -82,8 +79,8 @@ without jank). Columns:
 Filter bar above the table: free text (name/host/tag) plus protocol and tag
 chips; filters are local UI state, never written to the vault. Selection
 supports multi-select for bulk actions (tag, move, launch many). Launch always
-targets Ghostty for SSH (configurable), native FreeRDP/`mstsc`/Windows App for
-RDP, TigerVNC/Remmina for VNC.
+targets the configured external terminal (Ghostty, WezTerm, Kitty, Alacritty, Foot, Windows Terminal, macOS Terminal, GNOME Terminal, or Konsole) for SSH/Serial/SFTP — or Pylora's built-in AI-Assisted Terminal via the Launch dropdown or context menu — native FreeRDP/`mstsc`/Remmina for
+RDP, and TigerVNC for VNC.
 
 ### 1.4 Right Pane — Tabbed Inspector (~320–420 px, resizable)
 

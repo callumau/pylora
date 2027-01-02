@@ -1,8 +1,11 @@
 import { ContextMenu, DropdownMenu } from '@/components/primitives'
 import {
   ArrowDownToLine,
+  ChevronDown,
+  Copy,
   Filter,
   FolderInput,
+  FolderUp,
   History,
   ListFilter,
   Lock,
@@ -15,6 +18,7 @@ import {
   Plus,
   Radar,
   SearchX,
+  Sparkles,
   Tag,
   Terminal,
   Trash2,
@@ -110,6 +114,7 @@ export default function ConnectionTable() {
     notify,
     launchConnection,
     launchDiscovered,
+    openAiSshTerminal,
     openConnectionEditor,
     openInspectorTab,
     openVaultModal,
@@ -247,6 +252,28 @@ export default function ConnectionTable() {
         <Terminal size={15} className="text-[var(--text-muted)]" />
         Open New Session
       </DropdownMenu.Item>
+      {connection.protocol === 'SSH' ? (
+        <>
+          <DropdownMenu.Item
+            className={menuItemClass}
+            disabled={snapshot.activeVault.locked}
+            onSelect={() => openAiSshTerminal(connection.id)}
+          >
+            <Sparkles size={15} className="text-[var(--accent)]" />
+            AI-Assisted Terminal
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            className={menuItemClass}
+            disabled={snapshot.activeVault.locked}
+            onSelect={() => {
+              void run(api.launchSftp(connection.id))
+            }}
+          >
+            <FolderUp size={15} className="text-[var(--text-muted)]" />
+            Open SFTP Session
+          </DropdownMenu.Item>
+        </>
+      ) : null}
       <DropdownMenu.Item
         className={menuItemClass}
         disabled={snapshot.activeVault.locked}
@@ -254,6 +281,16 @@ export default function ConnectionTable() {
       >
         <Pencil size={15} className="text-[var(--text-muted)]" />
         Edit Connection
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className={menuItemClass}
+        disabled={snapshot.activeVault.locked}
+        onSelect={() => {
+          void run(api.duplicateConnection(connection.id))
+        }}
+      >
+        <Copy size={15} className="text-[var(--text-muted)]" />
+        Duplicate Connection
       </DropdownMenu.Item>
       <DropdownMenu.Item
         className={menuItemClass}
@@ -324,6 +361,28 @@ export default function ConnectionTable() {
           <Terminal size={15} className="text-[var(--text-muted)]" />
           Open New Session
         </ContextMenu.Item>
+        {connection.protocol === 'SSH' ? (
+          <>
+            <ContextMenu.Item
+              className={menuItemClass}
+              disabled={snapshot.activeVault.locked}
+              onSelect={() => openAiSshTerminal(connection.id)}
+            >
+              <Sparkles size={15} className="text-[var(--accent)]" />
+              AI-Assisted Terminal
+            </ContextMenu.Item>
+            <ContextMenu.Item
+              className={menuItemClass}
+              disabled={snapshot.activeVault.locked}
+              onSelect={() => {
+                void run(api.launchSftp(connection.id))
+              }}
+            >
+              <FolderUp size={15} className="text-[var(--text-muted)]" />
+              Open SFTP Session
+            </ContextMenu.Item>
+          </>
+        ) : null}
         <ContextMenu.Item
           className={menuItemClass}
           disabled={snapshot.activeVault.locked}
@@ -331,6 +390,16 @@ export default function ConnectionTable() {
         >
           <Pencil size={15} className="text-[var(--text-muted)]" />
           Edit Connection
+        </ContextMenu.Item>
+        <ContextMenu.Item
+          className={menuItemClass}
+          disabled={snapshot.activeVault.locked}
+          onSelect={() => {
+            void run(api.duplicateConnection(connection.id))
+          }}
+        >
+          <Copy size={15} className="text-[var(--text-muted)]" />
+          Duplicate Connection
         </ContextMenu.Item>
         <ContextMenu.Item
           className={menuItemClass}
@@ -710,11 +779,11 @@ export default function ConnectionTable() {
                   />
                 </th>
                 <th className="col-name w-[20%] pl-2 pr-3 font-semibold">Name</th>
-                <th className="col-protocol w-[68px] px-3 font-semibold">Protocol</th>
-                <th className="col-host w-[27%] px-3 font-semibold">Host</th>
+                <th className="col-protocol w-[82px] px-3 font-semibold">Protocol</th>
+                <th className="col-host w-[25%] px-3 font-semibold">Host</th>
                 <th className="col-user w-[12%] px-3 font-semibold">User / Override</th>
                 <th className="col-tags w-[14%] px-3 font-semibold">Tags</th>
-                <th className="w-[132px] pr-4 text-right font-semibold">Actions</th>
+                <th className="w-[152px] pr-4 text-right font-semibold">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -740,7 +809,7 @@ export default function ConnectionTable() {
                           void launchConnection(connection.id, event.shiftKey)
                         }}
                         className={cn(
-                          'group h-11 cursor-default select-none border-b border-[var(--border-color)]/60 transition-colors',
+                          'group h-11 cursor-default select-none border-b border-[var(--border-color)]/60 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_44px]',
                           selected ? 'bg-[var(--accent-tint)]' : 'hover:bg-[var(--bg-hover)]',
                         )}
                       >
@@ -852,18 +921,84 @@ export default function ConnectionTable() {
                               selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
                             )}
                           >
-                            <Button
-                              variant="subtle"
-                              size="xs"
-                              onClick={event => {
-                                event.stopPropagation()
-                                void launchConnection(connection.id, event.shiftKey)
-                              }}
-                              title="Launch (focuses existing session; Shift+Click for new)"
-                            >
-                              <Play size={12} />
-                              Launch
-                            </Button>
+                            {connection.protocol === 'SSH' ? (
+                              <div className="inline-flex items-center">
+                                <Button
+                                  variant="subtle"
+                                  size="xs"
+                                  className="rounded-r-none border-r-0"
+                                  onClick={event => {
+                                    event.stopPropagation()
+                                    void launchConnection(connection.id, event.shiftKey)
+                                  }}
+                                  title="Launch in external terminal (Shift+Click for new)"
+                                >
+                                  <Play size={12} />
+                                  Launch
+                                </Button>
+                                <DropdownMenu.Root>
+                                  <DropdownMenu.Trigger asChild>
+                                    <button
+                                      type="button"
+                                      aria-label={`Launch options for ${connection.name}`}
+                                      title="Launch options (AI-Assisted Terminal, New Session, SFTP)"
+                                      onClick={event => event.stopPropagation()}
+                                      className="focus-ring inline-flex h-7 items-center justify-center rounded-r border border-[var(--border-color)] bg-[var(--bg-surface)] px-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    >
+                                      <ChevronDown size={12} />
+                                    </button>
+                                  </DropdownMenu.Trigger>
+                                  <DropdownMenu.Portal>
+                                    <DropdownMenu.Content
+                                      align="end"
+                                      sideOffset={4}
+                                      className={menuContentClass}
+                                    >
+                                      <DropdownMenu.Item
+                                        className={menuItemClass}
+                                        disabled={snapshot.activeVault.locked}
+                                        onSelect={() => openAiSshTerminal(connection.id)}
+                                      >
+                                        <Sparkles size={14} className="text-[var(--accent)]" />
+                                        AI-Assisted Terminal
+                                      </DropdownMenu.Item>
+                                      <DropdownMenu.Item
+                                        className={menuItemClass}
+                                        onSelect={() => {
+                                          void launchConnection(connection.id, true)
+                                        }}
+                                      >
+                                        <Terminal size={14} className="text-[var(--text-muted)]" />
+                                        Open New Session
+                                      </DropdownMenu.Item>
+                                      <DropdownMenu.Item
+                                        className={menuItemClass}
+                                        disabled={snapshot.activeVault.locked}
+                                        onSelect={() => {
+                                          void run(api.launchSftp(connection.id))
+                                        }}
+                                      >
+                                        <FolderUp size={14} className="text-[var(--text-muted)]" />
+                                        Open SFTP Session
+                                      </DropdownMenu.Item>
+                                    </DropdownMenu.Content>
+                                  </DropdownMenu.Portal>
+                                </DropdownMenu.Root>
+                              </div>
+                            ) : (
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                onClick={event => {
+                                  event.stopPropagation()
+                                  void launchConnection(connection.id, event.shiftKey)
+                                }}
+                                title="Launch (focuses existing session; Shift+Click for new)"
+                              >
+                                <Play size={12} />
+                                Launch
+                              </Button>
+                            )}
                             <DropdownMenu.Root>
                               <DropdownMenu.Trigger asChild>
                                 <IconButton
@@ -905,7 +1040,7 @@ export default function ConnectionTable() {
               </p>
               <p className="mt-1 max-w-sm text-[12px] leading-relaxed text-[var(--text-muted)]">
                 {filtersActive
-                  ? 'Adjust the folder, tag, protocol or search filters to see more of the catalog.'
+                  ? 'Adjust the folder, tag, protocol or search filters to see more of the catalogue.'
                   : 'Add your first SSH, RDP, VNC or Serial connection. It becomes one file in this Git vault.'}
               </p>
             </div>

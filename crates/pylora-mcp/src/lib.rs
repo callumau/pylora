@@ -8,6 +8,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod ai_terminal;
+pub mod ai_terminal_session;
 pub mod catalog;
 pub mod guard;
 mod keychain;
@@ -29,9 +31,21 @@ use pylora_git::{GitError, GitRepo};
 use pylora_logging::{LogFolderLayout, LoggingError, SessionLogStore};
 use pylora_vault::crypto::{HybridKemKeypair, VaultMasterKey};
 use pylora_vault::{
-    ManifestSignatureStatus, OverlayStore, VaultCatalog, VaultError, VaultRepository,
+    ManifestSignatureStatus, OverlayStore, VaultCatalog, VaultError, VaultRegistry, VaultRepository,
 };
 
+pub use ai_terminal::{
+    AiAssistantResponse, AiExecutionPolicy, AiProviderKind, AiProviderStatus, AiStepRecord,
+    AiTerminalSettings, ClassifiedCommandSuggestion, CommandClassification, CommandGuardVerdict,
+    DeviceProfile, HostAiTerminalOverride, ProviderInvocation, RawCommandSuggestion,
+    ai_terminal_settings_path, build_provider_invocation, build_redacted_user_prompt,
+    build_system_prompt, classify_ai_command, detect_ai_providers, load_ai_terminal_settings,
+    parse_ai_response, run_provider_invocation, save_ai_terminal_settings,
+};
+pub use ai_terminal_session::{
+    AiUpdateKind, InteractiveTerminalManager, OpenTerminalRequest, TerminalEvent,
+    TerminalEventSink, TerminalSessionInfo, TerminalTargetKind,
+};
 pub use guard::{
     BuiltinFilterKind, BuiltinFilterRule, BuiltinFilterRuleView, NetworkFilterConfig,
     SshCommandGuard, SshMode, builtin_network_filters,
@@ -195,6 +209,7 @@ impl McpServer {
             )));
         }
         let mut repository = VaultRepository::open(&root)?;
+        verify_mcp_vault_registry(&root, &repository)?;
         let vault_id = repository.manifest().vault_id;
         config.policy.check_vault_scope(vault_id)?;
         let vmk = if repository.manifest().encrypted {
@@ -390,6 +405,36 @@ impl McpServer {
         }
     }
 
+    fn check_net_target_scope(&self, target: &str) -> Result<(), McpError> {
+        if !self.policy().has_scope_allowlist() {
+            return Ok(());
+        }
+        let catalog = self.load_catalog()?;
+        let target_trimmed = target.trim();
+        for connection in &catalog.connections {
+            let folder_name = self.folder_name_for(&catalog, connection);
+            if self
+                .policy()
+                .check_connection_scope(connection, folder_name.as_deref())
+                .is_err()
+            {
+                continue;
+            }
+            if connection.host.eq_ignore_ascii_case(target_trimmed) {
+                return Ok(());
+            }
+            if let Ok(layers) = self.layers_for(&catalog, connection)
+                && let Ok(resolved) = pylora_core::resolve_template(&connection.host, &layers)
+                && resolved.eq_ignore_ascii_case(target_trimmed)
+            {
+                return Ok(());
+            }
+        }
+        Err(McpError::PolicyDenied(format!(
+            "network target '{target_trimmed}' does not match any connection in the configured scope allowlist"
+        )))
+    }
+
     fn dispatch_net(
         &self,
         name: &str,
@@ -399,6 +444,7 @@ impl McpServer {
         match name {
             "net_ping" => {
                 let target = arg_str(arguments, "target")?;
+                self.check_net_target_scope(target)?;
                 let count = arg_opt_u64(arguments, "count")?.unwrap_or(4);
                 if !(1..=20).contains(&count) {
                     return Err(McpError::InvalidParams(
@@ -406,9 +452,9 @@ impl McpServer {
                     ));
                 }
                 let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
-                if !(1..=60_000).contains(&timeout_ms) {
+                if !(200..=10_000).contains(&timeout_ms) {
                     return Err(McpError::InvalidParams(
-                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                        "argument 'timeout_ms' must be between 200 and 10000".to_owned(),
                     ));
                 }
                 let count = u32::try_from(count).map_err(|_| {
@@ -420,6 +466,7 @@ impl McpServer {
             }
             "net_traceroute" => {
                 let target = arg_str(arguments, "target")?;
+                self.check_net_target_scope(target)?;
                 let max_hops = arg_opt_u64(arguments, "max_hops")?.unwrap_or(15);
                 if !(1..=30).contains(&max_hops) {
                     return Err(McpError::InvalidParams(
@@ -427,9 +474,9 @@ impl McpServer {
                     ));
                 }
                 let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
-                if !(1..=60_000).contains(&timeout_ms) {
+                if !(200..=10_000).contains(&timeout_ms) {
                     return Err(McpError::InvalidParams(
-                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                        "argument 'timeout_ms' must be between 200 and 10000".to_owned(),
                     ));
                 }
                 let max_hops = u8::try_from(max_hops).map_err(|_| {
@@ -441,6 +488,7 @@ impl McpServer {
             }
             "net_tcp_port_check" => {
                 let host = arg_str(arguments, "host")?;
+                self.check_net_target_scope(host)?;
                 let port = arguments
                     .get("port")
                     .and_then(serde_json::Value::as_u64)
@@ -453,9 +501,9 @@ impl McpServer {
                     ));
                 }
                 let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(1_000);
-                if !(1..=60_000).contains(&timeout_ms) {
+                if !(100..=5_000).contains(&timeout_ms) {
                     return Err(McpError::InvalidParams(
-                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                        "argument 'timeout_ms' must be between 100 and 5000".to_owned(),
                     ));
                 }
                 let port = u16::try_from(port).map_err(|_| {
@@ -467,6 +515,7 @@ impl McpServer {
             }
             "net_dns_lookup" => {
                 let host = arg_str(arguments, "host")?;
+                self.check_net_target_scope(host)?;
                 Ok(serde_json::to_value(netutil::dns_lookup(host)?)?)
             }
             other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
@@ -865,4 +914,149 @@ fn _read_trait_marker<R: Read>() {}
 #[allow(dead_code)]
 pub(crate) fn expose_secret(secret: &SecretString) -> &str {
     secret.expose_secret()
+}
+
+/// Platform default location of `vault-registry.json`, mirroring
+/// `VaultRegistry::default_xdg()`.
+fn default_vault_registry_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        Some(config_dir.join("pylora").join("vault-registry.json"))
+    }
+    #[cfg(windows)]
+    {
+        let app_data = std::env::var_os("APPDATA")?;
+        Some(
+            PathBuf::from(app_data)
+                .join("pylora")
+                .join("vault-registry.json"),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Verify an opened [`VaultRepository`] against the per-user [`VaultRegistry`]
+/// so MCP never silently opens an encrypted vault downgraded to plaintext or
+/// a vault whose pinned manifest signer was tampered with or stripped.
+fn verify_mcp_vault_registry(
+    vault_root: &Path,
+    repository: &VaultRepository,
+) -> Result<(), McpError> {
+    verify_mcp_vault_registry_at(
+        vault_root,
+        repository,
+        default_vault_registry_path().as_deref(),
+    )
+}
+
+/// Load the per-user vault registry fail-closed: a missing file yields an empty
+/// registry (or `Ok(None)` when no config directory exists), while any corrupt,
+/// symlinked, or inaccessible registry (`EACCES`, `ENOTDIR`, etc.) is a hard error.
+pub(crate) fn load_mcp_vault_registry_at(
+    registry_path: Option<&Path>,
+) -> Result<Option<VaultRegistry>, McpError> {
+    let Some(registry_path) = registry_path else {
+        return Ok(None);
+    };
+    match VaultRegistry::load(registry_path) {
+        Ok(registry) => Ok(Some(registry)),
+        Err(error) => {
+            if matches!(
+                registry_path.symlink_metadata(),
+                Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                Ok(Some(VaultRegistry::new(registry_path)))
+            } else {
+                Err(McpError::Vault(error))
+            }
+        }
+    }
+}
+
+pub(crate) fn load_mcp_vault_registry() -> Result<Option<VaultRegistry>, McpError> {
+    load_mcp_vault_registry_at(default_vault_registry_path().as_deref())
+}
+
+fn verify_mcp_vault_registry_at(
+    vault_root: &Path,
+    repository: &VaultRepository,
+    registry_path: Option<&Path>,
+) -> Result<(), McpError> {
+    let Some(mut registry) = load_mcp_vault_registry_at(registry_path)? else {
+        return Ok(());
+    };
+    let manifest = repository.manifest();
+    registry.verify_or_register(vault_root, manifest.vault_id, manifest.encrypted)?;
+    if let Some(expected_signer) = registry
+        .pin_for(vault_root)
+        .and_then(|pin| pin.pinned_manifest_signer.as_deref())
+    {
+        repository.verify_manifest_signature_with_pin(Some(expected_signer))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use pylora_vault::crypto::Argon2Params;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mcp_registry_rejects_stripped_encrypted_to_plaintext_downgrade() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "pylora-mcp-downgrade-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault_root = base.join("vault");
+        let registry_path = base.join("vault-registry.json");
+
+        let pass = SecretString::from("strong-passphrase".to_owned());
+        let (repo, _vmk) = VaultRepository::init_encrypted_password(
+            &vault_root,
+            "Prod Team",
+            &pass,
+            Argon2Params::default(),
+        )
+        .expect("init encrypted vault");
+        verify_mcp_vault_registry_at(&vault_root, &repo, Some(&registry_path))
+            .expect("initial registration succeeds");
+
+        // Attacker strips vault.key.json and rewrites vault.json with encrypted: false.
+        let _ = std::fs::remove_file(vault_root.join("vault.key.json"));
+        let mut downgraded = repo.manifest().clone();
+        downgraded.encrypted = false;
+        std::fs::write(
+            vault_root.join("vault.json"),
+            serde_json::to_vec_pretty(&downgraded).expect("serialize downgraded manifest"),
+        )
+        .expect("write downgraded manifest");
+
+        let reopened = VaultRepository::open(&vault_root).expect("disk open passes without .enc");
+        let err = verify_mcp_vault_registry_at(&vault_root, &reopened, Some(&registry_path))
+            .expect_err("registry pin must block encrypted-to-plaintext downgrade");
+        assert!(
+            matches!(err, McpError::Vault(VaultError::EncryptionDowngrade)),
+            "expected EncryptionDowngrade, got {err:?}"
+        );
+
+        // Corrupt registry file must fail closed on load (used by both open and vault_list).
+        std::fs::write(&registry_path, b"{not valid json").expect("corrupt registry");
+        let load_err = load_mcp_vault_registry_at(Some(&registry_path))
+            .expect_err("corrupt registry must fail closed");
+        assert!(matches!(load_err, McpError::Vault(_)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

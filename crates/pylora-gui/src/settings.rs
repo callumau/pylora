@@ -54,6 +54,14 @@ fn default_update_delay_hours() -> u32 {
     24
 }
 
+fn default_ssh_keepalive_interval_secs() -> u16 {
+    30
+}
+
+fn default_keepalive_max_idle_mins() -> u32 {
+    60
+}
+
 /// How a vault is kept in sync with its Git remote.
 ///
 /// The type now lives in `pylora-core` ([`pylora_core::GitSyncMode`]) and
@@ -213,6 +221,15 @@ pub struct AppSettings {
     /// Clamped to `0..=1440` when patched over IPC.
     #[serde(default = "default_auto_lock_mins")]
     pub auto_lock_mins: u32,
+    /// Default SSH transport keep-alive interval in seconds (`0` disables).
+    #[serde(default = "default_ssh_keepalive_interval_secs")]
+    pub ssh_keepalive_interval_secs: u16,
+    /// Whether PTY anti-idle NUL keep-alive is enabled by default.
+    #[serde(default)]
+    pub pty_anti_idle_enabled: bool,
+    /// Default idle cap in minutes after which anti-idle bytes pause (`0` = no cap).
+    #[serde(default = "default_keepalive_max_idle_mins")]
+    pub keepalive_max_idle_mins: u32,
     /// UI language code (defaults to `en`).
     #[serde(default = "default_locale")]
     pub locale: String,
@@ -244,6 +261,9 @@ impl Default for AppSettings {
             git_sync_mode: GitSyncMode::default(),
             git_auto_pull_mins: default_git_auto_pull_mins(),
             auto_lock_mins: default_auto_lock_mins(),
+            ssh_keepalive_interval_secs: default_ssh_keepalive_interval_secs(),
+            pty_anti_idle_enabled: false,
+            keepalive_max_idle_mins: default_keepalive_max_idle_mins(),
             locale: default_locale(),
             auto_check_updates: default_auto_check_updates(),
             notify_update_failures: default_notify_update_failures(),
@@ -473,6 +493,9 @@ mod tests {
             git_sync_mode: GitSyncMode::Manual,
             git_auto_pull_mins: 15,
             auto_lock_mins: 30,
+            ssh_keepalive_interval_secs: 45,
+            pty_anti_idle_enabled: true,
+            keepalive_max_idle_mins: 90,
             locale: "fr".to_owned(),
             auto_check_updates: false,
             notify_update_failures: false,
@@ -558,6 +581,9 @@ mod tests {
         assert_eq!(settings.git_sync_mode, GitSyncMode::Instant);
         assert_eq!(settings.git_auto_pull_mins, 5);
         assert_eq!(settings.auto_lock_mins, 15);
+        assert_eq!(settings.ssh_keepalive_interval_secs, 30);
+        assert!(!settings.pty_anti_idle_enabled);
+        assert_eq!(settings.keepalive_max_idle_mins, 60);
         assert_eq!(settings.locale, "en");
         assert!(settings.notify_update_failures);
         assert_eq!(settings.update_delay_hours, 24);

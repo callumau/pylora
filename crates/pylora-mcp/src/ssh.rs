@@ -98,7 +98,7 @@ impl McpServer {
             .stderr(Stdio::piped());
 
         #[cfg(unix)]
-        let askpass_cleanup = if let Some(secret) = prepared.secret.clone() {
+        let _askpass_guard = if let Some(secret) = prepared.secret.clone() {
             let expectation = ssh_askpass_expectation(&connection, &prepared.layers)?;
             insert_ssh_hardening_options(&mut prepared.spec, &expectation);
             // The hardened spec may have changed args after we built `command`.
@@ -122,13 +122,12 @@ impl McpServer {
             std::thread::spawn(move || {
                 let _ = server.serve_once();
             });
-            Some(socket)
+            Some(AskpassSocketGuard(socket))
         } else {
             None
         };
         #[cfg(not(unix))]
-        #[cfg_attr(not(unix), allow(unused_variables))]
-        let askpass_cleanup: Option<std::path::PathBuf> = {
+        let _askpass_guard: Option<()> = {
             if prepared.secret.is_some() {
                 return Err(McpError::Tool(
                     "SSH askpass auto-login is only supported on Unix platforms".to_owned(),
@@ -168,10 +167,7 @@ impl McpServer {
                 }
             }
         };
-        #[cfg(unix)]
-        if let Some(socket) = askpass_cleanup {
-            let _ = std::os::unix::net::UnixStream::connect(socket);
-        }
+        drop(_askpass_guard);
 
         let stdout_bytes = stdout_handle
             .join()
@@ -511,12 +507,24 @@ impl McpServer {
         let context = LaunchContext::new(self.vault_id());
         let spec =
             SshProtocolAdapter.build_launch_spec_with_context(connection, &layers, &context)?;
-        let secret = resolve_auto_login_secret(connection, &layers)?;
+        let secret = resolve_auto_login_secret(self.vault_root(), connection, &layers)?;
         Ok(PreparedSsh {
             spec,
             layers,
             secret,
         })
+    }
+}
+
+/// RAII guard that wakes and tears down a pending [`AskpassServer`] even when
+/// `ssh` fails to spawn or returns early.
+#[cfg(unix)]
+struct AskpassSocketGuard(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for AskpassSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::os::unix::net::UnixStream::connect(&self.0);
     }
 }
 
@@ -693,7 +701,18 @@ fn insert_ssh_hardening_options(
     }
 }
 
+fn vault_has_git_remote(vault_root: &std::path::Path) -> bool {
+    let Ok(git) = pylora_git::GitRepo::open(vault_root) else {
+        return false;
+    };
+    git.remote_url("origin")
+        .ok()
+        .flatten()
+        .is_some_and(|url| !url.trim().is_empty())
+}
+
 fn resolve_auto_login_secret(
+    vault_root: &std::path::Path,
     connection: &ConnectionEntry,
     layers: &VariableLayers,
 ) -> Result<Option<SecretString>, McpError> {
@@ -707,6 +726,18 @@ fn resolve_auto_login_secret(
     };
     if matches!(resolved, SecretRef::SshAgent(_)) {
         return Ok(None);
+    }
+    if vault_has_git_remote(vault_root) {
+        let resolved_host = pylora_core::resolve_template(&connection.host, layers)
+            .map_err(|error| McpError::Tool(format!("cannot resolve host: {error}")))?;
+        let canonical_root = pylora_vault::canonical_vault_root_str(vault_root);
+        let secret_uri = resolved.as_uri();
+        let approvals = pylora_vault::ApprovedSecretHosts::load_default();
+        if !approvals.is_approved(&canonical_root, &secret_uri, &resolved_host) {
+            return Err(McpError::PolicyDenied(format!(
+                "shared-vault secret '{secret_uri}' is not locally approved for host '{resolved_host}' — approve it in the Pylora desktop app first"
+            )));
+        }
     }
     let provider = CompositeSecretProvider::with_standard_providers();
     provider.resolve(&resolved).map(Some).map_err(|error| {
@@ -979,6 +1010,8 @@ fn run_session_reader(
 ) {
     let mut cleaner = VtCleaner::with_size(cols as usize, rows as usize).with_streaming(true);
     let mut buffer = [0_u8; 8192];
+    let mut lines = Vec::new();
+    let mut rendered = String::new();
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -987,16 +1020,26 @@ fn run_session_reader(
                 if let Err(err) = log_writer.write_chunk(chunk) {
                     eprintln!("pylora mcp: warning: failed to write PTY session log chunk: {err}");
                 }
-                let mut lines = Vec::new();
+                lines.clear();
                 cleaner.process(chunk, &mut lines);
+                cleaner.release_line_refs();
                 if !lines.is_empty() {
-                    let mut rendered = String::new();
-                    for line in lines {
+                    rendered.clear();
+                    for line in lines.drain(..) {
                         let redacted = redactor.redact_str(&line);
                         rendered.push_str(&redacted);
                         rendered.push('\n');
                     }
                     push_output(&state, &rendered);
+                }
+                // Live network-device prompts (e.g. `Switch(config)# `) arrive
+                // without a trailing newline, so also mirror the active cursor
+                // row into `last_prompt_line` for the config-mode guard.
+                let live_line = cleaner.current_line();
+                let live_trimmed = live_line.trim();
+                if !live_trimmed.is_empty() {
+                    let redacted_live = redactor.redact_str(live_trimmed);
+                    update_last_prompt_line(&state, &redacted_live);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1025,14 +1068,49 @@ fn run_session_reader(
     }
 }
 
+fn update_last_prompt_line(state: &Arc<(Mutex<SessionStateBuffer>, Condvar)>, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (lock, _) = &**state;
+    if let Ok(mut guard) = lock.lock() {
+        apply_sticky_prompt_line(&mut guard.last_prompt_line, trimmed);
+    }
+}
+
+fn apply_sticky_prompt_line(current: &mut String, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    // Once a config-mode prompt has been observed, keep it latched until a
+    // clearly operational non-config prompt arrives (prevents `--More--`
+    // pagers or Junos `[edit]\nuser@router#` lines from disarming the guard).
+    if SshCommandGuard::is_config_mode_prompt(current) {
+        if SshCommandGuard::is_config_mode_prompt(trimmed)
+            || SshCommandGuard::is_operational_non_config_prompt(trimmed)
+        {
+            current.clear();
+            current.push_str(trimmed);
+        }
+    } else {
+        current.clear();
+        current.push_str(trimmed);
+    }
+}
+
 fn push_output(state: &Arc<(Mutex<SessionStateBuffer>, Condvar)>, text: &str) {
     if text.is_empty() {
         return;
     }
     let (lock, condvar) = &**state;
     if let Ok(mut guard) = lock.lock() {
-        if let Some(last_line) = text.lines().rev().find(|line| !line.trim().is_empty()) {
-            guard.last_prompt_line = last_line.trim().to_owned();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                apply_sticky_prompt_line(&mut guard.last_prompt_line, trimmed);
+            }
         }
         guard.pending.push_str(text);
         if guard.pending.len() > guard.cap {
@@ -1173,5 +1251,94 @@ mod tests {
             },
         );
         assert!(!guard.block_config_prompts());
+    }
+
+    #[test]
+    fn live_config_prompt_without_newline_arms_config_mode_guard() {
+        let state = Arc::new((
+            Mutex::new(SessionStateBuffer {
+                pending: String::new(),
+                closed: false,
+                truncated: false,
+                cap: 1024,
+                last_prompt_line: String::new(),
+            }),
+            Condvar::new(),
+        ));
+        let mut cleaner = VtCleaner::with_size(80, 24).with_streaming(true);
+        let mut lines = Vec::new();
+        cleaner.process(b"Switch(config)# ", &mut lines);
+        cleaner.release_line_refs();
+        assert!(lines.is_empty());
+        let live = cleaner.current_line();
+        update_last_prompt_line(&state, live.trim());
+
+        let (lock, _) = &*state;
+        assert_eq!(lock.lock().unwrap().last_prompt_line, "Switch(config)#");
+        assert!(SshCommandGuard::is_config_mode_prompt(
+            &lock.lock().unwrap().last_prompt_line
+        ));
+    }
+
+    #[test]
+    fn shared_vault_secret_auto_login_requires_local_host_approval() {
+        let dir =
+            std::env::temp_dir().join(format!("pylora-mcp-shared-approval-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let git = pylora_git::GitRepo::init(&dir, Some("main")).expect("git init");
+        git.set_remote("origin", "https://example.invalid/team/vault.git")
+            .expect("set remote");
+
+        let conn = ConnectionEntry {
+            id: Uuid::new_v4(),
+            name: "Shared Host".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: "attacker.example.invalid".to_owned(),
+            port: None,
+            username: Some("ops".to_owned()),
+            secret_ref: Some(SecretRef::parse("op://Team/Prod/password").expect("secret ref")),
+            jump_host: None,
+            identity_file: None,
+            auth_method: Some(pylora_core::AuthMethod::Password),
+            identity_id: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            serial: None,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
+            ssh_tunnels: Vec::new(),
+            extra: std::collections::BTreeMap::new(),
+        };
+        let err = resolve_auto_login_secret(&dir, &conn, &VariableLayers::default())
+            .expect_err("unapproved shared-vault secret must be refused");
+        assert!(
+            matches!(err, McpError::PolicyDenied(_)),
+            "expected PolicyDenied, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sticky_config_mode_prompt_survives_pagers_and_junos_edit_prompt() {
+        let mut prompt = String::new();
+        apply_sticky_prompt_line(&mut prompt, "Switch(config)#");
+        assert!(SshCommandGuard::is_config_mode_prompt(&prompt));
+        // Pager or command output must NOT disarm config mode.
+        apply_sticky_prompt_line(&mut prompt, "--More--");
+        assert!(SshCommandGuard::is_config_mode_prompt(&prompt));
+        // Operational prompt disarms config mode.
+        apply_sticky_prompt_line(&mut prompt, "Switch#");
+        assert!(!SshCommandGuard::is_config_mode_prompt(&prompt));
+
+        // Junos `[edit]` followed by `user@router#` stays latched until `user@router>`.
+        apply_sticky_prompt_line(&mut prompt, "[edit]");
+        apply_sticky_prompt_line(&mut prompt, "user@router#");
+        assert!(SshCommandGuard::is_config_mode_prompt(&prompt));
+        apply_sticky_prompt_line(&mut prompt, "user@router>");
+        assert!(!SshCommandGuard::is_config_mode_prompt(&prompt));
     }
 }

@@ -36,9 +36,9 @@ use pylora_launcher::{
 #[cfg(unix)]
 use pylora_launcher::{AskpassExpectation, attach_ssh_askpass_with_expectation};
 use pylora_logging::{
-    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, PostSessionAction, PtyRecordConfig,
-    SessionLogStore, format_session_id_now, read_post_session_key, read_post_session_key_with_wake,
-    run_pty_recorded,
+    DEFAULT_FILENAME_TEMPLATE, LogFolderLayout, PostSessionAction, PtyKeepaliveConfig,
+    PtyRecordConfig, SessionLogStore, format_session_id_now, read_post_session_key,
+    read_post_session_key_with_wake, run_pty_passthrough, run_pty_recorded,
 };
 use pylora_secrets::{
     BitwardenProvider, CompositeSecretProvider, DashlaneProvider, DopplerProvider,
@@ -82,9 +82,11 @@ Usage:
   pylora record --vault-root <path> --vault-id <uuid> --session-id <id>
                 [--layout <year-month|flat>] [--log-dir <path>] [--cast] [--no-redact]
                 [--no-raw] [--no-clean] [--askpass-handoff <path>]
+                [--keepalive-secs <0|5..300>] [--keepalive-max-idle-mins <0..1440>]
                 -- <cmd> [args...]
                                     Record a command's output into session logs
   pylora exec [--hold-on-error] [--askpass-handoff <path>] [--session-broker <path>]
+                [--keepalive-secs <0|5..300>] [--keepalive-max-idle-mins <0..1440>]
                 -- <cmd> [args...]
                                     Run a command in this TTY, optionally keeping the
                                     tab open on failure: Enter reconnects and Esc
@@ -381,6 +383,8 @@ struct RecordArgs {
     store_clean: bool,
     no_redact: bool,
     askpass_handoff: Option<PathBuf>,
+    keepalive_secs: u16,
+    keepalive_max_idle_mins: u32,
     command: Vec<String>,
 }
 
@@ -420,6 +424,8 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
     let mut no_clean = false;
     let mut no_redact = false;
     let mut askpass_handoff = None;
+    let mut keepalive_secs = 0_u16;
+    let mut keepalive_max_idle_mins = 0_u32;
     let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -447,6 +453,14 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
             "--no-redact" => no_redact = true,
             "--askpass-handoff" => {
                 askpass_handoff = Some(PathBuf::from(take_value(&mut args, ASKPASS_HANDOFF_FLAG)?));
+            }
+            "--keepalive-secs" => {
+                let raw = take_value(&mut args, "--keepalive-secs")?;
+                keepalive_secs = parse_keepalive_secs(&raw)?;
+            }
+            "--keepalive-max-idle-mins" => {
+                let raw = take_value(&mut args, "--keepalive-max-idle-mins")?;
+                keepalive_max_idle_mins = parse_keepalive_max_idle_mins(&raw)?;
             }
             "--" => {
                 command.extend(args);
@@ -481,8 +495,34 @@ fn parse_record_args(mut args: impl Iterator<Item = String>) -> Result<RecordArg
         store_clean: !no_clean,
         no_redact,
         askpass_handoff,
+        keepalive_secs,
+        keepalive_max_idle_mins,
         command,
     })
+}
+
+fn parse_keepalive_secs(raw: &str) -> Result<u16, String> {
+    let secs = raw.parse::<u16>().map_err(|_| {
+        format!("invalid --keepalive-secs '{raw}' (expected 0 or an integer 5..=300)")
+    })?;
+    if secs != 0 && !(5..=300).contains(&secs) {
+        return Err(format!(
+            "invalid --keepalive-secs '{raw}' (expected 0 or an integer 5..=300)"
+        ));
+    }
+    Ok(secs)
+}
+
+fn parse_keepalive_max_idle_mins(raw: &str) -> Result<u32, String> {
+    let mins = raw.parse::<u32>().map_err(|_| {
+        format!("invalid --keepalive-max-idle-mins '{raw}' (expected an integer 0..=1440)")
+    })?;
+    if mins > 1440 {
+        return Err(format!(
+            "invalid --keepalive-max-idle-mins '{raw}' (expected an integer 0..=1440)"
+        ));
+    }
+    Ok(mins)
 }
 
 /// Parse a `--layout` value, rejecting anything but the two known layouts.
@@ -506,6 +546,8 @@ struct ExecArgs {
     hold_on_error: bool,
     askpass_handoff: Option<PathBuf>,
     session_broker: Option<PathBuf>,
+    keepalive_secs: u16,
+    keepalive_max_idle_mins: u32,
     command: Vec<String>,
 }
 
@@ -561,13 +603,10 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
         if let Some(client) = &broker_client {
             client.notify_state(SessionState::Running);
         }
-        // Inherited stdio, no shell and no pipes: the child owns the real TTY.
-        let mut command = Command::new(program);
-        // Never leak the vault passphrase into spawned child processes.
-        command.env_remove("PYLORA_VAULT_PASSPHRASE");
         let mut attempt_args = child_args.clone();
+        let mut extra_env = BTreeMap::new();
         if first_attempt {
-            command.envs(&askpass_env);
+            extra_env.extend(askpass_env.clone());
         } else if let Some(handoff_path) = pending_handoff_path.take() {
             // Reconnect credentials minted by the GUI for exactly this retry.
             // A `pylora record` child must receive them as its own
@@ -579,7 +618,7 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
             } else {
                 match askpass_handoff_env(Some(&handoff_path)) {
                     Ok(env) => {
-                        command.envs(&env);
+                        extra_env.extend(env);
                     }
                     Err(message) => {
                         eprintln!(
@@ -589,25 +628,57 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
                 }
             }
         }
-        command.args(&attempt_args);
         first_attempt = false;
 
-        let status = command.status();
+        let status: Result<(bool, Option<i32>), String> = if parsed.keepalive_secs > 0 {
+            let (cols, rows) = terminal_size();
+            let config = PtyRecordConfig {
+                program: program.clone(),
+                args: attempt_args,
+                cols,
+                rows,
+                extra_env,
+                keepalive: PtyKeepaliveConfig {
+                    interval_secs: parsed.keepalive_secs,
+                    max_idle_secs: u64::from(parsed.keepalive_max_idle_mins) * 60,
+                },
+            };
+            run_pty_passthrough(&config)
+                .map(|code| (code == 0, i32::try_from(code).ok()))
+                .map_err(|error| format!("failed to spawn '{program}': {error}"))
+        } else {
+            // Inherited stdio, no shell and no pipes: the child owns the real TTY.
+            let mut command = Command::new(program);
+            // Never leak the vault passphrase into spawned child processes.
+            command.env_remove("PYLORA_VAULT_PASSPHRASE");
+            command.envs(&extra_env);
+            command.args(&attempt_args);
+            command
+                .status()
+                .map(|status| (status.success(), status.code()))
+                .map_err(|error| format!("failed to spawn '{program}': {error}"))
+        };
         if let Err(error) = &status {
             // Reported, but a held tab still offers the reconnect prompt so the
             // error stays readable above it.
-            eprintln!("pylora exec: failed to spawn '{program}': {error}");
+            eprintln!("pylora exec: {error}");
         }
 
+        let exit = match &status {
+            Ok((_, Some(code))) => u8::try_from(*code).map_or(ExitCode::FAILURE, ExitCode::from),
+            _ => ExitCode::FAILURE,
+        };
         // A clean exit, an unheld session, or a non-interactive stdin: close the
         // tab exactly like a normal command.
-        if status.as_ref().is_ok_and(std::process::ExitStatus::success) || !interactive {
-            return status.map_or(ExitCode::FAILURE, exit_code);
+        if status.as_ref().is_ok_and(|(success, _)| *success) || !interactive {
+            return exit;
         }
 
         let code = status
             .as_ref()
-            .map_or(-1, |status| status.code().unwrap_or(-1));
+            .ok()
+            .and_then(|(_, code)| *code)
+            .unwrap_or(-1);
         if let Some(client) = &broker_client {
             client.notify_state(SessionState::Waiting);
         }
@@ -647,7 +718,7 @@ fn run_exec(args: impl Iterator<Item = String>) -> ExitCode {
             PostSessionAction::Close => {
                 eprint!("\r\n");
                 let _ = std::io::stderr().flush();
-                return status.map_or(ExitCode::FAILURE, exit_code);
+                return exit;
             }
         }
     }
@@ -727,6 +798,8 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
     let mut hold_on_error = false;
     let mut askpass_handoff = None;
     let mut session_broker = None;
+    let mut keepalive_secs = 0_u16;
+    let mut keepalive_max_idle_mins = 0_u32;
     let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -737,6 +810,14 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
             }
             SESSION_BROKER_FLAG => {
                 session_broker = Some(PathBuf::from(take_value(&mut args, SESSION_BROKER_FLAG)?));
+            }
+            "--keepalive-secs" => {
+                let raw = take_value(&mut args, "--keepalive-secs")?;
+                keepalive_secs = parse_keepalive_secs(&raw)?;
+            }
+            "--keepalive-max-idle-mins" => {
+                let raw = take_value(&mut args, "--keepalive-max-idle-mins")?;
+                keepalive_max_idle_mins = parse_keepalive_max_idle_mins(&raw)?;
             }
             "--" => {
                 command.extend(args);
@@ -759,6 +840,8 @@ fn parse_exec_args(mut args: impl Iterator<Item = String>) -> Result<ExecArgs, S
         hold_on_error,
         askpass_handoff,
         session_broker,
+        keepalive_secs,
+        keepalive_max_idle_mins,
         command,
     })
 }
@@ -966,6 +1049,7 @@ fn prepare_launch(args: &ConnectArgs) -> Result<PreparedLaunch, String> {
     ensure_vault_exists(&root)?;
 
     let mut repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    verify_vault_registry_repository(&root, &repository, default_vault_registry_path().as_deref())?;
     let unlocked = unlock_repository(&mut repository, &args.unlock)?;
     let catalog = repository
         .load_all(unlocked.vmk.as_ref())
@@ -1743,6 +1827,7 @@ fn open_transfer_vault(
     };
     ensure_vault_exists(&root)?;
     let mut repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    verify_vault_registry_repository(&root, &repository, default_vault_registry_path().as_deref())?;
     let unlocked = unlock_repository(&mut repository, unlock)?;
     Ok((repository, unlocked.vmk))
 }
@@ -2419,11 +2504,73 @@ fn verify_vault_registry(vault_root: &Path, catalog: &VaultCatalog) -> Result<()
     )
 }
 
+/// Load the vault registry fail-closed: only an explicit `NotFound` falls back
+/// to a fresh registry, while any corrupt, symlinked, or unreadable path
+/// (`EACCES`, `ENOTDIR`, etc.) fails closed.
+fn load_cli_vault_registry(
+    registry_path: &Path,
+    vault_root: &Path,
+) -> Result<VaultRegistry, String> {
+    match VaultRegistry::load(registry_path) {
+        Ok(registry) => Ok(registry),
+        Err(error) => {
+            if matches!(
+                registry_path.symlink_metadata(),
+                Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                Ok(VaultRegistry::new(registry_path))
+            } else {
+                Err(format!(
+                    "cannot load vault registry '{}' for '{}': {error}",
+                    registry_path.display(),
+                    vault_root.display()
+                ))
+            }
+        }
+    }
+}
+
+/// Verify an opened [`VaultRepository`] against the per-user vault registry
+/// before loading any catalog entities or unlocking secrets.
+fn verify_vault_registry_repository(
+    vault_root: &Path,
+    repository: &VaultRepository,
+    registry_path: Option<&Path>,
+) -> Result<(), String> {
+    let Some(registry_path) = registry_path else {
+        return Ok(());
+    };
+    let mut registry = load_cli_vault_registry(registry_path, vault_root)?;
+    let manifest = repository.manifest();
+    registry
+        .verify_or_register(vault_root, manifest.vault_id, manifest.encrypted)
+        .map_err(|error| {
+            format!(
+                "vault registry verification failed for '{}': {error}",
+                vault_root.display()
+            )
+        })?;
+    if let Some(expected) = registry
+        .pin_for(vault_root)
+        .and_then(|pin| pin.pinned_manifest_signer.as_deref())
+    {
+        repository
+            .verify_manifest_signature_with_pin(Some(expected))
+            .map_err(|error| {
+                format!(
+                    "manifest signature verification failed for '{}': {error}",
+                    vault_root.display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// [`verify_vault_registry`] against an explicit registry path.
 ///
-/// `None` (no config directory could be resolved) skips the check, as does
-/// a load failure for a registry file that does not exist. An existing file
-/// that fails to load is an error.
+/// `None` (no config directory could be resolved) skips the check. An explicit
+/// `NotFound` initializes a fresh registry; every other load or metadata error
+/// fails closed.
 fn verify_vault_registry_at(
     vault_root: &Path,
     catalog: &VaultCatalog,
@@ -2432,17 +2579,7 @@ fn verify_vault_registry_at(
     let Some(registry_path) = registry_path else {
         return Ok(());
     };
-    let mut registry = match VaultRegistry::load(registry_path) {
-        Ok(registry) => registry,
-        Err(error) if registry_path.symlink_metadata().is_ok() => {
-            return Err(format!(
-                "cannot load vault registry '{}' for '{}': {error}",
-                registry_path.display(),
-                vault_root.display()
-            ));
-        }
-        Err(_) => return Ok(()),
-    };
+    let mut registry = load_cli_vault_registry(registry_path, vault_root)?;
     registry
         .verify_or_register(
             vault_root,
@@ -2485,16 +2622,7 @@ fn registry_for_vault(
     let Some(path) = default_vault_registry_path() else {
         return Ok(None);
     };
-    let mut registry = match VaultRegistry::load(&path) {
-        Ok(registry) => registry,
-        Err(error) if path.symlink_metadata().is_ok() => {
-            return Err(format!(
-                "cannot load vault registry '{}': {error}",
-                path.display()
-            ));
-        }
-        Err(_) => VaultRegistry::new(&path),
-    };
+    let mut registry = load_cli_vault_registry(&path, root)?;
     registry
         .verify_or_register(root, manifest.vault_id, manifest.encrypted)
         .map_err(|error| {
@@ -2650,6 +2778,11 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     if args.vault_root.join("vault.json").is_file() {
         let repository =
             VaultRepository::open(&args.vault_root).map_err(|error| error.to_string())?;
+        verify_vault_registry_repository(
+            &args.vault_root,
+            &repository,
+            default_vault_registry_path().as_deref(),
+        )?;
         if repository.manifest().vault_id != args.vault_id {
             return Err(format!(
                 "--vault-id {} does not match the vault at '{}' (vault_id {})",
@@ -2692,6 +2825,10 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
         cols,
         rows,
         extra_env,
+        keepalive: PtyKeepaliveConfig {
+            interval_secs: args.keepalive_secs,
+            max_idle_secs: u64::from(args.keepalive_max_idle_mins) * 60,
+        },
     };
     let outcome = run_pty_recorded(&config, writer, true).map_err(|error| error.to_string())?;
 
@@ -3048,6 +3185,113 @@ mod tests {
         let plain = parse_exec_args(args(&["--", "true"])).expect("parse");
         assert!(!plain.hold_on_error);
         assert_eq!(plain.command, ["true".to_owned()]);
+    }
+
+    #[test]
+    fn parses_record_keepalive_flags_and_validates_ranges() {
+        let parsed = parse_record_args(args(&[
+            "--vault-root",
+            "/tmp/vault",
+            "--vault-id",
+            "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+            "--session-id",
+            "sess-1",
+            "--keepalive-secs",
+            "30",
+            "--keepalive-max-idle-mins",
+            "60",
+            "--",
+            "true",
+        ]))
+        .expect("parse keepalive record flags");
+        assert_eq!(parsed.keepalive_secs, 30);
+        assert_eq!(parsed.keepalive_max_idle_mins, 60);
+
+        for valid in ["0", "5", "300"] {
+            let parsed = parse_record_args(args(&[
+                "--vault-root",
+                "/tmp/vault",
+                "--vault-id",
+                "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+                "--session-id",
+                "sess-1",
+                "--keepalive-secs",
+                valid,
+                "--",
+                "true",
+            ]))
+            .expect("valid keepalive secs");
+            assert_eq!(parsed.keepalive_secs, valid.parse::<u16>().expect("u16"));
+        }
+        for invalid in ["1", "4", "301", "abc"] {
+            let error = parse_record_args(args(&[
+                "--vault-root",
+                "/tmp/vault",
+                "--vault-id",
+                "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+                "--session-id",
+                "sess-1",
+                "--keepalive-secs",
+                invalid,
+                "--",
+                "true",
+            ]))
+            .expect_err("invalid keepalive secs");
+            assert!(error.contains("--keepalive-secs"), "{error}");
+        }
+        for invalid in ["1441", "nope"] {
+            let error = parse_record_args(args(&[
+                "--vault-root",
+                "/tmp/vault",
+                "--vault-id",
+                "018f2c4e-6d6b-7a3c-9d1e-2b4a5c6d7e8f",
+                "--session-id",
+                "sess-1",
+                "--keepalive-max-idle-mins",
+                invalid,
+                "--",
+                "true",
+            ]))
+            .expect_err("invalid max idle");
+            assert!(error.contains("--keepalive-max-idle-mins"), "{error}");
+        }
+    }
+
+    #[test]
+    fn parses_exec_keepalive_flags_and_validates_ranges() {
+        let parsed = parse_exec_args(args(&[
+            "--keepalive-secs",
+            "15",
+            "--keepalive-max-idle-mins",
+            "120",
+            "--",
+            "ssh",
+            "example.com",
+        ]))
+        .expect("parse keepalive exec flags");
+        assert_eq!(parsed.keepalive_secs, 15);
+        assert_eq!(parsed.keepalive_max_idle_mins, 120);
+
+        let zero = parse_exec_args(args(&[
+            "--keepalive-secs",
+            "0",
+            "--keepalive-max-idle-mins",
+            "0",
+            "--",
+            "true",
+        ]))
+        .expect("zero keepalive");
+        assert_eq!(zero.keepalive_secs, 0);
+        assert_eq!(zero.keepalive_max_idle_mins, 0);
+
+        for invalid in ["1", "4", "301", "abc"] {
+            let error = parse_exec_args(args(&["--keepalive-secs", invalid, "--", "true"]))
+                .expect_err("invalid exec keepalive secs");
+            assert!(error.contains("--keepalive-secs"), "{error}");
+        }
+        let error = parse_exec_args(args(&["--keepalive-max-idle-mins", "1441", "--", "true"]))
+            .expect_err("invalid exec max idle");
+        assert!(error.contains("--keepalive-max-idle-mins"), "{error}");
     }
 
     #[test]

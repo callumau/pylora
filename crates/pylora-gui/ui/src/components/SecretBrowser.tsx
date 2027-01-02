@@ -287,7 +287,7 @@ export default function SecretBrowser({
               <button
                 type="button"
                 onClick={() => void load(scheme)}
-                aria-label="Refresh secret catalog"
+                aria-label="Refresh secret catalogue"
                 title="Refresh"
                 className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
@@ -377,7 +377,7 @@ export default function SecretBrowser({
             {loading && items.length === 0 ? (
               <div className="flex items-center justify-center gap-2 px-3 py-8 text-[11.5px] text-[var(--text-muted)]">
                 <Loader2 size={13} className="animate-spin text-[var(--accent)]" />
-                Reading the {scheme} catalog…
+                Reading the {scheme} catalogue…
               </div>
             ) : filtered.length > 0 ? (
               filtered.map((item, index) => {

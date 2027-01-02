@@ -2,9 +2,10 @@
 //!
 //! Five steps that explain what Pylora is: Git-backed post-quantum vaults,
 //! local overlays with zero plaintext secrets, `~/.ssh/config` discovery and
-//! cipher probing, external terminal / native client handoff, and live session
-//! logging. Only presentation data and a tiny navigation state machine live
-//! here so both are testable without GPUI, a window, or a display.
+//! cipher probing, external terminal / native client handoff plus the optional
+//! built-in AI-assisted terminal, and live session logging. Only presentation
+//! data and a tiny navigation state machine live here so both are testable
+//! without a window or display.
 
 /// One step of the guided tour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,9 +44,10 @@ pub const STEPS: [TourStep; 5] = [
     TourStep {
         title: "External Terminal & Native Client Handoff",
         description: "SSH sessions open in your own terminal — Ghostty, WezTerm, Kitty, Alacritty, \
-                      Foot or Windows Terminal — while RDP and VNC go to FreeRDP, mstsc, Windows App, \
-                      Remmina or TigerVNC. Pylora never embeds a terminal emulator: it launches the \
-                      session in the app you already use.",
+                      Foot, Windows Terminal, macOS Terminal, GNOME Terminal or Konsole — while \
+                      RDP, VNC and Serial hand off to FreeRDP, mstsc, Remmina, TigerVNC or your \
+                      serial client. Need guided troubleshooting? Open any local shell or SSH host \
+                      in the optional built-in AI-Assisted Terminal with Autofill and Approve & Run.",
     },
     TourStep {
         title: "Live Session Logging & Git History",

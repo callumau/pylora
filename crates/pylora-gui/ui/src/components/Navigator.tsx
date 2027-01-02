@@ -21,6 +21,7 @@ import {
   Radar,
   Search,
   ShieldCheck,
+  Sparkles,
   Tag,
   Trash2,
   TriangleAlert,
@@ -145,6 +146,7 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
     openBulkSshProbe,
     confirm,
     mainPane,
+    openLocalTerminal,
     openSerialPorts,
     openUtilities,
     openContainers,
@@ -158,6 +160,15 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
   const [draggedFolderId, setDraggedFolderId] = useState<string | null>(null)
   const [dropIntent, setDropIntent] = useState<DropIntent | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const searchDebounceRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (document.activeElement !== inputRef.current) {
@@ -174,7 +185,18 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
 
   const updateSearch = (value: string) => {
     setQuery(value)
-    void run(api.setSearch(value))
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current)
+      searchDebounceRef.current = null
+    }
+    if (value === '') {
+      void run(api.setSearch(''))
+      return
+    }
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null
+      void run(api.setSearch(value))
+    }, 140)
   }
 
   const clearDrag = () => {
@@ -910,6 +932,28 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
           {t('nav.local')}
         </div>
         <div className="space-y-0.5">
+          <button
+            type="button"
+            aria-label="AI Terminal"
+            aria-current={mainPane === 'terminal' ? 'page' : undefined}
+            onClick={openLocalTerminal}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors focus-ring',
+              mainPane === 'terminal'
+                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <Sparkles
+              size={14}
+              className={
+                mainPane === 'terminal'
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--text-muted)]'
+              }
+            />
+            <span className="min-w-0 flex-1 truncate">AI Terminal</span>
+          </button>
           <button
             type="button"
             aria-label={t('nav.serialPorts')}

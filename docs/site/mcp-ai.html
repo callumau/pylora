@@ -42,10 +42,30 @@
 
     <main class="content">
       <p class="eyebrow">Automation &amp; AI</p>
-      <h1>MCP &amp; AI Agent Best Practices</h1>
+      <h1>AI-Assisted Terminal &amp; MCP Best Practices</h1>
       <p class="lead">
-        Pylora includes a local-only Model Context Protocol (MCP) server (<code>pylora mcp</code>) over stdio JSON-RPC so AI assistants like Claude Desktop, Cursor, Antigravity, or Paseo can inspect catalogues, run diagnostics, and triage devices — <strong>without ever seeing your credentials or accidentally mutating production</strong>.
+        Pylora supports AI workflows in two guarded ways: a built-in <strong>AI-Assisted Terminal</strong> powered by <code>pi.dev</code> (or Claude, Codex, Gemini, OpenCode, or local Ollama) with interactive <strong>Autofill</strong> and <strong>Approve &amp; Run</strong> cards, and a local-only <strong>Model Context Protocol (MCP)</strong> server (<code>pylora mcp</code>) for external AI agents. Both share the exact same read-only allowlists, config-mode prompt guard, custom deny list, and secret redactor.
       </p>
+
+      <h2 id="ai-terminal">Integrated AI-Assisted Terminal</h2>
+      <p>
+        Open a local shell from <strong>Local → AI Terminal</strong> in the left sidebar (or Command Palette <span class="kbd">Ctrl</span>+<span class="kbd">K</span>), or right-click any SSH host or network switch — or click the dropdown chevron next to <strong>Launch</strong> — and choose <strong>AI-Assisted Terminal</strong>.
+      </p>
+      <ul>
+        <li><strong>Normal terminal + TUI co-pilot frame:</strong> Type directly in a full interactive PTY (<code>xterm.js</code>) while prompting the AI co-pilot sidebar to diagnose issues, inspect devices, or prepare commands. Live tabs stay mounted when you switch back to Connections or Settings, with toolbar actions for <strong>Copy</strong>, <strong>Clear</strong>, <strong>Font zoom</strong>, <strong>Reconnect</strong> on exited sessions, and <strong>Clear feed</strong>.</li>
+        <li><strong><code>pi.dev</code> first-class + extensible AI CLIs:</strong> Configure your provider in <strong>Settings → AI Terminal</strong>. Pylora invokes <code>pi</code> with <code>--print --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-mcp --no-approve</code> so the AI only proposes structured commands while Pylora owns every PTY write and guardrail check.</li>
+        <li><strong>Read-only exploration by default, approval for changes:</strong> Under the default <strong>Auto Read-Only (Strict)</strong> policy, asking something like <em>"Update system packages safely"</em> or <em>"Diagnose down uplink on Gi0/2"</em> lets the AI run bounded read-only checks first (e.g., OS release or <code>show ip interface brief</code>), then pauses with editable command cards for anything outside the allowlist:
+          <ul>
+            <li><strong>Autofill:</strong> Inserts the command into the terminal prompt without pressing Enter so you can inspect or edit it live.</li>
+            <li><strong>Approve &amp; Run:</strong> Executes the approved command in the terminal immediately.</li>
+            <li><strong>Skip:</strong> Dismisses the suggestion.</li>
+          </ul>
+        </li>
+        <li><strong>Per-host risk policies &amp; network device profiles:</strong> Switch between <code>Suggest Only</code>, <code>Auto Read-Only (Strict)</code>, <code>Auto Read-Only (General)</code>, and opt-in <code>Auto-Approve (High Risk)</code>, and choose a target profile (Auto, Linux, Network Device, Cisco/Arista, Huawei/H3C, Juniper, MikroTik, FortiOS/PAN-OS). Click <strong>Save for host</strong> to persist a per-host override strictly locally in <code>ai-terminal-settings.json</code> (<code>0600</code>, never pushed to Git).</li>
+        <li><strong>Shared guardrails &amp; secret scrubbing:</strong> Every AI suggestion is classified server-side in Rust against your <strong>Settings → MCP Connector</strong> rules (built-in vendor allowlists, live config-mode prompt blocking, and <code>custom_deny_patterns</code> — which hard-block commands in every mode). Terminal scrollback is scrubbed through <code>SecretRedactor</code> before entering any AI prompt.</li>
+      </ul>
+
+      <h2 id="mcp-overview">Local-Only MCP Connector (<code>pylora mcp</code>)</h2>
 
       <div class="callout info">
         <div class="callout-title">Secure by Default</div>
@@ -128,7 +148,7 @@
   }
 }</code></pre>
       <p>
-        Notice that <code>--allow-write</code> is omitted (catalog mutations stay blocked), <code>--ssh-mode network-read-only</code> enforces strict read-only allowlisting, and <code>--allow-tag lab</code> restricts the AI strictly to hosts tagged <code>lab</code>.
+        Notice that <code>--allow-write</code> is omitted (catalogue mutations stay blocked), <code>--ssh-mode network-read-only</code> enforces strict read-only allowlisting, and <code>--allow-tag lab</code> restricts the AI strictly to hosts tagged <code>lab</code>.
       </p>
 
       <h2 id="best-practices">Best Practices to Avoid Issues with AI Agents</h2>
@@ -247,6 +267,8 @@
 
     <aside class="toc" aria-label="On this page">
       <div class="toc-title">On this page</div>
+      <a href="#ai-terminal">Integrated AI Terminal</a>
+      <a href="#mcp-overview">Local MCP Connector</a>
       <a href="#pipeline">Defence-in-Depth Pipeline</a>
       <a href="#setup">Configuring MCP</a>
       <a href="#best-practices">AI Safety Best Practices</a>

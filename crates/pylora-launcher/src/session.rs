@@ -327,6 +327,7 @@ pub struct SessionBroker {
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
     shutdown: Arc<AtomicBool>,
     pending_handshakes: Arc<AtomicUsize>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -382,34 +383,26 @@ impl SessionBroker {
                 "failed to restrict session broker socket permissions: {error}"
             )));
         }
-        listener.set_nonblocking(true).map_err(|error| {
-            let _ = std::fs::remove_dir_all(&dir);
-            CoreError::Adapter(format!(
-                "failed to configure session broker listener: {error}"
-            ))
-        })?;
 
         let sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let pending_handshakes = Arc::new(AtomicUsize::new(0));
-        {
+        let accept_thread = {
             let sessions = Arc::clone(&sessions);
             let shutdown = Arc::clone(&shutdown);
             let pending_handshakes = Arc::clone(&pending_handshakes);
             std::thread::spawn(move || {
+                // Keep the listener blocking so an idle broker causes zero CPU
+                // wakeups; `Drop` sets `shutdown` and connects once to wake
+                // `accept()` cleanly.
                 while !shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            // The listener is non-blocking, and on
-                            // macOS/BSD (unlike Linux) an accepted socket
-                            // inherits `O_NONBLOCK`. Handler threads rely
-                            // on blocking reads with `SO_RCVTIMEO` timeouts,
-                            // so clear the flag before handing the stream
-                            // off; with it set, `read_bounded_line` would
-                            // see `WouldBlock` on an idle socket and the
-                            // handler would spuriously exit and reap the
-                            // session.
+                            if shutdown.load(Ordering::Acquire) {
+                                drop(stream);
+                                break;
+                            }
                             if stream.set_nonblocking(false).is_err() {
                                 continue;
                             }
@@ -428,19 +421,17 @@ impl SessionBroker {
                                 handle_client(stream, sessions, resolver, guard);
                             });
                         }
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            std::thread::sleep(Duration::from_millis(10));
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
                         }
-                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
                     }
                 }
-            });
-        }
+            })
+        };
 
         Ok(Self {
             dir,
@@ -448,6 +439,7 @@ impl SessionBroker {
             sessions,
             shutdown,
             pending_handshakes,
+            accept_thread: Some(accept_thread),
         })
     }
 
@@ -666,6 +658,22 @@ impl SessionBroker {
 impl Drop for SessionBroker {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        // Wake the blocking `accept()` thread immediately (retrying on EINTR)
+        // and join it when woken so the listener fd and thread exit cleanly.
+        let mut woke = false;
+        for _ in 0..3 {
+            match std::os::unix::net::UnixStream::connect(&self.socket_path) {
+                Ok(_) => {
+                    woke = true;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if woke && let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
         // Wipe unconsumed handoff files (which carry capability tokens)
         // before removing the broker directory.
         let handoff_paths: Vec<PathBuf> = {

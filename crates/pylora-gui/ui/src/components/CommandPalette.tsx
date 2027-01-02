@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Zap,
 } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
@@ -45,6 +46,8 @@ export default function CommandPalette({
     run,
     notify,
     launchConnection,
+    openQuickConnect,
+    openLocalTerminal,
     openConnectionEditor,
     openSettings,
     openVaultModal,
@@ -103,6 +106,24 @@ export default function CommandPalette({
     }))
 
     const actionEntries: PaletteEntry[] = [
+      {
+        id: 'action:quick-connect',
+        group: 'Actions',
+        title: 'Quick Connect…',
+        subtitle: 'Launch an ad-hoc SSH, RDP or VNC session without saving first',
+        icon: <Zap size={15} />,
+        haystack: 'quick connect ad hoc instant launch ssh rdp vnc',
+        action: () => openQuickConnect(),
+      },
+      {
+        id: 'action:ai-terminal',
+        group: 'Actions',
+        title: 'Open AI-Assisted Terminal (Local)',
+        subtitle: 'Interactive local shell with pi.dev / AI co-pilot command approval',
+        icon: <Sparkles size={15} />,
+        haystack: 'ai assisted terminal local shell pi dev copilot assistant',
+        action: () => openLocalTerminal(),
+      },
       {
         id: 'action:new-connection',
         group: 'Actions',
@@ -339,6 +360,8 @@ export default function CommandPalette({
     run,
     notify,
     launchConnection,
+    openQuickConnect,
+    openLocalTerminal,
     openConnectionEditor,
     openSettings,
     openVaultModal,

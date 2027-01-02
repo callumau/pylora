@@ -137,6 +137,20 @@ impl Row {
                 last = Some(index);
             }
         }
+        // Fast path: 99.9%+ of terminal lines carry no combining marks, so
+        // skip allocating a `BTreeMap` and preallocate the exact output buffer.
+        if self.combining.is_empty() {
+            let Some(last) = last else {
+                return String::new();
+            };
+            let mut output = String::with_capacity(last + 1);
+            for &cell in &self.cells[..=last] {
+                if cell != CONTINUATION {
+                    output.push(cell);
+                }
+            }
+            return output;
+        }
         let mut marks_by_column: std::collections::BTreeMap<usize, Vec<char>> =
             std::collections::BTreeMap::new();
         for &(column, mark) in &self.combining {
@@ -146,7 +160,7 @@ impl Row {
         let Some(last) = last else {
             return String::new();
         };
-        let mut output = String::new();
+        let mut output = String::with_capacity(last + 1 + self.combining.len());
         for column in 0..=last {
             let cell = self.cells.get(column).copied().unwrap_or(' ');
             if cell != CONTINUATION {
@@ -337,6 +351,29 @@ impl VtCleaner {
             }
         }
         self.reset();
+    }
+
+    /// Materialise the active cursor line on the primary screen without
+    /// mutating or emitting it. Returns an empty string while on the alternate
+    /// screen buffer.
+    ///
+    /// Useful for detecting interactive prompts (e.g. `Switch(config)# `) that
+    /// arrive without a trailing newline.
+    #[must_use]
+    pub fn current_line(&self) -> String {
+        if self.is_alt {
+            return String::new();
+        }
+        let Some(row) = self.screen.rows.get(self.screen.cursor_row) else {
+            return String::new();
+        };
+        if self.carry.is_empty() {
+            row.materialize()
+        } else {
+            let mut combined = self.carry.clone();
+            combined.push_str(&row.materialize());
+            combined
+        }
     }
 
     /// Forget caller-local clean-line indices after the caller consumed them
@@ -821,23 +858,42 @@ impl VtCleaner {
         let bottom = bottom.min(height - 1).max(top);
         let count = count.max(1).min(bottom - top + 1);
         for _ in 0..count {
-            let removed = self.screen.rows.remove(top);
-            if !self.is_alt
-                && top == 0
-                && !removed.emitted
-                && (removed.used || removed.has_content() || removed.wrapped)
-            {
-                self.emit_row(&removed, clean_lines);
+            // Emit the top row before rotating it to the bottom so its
+            // allocated `cells` buffer is reused instead of freed and
+            // reallocated on every scrolled line.
+            if !self.is_alt && top == 0 {
+                let should_emit = {
+                    let top_row = &self.screen.rows[0];
+                    !top_row.emitted && (top_row.used || top_row.has_content() || top_row.wrapped)
+                };
+                if should_emit {
+                    let text = self.screen.rows[0].materialize();
+                    let wrapped = self.screen.rows[0].wrapped;
+                    self.emit_materialized(text, wrapped, clean_lines);
+                }
             }
-            let insert_at = bottom.min(self.screen.rows.len());
-            self.screen.rows.insert(insert_at, Row::default());
+            self.screen.rows[top..=bottom].rotate_left(1);
+            let recycled = &mut self.screen.rows[bottom];
+            recycled.clear_all();
+            recycled.used = false;
+            recycled.emitted = false;
+            recycled.emitted_ref = None;
         }
     }
 
     fn emit_row(&mut self, row: &Row, clean_lines: &mut Vec<String>) {
-        let text = row.materialize();
+        self.emit_materialized(row.materialize(), row.wrapped, clean_lines);
+    }
+
+    fn emit_materialized(&mut self, text: String, wrapped: bool, clean_lines: &mut Vec<String>) {
+        // Fast path: move the single-row line directly without copying into
+        // `self.carry` when no wrapped prefix is buffered.
+        if self.carry.is_empty() && !wrapped && text.len() <= MAX_LINE_CHARS {
+            clean_lines.push(text);
+            return;
+        }
         self.append_to_carry(&text, clean_lines);
-        if !row.wrapped {
+        if !wrapped {
             clean_lines.push(std::mem::take(&mut self.carry));
             self.carry_chars = 0;
         }
@@ -1379,5 +1435,18 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "100k combining marks took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn current_line_exposes_unterminated_prompt_for_live_guards() {
+        let mut cleaner = VtCleaner::with_size(80, 24).with_streaming(true);
+        let mut lines = Vec::new();
+        cleaner.process(b"\x1b[32mSwitch(config)# \x1b[0m", &mut lines);
+        assert!(lines.is_empty(), "prompt without newline is not emitted");
+        assert_eq!(cleaner.current_line().trim(), "Switch(config)#");
+
+        cleaner.process(b"\r\nSwitch# ", &mut lines);
+        cleaner.release_line_refs();
+        assert_eq!(cleaner.current_line().trim(), "Switch#");
     }
 }

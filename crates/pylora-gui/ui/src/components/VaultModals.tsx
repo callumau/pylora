@@ -1857,7 +1857,7 @@ function SessionArtifactButtons({
           onClick={() => {
             if (path) onOpen(session.id, label)
           }}
-          title={path ?? `No .${label} artifact`}
+          title={path ?? `No .${label} artefact`}
           className={cn(
             'focus-ring mono inline-flex h-6 items-center gap-1 rounded border px-1.5 text-[10px] transition-colors',
             path

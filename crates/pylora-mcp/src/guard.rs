@@ -1540,10 +1540,15 @@ const NETWORK_BLOCKED: [&str; 24] = [
 ];
 
 /// Mutating/destructive OS command prefixes for general `ReadOnly` mode.
-const OS_BLOCKED: [&str; 28] = [
+const OS_BLOCKED: [&str; 43] = [
     "rm",
+    "mv",
     "mkfs",
     "dd",
+    "truncate",
+    "kill",
+    "pkill",
+    "killall",
     "poweroff",
     "halt",
     "init",
@@ -1553,6 +1558,13 @@ const OS_BLOCKED: [&str; 28] = [
     "userdel",
     "usermod",
     "passwd",
+    "su",
+    "mount",
+    "umount",
+    "swapon",
+    "swapoff",
+    "crontab",
+    "visudo",
     "iptables",
     "nft",
     "ufw",
@@ -1564,11 +1576,14 @@ const OS_BLOCKED: [&str; 28] = [
     "tee",
     "sed -i",
     "systemctl stop",
+    "systemctl start",
     "systemctl restart",
+    "systemctl reload",
+    "systemctl enable",
     "systemctl disable",
     "systemctl mask",
-    "shutdown",
-    "reboot",
+    "systemctl daemon-reload",
+    "systemctl isolate",
 ];
 
 /// Shells and scripting interpreters blocked in general `ReadOnly` mode.
@@ -1664,6 +1679,41 @@ impl SshCommandGuard {
             && !trimmed.chars().any(char::is_whitespace)
     }
 
+    /// Detect a clear non-config operational CLI prompt that safely indicates
+    /// the device has exited configuration mode (used to unlatch sticky
+    /// config-mode state without letting pager lines like `--More--` disarm it).
+    #[must_use]
+    pub fn is_operational_non_config_prompt(line: &str) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || Self::is_config_mode_prompt(trimmed) {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("more") && (trimmed.contains("--") || trimmed.starts_with('(')) {
+            return false;
+        }
+        // Huawei operational view `<Hostname>` (single token).
+        if trimmed.starts_with('<')
+            && trimmed.ends_with('>')
+            && trimmed.len() >= 3
+            && !trimmed.chars().any(char::is_whitespace)
+        {
+            return true;
+        }
+        // Cisco / Arista / FortiOS / Junos operational prompts ending in `>` or `#`
+        // (excluding Junos config prompt `user@host#` which contains `@` before `#`).
+        if !trimmed.chars().any(char::is_whitespace) && trimmed.len() >= 2 {
+            if trimmed.ends_with('>') {
+                return true;
+            }
+            if trimmed.ends_with('#') && !trimmed.contains('@') {
+                return true;
+            }
+        }
+        // Standard non-root POSIX shell prompt ending with `$`.
+        trimmed.ends_with('$') && trimmed.contains('@')
+    }
+
     /// Check one command line, returning a user-facing reason when blocked.
     ///
     /// # Errors
@@ -1672,8 +1722,13 @@ impl SshCommandGuard {
     /// active mode's allowlist/denylist rules.
     pub fn check_command(&self, input: &str) -> Result<(), String> {
         let lower_input = input.to_ascii_lowercase();
+        let collapsed_lower = lower_input.split_whitespace().collect::<Vec<_>>().join(" ");
         for pattern in &self.custom_deny_patterns {
-            if lower_input.contains(&pattern.to_ascii_lowercase()) {
+            let pat_lower = pattern.to_ascii_lowercase();
+            let pat_collapsed = pat_lower.split_whitespace().collect::<Vec<_>>().join(" ");
+            if lower_input.contains(&pat_lower)
+                || (!pat_collapsed.is_empty() && collapsed_lower.contains(&pat_collapsed))
+            {
                 return Err(format!(
                     "blocked by custom MCP SSH deny pattern '{pattern}'"
                 ));
@@ -1698,9 +1753,10 @@ impl SshCommandGuard {
             || input.contains("<(")
             || input.contains(">(")
             || input.contains('>')
+            || contains_shell_variable_expansion(input)
         {
             return Err(
-                "blocked by SSH read-only guard: shell substitution or output redirection"
+                "blocked by SSH read-only guard: shell substitution, variable expansion, or output redirection"
                     .to_owned(),
             );
         }
@@ -1716,13 +1772,21 @@ impl SshCommandGuard {
     }
 
     fn check_read_only_segment(&self, segment: &str) -> Result<(), String> {
+        if let Some(reason) = check_disallowed_wrapper_or_assignment(segment) {
+            return Err(reason);
+        }
         let tokens = normalize_command_tokens(segment);
         let Some(first) = tokens.first() else {
             return Ok(());
         };
-        if is_shell_interpreter(first) {
+        if is_shell_interpreter(first)
+            || matches!(
+                first.as_str(),
+                "export" | "declare" | "typeset" | "local" | "readonly" | "alias" | "unalias"
+            )
+        {
             return Err(format!(
-                "blocked by SSH read-only guard: shell/scripting interpreter '{first}'"
+                "blocked by SSH read-only guard: shell/scripting interpreter or builtin '{first}'"
             ));
         }
         let normalized = tokens.join(" ");
@@ -1741,6 +1805,15 @@ impl SshCommandGuard {
             return Err(format!(
                 "blocked by SSH read-only guard: destructive OS command '{command}'"
             ));
+        }
+        if first == "sed" && has_sed_in_place_flag(&tokens) {
+            return Err("blocked by SSH read-only guard: sed in-place editing".to_owned());
+        }
+        if first == "find" && has_find_mutating_flag(&tokens) {
+            return Err(
+                "blocked by SSH read-only guard: find mutating or command-executing flag"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -1777,13 +1850,23 @@ impl SshCommandGuard {
             if let Some(reason) = network_command_denied(&command, raw_command) {
                 return Err(format!("blocked by SSH network-read-only guard: {reason}"));
             }
-            for stage in stages {
-                let pipe = normalize_network_text(stage);
+            for raw_stage in stages {
+                let raw_stage = raw_stage.trim();
+                if raw_stage.contains(['\'', '"', '\\']) {
+                    return Err(
+                        "blocked by SSH network-read-only guard: shell quoting/escaping characters are forbidden in pipe stage"
+                            .to_owned(),
+                    );
+                }
+                let pipe = normalize_network_text(raw_stage);
                 if pipe.is_empty() || !self.network_pipe_allowed(&pipe) {
                     return Err(format!(
                         "blocked by SSH network-read-only guard: pipe stage '{}' is not an allowed safe filter",
                         pipe
                     ));
+                }
+                if let Some(reason) = network_pipe_denied(&pipe, raw_stage) {
+                    return Err(format!("blocked by SSH network-read-only guard: {reason}"));
                 }
             }
         }
@@ -1897,9 +1980,20 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
             "r",
             "n",
         ];
+        const IP_VALUE_OPTIONS: &[&str] = &["-n", "-netns", "-f", "-family", "-l", "-loops", "-rc"];
         let mut index = 1;
         while index < tokens.len() && tokens[index].starts_with('-') {
+            let opt = tokens[index];
+            if matches!(opt, "-b" | "-batch" | "--batch" | "-force" | "--force")
+                || opt.starts_with("-b=")
+                || opt.starts_with("-batch=")
+            {
+                return Some(format!("ip option '{opt}' is not permitted"));
+            }
             index += 1;
+            if IP_VALUE_OPTIONS.contains(&opt) && index < tokens.len() {
+                index += 1;
+            }
         }
         if let Some(object) = tokens.get(index).copied()
             && IP_OBJECTS.contains(&object)
@@ -1932,8 +2026,8 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
             }
         }
     }
-    if first == "iptables" {
-        const IPTABLES_WRITE_FLAGS: &[&str] = &["-Z", "-F", "-D", "-A", "-I", "-R", "-P", "-X"];
+    if first == "iptables" || first == "ip6tables" {
+        const IPTABLES_WRITE_CHARS: &[char] = &['Z', 'F', 'D', 'A', 'I', 'R', 'P', 'X', 'N', 'E'];
         const IPTABLES_WRITE_LONG: &[&str] = &[
             "--zero",
             "--flush",
@@ -1943,15 +2037,21 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
             "--replace",
             "--policy",
             "--delete-chain",
+            "--new-chain",
+            "--rename-chain",
         ];
         for token in &raw_tokens {
-            if IPTABLES_WRITE_FLAGS
+            let short_write = token.starts_with('-')
+                && !token.starts_with("--")
+                && token
+                    .chars()
+                    .skip(1)
+                    .any(|ch| IPTABLES_WRITE_CHARS.contains(&ch));
+            let lower = token.to_ascii_lowercase();
+            let long_write = IPTABLES_WRITE_LONG
                 .iter()
-                .any(|flag| token.starts_with(flag))
-                || IPTABLES_WRITE_LONG
-                    .iter()
-                    .any(|flag| token.eq_ignore_ascii_case(flag))
-            {
+                .any(|flag| matches_long_opt_prefix(&lower, flag));
+            if short_write || long_write {
                 return Some(format!("iptables write option '{token}' is not permitted"));
             }
         }
@@ -2117,18 +2217,11 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
         }
     }
     if first == "ethtool" {
-        const ETHTOOL_WRITE_FLAGS: &[&str] = &[
-            "-s",
-            "-k",
-            "-a",
-            "-c",
-            "-g",
-            "-l",
-            "-e",
-            "-p",
-            "-r",
-            "-t",
-            "-f",
+        const ETHTOOL_WRITE_SHORT_CHARS: &[char] = &[
+            's', 'k', 'a', 'c', 'g', 'l', 'e', 'p', 'r', 't', 'f', 'C', 'G', 'K', 'L', 'N', 'U',
+            'X', 'W', 'E',
+        ];
+        const ETHTOOL_WRITE_LONG: &[&str] = &[
             "--change",
             "--reset",
             "--flash",
@@ -2138,22 +2231,106 @@ fn network_command_denied(command: &str, raw_command: &str) -> Option<String> {
             "--offload",
             "--coalesce",
             "--eee",
+            "--config-nfc",
+            "--config-ntuple",
         ];
-        if tokens
-            .iter()
-            .any(|token| ETHTOOL_WRITE_FLAGS.contains(token))
-        {
+        if raw_tokens.iter().skip(1).any(|token| {
+            let short_write = token.starts_with('-')
+                && !token.starts_with("--")
+                && token
+                    .chars()
+                    .nth(1)
+                    .is_some_and(|ch| ETHTOOL_WRITE_SHORT_CHARS.contains(&ch));
+            let lower = token.to_ascii_lowercase();
+            let long_write = ETHTOOL_WRITE_LONG
+                .iter()
+                .any(|flag| matches_long_opt_prefix(&lower, flag));
+            short_write || long_write
+        }) {
             return Some("ethtool write option is not permitted".to_owned());
         }
     }
-    if first == "dmesg"
-        && tokens
-            .iter()
-            .any(|token| matches!(*token, "-c" | "--clear" | "-n"))
-    {
-        return Some("dmesg buffer-clearing option is not permitted".to_owned());
+    if first == "dmesg" {
+        const DMESG_MUTATING_LONG: &[&str] = &[
+            "--clear",
+            "--read-clear",
+            "--console-off",
+            "--console-on",
+            "--console-level",
+        ];
+        if raw_tokens.iter().skip(1).any(|token| {
+            let short_mutating = token.starts_with('-')
+                && !token.starts_with("--")
+                && token
+                    .chars()
+                    .skip(1)
+                    .any(|ch| matches!(ch, 'c' | 'C' | 'n' | 'D' | 'E'));
+            let lower = token.to_ascii_lowercase();
+            let long_mutating = DMESG_MUTATING_LONG
+                .iter()
+                .any(|flag| matches_long_opt_prefix(&lower, flag));
+            short_mutating || long_mutating
+        }) {
+            return Some(
+                "dmesg buffer-clearing or console-mutating option is not permitted".to_owned(),
+            );
+        }
     }
     None
+}
+
+/// Hard-deny mutating or command-executing arguments inside a pipe stage.
+///
+/// Prevents a Linux host from turning a network-device pipe filter such as
+/// `| find ...` into `| find / -exec ... +` or `| find / -delete`.
+fn network_pipe_denied(pipe: &str, raw_stage: &str) -> Option<String> {
+    let tokens: Vec<&str> = pipe.split_whitespace().collect();
+    let first = tokens.first().copied().unwrap_or_default();
+    if first == "find" {
+        for token in tokens.iter().skip(1) {
+            if token.starts_with('-') {
+                return Some(format!(
+                    "pipe filter 'find' does not permit option '{token}'"
+                ));
+            }
+        }
+    }
+    network_command_denied(pipe, raw_stage)
+}
+
+/// Whether a `sed` invocation requests in-place file modification (`-i`,
+/// `--in-place`, or bundled short flags such as `-ni` / `-ei`).
+fn has_sed_in_place_flag(tokens: &[String]) -> bool {
+    for token in tokens.iter().skip(1) {
+        if token == "--" {
+            break;
+        }
+        if token == "--in-place" || token.starts_with("--in-place=") {
+            return true;
+        }
+        if token.starts_with('-') && !token.starts_with("--") && token[1..].contains('i') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a `find` invocation uses mutating or command-executing actions.
+fn has_find_mutating_flag(tokens: &[String]) -> bool {
+    tokens.iter().skip(1).any(|token| {
+        matches!(
+            token.as_str(),
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fls"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+        )
+    })
 }
 
 /// Whether a lowercased option token is an unambiguous prefix (GNU
@@ -2188,6 +2365,34 @@ fn builtin_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
     command == pattern_lower
 }
 
+/// Bounded cache of compiled user `/regex/` allow-list patterns so repeated
+/// command classifications do not recompile regex automata on every call.
+fn cached_custom_regex(body: &str) -> Option<regex::Regex> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CACHED_REGEXES: usize = 256;
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<regex::Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(body)
+    {
+        return entry.clone();
+    }
+    let compiled = regex::RegexBuilder::new(body)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+        .ok();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_REGEXES {
+            guard.clear();
+        }
+        guard.insert(body.to_owned(), compiled.clone());
+    }
+    compiled
+}
+
 fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
     let trimmed = raw_pattern.trim();
     if trimmed.is_empty() {
@@ -2208,11 +2413,7 @@ fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
             None
         };
         if let Some(body) = body {
-            let Ok(regex) = regex::RegexBuilder::new(body)
-                .case_insensitive(true)
-                .size_limit(1 << 20)
-                .build()
-            else {
+            let Some(regex) = cached_custom_regex(body) else {
                 return false;
             };
             return regex.is_match(command.trim());
@@ -2230,7 +2431,7 @@ fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
     if is_exact_network_command(pattern) {
         return command == pattern;
     }
-    command == pattern || command.starts_with(&format!("{pattern} "))
+    matches_command_prefix(command, pattern)
 }
 
 fn pipe_pattern_matches(stage: &str, raw_pattern: &str) -> bool {
@@ -2238,7 +2439,7 @@ fn pipe_pattern_matches(stage: &str, raw_pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
-    stage == pattern || stage.starts_with(&format!("{pattern} "))
+    matches_command_prefix(stage, &pattern)
 }
 
 /// Split on `;`, `&&`, `||`, `|`, `\n`, and `\r` into command segments.
@@ -2255,77 +2456,222 @@ fn is_shell_interpreter(token: &str) -> bool {
 /// Strip wrapper commands, assignments, quoting/backslash tricks, and paths
 /// to obtain the actual command tokens for general read-only mode.
 fn normalize_command_tokens(segment: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = segment.split_whitespace().map(str::to_owned).collect();
+    let mut tokens: std::collections::VecDeque<&str> = segment.split_whitespace().collect();
     loop {
-        while tokens.first().is_some_and(|token| is_assignment(token)) {
-            tokens.remove(0);
+        while tokens.front().is_some_and(|token| is_assignment(token)) {
+            tokens.pop_front();
         }
-        let Some(first) = tokens.first() else {
+        let Some(&first) = tokens.front() else {
             return Vec::new();
         };
         let command = normalize_command_token(first);
         match command.as_str() {
             "sudo" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &SUDO_VALUE_OPTIONS);
             }
             "doas" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-u", "-C"]);
             }
             "env" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-u", "--unset", "-C", "--chdir", "-S"]);
             }
             "command" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-p"]);
             }
             "builtin" => {
-                tokens.remove(0);
+                tokens.pop_front();
             }
             "nohup" => {
-                tokens.remove(0);
+                tokens.pop_front();
             }
             "time" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-f", "-o", "--format", "--output"]);
             }
             "nice" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-n", "--adjustment"]);
             }
+            "timeout" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &["-k", "--kill-after", "-s", "--signal"]);
+                // Drop the positional duration argument.
+                tokens.pop_front();
+            }
+            "stdbuf" => {
+                tokens.pop_front();
+                strip_wrapper_options(
+                    &mut tokens,
+                    &["-i", "--input", "-o", "--output", "-e", "--error"],
+                );
+            }
+            "setsid" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &[]);
+            }
+            "strace" | "ltrace" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &["-e", "-o", "-p", "-s", "-u", "-E"]);
+            }
+            "ionice" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &["-c", "--class", "-n", "--classdata", "-p"]);
+            }
+            "chrt" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &[]);
+                // Drop the positional priority argument when numeric.
+                if tokens
+                    .front()
+                    .is_some_and(|tok| tok.chars().all(|c| c.is_ascii_digit()))
+                {
+                    tokens.pop_front();
+                }
+            }
+            "taskset" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &["-c", "--cpu-list"]);
+                tokens.pop_front();
+            }
+            "pkexec" => {
+                tokens.pop_front();
+                strip_wrapper_options(&mut tokens, &["--user"]);
+            }
+            "runuser" => {
+                tokens.pop_front();
+                strip_wrapper_options(
+                    &mut tokens,
+                    &["-u", "--user", "-g", "--group", "-s", "--shell"],
+                );
+            }
             "do" => {
-                tokens.remove(0);
+                tokens.pop_front();
             }
             _ => break,
         }
     }
-    if tokens.is_empty() {
-        return tokens;
+    let Some(first) = tokens.pop_front() else {
+        return Vec::new();
+    };
+    let mut normalized = Vec::with_capacity(tokens.len() + 1);
+    normalized.push(normalize_command_token(first));
+    for token in tokens {
+        normalized.push(strip_quotes_and_backslashes(token).to_ascii_lowercase());
     }
-    tokens[0] = normalize_command_token(&tokens[0]);
-    for token in tokens.iter_mut().skip(1) {
-        *token = strip_quotes_and_backslashes(token).to_ascii_lowercase();
-    }
-    tokens
+    normalized
 }
 
-fn strip_wrapper_options(tokens: &mut Vec<String>, value_options: &[&str]) {
-    while let Some(first) = tokens.first() {
-        let option = strip_quotes_and_backslashes(first).to_ascii_lowercase();
+fn strip_wrapper_options(tokens: &mut std::collections::VecDeque<&str>, value_options: &[&str]) {
+    while let Some(&first) = tokens.front() {
+        // Match short flags case-sensitively so uppercase value options like
+        // `sudo -C 3`, `doas -C /path`, `env -C /dir`, `strace -E K=V` consume
+        // their argument properly instead of mistaking the argument for the command.
+        let option = strip_quotes_and_backslashes(first);
         if option == "--" {
-            tokens.remove(0);
+            tokens.pop_front();
             break;
         }
         if !option.starts_with('-') || option == "-" {
             break;
         }
-        tokens.remove(0);
-        if value_options.contains(&option.as_str()) && !tokens.is_empty() {
-            tokens.remove(0);
+        tokens.pop_front();
+        let option_lower = option.to_ascii_lowercase();
+        let takes_value = value_options.contains(&option.as_str())
+            || (option.starts_with("--") && value_options.contains(&option_lower.as_str()));
+        if takes_value {
+            tokens.pop_front();
         }
     }
+}
+
+fn contains_shell_variable_expansion(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'$'
+            && let Some(&next) = bytes.get(idx + 1)
+            && (next.is_ascii_alphanumeric()
+                || matches!(next, b'_' | b'{' | b'@' | b'*' | b'?' | b'!'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_disallowed_wrapper_or_assignment(segment: &str) -> Option<String> {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    // Reject pure variable assignment segments (`a=rm`) so a subsequent
+    // segment cannot reference them.
+    if tokens.iter().all(|tok| is_assignment(tok)) {
+        return Some("blocked by SSH read-only guard: shell variable assignment".to_owned());
+    }
+    // Inspect privilege/exec wrappers for interactive shell or split-string flags
+    // (`sudo -s`, `sudo -i`, `doas -s`, `env -S`, `runuser` without a command).
+    let mut idx = 0;
+    while idx < tokens.len() && is_assignment(tokens[idx]) {
+        idx += 1;
+    }
+    let first = *tokens.get(idx)?;
+    let cmd = normalize_command_token(first);
+    let rest = &tokens[idx + 1..];
+    match cmd.as_str() {
+        "sudo" | "doas" | "pkexec" | "runuser" => {
+            for tok in rest {
+                let clean = strip_quotes_and_backslashes(tok);
+                if clean == "--" {
+                    break;
+                }
+                if !clean.starts_with('-') {
+                    break;
+                }
+                let lower = clean.to_ascii_lowercase();
+                let short_shell = !clean.starts_with("--")
+                    && clean.chars().skip(1).any(|c| matches!(c, 's' | 'i'));
+                if short_shell
+                    || matches_long_opt_prefix(&lower, "--shell")
+                    || matches_long_opt_prefix(&lower, "--login")
+                {
+                    return Some(format!(
+                        "blocked by SSH read-only guard: interactive shell via '{cmd} {clean}'"
+                    ));
+                }
+            }
+            if normalize_command_tokens(segment).is_empty() {
+                return Some(format!(
+                    "blocked by SSH read-only guard: '{cmd}' without an explicit read-only command"
+                ));
+            }
+        }
+        "env" => {
+            for tok in rest {
+                let clean = strip_quotes_and_backslashes(tok);
+                if clean == "--" {
+                    break;
+                }
+                if !clean.starts_with('-') {
+                    break;
+                }
+                let lower = clean.to_ascii_lowercase();
+                let short_split =
+                    !clean.starts_with("--") && clean.chars().skip(1).any(|c| c == 'S');
+                if short_split || matches_long_opt_prefix(&lower, "--split-string") {
+                    return Some(
+                        "blocked by SSH read-only guard: env --split-string/-S command parsing"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn is_assignment(token: &str) -> bool {
@@ -3052,5 +3398,131 @@ mod tests {
                 "{command:?} must be blocked"
             );
         }
+    }
+
+    #[test]
+    fn network_read_only_blocks_find_pipe_code_exec_and_hardened_linux_flags() {
+        let guard = SshCommandGuard::new(SshMode::NetworkReadOnly, Vec::new());
+        for command in [
+            "uname | find /tmp -maxdepth 0 -exec id +",
+            "uname | find /tmp -delete",
+            "uname | find /tmp -fprint /tmp/out",
+            "ps aux | find / -ok rm {} +",
+            "show version | include 'quoted'",
+            "show version | include \"quoted\"",
+            "show version | include \\escaped",
+            "ip -s -b /tmp/batch",
+            "ip -br -netns ns1 link set eth0 down",
+            "dmesg -C",
+            "dmesg -D",
+            "dmesg --console-off",
+            "dmesg --console-level=1",
+            "iptables -L -N evilchain",
+            "iptables -L -E old new",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked in NetworkReadOnly"
+            );
+        }
+        // Safe network-device `| find <pattern>` remains allowed.
+        assert!(guard.check_command("show version | find uptime").is_ok());
+    }
+
+    #[test]
+    fn read_only_blocks_wrapper_sed_find_and_mutating_os_bypasses() {
+        let guard = SshCommandGuard::new(SshMode::ReadOnly, Vec::new());
+        for command in [
+            "timeout 5 rm -rf /tmp/x",
+            "stdbuf -oL rm -rf /tmp/x",
+            "setsid rm -rf /tmp/x",
+            "strace -o /tmp/t rm -rf /tmp/x",
+            "ionice -c 3 rm -rf /tmp/x",
+            "pkexec rm -rf /tmp/x",
+            "runuser -u root -- rm -rf /tmp/x",
+            "su - root",
+            "sed --in-place 's/a/b/' /etc/hosts",
+            "sed --in-place=.bak 's/a/b/' /etc/hosts",
+            "sed -ni 's/a/b/' /etc/hosts",
+            "find /tmp -delete",
+            "find /tmp -exec rm -rf {} +",
+            "find /tmp -execdir sh -c id +",
+            "mv /etc/hosts /tmp/x",
+            "truncate -s 0 /var/log/syslog",
+            "kill -9 1",
+            "pkill sshd",
+            "crontab -r",
+            "systemctl start evil",
+            "systemctl reload sshd",
+            "systemctl enable evil",
+        ] {
+            assert!(
+                guard.check_command(command).is_err(),
+                "{command:?} must be blocked in ReadOnly"
+            );
+        }
+        // Read-only find and sed without in-place remain allowed.
+        assert!(guard.check_command("find /var/log -name '*.log'").is_ok());
+        assert!(guard.check_command("sed -n '1,10p' /etc/hosts").is_ok());
+    }
+
+    #[test]
+    fn independent_review_remediations_block_wrapper_case_variable_and_option_bypasses() {
+        let ro = SshCommandGuard::new(SshMode::ReadOnly, Vec::new());
+        for cmd in [
+            "a=rm; $a -rf /",
+            "export CMD=rm",
+            "sudo -C 3 rm -rf /tmp/x",
+            "env -C /tmp rm -rf /tmp/x",
+            "sudo -s",
+            "sudo -i",
+            "sudo --shell",
+            "doas -s",
+            "env -S 'rm -rf /'",
+            "runuser -u root",
+            "pkexec",
+        ] {
+            assert!(
+                ro.check_command(cmd).is_err(),
+                "{cmd:?} must be blocked in ReadOnly"
+            );
+        }
+
+        let net = SshCommandGuard::new(SshMode::NetworkReadOnly, Vec::new());
+        for cmd in [
+            "iptables -L -vN evil",
+            "iptables --new-chain=evil",
+            "dmesg --read-c",
+            "dmesg --clea",
+            "dmesg --console-of",
+            "ethtool -seth0 speed 100",
+            "ethtool --change=eth0 speed 100",
+        ] {
+            assert!(
+                net.check_command(cmd).is_err(),
+                "{cmd:?} must be blocked in NetworkReadOnly"
+            );
+        }
+
+        let deny = SshCommandGuard::new(SshMode::Full, vec!["rm -rf".to_owned()]);
+        assert!(deny.check_command("rm\t-rf /").is_err());
+        assert!(deny.check_command("rm   -rf /").is_err());
+
+        assert!(SshCommandGuard::is_operational_non_config_prompt("Switch#"));
+        assert!(SshCommandGuard::is_operational_non_config_prompt(
+            "<Huawei>"
+        ));
+        assert!(SshCommandGuard::is_operational_non_config_prompt(
+            "user@router>"
+        ));
+        assert!(!SshCommandGuard::is_operational_non_config_prompt(
+            "--More--"
+        ));
+        assert!(!SshCommandGuard::is_operational_non_config_prompt(
+            "user@router#"
+        ));
+        assert!(!SshCommandGuard::is_operational_non_config_prompt(
+            "Switch(config)#"
+        ));
     }
 }

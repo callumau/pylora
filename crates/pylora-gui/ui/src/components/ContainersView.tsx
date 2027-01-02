@@ -154,6 +154,16 @@ export default function ContainersView() {
               <p className="max-w-sm text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                 Install Docker, Podman or WSL and start a container or distribution, then refresh.
               </p>
+              <Button
+                variant="secondary"
+                size="xs"
+                className="mt-1"
+                onClick={refresh}
+                disabled={loading}
+              >
+                <RefreshCw size={12} className={loading ? 'animate-spin' : undefined} />
+                Refresh
+              </Button>
             </div>
           ) : visible.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-[var(--border-color)] bg-[var(--bg-panel)] px-6 py-12 text-center">
@@ -164,6 +174,15 @@ export default function ContainersView() {
               <p className="max-w-sm text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                 Switch the source filter or refresh discovery.
               </p>
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                <Button variant="secondary" size="xs" onClick={() => setFilter('all')}>
+                  Show all targets
+                </Button>
+                <Button variant="secondary" size="xs" onClick={refresh} disabled={loading}>
+                  <RefreshCw size={12} className={loading ? 'animate-spin' : undefined} />
+                  Refresh
+                </Button>
+              </div>
             </div>
           ) : (
             visible.map(row => {

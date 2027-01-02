@@ -23,6 +23,7 @@ export default defineConfig({
           groups: [
             { name: 'react-vendor', test: /node_modules\/(react|react-dom|scheduler)\// },
             { name: 'icons-vendor', test: /node_modules\/lucide-react\// },
+            { name: 'xterm-vendor', test: /node_modules\/@xterm\// },
           ],
         },
       },

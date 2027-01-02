@@ -196,6 +196,7 @@ export interface SelectProps {
   disabled?: boolean
   className?: string
   ariaLabel?: string
+  title?: string
 }
 
 const NONE = '__none__'
@@ -209,6 +210,7 @@ export function Select({
   disabled,
   className,
   ariaLabel,
+  title,
 }: SelectProps) {
   return (
     <SelectPrimitive.Root
@@ -219,6 +221,7 @@ export function Select({
       <SelectPrimitive.Trigger
         id={id}
         aria-label={ariaLabel}
+        title={title}
         className={cn(
           inputClass,
           'flex cursor-pointer items-center justify-between gap-2 text-left data-[placeholder]:text-[var(--text-muted)]',

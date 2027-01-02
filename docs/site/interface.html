@@ -68,17 +68,17 @@
           <tbody>
             <tr>
               <td><strong>Top Header</strong></td>
-              <td>Active vault &amp; branch indicator, global Command Palette (<span class="kbd">Ctrl</span>+<span class="kbd">K</span>), <strong>+ New</strong> connection button, lock/auto-lock countdown pill, notifications, provider status pill, and Settings.</td>
-              <td>Switch/create/clone vaults, lock or unlock encrypted vaults immediately, open Command Palette.</td>
+              <td>Active vault &amp; branch indicator, global Command Palette (<span class="kbd">Ctrl</span>+<span class="kbd">K</span>), <strong>Quick Connect</strong> (ad-hoc SSH/RDP/VNC), <strong>+ New</strong> connection button, lock/auto-lock countdown pill, notifications, provider status pill, and Settings.</td>
+              <td>Switch/create/clone vaults, connect ad-hoc without creating a vault entry, lock or unlock encrypted vaults immediately.</td>
             </tr>
             <tr>
               <td><strong>Left Navigator</strong></td>
-              <td><strong>Vaults &amp; Folders</strong> tree (drag-and-drop capable), <strong>Discovered (SSH)</strong> from <code>~/.ssh/config</code>, <strong>Identities</strong>, filterable <strong>Tags</strong>, and <strong>Local</strong> tools (Serial Ports, Network Utilities, Containers &amp; WSL).</td>
-              <td>Filter by folder or tag, drag connections between folders, switch to local tools without leaving the window.</td>
+              <td><strong>Vaults &amp; Folders</strong> tree (drag-and-drop capable), <strong>Discovered (SSH)</strong> from <code>~/.ssh/config</code>, <strong>Identities</strong>, filterable <strong>Tags</strong>, and <strong>Local</strong> tools (<strong>AI Terminal</strong>, Serial Ports, Network Utilities, Containers &amp; WSL).</td>
+              <td>Filter by folder or tag, drag connections between folders, or jump straight into a local AI-Assisted Terminal or diagnostics view.</td>
             </tr>
             <tr>
               <td><strong>Centre Catalogue</strong></td>
-              <td>Filterable table of connections showing protocol badge (SSH/RDP/VNC/Serial), host &amp; port, resolved username (with green dot when overridden locally), tags, and quick <strong>Launch</strong> button.</td>
+              <td>Filterable table of connections showing protocol badge (SSH/RDP/VNC/Serial), host &amp; port, resolved username (with green dot when overridden locally), tags, and a split <strong>Launch</strong> button with dropdown chevron (AI-Assisted Terminal, New Session, SFTP) plus right-click menu (including Duplicate).</td>
               <td>Multi-select for bulk actions (move, tag, bulk SSH probe), filter by protocol pills (All / SSH / RDP / VNC), press <span class="kbd">Enter</span> to launch.</td>
             </tr>
             <tr>
@@ -95,7 +95,7 @@
         </table>
       </div>
 
-      <h2 id="port-forwards">SSH Port Forwards (Tunnels)</h2>
+      <h2 id="port-forwards">SSH Port Forwards, SFTP &amp; Agent Forwarding</h2>
       <p>
         Configure <strong>Local (<code>-L</code>)</strong>, <strong>Remote (<code>-R</code>)</strong>, and <strong>Dynamic SOCKS5 (<code>-D</code>)</strong> tunnels directly inside the <strong>Add / Edit Connection</strong> modal.
       </p>
@@ -109,6 +109,18 @@
       <ul>
         <li><strong>Loopback-enforced safety:</strong> Pylora validates tunnel bind addresses strictly to loopback (<code>127.0.0.1</code>, <code>::1</code>, or <code>localhost</code>) so a shared vault cannot silently expose forwarded services on <code>0.0.0.0</code>.</li>
         <li><strong>Visible in the Inspector:</strong> Configured tunnels appear in the Inspector's <em>Port forwards</em> card with colour-coded badges before you launch.</li>
+        <li><strong>Opt-in SSH Agent Forwarding:</strong> Enable <strong>Forward SSH Agent (<code>ForwardAgent=yes</code>)</strong> per SSH connection under <strong>Advanced</strong> only for trusted jump hosts; it is off by default.</li>
+        <li><strong>Quick Connect, SFTP &amp; Duplicate:</strong> Click <strong>Quick Connect</strong> in the header to launch an ad-hoc <code>ssh://</code>, <code>rdp://</code>, <code>vnc://</code>, or <code>user@host:2222</code> session (optionally saving it to your vault). Use the row launch dropdown to open an <strong>SFTP</strong> or <strong>AI-Assisted Terminal</strong> session, or use the right-click / connection actions menu to open SFTP or <strong>Duplicate</strong> an existing host template.</li>
+      </ul>
+
+      <h2 id="keep-alive">Switch &amp; SSH Keep-Alive (With Idle Timeout Cap)</h2>
+      <p>
+        Network switches (such as Cisco IOS/NX-OS and Huawei VRP) disconnect VTY sessions after a short <code>exec-timeout</code> / <code>idle-timeout</code> even when OpenSSH transport keep-alives are enabled. Pylora handles both layers cleanly in <strong>Settings → Terminal</strong> and per connection under <strong>Advanced</strong>:
+      </p>
+      <ul>
+        <li><strong>SSH transport keep-alive (<code>ServerAliveInterval</code>):</strong> Keeps sessions alive through stateful firewalls and NAT gateways (default 30 s; configurable <code>Off / 15 s / 30 s / 60 s / 120 s</code>).</li>
+        <li><strong>Switch / VTY anti-idle (PTY NUL):</strong> Optionally sends a harmless NUL byte (<code>0x00</code>) on idle PTY sessions (both external recorded/exec launches and the integrated AI-Assisted Terminal) so switch VTY timers reset while you work without inserting characters.</li>
+        <li><strong>Pause keep-alive after idle period:</strong> Tracks your actual keyboard activity and stops sending anti-idle bytes after a configured idle period (default 60 min; configurable <code>15 min</code> to <code>4 hours</code>, or <code>Never pause</code>) so unattended privileged sessions still time out securely on the remote device.</li>
       </ul>
 
       <h2 id="session-logging">Session Logging &amp; VT100 Transcripts</h2>
@@ -123,7 +135,7 @@
       </ul>
 
       <h2 id="local-tools">Built-In Local Tools</h2>
-      <p>Access three local operator utilities directly from the bottom of the left Navigator:</p>
+      <p>Access four local operator utilities directly from the bottom of the left Navigator:</p>
 
       <h3>Network Utilities</h3>
       <figure class="figure">
@@ -135,10 +147,13 @@
       </figure>
 
       <ul>
+        <li><strong>AI Terminal:</strong> Built-in local shell and SSH <strong>AI-Assisted Terminal</strong> supporting <code>pi.dev</code> and other local AI CLIs with read-only exploration, live config-mode prompt blocking, and <strong>Autofill</strong> / <strong>Approve &amp; Run</strong> cards (<a href="mcp-ai.html#ai-terminal">full guide</a>).</li>
         <li><strong>Serial Ports:</strong> Auto-discovers local USB-to-serial / UART adapters (<code>/dev/ttyUSB*</code>, <code>/dev/ttyACM*</code>, <code>/dev/cu.*</code>, <code>COM*</code>), supports baud-rate/line-parameter probing, and launches via <code>tio</code>, <code>picocom</code>, <code>minicom</code>, <code>screen</code>, or <code>cu</code>.</li>
         <li><strong>Containers &amp; WSL:</strong> Discovers running <strong>Docker</strong>, <strong>Podman</strong>, <strong>Kubernetes</strong> pods, and <strong>WSL</strong> distributions so you can exec straight into a container shell in your preferred terminal.</li>
-        <li><strong>SSH Security Probing:</strong> Click <strong>Check</strong> on any SSH connection (or run a <strong>Bulk SSH Probe</strong> across a vault/folder) to inspect offered ciphers, key-exchange algorithms, and legacy compatibility.</li>
       </ul>
+      <p>
+        <strong>SSH Security Probing:</strong> From the right-hand Inspector (or connection actions menu), click <strong>Check</strong> on any SSH connection — or run a <strong>Bulk SSH Probe</strong> across a vault or folder — to inspect offered ciphers, key-exchange algorithms, and legacy compatibility.
+      </p>
 
       <h2 id="shortcuts-themes">Keyboard Shortcuts &amp; Themes</h2>
       <div class="table-wrap">
@@ -152,7 +167,9 @@
           <tbody>
             <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">K</span> / <span class="kbd">⌘</span>+<span class="kbd">K</span></td><td>Open the Command Palette (jump to any connection, folder, or action)</td></tr>
             <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">F</span></td><td>Focus the connection search box</td></tr>
-            <tr><td><span class="kbd">Enter</span></td><td>Launch the selected connection</td></tr>
+            <tr><td><span class="kbd">↑</span> / <span class="kbd">↓</span> or <span class="kbd">j</span> / <span class="kbd">k</span></td><td>Move selection through the connection catalogue</td></tr>
+            <tr><td><span class="kbd">Enter</span></td><td>Launch the selected connection (or <span class="kbd">Shift</span>+click <strong>Launch</strong> to force a new session)</td></tr>
+            <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">A</span></td><td>Toggle the AI Co-Pilot sidebar inside the AI-Assisted Terminal</td></tr>
             <tr><td><span class="kbd">Esc</span></td><td>Close active modal, palette, or return from Settings / Local views</td></tr>
           </tbody>
         </table>
@@ -177,6 +194,7 @@
       <div class="toc-title">On this page</div>
       <a href="#workspace-layout">The 3-Pane Workspace</a>
       <a href="#port-forwards">SSH Port Forwards</a>
+      <a href="#keep-alive">Switch &amp; SSH Keep-Alive</a>
       <a href="#session-logging">Session Logging</a>
       <a href="#local-tools">Built-In Local Tools</a>
       <a href="#shortcuts-themes">Shortcuts &amp; Themes</a>

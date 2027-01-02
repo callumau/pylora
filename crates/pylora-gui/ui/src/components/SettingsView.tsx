@@ -14,6 +14,7 @@ import {
   Palette,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   SquareTerminal,
   Terminal,
   Trash2,
@@ -23,6 +24,10 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
 import type {
+  AiExecutionPolicyId,
+  AiProviderId,
+  AiTerminalSettingsBundleDto,
+  AiTerminalSettingsDto,
   BuiltinFilterRuleDto,
   ManifestSignatureStatusDto,
   McpSettingsDto,
@@ -57,6 +62,7 @@ const SECTIONS: {
   { id: 'security', label: 'Vault Security', description: 'Encryption, team access and signatures', icon: ShieldCheck },
   { id: 'updates', label: 'Updates', description: 'Signed release checks and channels', icon: Download },
   { id: 'providers', label: 'Secrets & Providers', description: 'Resolved at launch', icon: ShieldCheck },
+  { id: 'ai-terminal', label: 'AI Terminal', description: 'pi.dev & AI CLI co-pilot', icon: Sparkles },
   { id: 'mcp', label: 'MCP Connector', description: 'Local-only AI agent bridge', icon: SquareTerminal },
 ]
 
@@ -84,6 +90,10 @@ const SECTION_COPY: Record<SettingsSectionId, { title: string; description: stri
   providers: {
     title: 'Secrets & Providers',
     description: 'Vault entries hold references only; values are resolved at launch time.',
+  },
+  'ai-terminal': {
+    title: 'AI-Assisted Terminal',
+    description: 'Configure pi.dev or another local AI CLI, default approval policy, and per-host overrides (stored strictly locally outside Git).',
   },
   mcp: {
     title: 'MCP Connector (Local Only)',
@@ -514,6 +524,9 @@ export default function SettingsView({
   const [recipientSubmitting, setRecipientSubmitting] = useState(false)
   const [rotateVmk, setRotateVmk] = useState(false)
   const [rotatePassphrase, setRotatePassphrase] = useState('')
+  const [aiBundle, setAiBundle] = useState<AiTerminalSettingsBundleDto | null>(null)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiError, setAiError] = useState<string | null>(null)
 
   useEffect(() => {
     setSignatureStatus(null)
@@ -623,6 +636,43 @@ export default function SettingsView({
   useEffect(() => {
     setFilenameTemplate(settings.filenameTemplate)
   }, [settings.filenameTemplate])
+
+  useEffect(() => {
+    if (section !== 'ai-terminal') return
+    let cancelled = false
+    setAiLoading(true)
+    setAiError(null)
+    api
+      .getAiTerminalSettings()
+      .then(loaded => {
+        if (cancelled) return
+        setAiBundle(loaded)
+        setAiLoading(false)
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setAiError(cause instanceof Error ? cause.message : String(cause))
+        setAiLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [section])
+
+  const persistAiSettings = (next: AiTerminalSettingsDto) => {
+    setAiError(null)
+    api
+      .saveAiTerminalSettings(next)
+      .then(saved => {
+        setAiBundle(saved)
+        notify('AI Terminal settings saved', 'success')
+      })
+      .catch((cause: unknown) => {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        setAiError(message)
+        notify(message, 'error')
+      })
+  }
 
   useEffect(() => {
     if (section !== 'mcp') return
@@ -1087,11 +1137,78 @@ export default function SettingsView({
                 </Card>
 
                 <Card>
+                  <div className="mb-2">
+                    <h3 className="text-[13px] font-semibold">Keep-Alive &amp; Switch Idle Timeout</h3>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                      Keep SSH and network switch VTY sessions open while you work, while still
+                      letting unattended sessions time out securely.
+                    </p>
+                  </div>
+                  <SettingRow
+                    title="SSH transport keep-alive"
+                    description="Sends OpenSSH ServerAliveInterval probes to keep connections alive through NAT and firewalls."
+                  >
+                    <div className="w-36">
+                      <Select
+                        id="settings-ssh-keepalive"
+                        ariaLabel="SSH transport keep-alive"
+                        value={String(settings.sshKeepaliveIntervalSecs)}
+                        onValueChange={value =>
+                          patchSettings({ sshKeepaliveIntervalSecs: Number.parseInt(value, 10) })
+                        }
+                        options={[
+                          { value: '0', label: 'Off' },
+                          { value: '15', label: 'Every 15 s' },
+                          { value: '30', label: 'Every 30 s' },
+                          { value: '60', label: 'Every 60 s' },
+                          { value: '120', label: 'Every 120 s' },
+                        ]}
+                      />
+                    </div>
+                  </SettingRow>
+                  <SettingRow
+                    title="Switch / network device anti-idle (PTY NUL)"
+                    description="Sends a harmless NUL byte on idle PTY sessions so switches (Cisco, Huawei, Juniper, etc.) do not drop VTY sessions while active. Can also be overridden per connection."
+                  >
+                    <Switch
+                      checked={settings.ptyAntiIdleEnabled}
+                      onCheckedChange={value => patchSettings({ ptyAntiIdleEnabled: value })}
+                      label="Switch anti-idle keep-alive"
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    title="Pause keep-alive after idle period"
+                    description="Stops sending anti-idle bytes after this period without keyboard activity so abandoned sessions still time out on the remote switch or host."
+                  >
+                    <div className="w-36">
+                      <Select
+                        id="settings-keepalive-max-idle"
+                        ariaLabel="Pause keep-alive after idle period"
+                        value={String(settings.keepaliveMaxIdleMins)}
+                        onValueChange={value =>
+                          patchSettings({ keepaliveMaxIdleMins: Number.parseInt(value, 10) })
+                        }
+                        options={[
+                          { value: '15', label: '15 min' },
+                          { value: '30', label: '30 min' },
+                          { value: '60', label: '60 min' },
+                          { value: '120', label: '2 hours' },
+                          { value: '240', label: '4 hours' },
+                          { value: '0', label: 'Never pause' },
+                        ]}
+                      />
+                    </div>
+                  </SettingRow>
+                </Card>
+
+                <Card>
                   <h3 className="text-[13px] font-semibold">Handoff model</h3>
                   <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                    Pylora never embeds a terminal emulator. It builds an argument-only launch spec
-                    and hands it to the selected terminal, so your own profile, theme and clipboard
-                    integrations stay intact. RDP goes to FreeRDP and VNC to TigerVNC.
+                    Standard launches build an argument-only launch spec and hand it to your
+                    external terminal (Ghostty, Alacritty, Kitty, WezTerm, Foot, Windows Terminal
+                    or macOS Terminal), keeping your native profile and keybindings intact. RDP
+                    goes to FreeRDP/mstsc/Remmina and VNC to TigerVNC. For AI-guided workflows,
+                    open any SSH connection or local shell in the built-in AI-Assisted Terminal.
                   </p>
                 </Card>
               </>
@@ -1100,7 +1217,7 @@ export default function SettingsView({
             {section === 'logging' ? (
               <>
                 <Card className="p-4">
-                  <h3 className="mb-1 text-[13px] font-semibold">Artifacts</h3>
+                  <h3 className="mb-1 text-[13px] font-semibold">Artefacts</h3>
                   <SettingRow
                     title="Session logging"
                     description="Record launched sessions with the built-in session recorder."
@@ -1897,6 +2014,276 @@ export default function SettingsView({
               </>
             ) : null}
 
+            {section === 'ai-terminal' ? (
+              aiLoading && !aiBundle ? (
+                <Card>
+                  <p className="text-[12px] text-[var(--text-muted)]">Loading AI Terminal settings…</p>
+                </Card>
+              ) : aiBundle ? (
+                <>
+                  <FormError message={aiError} />
+
+                  <Card>
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[13px] font-semibold">AI CLI Provider</h3>
+                        <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          Pylora runs your chosen AI CLI in isolated non-interactive prompt mode
+                          (tools/MCP disabled where supported) — all terminal execution stays inside
+                          Pylora’s guarded PTY.
+                        </p>
+                      </div>
+                      <Badge tone="accent" className="shrink-0 whitespace-nowrap">
+                        {aiBundle.providers.filter(p => p.installed).length} detected
+                      </Badge>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {aiBundle.providers.map(provider => {
+                        const selected = aiBundle.settings.provider === provider.id
+                        return (
+                          <button
+                            key={provider.id}
+                            type="button"
+                            onClick={() =>
+                              persistAiSettings({
+                                ...aiBundle.settings,
+                                provider: provider.id as AiProviderId,
+                              })
+                            }
+                            className={cn(
+                              'rounded-lg border p-3 text-left transition-colors',
+                              selected
+                                ? 'border-[var(--accent-border)] bg-[var(--accent-tint)]'
+                                : 'border-[var(--border-color)] bg-[var(--bg-canvas)] hover:border-[var(--accent-border)]',
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[12.5px] font-semibold">{provider.label}</span>
+                              <Badge tone={provider.installed ? 'green' : 'neutral'}>
+                                {provider.installed ? 'Installed' : 'Not found'}
+                              </Badge>
+                            </div>
+                            <p className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
+                              {provider.hint}
+                            </p>
+                            {provider.resolvedPath ? (
+                              <p className="mono mt-1.5 truncate text-[10px] text-[var(--text-secondary)]">
+                                {provider.resolvedPath}
+                              </p>
+                            ) : null}
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <div className="mt-4 grid grid-cols-1 gap-3 border-t border-[var(--border-color)]/60 pt-3 sm:grid-cols-3">
+                      <Field
+                        label="Model override (optional)"
+                        htmlFor="ai-terminal-model"
+                        hint="Leave blank for CLI default. Required for Ollama."
+                      >
+                        <input
+                          id="ai-terminal-model"
+                          defaultValue={aiBundle.settings.model ?? ''}
+                          key={`model-${aiBundle.settings.provider}-${aiBundle.settings.model ?? ''}`}
+                          onBlur={event => {
+                            const value = event.target.value.trim() || null
+                            if (value !== aiBundle.settings.model) {
+                              persistAiSettings({ ...aiBundle.settings, model: value })
+                            }
+                          }}
+                          placeholder="e.g. qwen2.5-coder:7b"
+                          className={cn(inputClass, 'mono text-[12px]')}
+                          spellCheck={false}
+                        />
+                      </Field>
+                      <Field
+                        label="Thinking effort (pi.dev)"
+                        htmlFor="ai-terminal-thinking"
+                        hint="Optional: minimal, low, medium, high."
+                      >
+                        <Select
+                          id="ai-terminal-thinking"
+                          value={aiBundle.settings.thinking ?? ''}
+                          onValueChange={value =>
+                            persistAiSettings({
+                              ...aiBundle.settings,
+                              thinking: value || null,
+                            })
+                          }
+                          options={[
+                            { value: '', label: 'Provider default' },
+                            { value: 'minimal', label: 'Minimal' },
+                            { value: 'low', label: 'Low' },
+                            { value: 'medium', label: 'Medium' },
+                            { value: 'high', label: 'High' },
+                          ]}
+                        />
+                      </Field>
+                      <Field
+                        label="Custom binary path (optional)"
+                        htmlFor="ai-terminal-binary"
+                        hint="Override executable path for the selected CLI."
+                      >
+                        <input
+                          id="ai-terminal-binary"
+                          defaultValue={aiBundle.settings.binaryOverride ?? ''}
+                          key={`bin-${aiBundle.settings.provider}-${aiBundle.settings.binaryOverride ?? ''}`}
+                          onBlur={event => {
+                            const value = event.target.value.trim() || null
+                            if (value !== aiBundle.settings.binaryOverride) {
+                              persistAiSettings({ ...aiBundle.settings, binaryOverride: value })
+                            }
+                          }}
+                          placeholder="Auto-detect in PATH"
+                          className={cn(inputClass, 'mono text-[12px]')}
+                          spellCheck={false}
+                        />
+                      </Field>
+                    </div>
+                  </Card>
+
+                  <Card>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[13px] font-semibold">Default Risk &amp; Approval Policy</h3>
+                        <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          Applies to local shells and SSH connections without a per-host override.
+                          Uses your existing MCP read-only allowlists, config-mode prompt guard, and
+                          custom deny list.
+                        </p>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        className="shrink-0 whitespace-nowrap"
+                        onClick={() => onSectionChange('mcp')}
+                      >
+                        Edit Guardrails
+                      </Button>
+                    </div>
+
+                    <SettingRow
+                      title="Default command approval policy"
+                      description="Auto Read-Only (Strict) explores read-only state automatically and pauses for approval on anything mutating."
+                    >
+                      <div className="w-56">
+                        <Select
+                          id="ai-terminal-policy"
+                          ariaLabel="Default command approval policy"
+                          value={aiBundle.settings.defaultPolicy}
+                          onValueChange={value =>
+                            persistAiSettings({
+                              ...aiBundle.settings,
+                              defaultPolicy: value as AiExecutionPolicyId,
+                            })
+                          }
+                          options={[
+                            { value: 'auto-read-only-strict', label: 'Auto Read-Only (Strict)' },
+                            { value: 'auto-read-only-general', label: 'Auto Read-Only (General)' },
+                            { value: 'suggest-only', label: 'Suggest Only (Never Auto-Run)' },
+                            { value: 'auto-approve', label: 'Auto-Approve (High Risk)' },
+                          ]}
+                        />
+                      </div>
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Maximum automatic read-only steps"
+                      description="Caps consecutive read-only exploration commands per prompt before requiring operator input."
+                    >
+                      <div className="w-28">
+                        <Select
+                          id="ai-terminal-max-steps"
+                          ariaLabel="Maximum automatic read-only steps"
+                          value={String(aiBundle.settings.maxAutoSteps)}
+                          onValueChange={value =>
+                            persistAiSettings({
+                              ...aiBundle.settings,
+                              maxAutoSteps: Number.parseInt(value, 10),
+                            })
+                          }
+                          options={[
+                            { value: '1', label: '1 step' },
+                            { value: '3', label: '3 steps' },
+                            { value: '5', label: '5 steps' },
+                            { value: '8', label: '8 steps' },
+                            { value: '12', label: '12 steps' },
+                          ]}
+                        />
+                      </div>
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Include terminal output in prompts by default"
+                      description="Recent clean terminal lines are scrubbed through Pylora’s secret redactor before leaving this machine."
+                    >
+                      <Switch
+                        checked={aiBundle.settings.includeTerminalContextByDefault}
+                        onCheckedChange={checked =>
+                          persistAiSettings({
+                            ...aiBundle.settings,
+                            includeTerminalContextByDefault: checked,
+                          })
+                        }
+                        label="Include terminal context by default"
+                      />
+                    </SettingRow>
+                  </Card>
+
+                  <Card>
+                    <h3 className="text-[13px] font-semibold">Per-Host Overrides</h3>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      Saved locally in <span className="mono">ai-terminal-settings.json</span>{' '}
+                      (<span className="mono">0600</span>, outside Git). Click “Save for host”
+                      inside any SSH tab in the AI Terminal to add or update a host override.
+                    </p>
+                    {Object.keys(aiBundle.settings.perHostOverrides).length === 0 ? (
+                      <p className="mt-3 text-[11.5px] text-[var(--text-muted)]">
+                        No per-host overrides configured yet.
+                      </p>
+                    ) : (
+                      <div className="mt-3 space-y-1.5">
+                        {Object.entries(aiBundle.settings.perHostOverrides).map(([hostId, ov]) => {
+                          const conn = snapshot.connections.find(c => c.id === hostId)
+                          return (
+                            <div
+                              key={hostId}
+                              className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] px-3 py-2 text-[12px]"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-medium">
+                                  {conn ? `${conn.name} (${conn.host})` : hostId}
+                                </p>
+                                <p className="text-[11px] text-[var(--text-muted)]">
+                                  Policy: {ov.policy ?? 'Inherit global'} · Profile: {ov.deviceProfile}
+                                </p>
+                              </div>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => {
+                                  const nextOverrides = { ...aiBundle.settings.perHostOverrides }
+                                  delete nextOverrides[hostId]
+                                  persistAiSettings({
+                                    ...aiBundle.settings,
+                                    perHostOverrides: nextOverrides,
+                                  })
+                                }}
+                              >
+                                <Trash2 size={12} />
+                                Remove
+                              </Button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </Card>
+                </>
+              ) : null
+            ) : null}
+
             {section === 'mcp' ? (
               mcpLoading && !mcpSettings ? (
                 <Card>
@@ -1932,7 +2319,7 @@ export default function SettingsView({
                       </SettingRow>
                       <SettingRow
                         title="Allow Vault Writes"
-                        description="Permit catalog, folder, connection and Git commit tools (--allow-write)."
+                        description="Permit catalogue, folder, connection and Git commit tools (--allow-write)."
                       >
                         <Switch
                           checked={mcpSettings.allow_write}

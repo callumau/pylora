@@ -300,6 +300,21 @@ export default function SerialPortsView() {
                   ? t('serial.noPortsHint')
                   : t('serial.noActivePortsHint')}
               </p>
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                {!includeInactive ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setIncludeInactive(true)}
+                  >
+                    {t('serial.showAll')}
+                  </Button>
+                ) : null}
+                <Button variant="secondary" size="xs" onClick={refresh} disabled={loading}>
+                  <RefreshCw size={12} className={loading ? 'animate-spin' : undefined} />
+                  {t('serial.refresh')}
+                </Button>
+              </div>
             </div>
           ) : (
             ports.map(port => {

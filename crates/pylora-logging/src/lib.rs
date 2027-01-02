@@ -70,8 +70,9 @@ impl From<serde_json::Error> for LoggingError {
 }
 
 pub use pty::{
-    PostSessionAction, PtyRecordConfig, PtyRecordOutcome, read_post_session_key,
-    read_post_session_key_with_wake, run_pty_recorded,
+    PostSessionAction, PtyKeepaliveConfig, PtyRecordConfig, PtyRecordOutcome,
+    read_post_session_key, read_post_session_key_with_wake, run_pty_passthrough, run_pty_recorded,
+    should_send_keepalive,
 };
 pub use redact::{
     MAX_PEM_BLOCK_BYTES, MAX_STREAM_PENDING_BYTES, REDACTED, REDACTED_PRIVATE_KEY, SecretRedactor,

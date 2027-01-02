@@ -17,16 +17,16 @@
 | `pylora-git` direct dependencies | 1 | **0** | **-1 (zero deps)** |
 | `pylora-cli` (headless binary) third-party crates (`normal,build`) | 75 | **72** | **-3** |
 | Full workspace third-party crates (`normal,build`) | 329 | **328** | **-1** |
-| `Cargo.lock` total `[[package]]` entries | 488 | **487** | **-1** |
+| `Cargo.lock` total `[[package]]` entries | 488 | **483** | **-5** |
 | Direct Rust compile-time proc-macro crates (excl. `serde`/`tauri`) | 1 (`thiserror-impl`) | **0** | **-1** |
-| **JS/TS runtime direct dependencies** (`crates/pylora-gui/ui`) | **12** | **5** | **-7 (-58.3%)** |
-| **JS/TS runtime total packages** (incl. transitive) | **49** | **6** | **-43 (-87.8%)** |
-| **JS/TS `package-lock.json` third-party entries** (incl. dev) | **149** | **106** | **-43 (-28.9%)** |
-| **Production UI JS bundle size** | **711.3 kB** | **593.7 kB** | **-117.6 kB (-16.5%)** |
+| **JS/TS runtime direct dependencies** (`crates/pylora-gui/ui`) | **12** | **7** (incl. `@xterm/*`) | **-5 (-41.7%)** |
+| **JS/TS runtime total packages** (incl. transitive) | **49** | **8** | **-41 (-83.7%)** |
+| **JS/TS `package-lock.json` third-party entries** (incl. dev) | **149** | **108** | **-41 (-27.5%)** |
+| **Initial UI entry JS chunk** (Vite split; `xterm-vendor` lazy) | **711.3 kB** | **140.4 kB** | **-570.9 kB (-80.3%)** |
 | `cargo audit` advisories | 0 | **0** | Clean |
-| `cargo deny check` (`advisories`, `bans`, `licenses`, `sources`) | PASS | **PASS** | Clean |
+| `cargo deny --locked check` (`advisories`, `bans`, `licenses`, `sources`) | PASS | **PASS** | Clean |
 | `npm audit` vulnerabilities | 0 | **0** | Clean |
-| Rust workspace deps with `default-features = false` | 5 / 16 | **12 / 12 (100%)** | **All explicit** |
+| Direct Rust third-party crates with `default-features = false` | 5 / 23 | **19 / 19 (100%)** | **All explicit** |
 | npm `ignore-scripts=true` enforced (`.npmrc`) | No | **Yes** | **Blocks postinstall attacks** |
 | `deny.toml` explicit bans | 4 | **6** (`+secrecy`, `+aws-lc-sys`) | **Regression-locked** |
 
@@ -64,7 +64,7 @@
 
 | Packages Removed | Prior Versions | Replacement | Security & Supply-Chain Benefit |
 |---|---|---|---|
-| `@radix-ui/react-context-menu`, `@radix-ui/react-dialog`, `@radix-ui/react-dropdown-menu`, `@radix-ui/react-popover`, `@radix-ui/react-select`, `@radix-ui/react-tabs`, `@radix-ui/react-tooltip` | `^1.2` – `^2.5` | `crates/pylora-gui/ui/src/components/primitives.tsx` (zero-dep accessible React primitives) | Eliminates **43 npm packages** (`@radix-ui/*`, `@floating-ui/*`, `react-remove-scroll*`, `aria-hidden`, `use-sidecar`, etc.) — **-87.8% runtime JS supply-chain surface** and **-117.6 kB** production bundle size, with zero `dangerouslySetInnerHTML` and full ARIA/keyboard/focus-trap coverage. |
+| `@radix-ui/react-context-menu`, `@radix-ui/react-dialog`, `@radix-ui/react-dropdown-menu`, `@radix-ui/react-popover`, `@radix-ui/react-select`, `@radix-ui/react-tabs`, `@radix-ui/react-tooltip` | `^1.2` – `^2.5` | `crates/pylora-gui/ui/src/components/primitives.tsx` (zero-dep accessible React primitives) | Eliminates **43 npm packages** (`@radix-ui/*`, `@floating-ui/*`, `react-remove-scroll*`, `aria-hidden`, `use-sidecar`, etc.) — **-83.7% net runtime JS package surface** (8 total runtime packages including lazy-loaded `@xterm/*`), with zero `dangerouslySetInnerHTML` and full ARIA/keyboard/focus-trap coverage. |
 
 ---
 
@@ -85,7 +85,7 @@
 | `x25519-dalek` | `3` (`static_secrets`) | Classical `X25519` half of hybrid multi-recipient KEM | **Critical.** Widely audited dalek-cryptography crate; constant-time. |
 | `zeroize` | `1` (`serde`) | Compiler-barrier volatile memory zeroization on drop | **Critical.** Cannot be safely implemented under `unsafe_code = "deny"`. |
 
-> **Evaluated & Rejected Consolidation — `aws-lc-rs`:** Consolidating RustCrypto crates into `aws-lc-rs` was evaluated and rejected on three hard security/compliance grounds: (1) `aws-lc-sys` carries an `OpenSSL` license clause incompatible with `GPL-3.0-only` (blocked by `deny.toml`), (2) Pylora's vault keyfiles use deterministic 64-byte ML-KEM-1024 and 32-byte ML-DSA-87 seed keygen plus `Argon2id` and `XChaCha20-Poly1305` which `aws-lc-rs` does not cover, and (3) `aws-lc-sys` introduces C/CMake FFI whereas RustCrypto is pure Rust.
+> **Evaluated & Rejected Consolidation — `aws-lc-rs`:** Consolidating RustCrypto crates into `aws-lc-rs` was evaluated and rejected on three hard security/compliance grounds: (1) `aws-lc-sys` carries an `OpenSSL` licence clause incompatible with `GPL-3.0-only` (blocked by `deny.toml`), (2) Pylora's vault keyfiles use deterministic 64-byte ML-KEM-1024 and 32-byte ML-DSA-87 seed keygen plus `Argon2id` and `XChaCha20-Poly1305` which `aws-lc-rs` does not cover, and (3) `aws-lc-sys` introduces C/CMake FFI whereas RustCrypto is pure Rust.
 
 ### Core Serialization, PTY, & ReDoS-Safe Guard Matching (4 crates)
 
@@ -100,9 +100,9 @@
 
 | Crate | Version / Features | Purpose | Risk & Justification |
 |---|---|---|---|
-| `tauri` | `2` | Desktop webview shell & IPC (83 commands) | **Critical to GUI.** Headless `pylora-cli` has zero Tauri dependencies. |
-| `tauri-build` | `2` (build-dep) | Tauri compile-time codegen & permissions | **Critical to GUI.** Build-time only. |
-| `tauri-plugin-updater` | `2` (`no-default`, `rustls-tls,zip`) | Signed in-app update installer (minisign + PQC re-verification) | **Critical to GUI.** Avoids custom binary self-replacement / signature verification bugs. |
+| `tauri` | `2` (`no-default`, `wry,common-controls-v6,dynamic-acl,x11,dbus`) | Desktop webview shell & IPC | **Critical to GUI.** Headless `pylora-cli` has zero Tauri dependencies; `compression` disabled to drop `brotli`/`alloc-*`. |
+| `tauri-build` | `2` (`no-default`, `config-json`, build-dep) | Tauri compile-time codegen & permissions | **Critical to GUI.** Build-time only. |
+| `tauri-plugin-updater` | `2` (`no-default`, `rustls-tls`; `+zip` on Windows) | Signed in-app update installer (minisign + PQC re-verification) | **Critical to GUI.** Avoids custom binary self-replacement / signature verification bugs; `zip` is Windows-only for our release artefact set (Linux releases ship raw `.AppImage`). |
 | `reqwest` | `0.13` (`no-default`, `rustls-no-provider`) | Bounded HTTPS manifest fetcher with strict redirect host allowlist | **Critical to GUI.** Also transitively required by `tauri-plugin-updater`; no OpenSSL (`rustls` only). |
 | `rustls` | `0.23` (`no-default`, `ring`) | Installs `ring` TLS CryptoProvider for `reqwest` / updater | **Critical to GUI.** Pure-Rust TLS 1.3; avoids C OpenSSL (`deny.toml` bans `openssl*`). |
 
@@ -110,15 +110,17 @@
 
 ## 4. Retained JS/TS Frontend Dependencies (`crates/pylora-gui/ui`)
 
-### Runtime Dependencies (5 direct / 6 total packages, 0 `npm audit` vulnerabilities)
+### Runtime Dependencies (7 direct / 8 total packages, 0 `npm audit` vulnerabilities)
 
 | Package | Version | Transitive | Purpose | Verdict & Rationale |
 |---|---|---:|---|---|
 | `react` | `^19.3.1` | 0 | Core UI rendering runtime | **Keep.** Core framework. |
 | `react-dom` | `^19.3.1` | 1 (`scheduler`) | DOM renderer | **Keep.** Core framework. |
 | `@tauri-apps/api` | `^2.13.0` | 0 | Typed IPC `invoke` bridge (`src/lib/api.ts`) | **Keep.** 0 transitive deps; avoids coupling to private `window.__TAURI_INTERNALS__`. |
-| `lucide-react` | `^1.94.0` | 0 | SVG icons across 19 components | **Keep.** 0 transitive deps; pure SVG components tree-shaken by Vite. |
-| `tailwind-merge` | `^3.7.3` | 0 | Utility class conflict resolution in `cn()` (107 call sites across 18 files) | **Keep.** 0 transitive deps; actively resolves Tailwind class overrides. |
+| `@xterm/xterm` | `^6.0.0` | 0 | Embedded VT100/ANSI renderer for the AI-Assisted Terminal | **Keep.** 0 transitive deps; lazy-loaded chunk (`xterm-vendor`). |
+| `@xterm/addon-fit` | `^0.11.0` | 0 | Viewport resize fitting for `@xterm/xterm` | **Keep.** 0 transitive deps; lazy-loaded alongside `@xterm/xterm`. |
+| `lucide-react` | `^1.96.0` | 0 | SVG icons across components | **Keep.** 0 transitive deps; pure SVG components tree-shaken by Vite. |
+| `tailwind-merge` | `^3.7.3` | 0 | Utility class conflict resolution in `cn()` | **Keep.** 0 transitive deps; actively resolves Tailwind class overrides. |
 
 ### Build-Time `devDependencies` (7 packages, 0 bytes shipped to runtime)
 
@@ -128,7 +130,12 @@
 
 ## 5. Additional Supply-Chain Hardening Applied
 
-1. **Zero implicit Rust default features:** Every third-party crate in root `[workspace.dependencies]` (12/12) plus `regex` in `pylora-mcp` (`std`, `unicode-case`, `unicode-perl`) now sets `default-features = false` with an explicit minimal feature list so future upstream default features cannot silently enter the build.
-2. **npm lifecycle script execution blocked:** Added `crates/pylora-gui/ui/.npmrc` with `ignore-scripts=true` (verified 0 installed packages require install hooks; `npm ci`, `npm run typecheck`, `npm test`, `npm run build`, and `npm audit` all pass).
-3. **Policy lock-in (`deny.toml`):** Added explicit bans on `secrecy` (replaced by `pylora_core::SecretString`) and `aws-lc-sys` (legacy OpenSSL license clause incompatible with `GPL-3.0-only`).
-4. **Independent security reviews:** Both the Rust first-party replacements (`secret.rs`, `base64.rs`, `uuid.rs`, error enums) and the zero-Radix UI primitives (`primitives.tsx`) underwent independent adversarial review; all findings (braced/URN UUID parse parity, Dialog opener focus capture/restore, StrictMode/Menu->Modal focus race, descriptionless Modal `aria-describedby`) were fixed and re-verified.
+1. **Zero implicit Rust default features:** Every direct third-party crate across all 9 workspace crates now sets `default-features = false` with an explicit minimal feature list so future upstream default features cannot silently enter the build. Disabling Tauri's default `compression` feature dropped 4 crates (`brotli`, `brotli-decompressor`, `alloc-stdlib`, `alloc-no-stdlib`) from `Cargo.lock` (487 → 483 entries), and scoping `tauri-plugin-updater`'s `zip` feature to Windows keeps `zip` and duplicate `nix` versions out of Linux and macOS builds.
+2. **npm lifecycle script execution blocked:** Added `crates/pylora-gui/ui/.npmrc` with `ignore-scripts=true` (blocks arbitrary `preinstall`/`install`/`postinstall` hooks, including the optional macOS `fsevents@2.3.3` lockfile entry which falls back cleanly; `npm ci`, `npm run typecheck`, `npm test`, `npm run build`, and `npm audit` all pass with 0 vulnerabilities).
+3. **Policy lock-in (`deny.toml`):** Enabled `[graph] all-features = true` so optional/platform features cannot bypass policy, trimmed unused standalone licence entries (`BSD-2-Clause`, `CC0-1.0`), and kept explicit bans on `openssl*`, `libgit2-sys`, `libssh2-sys`, `secrecy`, and `aws-lc-sys`.
+4. **CI, release & SBOM hardening:**
+   - All GitHub Actions across `ci.yml`, `release.yml`, and `docs.yml` are pinned to exact 40-character commit SHAs with `persist-credentials: false` and least-privilege job-scoped permissions.
+   - `taiki-e/install-action` installs pinned `cargo-deny@0.22.3` and `cargo-nextest@0.9.155`.
+   - `ci.yml` runs `cargo deny --locked check`, `npm audit --audit-level=high`, and a weekly scheduled advisory check (Mondays 04:00 UTC) so new advisories in unchanged lockfiles are caught automatically.
+   - `release.yml` gates every release on `cargo deny --locked check` and `npm audit --audit-level=high`, and generates a deterministic **CycloneDX 1.5 SBOM** (`scripts/generate-sbom.py`, zero third-party Python dependencies, `SOURCE_DATE_EPOCH` pinned to commit timestamp) covering both Rust crates (`Cargo.lock` SHA-256) and npm packages (`package-lock.json` validated SRI hashes for non-bundled packages), attached alongside `SHA256SUMS.txt`.
+5. **Independent security reviews:** Both the Rust first-party replacements (`secret.rs`, `base64.rs`, `uuid.rs`, error enums) and the zero-Radix UI primitives (`primitives.tsx`) underwent independent adversarial review; all findings (braced/URN UUID parse parity, Dialog opener focus capture/restore, StrictMode/Menu->Modal focus race, descriptionless Modal `aria-describedby`) were fixed and re-verified.

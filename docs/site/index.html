@@ -83,7 +83,7 @@
         </a>
         <a class="card" href="interface.html">
           <div class="card-title">Interface &amp; Features <span class="badge">Visuals</span></div>
-          <p>Annotated tour of the layout, Command Palette, SSH Port Forwards (<code>-L</code>/<code>-R</code>/<code>-D</code>), VT100 session logs, Network Utilities, Serial, and Containers.</p>
+          <p>Annotated tour of the layout, Quick Connect, Command Palette, SSH Port Forwards (<code>-L</code>/<code>-R</code>/<code>-D</code>), SFTP launch, Switch Keep-Alive with idle timeout caps, VT100 session logs, Network Utilities, Serial, and Containers.</p>
         </a>
         <a class="card" href="teams-and-secrets.html">
           <div class="card-title">Multi-Team &amp; Secrets <span class="badge green">Teams</span></div>
@@ -94,14 +94,14 @@
           <p>How Pylora protects credentials, vaults, and processes — plus a practical checklist to keep yourself and your team secure.</p>
         </a>
         <a class="card" href="mcp-ai.html">
-          <div class="card-title">MCP &amp; AI Agents <span class="badge">AI Safe</span></div>
-          <p>Connect Claude Desktop, Cursor, Antigravity, or Paseo safely using read-only allowlists, PTY config-mode guards, scope allowlists, and redacted audit logs.</p>
+          <div class="card-title">AI Terminal &amp; MCP <span class="badge">AI Safe</span></div>
+          <p>Use the built-in AI-Assisted Terminal (<code>pi.dev</code> and other AI CLIs) with Autofill / Approve &amp; Run cards and per-host risk policies, or connect external MCP clients safely via <code>pylora mcp</code>.</p>
         </a>
       </div>
 
       <h2 id="why-pylora">Core Design Principles</h2>
       <ul>
-        <li><strong>Launcher-first, not a terminal emulator:</strong> Keep using <strong>Ghostty</strong>, Alacritty, Kitty, WezTerm, Foot, Windows Terminal, iTerm2, GNOME Terminal, or Konsole, plus native RDP, VNC, and Serial clients.</li>
+        <li><strong>External launcher + guarded AI-Assisted Terminal:</strong> Launch straight into <strong>Ghostty</strong>, Alacritty, Kitty, WezTerm, Foot, Windows Terminal, macOS Terminal, GNOME Terminal, or Konsole (plus native RDP, VNC, SFTP, and Serial clients) — or open a local shell or SSH session in Pylora's built-in AI-Assisted Terminal with <code>pi.dev</code> and explicit command approval.</li>
         <li><strong>Encrypted Git vaults everywhere:</strong> One canonical JSON file per connection, folder, or identity — optionally encrypted per-file with <code>XChaCha20-Poly1305</code>, wrapped with <code>Argon2id</code> or Hybrid PQC <code>ML-KEM-1024 + X25519</code>, and signed with <code>ML-DSA-87 + Ed25519</code>.</li>
         <li><strong>Zero custom password database:</strong> Vaults store opaque secret references (<code>op://</code>, <code>bw://</code>, <code>keepassxc://</code>, <code>pass://</code>, <code>keychain://</code>, <code>ssh-agent://</code>, and more) resolved strictly at launch time.</li>
         <li><strong>Zero-trust team collaboration:</strong> Shared connection definitions live in Git while personal usernames, private keys, approvals, and session logs live strictly in local <code>0600</code> storage outside Git.</li>

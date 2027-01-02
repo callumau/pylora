@@ -10,7 +10,15 @@ import type {
   UpdateCheckDto,
 } from './types'
 
-export type SettingsSectionId = 'appearance' | 'terminal' | 'logging' | 'security' | 'updates' | 'providers' | 'mcp'
+export type SettingsSectionId =
+  | 'appearance'
+  | 'terminal'
+  | 'logging'
+  | 'security'
+  | 'updates'
+  | 'providers'
+  | 'ai-terminal'
+  | 'mcp'
 
 export type InspectorTabId = 'details' | 'git' | 'logs'
 
@@ -54,10 +62,13 @@ export interface WorkspaceValue {
   launchDiscovered: (index: number) => Promise<AppSnapshot | null>
   notify: (message: string, tone?: ToneId) => void
   openPalette: () => void
+  openQuickConnect: () => void
   openConnectionEditor: (connection?: ConnectionDto | null, folderId?: string | null) => void
   openIdentities: () => void
   openSettings: (section?: SettingsSectionId) => void
-  mainPane: 'connections' | 'serial-ports' | 'utilities' | 'containers'
+  mainPane: 'connections' | 'terminal' | 'serial-ports' | 'utilities' | 'containers'
+  openLocalTerminal: () => void
+  openAiSshTerminal: (connectionId: string) => void
   openSerialPorts: () => void
   openUtilities: (target?: string) => void
   openContainers: () => void

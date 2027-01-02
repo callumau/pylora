@@ -22,8 +22,9 @@ import {
   ShieldCheck,
   Unlock,
   X,
+  Zap,
 } from 'lucide-react'
-import { useState } from 'react'
+import { type RefObject, useEffect, useMemo, useState } from 'react'
 import { api } from '@/lib/api'
 import {
   cn,
@@ -43,11 +44,66 @@ import {
   menuSeparatorClass,
 } from '@/components/ui'
 
-export default function Header({ autoLockCountdown }: { autoLockCountdown?: string }) {
+function formatAutoLockCountdown(remainingSecs: number): string {
+  const totalSecs = Math.max(0, Math.ceil(remainingSecs))
+  const minutes = Math.floor(totalSecs / 60)
+  const seconds = totalSecs % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
+
+/**
+ * Isolated leaf countdown so the 1-second auto-lock label never re-renders
+ * `App`, `Header`, or the workspace tree, and pauses ticks while hidden.
+ */
+function AutoLockCountdown({
+  autoLockMins,
+  lastActivityRef,
+}: {
+  autoLockMins: number
+  lastActivityRef: RefObject<number>
+}) {
+  const computeRemaining = () => {
+    const deadline = lastActivityRef.current + autoLockMins * 60_000
+    return Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+  }
+  const [remainingSecs, setRemainingSecs] = useState<number>(computeRemaining)
+
+  useEffect(() => {
+    const update = () => {
+      if (document.hidden) return
+      setRemainingSecs(computeRemaining())
+    }
+    update()
+    const timer = window.setInterval(update, 1000)
+    document.addEventListener('visibilitychange', update)
+    window.addEventListener('focus', update)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+      window.removeEventListener('focus', update)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLockMins, lastActivityRef])
+
+  const formatted = formatAutoLockCountdown(remainingSecs)
+  return (
+    <>
+      <span className="hidden xl:inline">Unlocked · {formatted}</span>
+      <span className="mono xl:hidden">{formatted}</span>
+    </>
+  )
+}
+
+export default function Header({
+  autoLockLastActivityRef,
+}: {
+  autoLockLastActivityRef?: RefObject<number>
+}) {
   const {
     snapshot,
     run,
     openPalette,
+    openQuickConnect,
     openConnectionEditor,
     openVaultModal,
     openSettings,
@@ -65,7 +121,10 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
   const vault = snapshot.activeVault
   const providers = snapshot.providers
   const notifications = snapshot.notifications
-  const unreadCount = notifications.filter(item => !item.read).length
+  const unreadCount = useMemo(
+    () => notifications.reduce((count, item) => count + (item.read ? 0 : 1), 0),
+    [notifications],
+  )
   const notificationsSubtitle =
     vault.encrypted && !vault.locked
       ? 'Encrypted locally with your vault key'
@@ -84,56 +143,63 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
       return next
     })
   }
-  const referencedSchemes = new Set<string>()
-  const addSecretScheme = (secretRef: string | null | undefined) => {
-    if (!secretRef || !secretRef.includes('://')) return
-    referencedSchemes.add(`${secretRef.split('://')[0].toLowerCase()}://`)
-  }
-  for (const connection of snapshot.connections) {
-    addSecretScheme(connection.secretRef)
-    addSecretScheme(connection.pendingSecretRef)
-  }
-  for (const identity of snapshot.identities.vaultIdentities) {
-    addSecretScheme(identity.secretRef)
-    addSecretScheme(identity.resolvedSecretRef)
-  }
-  for (const identity of snapshot.identities.personalIdentities) {
-    addSecretScheme(identity.secretRef)
-    addSecretScheme(identity.resolvedSecretRef)
-  }
-  const passwordManager = snapshot.settings.passwordManager
-  if (passwordManager !== 'auto') {
-    const passwordManagerSchemes: Record<string, string> = {
-      keychain: 'keychain://',
-      'one-password': 'op://',
-      bitwarden: 'bw://',
-      keepassxc: 'keepassxc://',
-      pass: 'pass://',
-      keeper: 'keeper://',
-      'proton-pass': 'protonpass://',
-      dashlane: 'dashlane://',
-      doppler: 'doppler://',
-      infisical: 'infisical://',
+  const { activeProviders, unconfiguredProviders, providersButtonTone } = useMemo(() => {
+    const referencedSchemes = new Set<string>()
+    const addSecretScheme = (secretRef: string | null | undefined) => {
+      if (!secretRef || !secretRef.includes('://')) return
+      referencedSchemes.add(`${secretRef.split('://')[0].toLowerCase()}://`)
     }
-    const scheme =
-      passwordManagerSchemes[passwordManager] ??
-      providers.items.find(provider => provider.id === passwordManager)?.scheme
-    if (scheme) referencedSchemes.add(scheme.toLowerCase())
-  }
-  const isActiveProvider = (provider: (typeof providers.items)[number]) =>
-    provider.tone === 'success' ||
-    provider.tone === 'warning' ||
-    referencedSchemes.has(provider.scheme.toLowerCase())
-  const activeProviders = providers.items.filter(isActiveProvider)
-  const unconfiguredProviders = providers.items.filter(provider => !isActiveProvider(provider))
-  const referencedProviders = providers.items.filter(provider =>
-    referencedSchemes.has(provider.scheme.toLowerCase()),
-  )
-  const providersButtonTone = referencedProviders.some(provider => provider.tone === 'error')
-    ? 'error'
-    : referencedProviders.some(provider => provider.tone === 'warning')
-      ? 'warning'
-      : providers.passwordManagerTone
+    for (const connection of snapshot.connections) {
+      addSecretScheme(connection.secretRef)
+      addSecretScheme(connection.pendingSecretRef)
+    }
+    for (const identity of snapshot.identities.vaultIdentities) {
+      addSecretScheme(identity.secretRef)
+      addSecretScheme(identity.resolvedSecretRef)
+    }
+    for (const identity of snapshot.identities.personalIdentities) {
+      addSecretScheme(identity.secretRef)
+      addSecretScheme(identity.resolvedSecretRef)
+    }
+    const passwordManager = snapshot.settings.passwordManager
+    if (passwordManager !== 'auto') {
+      const passwordManagerSchemes: Record<string, string> = {
+        keychain: 'keychain://',
+        'one-password': 'op://',
+        bitwarden: 'bw://',
+        keepassxc: 'keepassxc://',
+        pass: 'pass://',
+        keeper: 'keeper://',
+        'proton-pass': 'protonpass://',
+        dashlane: 'dashlane://',
+        doppler: 'doppler://',
+        infisical: 'infisical://',
+      }
+      const scheme =
+        passwordManagerSchemes[passwordManager] ??
+        providers.items.find(provider => provider.id === passwordManager)?.scheme
+      if (scheme) referencedSchemes.add(scheme.toLowerCase())
+    }
+    const isActiveProvider = (provider: (typeof providers.items)[number]) =>
+      provider.tone === 'success' ||
+      provider.tone === 'warning' ||
+      referencedSchemes.has(provider.scheme.toLowerCase())
+    const active = providers.items.filter(isActiveProvider)
+    const unconfigured = providers.items.filter(provider => !isActiveProvider(provider))
+    const referenced = providers.items.filter(provider =>
+      referencedSchemes.has(provider.scheme.toLowerCase()),
+    )
+    const tone = referenced.some(provider => provider.tone === 'error')
+      ? 'error'
+      : referenced.some(provider => provider.tone === 'warning')
+        ? 'warning'
+        : providers.passwordManagerTone
+    return {
+      activeProviders: active,
+      unconfiguredProviders: unconfigured,
+      providersButtonTone: tone,
+    }
+  }, [snapshot.connections, snapshot.identities, snapshot.settings.passwordManager, providers])
   // Collapsed by default when anything is active; expanded when the popover
   // would otherwise be blank. An explicit toggle wins until reopened.
   const [inactiveOverride, setInactiveOverride] = useState<boolean | null>(null)
@@ -359,7 +425,22 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button variant="primary" size="sm" onClick={() => openConnectionEditor(null)}>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={openQuickConnect}
+          title="Quick Connect (ad-hoc SSH, RDP or VNC)"
+        >
+          <Zap size={14} className="text-[var(--accent)]" />
+          <span className="hidden xl:inline">Quick Connect</span>
+        </Button>
+
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={() => openConnectionEditor(null)}
+          title="Add a new SSH, RDP, VNC or Serial connection to the active vault"
+        >
           <Plus size={15} />
           New
         </Button>
@@ -397,11 +478,14 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
           <span className={lockTone === 'success' ? 'text-[var(--green)]' : 'text-[var(--amber)]'}>
             {lockIcon}
           </span>
-          {vault.encrypted && !vault.locked && autoLockCountdown ? (
-            <>
-              <span className="hidden xl:inline">Unlocked · {autoLockCountdown}</span>
-              <span className="mono xl:hidden">{autoLockCountdown}</span>
-            </>
+          {vault.encrypted &&
+          !vault.locked &&
+          snapshot.settings.autoLockMins > 0 &&
+          autoLockLastActivityRef ? (
+            <AutoLockCountdown
+              autoLockMins={snapshot.settings.autoLockMins}
+              lastActivityRef={autoLockLastActivityRef}
+            />
           ) : (
             <>
               <span className="hidden xl:inline">{lockLabel}</span>

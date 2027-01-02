@@ -99,11 +99,11 @@ printf '%s\n' 'your-strong-passphrase' | pylora vault init ~/vaults/personal \
 
       <h2 id="first-connection">4. Add &amp; Launch Your First Connection</h2>
       <ol class="steps">
-        <li>Click <strong>+ New</strong> in the top bar (or press <span class="kbd">Ctrl</span>+<span class="kbd">K</span> and choose <em>New connection</em>).</li>
+        <li>Click <strong>+ New</strong> in the top bar (or press <span class="kbd">Ctrl</span>+<span class="kbd">K</span> and choose <em>New connection</em>). For a one-off session without adding a vault entry first, click <strong>Quick Connect</strong> and paste <code>user@host:2222</code> or <code>ssh://</code> / <code>rdp://</code> / <code>vnc://</code>.</li>
         <li>Choose the protocol (<strong>SSH</strong>, <strong>RDP</strong>, <strong>VNC</strong>, or <strong>Serial</strong>), enter a name, host, port, and folder.</li>
         <li>Pick an authentication mode: <strong>Identity</strong> (reusable shared or personal profile), <strong>SSH Key</strong>, <strong>SSH Agent</strong>, or <strong>Password</strong> (via a secret reference like <code>op://vault/item/password</code> — never a raw password).</li>
         <li>Toggle <strong>Session logging</strong> if you want Pylora to capture a lossless <code>.raw</code> stream plus a clean VT100 <code>.log</code> transcript outside the vault.</li>
-        <li>Click <strong>Launch</strong> (or press <span class="kbd">Enter</span>). Pylora resolves templates and credentials at launch time, hands them to SSH over a one-shot <code>0600</code> <code>SSH_ASKPASS</code> socket, and opens your chosen terminal.</li>
+        <li>Click <strong>Launch</strong> (or press <span class="kbd">Enter</span>) to open your chosen external terminal — or open the launch dropdown / right-click any SSH host and choose <strong>AI-Assisted Terminal</strong> (or <strong>Local → AI Terminal</strong>) for guided troubleshooting with read-only exploration by default and explicit approval for changes or commands outside the allowlist.</li>
       </ol>
 
       <h2 id="cli-quickstart">5. Headless CLI Quickstart</h2>
@@ -111,8 +111,9 @@ printf '%s\n' 'your-strong-passphrase' | pylora vault init ~/vaults/personal \
       <pre><code># Check detected secret providers &amp; system tools
 pylora status
 
-# Discover local ~/.ssh/config hosts and USB serial ports
-pylora discover --all
+# Discover local ~/.ssh/config hosts, or all USB/hardware serial ports
+pylora discover
+pylora discover --serial --all
 
 # Preview the exact command Pylora will execute without launching
 pylora connect --vault ~/vaults/personal --dry-run prod-bastion

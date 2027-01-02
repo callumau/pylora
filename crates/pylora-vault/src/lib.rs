@@ -208,8 +208,9 @@ pub use notifications::{
     MAX_NOTIFICATIONS, NotificationEntry, NotificationStore, NotificationTone,
 };
 pub use overlay_store::{
-    GitAuthConfig, IdentityLocalOverride, LocalOverlay, OverlayStore, ResolvedIdentity, VaultPin,
-    VaultRegistry, resolve_identity, resolve_identity_with_personal,
+    ApprovedSecretHosts, GitAuthConfig, IdentityLocalOverride, LocalOverlay, OverlayStore,
+    ResolvedIdentity, VaultPin, VaultRegistry, canonical_vault_root_str,
+    default_approved_secret_hosts_path, resolve_identity, resolve_identity_with_personal,
 };
 pub use personal_identities::PersonalIdentityStore;
 pub use repo::{

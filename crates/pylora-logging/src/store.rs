@@ -751,6 +751,8 @@ impl SessionLogStore {
             truncated: false,
             started_at_unix,
             started: Instant::now(),
+            last_flush: None,
+            unflushed_bytes: 0,
         })
     }
 
@@ -762,7 +764,8 @@ impl SessionLogStore {
     pub fn list_sessions(&self, vault_id: Uuid) -> Result<Vec<SessionLogSummary>, LoggingError> {
         let vault_dir = self.base_dir.join(vault_id.to_string());
         let mut sessions = Vec::new();
-        collect_sessions(&vault_dir, 0, &mut sessions)?;
+        let mut seen = std::collections::HashSet::new();
+        collect_sessions(&vault_dir, 0, &mut seen, &mut sessions)?;
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
     }
@@ -785,7 +788,8 @@ impl SessionLogStore {
             self.assert_outside_vault(vault_root)?;
         }
         let mut sessions = Vec::new();
-        collect_sessions(&self.base_dir, 0, &mut sessions)?;
+        let mut seen = std::collections::HashSet::new();
+        collect_sessions(&self.base_dir, 0, &mut seen, &mut sessions)?;
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
     }
@@ -1014,6 +1018,11 @@ pub struct SessionLogWriter {
     /// Wall-clock start time, recorded in `meta.json`.
     started_at_unix: u64,
     started: Instant,
+    /// Last sink flush time; `None` ensures the first chunk flushes immediately
+    /// for live tailing while sustained bursts coalesce syscalls.
+    last_flush: Option<Instant>,
+    /// Bytes written since the last flush.
+    unflushed_bytes: usize,
 }
 
 impl SessionLogWriter {
@@ -1142,7 +1151,23 @@ impl SessionLogWriter {
         // Even when the streaming redactor buffered a partial line (empty
         // output), still emit the per-chunk cast event for this chunk.
         self.write_redacted_sinks(rendered)?;
-        self.flush()
+        self.unflushed_bytes = self.unflushed_bytes.saturating_add(bytes.len());
+        // Flush immediately on the first chunk, on any short read (< 4 KiB,
+        // which covers interactive prompts, single lines, and the tail chunk of
+        // every burst so idle sessions never leave buffered output behind), or
+        // when sustained full-buffer bursts cross 16 KiB / 50 ms.
+        let should_flush = bytes.len() < 4096
+            || match self.last_flush {
+                None => true,
+                Some(last) => {
+                    self.unflushed_bytes >= 16 * 1024
+                        || last.elapsed() >= std::time::Duration::from_millis(50)
+                }
+            };
+        if should_flush {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
@@ -1208,6 +1233,8 @@ impl SessionLogWriter {
         {
             sink.flush()?;
         }
+        self.last_flush = Some(Instant::now());
+        self.unflushed_bytes = 0;
         Ok(())
     }
 
@@ -1454,6 +1481,7 @@ fn validate_session_id(session_id: &str) -> Result<(), LoggingError> {
 fn collect_sessions(
     dir: &Path,
     depth: usize,
+    seen: &mut std::collections::HashSet<String>,
     sessions: &mut Vec<SessionLogSummary>,
 ) -> Result<(), LoggingError> {
     let dir_metadata = match fs::symlink_metadata(dir) {
@@ -1484,7 +1512,7 @@ fn collect_sessions(
         }
         if metadata.is_dir() {
             if depth < 3 {
-                collect_sessions(&path, depth + 1, sessions)?;
+                collect_sessions(&path, depth + 1, seen, sessions)?;
             }
             continue;
         }
@@ -1501,10 +1529,7 @@ fn collect_sessions(
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if sessions
-            .iter()
-            .any(|session| session.session_id == session_id)
-        {
+        if !seen.insert(session_id.to_owned()) {
             continue;
         }
 
@@ -2042,6 +2067,9 @@ mod tests {
         writer
             .write_chunk(b"\x1b[32mhello\x1b[0m\n")
             .expect("write");
+        writer
+            .write_chunk(b"prompt$ ")
+            .expect("write second interactive chunk");
 
         let vault_dir = store.base_dir().join(vault_id().to_string());
         let raw_path = vault_dir.join("live.raw");
@@ -2050,7 +2078,7 @@ mod tests {
 
         assert_eq!(
             fs::read(&raw_path).expect("read raw mid-session"),
-            b"\x1b[32mhello\x1b[0m\n"
+            b"\x1b[32mhello\x1b[0m\nprompt$ "
         );
         assert_eq!(
             fs::read_to_string(&clean_path).expect("read clean mid-session"),

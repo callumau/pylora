@@ -64,7 +64,7 @@
             </tr>
             <tr>
               <td><strong>Hybrid Post-Quantum Encryption at Rest</strong></td>
-              <td>Each vault file is encrypted individually with <code>XChaCha20-Poly1305</code> using a 256-bit per-file subkey derived via <code>HKDF-SHA3-256</code> and AAD binding the vault ID, canonical relative path, and schema version (preventing file-swap or downgrade tampering). The Vault Master Key is wrapped with <code>Argon2id</code> (≥64 MiB) and/or <strong>Hybrid <code>ML-KEM-1024</code> (FIPS 203) + <code>X25519</code></strong> for team recipients.</td>
+              <td>Each vault file is encrypted individually with <code>XChaCha20-Poly1305</code> using a 256-bit per-file subkey derived via <code>HKDF-SHA3-256</code> and AAD binding the vault ID, canonical relative path, and schema version (preventing file-swap or downgrade tampering). Per-user <code>VaultRegistry</code> pins prevent encrypted-to-plaintext downgrade across GUI, CLI, and MCP. The Vault Master Key is wrapped with <code>Argon2id</code> (≥64 MiB) and/or <strong>Hybrid <code>ML-KEM-1024</code> (FIPS 203) + <code>X25519</code></strong> for team recipients.</td>
             </tr>
             <tr>
               <td><strong>Hybrid PQC Integrity Signatures</strong></td>
@@ -72,7 +72,7 @@
             </tr>
             <tr>
               <td><strong>Zero Secrets in <code>argv</code> or Memory</strong></td>
-              <td>Credentials are never passed via CLI flags (preventing leaks via <code>ps</code> / Process Explorer). SSH uses a self-invoking <code>SSH_ASKPASS</code> helper over a <code>0700</code>/<code>0600</code> Unix socket with a one-time token; all in-memory secrets and keys live in <code>Zeroizing</code> / <code>SecretString</code> buffers scrubbed on drop.</td>
+              <td>Credentials are never passed via CLI flags (preventing leaks via <code>ps</code> / Process Explorer). SSH and SFTP use a self-invoking <code>SSH_ASKPASS</code> helper over a <code>0700</code>/<code>0600</code> Unix socket with a one-time token and pinned authentication methods (<code>KbdInteractiveAuthentication=no</code>); all in-memory secrets and keys live in <code>Zeroizing</code> / <code>SecretString</code> buffers scrubbed on drop.</td>
             </tr>
             <tr>
               <td><strong>Shared-Vault Injection Defence</strong></td>
@@ -84,7 +84,11 @@
             </tr>
             <tr>
               <td><strong>Minimal-Dependency Supply Chain</strong></td>
-              <td><code>#![deny(unsafe_code)]</code> across the Rust workspace, pure-Rust audited RustCrypto crates, zero C-FFI TLS/Git/SSH libraries (<code>openssl</code>, <code>libgit2</code>, <code>libssh2</code> banned in <code>deny.toml</code>), system <code>git</code>, <code>.npmrc ignore-scripts</code>, and CI <code>cargo-audit</code> + <code>cargo-deny</code> checks.</td>
+              <td><code>#![deny(unsafe_code)]</code> across the Rust workspace, pure-Rust RustCrypto crates for all vault cryptography, <code>rustls</code> for HTTPS updates, explicit <code>deny.toml</code> bans on <code>openssl</code>, <code>libgit2</code>, <code>libssh2</code>, and <code>aws-lc-sys</code>, system <code>git</code>, <code>.npmrc ignore-scripts</code>, and CI <code>cargo-deny</code> (RustSec advisories, licences, bans) plus local <code>cargo-audit</code> checks.</td>
+            </tr>
+            <tr>
+              <td><strong>Guarded AI-Assisted Terminal &amp; MCP</strong></td>
+              <td>AI CLIs (<code>pi.dev</code>, Claude, Codex, Gemini, OpenCode, Ollama) are invoked via <code>Command::arg</code> arrays with tool/MCP execution disabled where supported. Every suggested command is classified server-side by Pylora's <code>SshCommandGuard</code> (reusing MCP read-only allowlists, live config-mode prompt blocking, and custom deny patterns), terminal context is scrubbed through <code>SecretRedactor</code> before leaving the machine, and per-host risk policies stay local (<code>0600</code>) outside Git.</td>
             </tr>
             <tr>
               <td><strong>SSH Transport PQC Hygiene</strong></td>

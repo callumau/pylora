@@ -89,6 +89,10 @@ interface FormState {
   proxyCommand: string
   initScript: string
   sshTunnels: TunnelRowState[]
+  sshKeepaliveSecs: string
+  ptyAntiIdle: 'inherit' | 'true' | 'false'
+  keepaliveMaxIdleMins: string
+  sshForwardAgent: boolean
 }
 
 const DEFAULT_SERIAL_CONFIG: SerialConfigDto = {
@@ -159,6 +163,10 @@ export default function ConnectionModal({
     proxyCommand: '',
     initScript: '',
     sshTunnels: [],
+    sshKeepaliveSecs: '',
+    ptyAntiIdle: 'inherit',
+    keepaliveMaxIdleMins: '',
+    sshForwardAgent: false,
   })
 
   useEffect(() => {
@@ -192,9 +200,28 @@ export default function ConnectionModal({
           connection.proxyCommand === '[locked]' ? '' : (connection.proxyCommand ?? ''),
         initScript: connection.initScript === '[locked]' ? '' : (connection.initScript ?? ''),
         sshTunnels: tunnelRowsFromDto(connection.sshTunnels),
+        sshKeepaliveSecs:
+          connection.sshKeepaliveSecs !== null && connection.sshKeepaliveSecs !== undefined
+            ? String(connection.sshKeepaliveSecs)
+            : '',
+        ptyAntiIdle: connection.ptyAntiIdle ?? 'inherit',
+        keepaliveMaxIdleMins:
+          connection.keepaliveMaxIdleMins !== null && connection.keepaliveMaxIdleMins !== undefined
+            ? String(connection.keepaliveMaxIdleMins)
+            : '',
+        sshForwardAgent: Boolean(connection.sshForwardAgent),
       })
       setTunnelsOpen(Boolean(connection.sshTunnels && connection.sshTunnels.length > 0))
-      setAdvancedOpen(Boolean(connection.proxyCommand || connection.initScript))
+      setAdvancedOpen(
+        Boolean(
+          connection.proxyCommand ||
+            connection.initScript ||
+            connection.sshKeepaliveSecs !== null && connection.sshKeepaliveSecs !== undefined ||
+            (connection.ptyAntiIdle && connection.ptyAntiIdle !== 'inherit') ||
+            connection.keepaliveMaxIdleMins !== null && connection.keepaliveMaxIdleMins !== undefined ||
+            connection.sshForwardAgent,
+        ),
+      )
     } else {
       setAuthMode('ssh-key')
       setTunnelsOpen(false)
@@ -218,6 +245,10 @@ export default function ConnectionModal({
         proxyCommand: '',
         initScript: '',
         sshTunnels: [],
+        sshKeepaliveSecs: '',
+        ptyAntiIdle: 'inherit',
+        keepaliveMaxIdleMins: '',
+        sshForwardAgent: false,
       })
     }
   }, [editor, snapshot.settings.defaultLogging, snapshot.currentOsUser])
@@ -438,6 +469,17 @@ export default function ConnectionModal({
       proxyCommand: form.proxyCommand.trim() || null,
       initScript: form.initScript.trim() || null,
       sshTunnels: form.protocol === 'ssh' ? sshTunnels : null,
+      sshKeepaliveSecs:
+        form.protocol === 'ssh' && form.sshKeepaliveSecs !== ''
+          ? Number.parseInt(form.sshKeepaliveSecs, 10)
+          : null,
+      ptyAntiIdle:
+        form.protocol === 'ssh' && form.ptyAntiIdle !== 'inherit' ? form.ptyAntiIdle : null,
+      keepaliveMaxIdleMins:
+        form.protocol === 'ssh' && form.keepaliveMaxIdleMins !== ''
+          ? Number.parseInt(form.keepaliveMaxIdleMins, 10)
+          : null,
+      sshForwardAgent: form.protocol === 'ssh' ? form.sshForwardAgent : false,
       // `jump_host` is no longer editable, but existing vaults keep their value.
       jumpHost:
         editing && editing.jumpHost && editing.jumpHost !== '[locked]' ? editing.jumpHost : null,
@@ -477,7 +519,7 @@ export default function ConnectionModal({
     <Field
       label={label}
       htmlFor="connection-secret"
-      hint="Reference only — Pylora looks up the secret at launch; it is never stored here."
+      hint="Reference only — Pylora resolves it at launch and never stores the secret here. Shared vaults require a one-time local approval per host."
     >
       <div className="flex items-center gap-1.5">
         <input
@@ -1070,12 +1112,86 @@ export default function ConnectionModal({
                 Advanced
               </span>
               <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-muted)]">
-                Optional command proxying and startup script.
+                Keep-alive overrides, switch anti-idle, SSH agent forwarding, proxy command and startup script.
               </span>
             </span>
           </button>
           {advancedOpen ? (
             <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-color)] p-3 sm:grid-cols-2">
+              {form.protocol === 'ssh' ? (
+                <>
+                  <Field
+                    label="SSH keep-alive interval"
+                    htmlFor="connection-ssh-keepalive"
+                    hint="Override global ServerAliveInterval for this host."
+                  >
+                    <Select
+                      id="connection-ssh-keepalive"
+                      value={form.sshKeepaliveSecs}
+                      onValueChange={value => update('sshKeepaliveSecs', value)}
+                      options={[
+                        { value: '', label: 'Inherit global setting' },
+                        { value: '0', label: 'Off' },
+                        { value: '15', label: 'Every 15 s' },
+                        { value: '30', label: 'Every 30 s' },
+                        { value: '60', label: 'Every 60 s' },
+                        { value: '120', label: 'Every 120 s' },
+                      ]}
+                    />
+                  </Field>
+                  <Field
+                    label="Switch anti-idle (PTY NUL)"
+                    htmlFor="connection-pty-anti-idle"
+                    hint="Keeps Cisco/Huawei VTY sessions open while active."
+                  >
+                    <Select
+                      id="connection-pty-anti-idle"
+                      value={form.ptyAntiIdle}
+                      onValueChange={value =>
+                        update('ptyAntiIdle', value as 'inherit' | 'true' | 'false')
+                      }
+                      options={[
+                        { value: 'inherit', label: 'Inherit global setting' },
+                        { value: 'true', label: 'Enabled (send NUL on idle)' },
+                        { value: 'false', label: 'Disabled' },
+                      ]}
+                    />
+                  </Field>
+                  <Field
+                    label="Pause keep-alive after idle"
+                    htmlFor="connection-keepalive-max-idle"
+                    hint="Pauses switch anti-idle NUL bytes after no keyboard activity so unattended switches still time out securely."
+                  >
+                    <Select
+                      id="connection-keepalive-max-idle"
+                      value={form.keepaliveMaxIdleMins}
+                      onValueChange={value => update('keepaliveMaxIdleMins', value)}
+                      options={[
+                        { value: '', label: 'Inherit global setting' },
+                        { value: '15', label: '15 min' },
+                        { value: '30', label: '30 min' },
+                        { value: '60', label: '60 min' },
+                        { value: '120', label: '2 hours' },
+                        { value: '240', label: '4 hours' },
+                        { value: '0', label: 'Never pause' },
+                      ]}
+                    />
+                  </Field>
+                  <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="text-[12px] font-medium">SSH agent forwarding</p>
+                      <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
+                        Opt-in (<span className="mono">ForwardAgent=yes</span>). Enable only on trusted hosts.
+                      </p>
+                    </div>
+                    <Switch
+                      checked={form.sshForwardAgent}
+                      onCheckedChange={value => update('sshForwardAgent', value)}
+                      label="SSH agent forwarding"
+                    />
+                  </div>
+                </>
+              ) : null}
               <Field
                 label="Proxy command"
                 htmlFor="connection-proxy-command"

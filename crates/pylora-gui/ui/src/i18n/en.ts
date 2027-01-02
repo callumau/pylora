@@ -169,7 +169,7 @@ export const en = {
     'Hostnames, ports and topology are readable on the Git remote until encryption is enabled.',
 
   'modal.vault.description':
-    'A vault is a Git repository with one readable file per connection, folder or identity.',
+    'A vault is a Git repository with one canonical file per connection, folder or identity (encrypted individually when encryption is enabled).',
   'modal.vault.encryptTitle': 'Vault encryption',
   'modal.vault.encryptHint':
     'Every vault file is encrypted on its own; your password unlocks the vault.',
@@ -187,7 +187,7 @@ export const en = {
   'connection.rdpClientMstsc': 'Windows Remote Desktop (mstsc)',
   'connection.rdpClientRemmina': 'Remmina',
   'connection.advanced': 'Advanced',
-  'connection.advancedHint': 'Optional command proxying and startup script.',
+  'connection.advancedHint': 'Keep-alive overrides, switch anti-idle, SSH agent forwarding, proxy command and startup script.',
   'connection.proxyCommand': 'Proxy command',
   'connection.proxyCommandHint':
     'Shared vaults ask for your approval before running a custom command on this machine.',

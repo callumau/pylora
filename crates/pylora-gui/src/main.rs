@@ -27,6 +27,8 @@ mod vault_keychain;
 
 use std::sync::{Arc, Mutex};
 
+use tauri::Emitter;
+
 use state::AppState;
 
 fn main() {
@@ -64,15 +66,23 @@ fn main() {
     let smoke_test = std::env::var_os("PYLORA_SMOKE_TEST").is_some()
         || std::env::args_os().any(|arg| arg == "--smoke-test");
 
+    let terminal_manager = Arc::new(pylora_mcp::InteractiveTerminalManager::new());
+    let terminal_manager_setup = Arc::clone(&terminal_manager);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            let handle = app.handle().clone();
+            terminal_manager_setup.set_event_sink(Arc::new(move |event| {
+                let _ = handle.emit("terminal:event", &event);
+            }));
             if smoke_test {
                 app.handle().exit(0);
             }
             Ok(())
         })
         .manage(ipc::SharedState(shared))
+        .manage(ipc::TerminalManagerState(terminal_manager))
         .manage(binary_watch)
         .invoke_handler(tauri::generate_handler![
             ipc::get_snapshot,
@@ -97,6 +107,8 @@ fn main() {
             ipc::net_tcp_port_check,
             ipc::net_dns_lookup,
             ipc::launch_connection,
+            ipc::launch_sftp,
+            ipc::quick_connect,
             ipc::launch_discovered,
             ipc::launch_serial_port,
             ipc::save_serial_port_to_vault,
@@ -106,6 +118,7 @@ fn main() {
             ipc::probe_ssh_ciphers_dry_run,
             ipc::apply_bulk_ssh_probes,
             ipc::save_connection,
+            ipc::duplicate_connection,
             ipc::delete_connection,
             ipc::bulk_delete_connections,
             ipc::bulk_move_connections,
@@ -162,6 +175,17 @@ fn main() {
             ipc::get_mcp_settings,
             ipc::save_mcp_settings,
             ipc::get_mcp_builtin_filters,
+            ipc::get_ai_terminal_settings,
+            ipc::save_ai_terminal_settings,
+            ipc::terminal_open_local,
+            ipc::terminal_open_ssh,
+            ipc::terminal_list_sessions,
+            ipc::terminal_write,
+            ipc::terminal_resize,
+            ipc::terminal_close,
+            ipc::terminal_update_session_policy,
+            ipc::terminal_ai_prompt,
+            ipc::terminal_ai_cancel,
             ipc::check_for_updates,
             ipc::install_verified_update,
             ipc::get_install_info,

@@ -72,13 +72,30 @@ use crate::vault_keychain;
 /// DTOs.
 pub struct SharedState(pub Arc<Mutex<AppState>>);
 
+/// Interactive AI-assisted terminal session manager shared across IPC commands.
+pub struct TerminalManagerState(pub Arc<pylora_mcp::InteractiveTerminalManager>);
+
+/// Combined AI terminal settings and local CLI provider detection status.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTerminalSettingsBundleDto {
+    pub settings: pylora_mcp::AiTerminalSettings,
+    pub providers: Vec<pylora_mcp::AiProviderStatus>,
+}
+
+/// Identifier returned when an AI assistant run starts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPromptRunDto {
+    pub run_id: String,
+}
+
 fn lock<'a>(
     state: &'a State<'_, SharedState>,
 ) -> Result<std::sync::MutexGuard<'a, AppState>, String> {
-    state
-        .0
-        .lock()
-        .map_err(|_| "the application state is unavailable (poisoned lock)".to_owned())
+    state.0.lock().map_err(|_| {
+        "Pylora encountered an unexpected internal state error — please restart the app".to_owned()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +216,10 @@ pub struct ConnectionDto {
     pub jump_host: Option<String>,
     pub identity_file: Option<String>,
     pub logging_enabled: bool,
+    pub ssh_keepalive_secs: Option<u16>,
+    pub pty_anti_idle: Option<String>,
+    pub keepalive_max_idle_mins: Option<u32>,
+    pub ssh_forward_agent: bool,
     pub has_local_override: bool,
     /// `true` when a shared (remote-backed) vault secret still needs a
     /// one-time local approval for this connection's resolved host.
@@ -581,6 +602,12 @@ pub struct SettingsDto {
     pub git_auto_pull_mins: u32,
     /// Idle minutes before the vault locks itself; `0` disables auto-lock.
     pub auto_lock_mins: u32,
+    /// Default SSH keep-alive interval in seconds (`0` disables).
+    pub ssh_keepalive_interval_secs: u16,
+    /// Whether PTY anti-idle keep-alive is enabled by default.
+    pub pty_anti_idle_enabled: bool,
+    /// Default idle cap in minutes before anti-idle bytes pause (`0` = no cap).
+    pub keepalive_max_idle_mins: u32,
     /// UI language code; defaults to `en`.
     pub locale: String,
     /// Version string of the running desktop shell.
@@ -704,6 +731,14 @@ pub struct SaveConnectionInput {
     #[serde(default)]
     pub logging_enabled: bool,
     #[serde(default)]
+    pub ssh_keepalive_secs: Option<u16>,
+    #[serde(default)]
+    pub pty_anti_idle: Option<String>,
+    #[serde(default)]
+    pub keepalive_max_idle_mins: Option<u32>,
+    #[serde(default)]
+    pub ssh_forward_agent: bool,
+    #[serde(default)]
     pub serial_config: Option<SerialConfigDto>,
     #[serde(default)]
     pub rdp_client: Option<String>,
@@ -759,6 +794,9 @@ pub struct SettingsPatchInput {
     pub git_sync_mode: Option<String>,
     pub git_auto_pull_mins: Option<u32>,
     pub auto_lock_mins: Option<u32>,
+    pub ssh_keepalive_interval_secs: Option<u16>,
+    pub pty_anti_idle_enabled: Option<bool>,
+    pub keepalive_max_idle_mins: Option<u32>,
     pub locale: Option<String>,
     pub auto_check_updates: Option<bool>,
     pub notify_update_failures: Option<bool>,
@@ -883,12 +921,190 @@ fn full_folder_tree_dtos(folders: &[FolderEntry]) -> Vec<FolderDto> {
     nodes
 }
 
+/// Cheap mtime/size fingerprint of an inactive vault's metadata and entity
+/// directories so cached folder trees, counts, and ML-DSA signature status
+/// invalidate automatically whenever files change on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InactiveVaultStamp {
+    pinned_signer: Option<String>,
+    manifest: Option<(u64, u128)>,
+    signature: Option<(u64, u128)>,
+    keyring: Option<(u64, u128)>,
+    folders_entries: Vec<(String, u64, u128)>,
+    connections_entries: Vec<(String, u64, u128)>,
+}
+
+#[derive(Debug, Clone)]
+struct InactiveVaultCachedMeta {
+    stamp: InactiveVaultStamp,
+    folders: Vec<FolderDto>,
+    structure_counts: (usize, usize),
+    signature_status: String,
+    signer_id: Option<String>,
+    recipient_count: usize,
+}
+
+fn dir_entries_stamp(dir: &Path) -> Vec<(String, u64, u128)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (len, mtime) = entry
+            .metadata()
+            .ok()
+            .map(|meta| {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (meta.len(), nanos)
+            })
+            .unwrap_or((0, 0));
+        out.push((name, len, mtime));
+    }
+    out.sort();
+    out
+}
+
+fn file_size_mtime(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|dur| dur.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn inactive_vault_stamp(root: &Path, pinned_signer: Option<&str>) -> InactiveVaultStamp {
+    InactiveVaultStamp {
+        pinned_signer: pinned_signer.map(str::to_owned),
+        manifest: file_size_mtime(&root.join("vault.json")),
+        signature: file_size_mtime(&root.join("vault.manifest.sig")),
+        keyring: file_size_mtime(&root.join("vault.key.json")),
+        folders_entries: dir_entries_stamp(&root.join("folders")),
+        connections_entries: dir_entries_stamp(&root.join("connections")),
+    }
+}
+
+/// Load (or retrieve from mtime-stamped cache) an inactive vault's folder tree,
+/// entity counts, and verified signature metadata with at most ONE
+/// `VaultRepository::open` per on-disk change instead of three per snapshot.
+fn inactive_vault_cached_meta(
+    root: &Path,
+    encrypted: bool,
+    pinned: Option<&str>,
+) -> InactiveVaultCachedMeta {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CACHED_VAULTS: usize = 64;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, InactiveVaultCachedMeta>>> = OnceLock::new();
+
+    let stamp = inactive_vault_stamp(root, pinned);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(root)
+        && entry.stamp == stamp
+    {
+        return entry.clone();
+    }
+
+    let computed = match VaultRepository::open(root) {
+        Ok(repository) => {
+            let folders = if encrypted || repository.manifest().encrypted {
+                Vec::new()
+            } else {
+                repository
+                    .load_all(None)
+                    .map(|catalog| full_folder_tree_dtos(&catalog.folders))
+                    .unwrap_or_default()
+            };
+            let structure_counts = if encrypted || repository.manifest().encrypted {
+                repository
+                    .list_entity_ids()
+                    .map_or((0, 0), |(f, c)| (f.len(), c.len()))
+            } else {
+                (0, 0)
+            };
+            let (signature_status, signer_id, recipient_count) = match repository
+                .verify_manifest_signature_with_pin(pinned)
+            {
+                Ok(pylora_vault::ManifestSignatureStatus::Unsigned) => {
+                    let recipients = repository_recipient_count(&repository);
+                    ("unsigned".to_owned(), None, recipients)
+                }
+                Ok(pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }) => {
+                    let recipients = repository_recipient_count(&repository);
+                    ("verified".to_owned(), Some(signer_id), recipients)
+                }
+                Ok(pylora_vault::ManifestSignatureStatus::VerifiedUnpinned {
+                    signer_id, ..
+                }) => {
+                    let recipients = repository_recipient_count(&repository);
+                    ("unpinned".to_owned(), Some(signer_id), recipients)
+                }
+                Err(_) => ("invalid".to_owned(), None, 0),
+            };
+            InactiveVaultCachedMeta {
+                stamp,
+                folders,
+                structure_counts,
+                signature_status,
+                signer_id,
+                recipient_count,
+            }
+        }
+        Err(pylora_vault::VaultError::InvalidManifestSignature(_)) => InactiveVaultCachedMeta {
+            stamp,
+            folders: Vec::new(),
+            structure_counts: (0, 0),
+            signature_status: "invalid".to_owned(),
+            signer_id: None,
+            recipient_count: 0,
+        },
+        Err(_) => InactiveVaultCachedMeta {
+            stamp,
+            folders: Vec::new(),
+            structure_counts: (0, 0),
+            signature_status: "unsigned".to_owned(),
+            signer_id: None,
+            recipient_count: 0,
+        },
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_VAULTS {
+            guard.clear();
+        }
+        guard.insert(root.to_path_buf(), computed.clone());
+    }
+    computed
+}
+
+fn repository_recipient_count(repository: &VaultRepository) -> usize {
+    repository
+        .keyring()
+        .map(|keyring| {
+            keyring
+                .recipient_wraps
+                .iter()
+                .map(|wrapped| wrapped.recipient_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        })
+        .unwrap_or(0)
+}
+
 /// Full folder tree for every known vault, for the folder picker.
 ///
 /// The active vault reuses the in-memory folders; inactive plaintext vaults
-/// are opened read-only (`load_all(None)` — there is no `list_folders`) with
-/// any failure falling back to an empty tree, and inactive encrypted vaults
-/// are reported locked with no folders.
+/// read from the mtime-stamped cache so every UI snapshot does not re-parse
+/// inactive vaults from disk, and inactive encrypted vaults report locked.
 fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
     state
         .vaults
@@ -904,11 +1120,13 @@ fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
             } else if vault.encrypted {
                 (true, true, Vec::new())
             } else {
-                let folders = VaultRepository::open(&vault.root)
-                    .and_then(|repository| repository.load_all(None))
-                    .map(|catalog| full_folder_tree_dtos(&catalog.folders))
-                    .unwrap_or_default();
-                (false, false, folders)
+                let pinned = state
+                    .vault_registry
+                    .as_ref()
+                    .and_then(|registry| registry.pin_for(&vault.root))
+                    .and_then(|pin| pin.pinned_manifest_signer.as_deref());
+                let cached = inactive_vault_cached_meta(&vault.root, false, pinned);
+                (false, false, cached.folders)
             };
             VaultFolderTreeDto {
                 vault_name: vault.name.clone(),
@@ -924,18 +1142,39 @@ fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
 }
 
 pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
+    // Precompute folder paths and identity display names once per snapshot so
+    // building N connection DTOs is O(N + F + I) instead of O(N * (F + I)).
+    let folder_paths: std::collections::HashMap<Uuid, String> = state
+        .folders
+        .iter()
+        .map(|folder| (folder.id, state.folder_path(folder.id)))
+        .collect();
+    let identity_names: std::collections::HashMap<Uuid, String> = state
+        .identities
+        .iter()
+        .filter_map(|identity| {
+            identity_display_name(state, identity.id).map(|name| (identity.id, name))
+        })
+        .collect();
     AppSnapshot {
         vaults: state
             .vaults
             .iter()
             .map(|vault| {
                 let row_active = vault.root == state.vault_root;
-                let (manifest_signature_status, manifest_signer_id, recipient_count) = if row_active
-                {
+                let (
+                    manifest_signature_status,
+                    manifest_signer_id,
+                    recipient_count,
+                    inactive_folders,
+                    inactive_connections,
+                ) = if row_active {
                     (
                         state.manifest_signature_status.clone(),
                         state.manifest_signer_id.clone(),
                         state.recipient_count,
+                        0,
+                        0,
                     )
                 } else {
                     let pinned = state
@@ -943,12 +1182,14 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
                         .as_ref()
                         .and_then(|registry| registry.pin_for(&vault.root))
                         .and_then(|pin| pin.pinned_manifest_signer.as_deref());
-                    vault_signature_metadata(&vault.root, pinned)
-                };
-                let (inactive_folders, inactive_connections) = if !row_active && vault.encrypted {
-                    vault_structure_counts(&vault.root)
-                } else {
-                    (0, 0)
+                    let cached = inactive_vault_cached_meta(&vault.root, vault.encrypted, pinned);
+                    (
+                        cached.signature_status,
+                        cached.signer_id,
+                        cached.recipient_count,
+                        cached.structure_counts.0,
+                        cached.structure_counts.1,
+                    )
                 };
                 VaultDto {
                     id: vault.id.to_string(),
@@ -1024,7 +1265,7 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
         connections: state
             .visible_connections()
             .iter()
-            .map(|connection| connection_dto(state, connection))
+            .map(|connection| connection_dto(state, connection, &folder_paths, &identity_names))
             .collect(),
         total_connections: state.connections.len(),
         discovered: state
@@ -1083,8 +1324,14 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
     }
 }
 
-fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionDto {
+fn connection_dto(
+    state: &AppState,
+    connection: &ConnectionEntry,
+    folder_paths: &std::collections::HashMap<Uuid, String>,
+    identity_names: &std::collections::HashMap<Uuid, String>,
+) -> ConnectionDto {
     let locked = state.locked;
+    let is_selected = state.selected == Some(connection.id);
     let pending_secret = state.pending_secret_approval(connection);
     let command_preview = if locked {
         None
@@ -1097,18 +1344,25 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
         let (username, identity_id) = state.local_override_for(connection.id);
         (username, identity_id.map(|id| id.to_string()))
     };
+    let (host, resolved_username) = state.display_host_and_username(connection);
     ConnectionDto {
         id: connection.id.to_string(),
         name: connection.name.clone(),
         protocol: protocol_label(&connection.protocol).to_owned(),
-        host: state.display_host(connection),
+        host,
         port: state.effective_port(connection),
         username: mask_when_locked(locked, connection.username.as_deref()),
-        resolved_username: state.display_username(connection),
+        resolved_username,
         folder_id: connection.folder_id.map(|id| id.to_string()),
-        folder_path: connection
-            .folder_id
-            .map_or_else(|| "Root".to_owned(), |id| state.folder_path(id)),
+        folder_path: connection.folder_id.map_or_else(
+            || "Root".to_owned(),
+            |id| {
+                folder_paths
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| state.folder_path(id))
+            },
+        ),
         tags: connection.tags.clone(),
         auth_method: connection
             .auth_method
@@ -1119,9 +1373,12 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             |method| auth_method_label(method).to_owned(),
         ),
         identity_id: connection.identity_id.map(|id| id.to_string()),
-        identity_name: connection
-            .identity_id
-            .and_then(|id| identity_display_name(state, id)),
+        identity_name: connection.identity_id.and_then(|id| {
+            identity_names
+                .get(&id)
+                .cloned()
+                .or_else(|| identity_display_name(state, id))
+        }),
         secret_ref: mask_when_locked(
             locked,
             connection
@@ -1133,6 +1390,32 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
         jump_host: mask_when_locked(locked, connection.jump_host.as_deref()),
         identity_file: mask_when_locked(locked, connection.identity_file.as_deref()),
         logging_enabled: connection.logging_enabled,
+        ssh_keepalive_secs: pylora_launcher::parse_ssh_keepalive_secs(connection)
+            .ok()
+            .flatten(),
+        pty_anti_idle: connection
+            .extra
+            .get("pty_anti_idle")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| matches!(*value, "inherit" | "true" | "false"))
+            .map(str::to_owned),
+        keepalive_max_idle_mins: connection
+            .extra
+            .get("keepalive_max_idle_mins")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| {
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                value.parse::<u32>().ok().filter(|mins| *mins <= 1440)
+            }),
+        ssh_forward_agent: matches!(
+            connection
+                .extra
+                .get("ssh_forward_agent")
+                .and_then(serde_json::Value::as_str),
+            Some("true")
+        ),
         has_local_override: !locked && state.has_local_override(connection),
         secret_approval_required: pending_secret.is_some(),
         pending_secret_ref: pending_secret
@@ -1148,7 +1431,11 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             .get("ssh_security_tier")
             .and_then(|value| value.as_str())
             .map(str::to_owned),
-        launch_preview: state.launch_command_preview(connection),
+        launch_preview: if is_selected {
+            state.launch_command_preview(connection)
+        } else {
+            String::new()
+        },
         ssh_tunnels: connection
             .ssh_tunnels
             .iter()
@@ -1452,6 +1739,9 @@ fn settings_dto(state: &AppState) -> SettingsDto {
         git_sync_mode: state.settings.git_sync_mode.id().to_owned(),
         git_auto_pull_mins: state.settings.git_auto_pull_mins,
         auto_lock_mins: state.settings.auto_lock_mins,
+        ssh_keepalive_interval_secs: state.settings.ssh_keepalive_interval_secs,
+        pty_anti_idle_enabled: state.settings.pty_anti_idle_enabled,
+        keepalive_max_idle_mins: state.settings.keepalive_max_idle_mins,
         locale: state.settings.locale.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         auto_check_updates: state.settings.auto_check_updates,
@@ -1756,6 +2046,24 @@ pub fn launch_connection(
     crate::state::validate_runtime_overrides(&runtime_overrides)?;
     let mut state = lock(&state)?;
     state.launch_with_options_and_overrides(id, force_new.unwrap_or(false), runtime_overrides);
+    Ok(snapshot(&state))
+}
+
+/// Launch one SSH connection's SFTP session into its external terminal.
+///
+/// Runs on a blocking worker for the same reason as [`launch_connection`]:
+/// resolving an external secret reference may shell out to a manager CLI.
+#[tauri::command(async)]
+pub fn launch_sftp(
+    state: State<'_, SharedState>,
+    id: String,
+    runtime_overrides: Option<BTreeMap<String, String>>,
+) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let runtime_overrides = runtime_overrides.unwrap_or_default();
+    crate::state::validate_runtime_overrides(&runtime_overrides)?;
+    let mut state = lock(&state)?;
+    state.launch_sftp_with_overrides(id, runtime_overrides);
     Ok(snapshot(&state))
 }
 
@@ -2124,6 +2432,35 @@ pub fn save_connection(
     Ok(snapshot(&state))
 }
 
+/// Duplicate one connection under a new id and copy name.
+#[tauri::command]
+pub fn duplicate_connection(
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    let id = parse_uuid(&id)?;
+    let mut state = lock(&state)?;
+    state.duplicate_connection(id)?;
+    Ok(snapshot(&state))
+}
+
+/// Quick-connect to a host, optionally saving the connection to the vault.
+#[tauri::command(async)]
+pub fn quick_connect(
+    state: State<'_, SharedState>,
+    protocol: String,
+    host: String,
+    port: Option<u16>,
+    username: Option<String>,
+    save_to_vault: bool,
+    name: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let protocol = parse_protocol(&protocol)?;
+    let mut state = lock(&state)?;
+    state.quick_connect(protocol, host, port, username, save_to_vault, name)?;
+    Ok(snapshot(&state))
+}
+
 /// Delete one connection and commit the removal.
 #[tauri::command]
 pub fn delete_connection(state: State<'_, SharedState>, id: String) -> Result<AppSnapshot, String> {
@@ -2421,9 +2758,14 @@ pub fn add_vault_recipient(
     recipient_id: String,
     public_key_json: String,
 ) -> Result<AppSnapshot, String> {
-    let public_key: pylora_vault::crypto::HybridKemPublicKey =
-        serde_json::from_str(public_key_json.trim())
-            .map_err(|error| format!("Invalid recipient public key JSON: {error}"))?;
+    let public_key: pylora_vault::crypto::HybridKemPublicKey = serde_json::from_str(
+        public_key_json.trim(),
+    )
+    .map_err(|error| {
+        format!(
+            "Invalid recipient public key JSON — paste the full JSON recipient public key ({error})"
+        )
+    })?;
     let mut state = lock(&state)?;
     state.add_vault_recipient(&recipient_id, &public_key)?;
     Ok(snapshot(&state))
@@ -3178,10 +3520,201 @@ pub fn get_mcp_settings() -> Result<pylora_mcp::McpSettings, String> {
 /// Persist local-only MCP connector settings (owner-only `mcp-settings.json`).
 #[tauri::command]
 pub fn save_mcp_settings(
-    settings: pylora_mcp::McpSettings,
+    mut settings: pylora_mcp::McpSettings,
 ) -> Result<pylora_mcp::McpSettings, String> {
+    settings.local_only = true;
     pylora_mcp::save_mcp_settings(&settings)?;
     Ok(settings)
+}
+
+/// Read local-only AI-assisted terminal settings and detect installed AI CLIs.
+#[tauri::command]
+pub fn get_ai_terminal_settings() -> Result<AiTerminalSettingsBundleDto, String> {
+    let settings = pylora_mcp::load_ai_terminal_settings()?;
+    let providers =
+        pylora_mcp::detect_ai_providers(settings.binary_override.as_deref(), settings.provider);
+    Ok(AiTerminalSettingsBundleDto {
+        settings,
+        providers,
+    })
+}
+
+/// Persist local-only AI-assisted terminal settings (`ai-terminal-settings.json`, `0600`).
+#[tauri::command]
+pub fn save_ai_terminal_settings(
+    mut settings: pylora_mcp::AiTerminalSettings,
+) -> Result<AiTerminalSettingsBundleDto, String> {
+    settings.sanitize();
+    pylora_mcp::save_ai_terminal_settings(&settings)?;
+    let providers =
+        pylora_mcp::detect_ai_providers(settings.binary_override.as_deref(), settings.provider);
+    Ok(AiTerminalSettingsBundleDto {
+        settings,
+        providers,
+    })
+}
+
+/// Open a local interactive PTY shell in the integrated AI-assisted terminal.
+#[tauri::command]
+pub fn terminal_open_local(
+    terminals: State<'_, TerminalManagerState>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<pylora_mcp::TerminalSessionInfo, String> {
+    let ai_settings = pylora_mcp::load_ai_terminal_settings().unwrap_or_default();
+    let mcp_settings = pylora_mcp::load_mcp_settings().unwrap_or_default();
+    let spec = pylora_mcp::InteractiveTerminalManager::default_local_shell_spec();
+    let shell_name = Path::new(&spec.program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shell");
+    let request = pylora_mcp::OpenTerminalRequest {
+        title: "Local Shell".to_owned(),
+        kind: pylora_mcp::TerminalTargetKind::Local,
+        connection_id: None,
+        host_label: Some(format!("localhost ({shell_name})")),
+        spec,
+        cols: cols.unwrap_or(110),
+        rows: rows.unwrap_or(32),
+        policy: ai_settings.default_policy,
+        device_profile: pylora_mcp::DeviceProfile::Linux,
+        keepalive: pylora_logging::PtyKeepaliveConfig::default(),
+        cwd: std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok(),
+    };
+    terminals.0.open_session(request, &mcp_settings)
+}
+
+/// Open a vault SSH connection in the integrated AI-assisted terminal.
+#[tauri::command(async)]
+pub fn terminal_open_ssh(
+    state: State<'_, SharedState>,
+    terminals: State<'_, TerminalManagerState>,
+    connection_id: String,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    runtime_overrides: Option<BTreeMap<String, String>>,
+) -> Result<pylora_mcp::TerminalSessionInfo, String> {
+    let id = parse_uuid(&connection_id)?;
+    let ai_settings = pylora_mcp::load_ai_terminal_settings().unwrap_or_default();
+    let mcp_settings = pylora_mcp::load_mcp_settings().unwrap_or_default();
+    let request = {
+        let mut state = lock(&state)?;
+        state.prepare_embedded_ssh_request(
+            id,
+            cols.unwrap_or(110),
+            rows.unwrap_or(32),
+            runtime_overrides.unwrap_or_default(),
+            &ai_settings,
+        )?
+    };
+    terminals.0.open_session(request, &mcp_settings)
+}
+
+/// List all active integrated terminal sessions.
+#[tauri::command]
+pub fn terminal_list_sessions(
+    terminals: State<'_, TerminalManagerState>,
+) -> Result<Vec<pylora_mcp::TerminalSessionInfo>, String> {
+    Ok(terminals.0.list_sessions())
+}
+
+/// Send user input (typing, Autofill, or Approve & Run) to a terminal session.
+#[tauri::command]
+pub fn terminal_write(
+    terminals: State<'_, TerminalManagerState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    terminals.0.write_input(&session_id, &data)
+}
+
+/// Resize a terminal session's PTY dimensions.
+#[tauri::command]
+pub fn terminal_resize(
+    terminals: State<'_, TerminalManagerState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    terminals.0.resize_session(&session_id, cols, rows)
+}
+
+/// Close an integrated terminal session and terminate its child process.
+#[tauri::command]
+pub fn terminal_close(
+    terminals: State<'_, TerminalManagerState>,
+    session_id: String,
+) -> Result<(), String> {
+    terminals.0.close_session(&session_id);
+    Ok(())
+}
+
+/// Update runtime risk policy and device profile for a session, optionally
+/// persisting the override locally for this vault connection (outside Git).
+#[tauri::command]
+pub fn terminal_update_session_policy(
+    terminals: State<'_, TerminalManagerState>,
+    session_id: String,
+    policy: pylora_mcp::AiExecutionPolicy,
+    device_profile: pylora_mcp::DeviceProfile,
+    persist_for_host: Option<bool>,
+) -> Result<pylora_mcp::TerminalSessionInfo, String> {
+    if persist_for_host.unwrap_or(false) {
+        let current = terminals
+            .0
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            .ok_or_else(|| format!("terminal session '{session_id}' not found"))?;
+        if let Some(conn_id_str) = &current.connection_id
+            && let Ok(conn_id) = Uuid::parse_str(conn_id_str)
+        {
+            let mut settings = pylora_mcp::load_ai_terminal_settings().unwrap_or_default();
+            settings.per_host_overrides.insert(
+                conn_id,
+                pylora_mcp::HostAiTerminalOverride {
+                    policy: Some(policy),
+                    device_profile,
+                },
+            );
+            pylora_mcp::save_ai_terminal_settings(&settings)?;
+        }
+    }
+    terminals
+        .0
+        .update_session_policy(&session_id, policy, device_profile)
+}
+
+/// Submit a prompt to the AI terminal assistant for a live session.
+#[tauri::command]
+pub fn terminal_ai_prompt(
+    terminals: State<'_, TerminalManagerState>,
+    session_id: String,
+    prompt: String,
+    include_context: Option<bool>,
+) -> Result<AiPromptRunDto, String> {
+    let ai_settings = pylora_mcp::load_ai_terminal_settings().unwrap_or_default();
+    let mcp_settings = pylora_mcp::load_mcp_settings().unwrap_or_default();
+    let run_id = terminals.0.start_ai_prompt(
+        &session_id,
+        prompt,
+        include_context.unwrap_or(ai_settings.include_terminal_context_by_default),
+        ai_settings,
+        mcp_settings,
+    )?;
+    Ok(AiPromptRunDto { run_id })
+}
+
+/// Cancel an in-progress AI assistant run for a terminal session.
+#[tauri::command]
+pub fn terminal_ai_cancel(
+    terminals: State<'_, TerminalManagerState>,
+    session_id: String,
+) -> Result<(), String> {
+    terminals.0.cancel_ai_run(&session_id);
+    Ok(())
 }
 
 /// Check the configured release channel for a hybrid-PQC verified update.
@@ -3469,6 +4002,54 @@ fn connection_from_input(
     if let Some(proxy_command) = input.proxy_command {
         connection.proxy_command = non_empty(&proxy_command);
     }
+    if let Some(secs) = input.ssh_keepalive_secs {
+        if secs != 0 && !(5..=300).contains(&secs) {
+            return Err(
+                "SSH keep-alive interval must be 0 or between 5 and 300 seconds".to_owned(),
+            );
+        }
+        connection.extra.insert(
+            "ssh_keepalive_secs".to_owned(),
+            serde_json::Value::String(secs.to_string()),
+        );
+    } else {
+        connection.extra.remove("ssh_keepalive_secs");
+    }
+    match input.pty_anti_idle.as_deref() {
+        None | Some("inherit") => {
+            connection.extra.remove("pty_anti_idle");
+        }
+        Some(value @ ("true" | "false")) => {
+            connection.extra.insert(
+                "pty_anti_idle".to_owned(),
+                serde_json::Value::String(value.to_owned()),
+            );
+        }
+        Some(other) => {
+            return Err(format!(
+                "Invalid switch anti-idle setting '{other}' (expected inherit, true or false)"
+            ));
+        }
+    }
+    if let Some(mins) = input.keepalive_max_idle_mins {
+        if mins > 1440 {
+            return Err("Keep-alive max idle minutes must be between 0 and 1440".to_owned());
+        }
+        connection.extra.insert(
+            "keepalive_max_idle_mins".to_owned(),
+            serde_json::Value::String(mins.to_string()),
+        );
+    } else {
+        connection.extra.remove("keepalive_max_idle_mins");
+    }
+    if input.ssh_forward_agent {
+        connection.extra.insert(
+            "ssh_forward_agent".to_owned(),
+            serde_json::Value::String("true".to_owned()),
+        );
+    } else {
+        connection.extra.remove("ssh_forward_agent");
+    }
     if let Some(init_script) = input.init_script {
         connection.init_script = non_empty(&init_script);
     }
@@ -3576,6 +4157,47 @@ fn apply_settings_patch(state: &mut AppState, patch: SettingsPatchInput) -> Resu
                 "Automatic vault lock disabled".to_owned()
             } else {
                 format!("Automatic vault lock after {clamped} min")
+            };
+            persist_settings_patch(state, message);
+        }
+    }
+    if let Some(secs) = patch.ssh_keepalive_interval_secs {
+        if secs != 0 && !(5..=300).contains(&secs) {
+            return Err(
+                "SSH keep-alive interval must be 0 or between 5 and 300 seconds".to_owned(),
+            );
+        }
+        if state.settings.ssh_keepalive_interval_secs != secs {
+            state.settings.ssh_keepalive_interval_secs = secs;
+            let message = if secs == 0 {
+                "SSH keep-alive disabled".to_owned()
+            } else {
+                format!("SSH keep-alive every {secs} seconds")
+            };
+            persist_settings_patch(state, message);
+        }
+    }
+    if let Some(enabled) = patch.pty_anti_idle_enabled
+        && state.settings.pty_anti_idle_enabled != enabled
+    {
+        state.settings.pty_anti_idle_enabled = enabled;
+        persist_settings_patch(
+            state,
+            if enabled {
+                "PTY anti-idle keep-alive enabled".to_owned()
+            } else {
+                "PTY anti-idle keep-alive disabled".to_owned()
+            },
+        );
+    }
+    if let Some(mins) = patch.keepalive_max_idle_mins {
+        let clamped = mins.min(1440);
+        if state.settings.keepalive_max_idle_mins != clamped {
+            state.settings.keepalive_max_idle_mins = clamped;
+            let message = if clamped == 0 {
+                "Keep-alive idle timeout disabled".to_owned()
+            } else {
+                format!("Keep-alive pauses after {clamped} min idle")
             };
             persist_settings_patch(state, message);
         }
@@ -3707,51 +4329,6 @@ fn persist_settings_patch(state: &mut AppState, message: String) {
 }
 
 /// Structure-only folder/connection counts from a locked or inactive encrypted vault.
-fn vault_structure_counts(root: &Path) -> (usize, usize) {
-    VaultRepository::open(root)
-        .ok()
-        .and_then(|repository| repository.list_entity_ids().ok())
-        .map_or((0, 0), |(folders, connections)| {
-            (folders.len(), connections.len())
-        })
-}
-
-/// Signature/recipient metadata for one vault row in the navigator.
-fn vault_signature_metadata(root: &Path, pinned: Option<&str>) -> (String, Option<String>, usize) {
-    match VaultRepository::open(root) {
-        Ok(repository) => {
-            let (status, signer) = match repository.verify_manifest_signature_with_pin(pinned) {
-                Ok(pylora_vault::ManifestSignatureStatus::Unsigned) => {
-                    ("unsigned".to_owned(), None)
-                }
-                Ok(pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }) => {
-                    ("verified".to_owned(), Some(signer_id))
-                }
-                Ok(pylora_vault::ManifestSignatureStatus::VerifiedUnpinned {
-                    signer_id, ..
-                }) => ("unpinned".to_owned(), Some(signer_id)),
-                Err(_) => return ("invalid".to_owned(), None, 0),
-            };
-            let recipients = repository
-                .keyring()
-                .map(|keyring| {
-                    keyring
-                        .recipient_wraps
-                        .iter()
-                        .map(|wrapped| wrapped.recipient_id.as_str())
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                })
-                .unwrap_or(0);
-            (status, signer, recipients)
-        }
-        Err(pylora_vault::VaultError::InvalidManifestSignature(_)) => {
-            ("invalid".to_owned(), None, 0)
-        }
-        Err(_) => ("unsigned".to_owned(), None, 0),
-    }
-}
-
 fn parse_serial_parity(raw: &str) -> Result<SerialParity, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "none" => Ok(SerialParity::None),
@@ -4456,7 +5033,9 @@ mod tests {
             .find(|connection| connection.name == name)
             .expect("named connection")
             .clone();
-        connection_dto(state, &connection)
+        let empty_folders = std::collections::HashMap::new();
+        let empty_identities = std::collections::HashMap::new();
+        connection_dto(state, &connection, &empty_folders, &empty_identities)
     }
 
     fn set_secret_ref(state: &mut AppState, name: &str, uri: &str) {
@@ -4855,6 +5434,264 @@ mod tests {
     }
 
     #[test]
+    fn keepalive_settings_patch_validates_clamps_and_serializes() {
+        let (temp, mut state) = state();
+        state.settings_path = Some(temp.join("settings.json"));
+        state.settings.ssh_keepalive_interval_secs = 30;
+        state.settings.pty_anti_idle_enabled = false;
+        state.settings.keepalive_max_idle_mins = 60;
+
+        let dto = settings_dto(&state);
+        assert_eq!(dto.ssh_keepalive_interval_secs, 30);
+        assert!(!dto.pty_anti_idle_enabled);
+        assert_eq!(dto.keepalive_max_idle_mins, 60);
+        let json = serde_json::to_string(&dto).expect("serialize settings dto");
+        assert!(json.contains("\"sshKeepaliveIntervalSecs\":30"), "{json}");
+        assert!(json.contains("\"ptyAntiIdleEnabled\":false"), "{json}");
+        assert!(json.contains("\"keepaliveMaxIdleMins\":60"), "{json}");
+
+        for invalid in [1_u16, 4, 301] {
+            let result = apply_settings_patch(
+                &mut state,
+                SettingsPatchInput {
+                    ssh_keepalive_interval_secs: Some(invalid),
+                    ..SettingsPatchInput::default()
+                },
+            );
+            assert!(result.is_err(), "{invalid} must be rejected");
+        }
+        for valid in [0_u16, 5, 300] {
+            apply_settings_patch(
+                &mut state,
+                SettingsPatchInput {
+                    ssh_keepalive_interval_secs: Some(valid),
+                    ..SettingsPatchInput::default()
+                },
+            )
+            .expect("valid keepalive interval");
+            assert_eq!(state.settings.ssh_keepalive_interval_secs, valid);
+        }
+
+        let patch: SettingsPatchInput =
+            serde_json::from_str(r#"{"ptyAntiIdleEnabled": true, "keepaliveMaxIdleMins": 9999}"#)
+                .expect("decode keepalive patch");
+        apply_settings_patch(&mut state, patch).expect("apply keepalive patch");
+        assert!(state.settings.pty_anti_idle_enabled);
+        assert_eq!(state.settings.keepalive_max_idle_mins, 1440);
+        let persisted =
+            std::fs::read_to_string(temp.join("settings.json")).expect("persisted settings");
+        assert!(
+            persisted.contains("\"keepalive_max_idle_mins\": 1440"),
+            "{persisted}"
+        );
+        assert!(
+            persisted.contains("\"pty_anti_idle_enabled\": true"),
+            "{persisted}"
+        );
+
+        apply_settings_patch(
+            &mut state,
+            SettingsPatchInput {
+                keepalive_max_idle_mins: Some(0),
+                ..SettingsPatchInput::default()
+            },
+        )
+        .expect("disable idle cap");
+        assert_eq!(state.settings.keepalive_max_idle_mins, 0);
+    }
+
+    #[test]
+    fn duplicate_connection_copies_name_and_refuses_when_locked() {
+        let (_temp, mut state) = state();
+        let source = state.connections[0].clone();
+        let new_id = state.duplicate_connection(source.id).expect("duplicate");
+        assert_ne!(new_id, source.id);
+        let copy = state
+            .connections
+            .iter()
+            .find(|connection| connection.id == new_id)
+            .expect("copied connection");
+        assert_eq!(copy.name, format!("{} (Copy)", source.name));
+        assert_eq!(state.selected, Some(new_id));
+        assert!(matches!(state.status.tone, Tone::Success));
+
+        state.locked = true;
+        let error = state
+            .duplicate_connection(source.id)
+            .expect_err("locked duplicate must be refused");
+        assert!(error.to_ascii_lowercase().contains("unlock"), "{error}");
+    }
+
+    #[test]
+    fn quick_connect_validates_host_port_username_and_protocol() {
+        let (_temp, mut state) = state();
+        assert!(
+            state
+                .quick_connect(
+                    ProtocolKind::Ssh,
+                    "-oProxyCommand=sh".to_owned(),
+                    Some(22),
+                    None,
+                    false,
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .quick_connect(
+                    ProtocolKind::Ssh,
+                    "example.com".to_owned(),
+                    Some(0),
+                    None,
+                    false,
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .quick_connect(
+                    ProtocolKind::Ssh,
+                    "example.com".to_owned(),
+                    Some(22),
+                    Some("-oProxyCommand=sh".to_owned()),
+                    false,
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .quick_connect(
+                    ProtocolKind::Serial,
+                    "/dev/ttyUSB0".to_owned(),
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .quick_connect(
+                    ProtocolKind::Custom("x".to_owned()),
+                    "example.com".to_owned(),
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .is_err()
+        );
+
+        state.locked = true;
+        let error = state
+            .quick_connect(
+                ProtocolKind::Ssh,
+                "example.com".to_owned(),
+                Some(22),
+                Some("alice".to_owned()),
+                true,
+                None,
+            )
+            .expect_err("saving while locked must fail");
+        assert!(error.to_ascii_lowercase().contains("unlock"), "{error}");
+    }
+
+    #[test]
+    fn connection_keepalive_and_forward_agent_fields_round_trip() {
+        let (_temp, mut state) = state();
+        let input: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "keepalive-host",
+                "protocol": "ssh",
+                "host": "example.com",
+                "port": 22,
+                "sshKeepaliveSecs": 45,
+                "ptyAntiIdle": "true",
+                "keepaliveMaxIdleMins": 90,
+                "sshForwardAgent": true
+            }"#,
+        )
+        .expect("decode keepalive input");
+        let connection = connection_from_input(&state, input).expect("keepalive connection");
+        let extra = &connection.extra;
+        assert_eq!(
+            extra.get("ssh_keepalive_secs").and_then(|v| v.as_str()),
+            Some("45")
+        );
+        assert_eq!(
+            extra.get("pty_anti_idle").and_then(|v| v.as_str()),
+            Some("true")
+        );
+        assert_eq!(
+            extra
+                .get("keepalive_max_idle_mins")
+                .and_then(|v| v.as_str()),
+            Some("90")
+        );
+        assert_eq!(
+            extra.get("ssh_forward_agent").and_then(|v| v.as_str()),
+            Some("true")
+        );
+        state
+            .save_connection_entry(&connection)
+            .expect("save keepalive connection");
+
+        let dto = dto_for(&state, "keepalive-host");
+        assert_eq!(dto.ssh_keepalive_secs, Some(45));
+        assert_eq!(dto.pty_anti_idle.as_deref(), Some("true"));
+        assert_eq!(dto.keepalive_max_idle_mins, Some(90));
+        assert!(dto.ssh_forward_agent);
+
+        // Clearing fields removes the vault extras.
+        let cleared: SaveConnectionInput = serde_json::from_str(&format!(
+            r#"{{
+                "id": "{}",
+                "name": "keepalive-host",
+                "protocol": "ssh",
+                "host": "example.com",
+                "port": 22,
+                "ptyAntiIdle": "inherit"
+            }}"#,
+            connection.id
+        ))
+        .expect("decode cleared input");
+        let cleared = connection_from_input(&state, cleared).expect("cleared connection");
+        for key in [
+            "ssh_keepalive_secs",
+            "pty_anti_idle",
+            "keepalive_max_idle_mins",
+            "ssh_forward_agent",
+        ] {
+            assert!(!cleared.extra.contains_key(key), "{key} must be removed");
+        }
+        state
+            .save_connection_entry(&cleared)
+            .expect("save cleared connection");
+        let dto = dto_for(&state, "keepalive-host");
+        assert_eq!(dto.ssh_keepalive_secs, None);
+        assert_eq!(dto.pty_anti_idle, None);
+        assert_eq!(dto.keepalive_max_idle_mins, None);
+        assert!(!dto.ssh_forward_agent);
+
+        for invalid in [
+            r#"{"name":"bad","protocol":"ssh","host":"example.com","sshKeepaliveSecs":4}"#,
+            r#"{"name":"bad","protocol":"ssh","host":"example.com","keepaliveMaxIdleMins":1441}"#,
+            r#"{"name":"bad","protocol":"ssh","host":"example.com","ptyAntiIdle":"maybe"}"#,
+        ] {
+            let input: SaveConnectionInput =
+                serde_json::from_str(invalid).expect("decode invalid input");
+            assert!(
+                connection_from_input(&state, input).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_exposes_serial_rdp_command_locale_and_locked_vault_fields() {
         let (temp, mut state) = state();
         state.settings_path = Some(temp.join("settings.json"));
@@ -5168,5 +6005,126 @@ mod tests {
         };
         let json = serde_json::to_string(&signature).expect("serialize signature");
         assert!(json.contains("\"signerId\":null"), "{json}");
+    }
+
+    #[test]
+    #[ignore = "performance benchmark — run explicitly with --release -- --ignored --nocapture"]
+    fn bench_snapshot_500_connections() {
+        use std::time::Instant;
+
+        let temp =
+            std::env::temp_dir().join(format!("pylora-gui-snapshot-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let vault_root = temp.join("vault");
+        let overlays_root = temp.join("overlays");
+        let store = pylora_vault::OverlayStore::new(&overlays_root);
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        let mut folders: Vec<pylora_core::FolderEntry> = Vec::with_capacity(25);
+        for f in 0..25 {
+            let parent = if f >= 5 {
+                Some(folders[f % 5].id)
+            } else {
+                None
+            };
+            let mut defaults = BTreeMap::new();
+            defaults.insert("env".to_owned(), format!("tier-{}", f % 3));
+            folders.push(pylora_core::FolderEntry {
+                id: Uuid::new_v4(),
+                name: format!("Region-{f}"),
+                parent_id: parent,
+                sort_order: f as i32,
+                defaults,
+            });
+        }
+
+        let mut connections = Vec::with_capacity(500);
+        for i in 0..500 {
+            let protocol = match i % 10 {
+                0 => ProtocolKind::Rdp,
+                1 => ProtocolKind::Vnc,
+                _ => ProtocolKind::Ssh,
+            };
+            connections.push(ConnectionEntry {
+                id: Uuid::new_v4(),
+                name: format!("host-{i:04}"),
+                folder_id: Some(folders[i % folders.len()].id),
+                protocol,
+                host: format!("srv-{i:04}.prod.example.internal"),
+                port: None,
+                username: Some("{{ user }}".to_owned()),
+                secret_ref: None,
+                jump_host: None,
+                identity_file: None,
+                auth_method: None,
+                identity_id: None,
+                tags: vec![
+                    if i % 2 == 0 {
+                        "prod".to_owned()
+                    } else {
+                        "staging".to_owned()
+                    },
+                    format!("rack-{}", i % 12),
+                ],
+                logging_enabled: false,
+                serial: None,
+                ssh_tunnels: Vec::new(),
+                rdp_client: None,
+                proxy_command: None,
+                init_script: None,
+                custom_command: None,
+                command_signature: None,
+                extra: BTreeMap::new(),
+            });
+        }
+
+        state.folders = folders;
+        state.connections = connections;
+        state.folder_filter = None;
+        state.tag_filters.clear();
+        state.search_query.clear();
+        state
+            .overlay
+            .vault_vars
+            .insert("user".to_owned(), "ops".to_owned());
+        state.selected = state.connections.first().map(|c| c.id);
+        assert_eq!(state.connections.len(), 500);
+
+        // Warmup
+        let warm = snapshot(&state);
+        let warm_bytes = serde_json::to_vec(&warm).expect("json").len();
+
+        let iters = 30usize;
+        let start = Instant::now();
+        let mut total_conns = 0usize;
+        for _ in 0..iters {
+            let snap = snapshot(&state);
+            total_conns += snap.connections.len();
+        }
+        let snap_elapsed = start.elapsed();
+
+        state.search_query = "prod".to_owned();
+        let search_start = Instant::now();
+        let mut matched = 0usize;
+        for _ in 0..100 {
+            matched += state.visible_connections().len();
+        }
+        let search_elapsed = search_start.elapsed();
+
+        println!(
+            "BENCH gui_snapshot_500: {} snaps in {:.2} ms ({:.2} ms/snap, json_bytes={}, total_conns={})",
+            iters,
+            snap_elapsed.as_secs_f64() * 1000.0,
+            (snap_elapsed.as_secs_f64() * 1000.0) / iters as f64,
+            warm_bytes,
+            total_conns
+        );
+        println!(
+            "BENCH gui_search_500: 100 searches in {:.2} ms ({:.3} ms/search, matched={})",
+            search_elapsed.as_secs_f64() * 1000.0,
+            (search_elapsed.as_secs_f64() * 1000.0) / 100.0,
+            matched / 100
+        );
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
