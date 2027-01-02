@@ -403,7 +403,7 @@ fn validate_ssh_config_path(raw: &std::path::Path) -> Result<std::path::PathBuf,
         })?;
     let ssh_dir = std::fs::canonicalize(home.join(".ssh")).map_err(|_| {
         McpError::PolicyDenied(
-            "explicit SSH config path requires an existing ~/.ssh directory".to_owned(),
+            "refusing SSH config path outside ~/.ssh (no existing ~/.ssh directory)".to_owned(),
         )
     })?;
     let canonical = std::fs::canonicalize(raw).map_err(|error| {

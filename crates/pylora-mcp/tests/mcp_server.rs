@@ -1033,9 +1033,10 @@ fn security_audit_remediations_block_scope_escapes_and_secret_smuggling() {
         json!({ "path": "/etc/hosts" }),
     );
     assert_eq!(outside["result"]["isError"], true);
+    let outside_err = tool_error_text(&outside);
     assert!(
-        tool_error_text(&outside).contains("outside ~/.ssh"),
-        "expected outside ~/.ssh denial"
+        outside_err.contains("policy denied") && outside_err.contains("outside ~/.ssh"),
+        "expected outside ~/.ssh policy denial, got: {outside_err}"
     );
 
     // 3. Scope allowlist blocks net_* against out-of-scope targets and folder mutations.
