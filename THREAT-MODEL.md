@@ -51,7 +51,7 @@ Pylora is a local-first, Git-driven remote connection manager and session launch
 - input: `vault.json`, `vault.key.json`, `folders/*.json|*.enc`, `connections/*.json|*.enc`, `identities/*.json|*.enc`, CSV/JSON import files, vault passphrases/keys.
 - invariants:
   - I3 AEAD file AAD binds schema version, vault ID, and validated canonical relative path (rejecting `/`, `\`, `\0`, `..`). Enforced: `crates/pylora-vault/src/aad.rs` `build_file_aad`, `validate_canonical_path`.
-  - I4 Encrypted files use per-file HKDF-derived keys and XChaCha20-Poly1305; VMKs and passphrases are wrapped in `Zeroizing`/`SecretString`. Enforced: `crates/pylora-vault/src/crypto/` `seal_file`, `open_file`, `VaultMasterKey`.
+  - I4 Encrypted files use per-file HKDF-derived keys and XChaCha20-Poly1305; VMKs and passphrases are wrapped in `Zeroizing`/`SecretString`. Per-user `VaultRegistry` pins `vault_id`, encryption state, and manifest signers fail-closed across GUI, CLI (`connect`/`export`/`import`/`record`), and MCP (`open`/`vault_list`), and open-time permission migration refuses world/group-readable files even on read-only/root-squashed mounts. Enforced: `crates/pylora-vault/src/crypto/` `seal_file`, `open_file`, `VaultMasterKey`; `crates/pylora-vault/src/repo.rs` `migrate_permissions`; `crates/pylora-vault/src/overlay_store.rs` `VaultRegistry`.
 - sinks: filesystem reads/writes, AEAD open/seal, VMK unwrap, overlay persistence, CSV/JSON import/export.
 
 ### S3 Secret Providers & Keychain Integration
@@ -59,7 +59,7 @@ Pylora is a local-first, Git-driven remote connection manager and session launch
 - reached by: P1, P3, P5
 - input: `SecretRef` URIs (`op://`, `bw://`, `keepassxc://`, `pass://`, `keeper://`, `protonpass://`, `dashlane://`, `doppler://`, `infisical://`, `keychain://`, `ssh-agent://`, `var://`), CLI stdout/stderr.
 - invariants:
-  - I5 External CLIs (`op`, `bw`, `keepassxc-cli`, `pass`, `keeper`, `pass-cli`, `dcli`, `doppler`, `infisical`, `ssh-add`, and OS keychain tools/APIs) are invoked via `Command::arg` arrays with no shell; resolved secrets are returned in `SecretString` and never logged or passed in `argv`. Enforced: `crates/pylora-secrets/src/lib.rs` and provider modules.
+  - I5 External CLIs (`op`, `bw`, `keepassxc-cli`, `pass`, `keeper`, `pass-cli`, `dcli`, `doppler`, `infisical`, `ssh-add`, and OS keychain tools/APIs) are invoked via `Command::arg` arrays with no shell; resolved secrets are returned in `SecretString` (using streaming zeroizing parsers without `#[serde(untagged)]` buffering on secret-bearing payloads) and never logged or passed in `argv`. Enforced: `crates/pylora-secrets/src/lib.rs` and provider modules.
 - sinks: subprocess execution, OS keychain reads/writes, secret string handling.
 
 ### S4 Protocol Launchers, Askpass & Terminal Adapters
@@ -67,7 +67,7 @@ Pylora is a local-first, Git-driven remote connection manager and session launch
 - reached by: P1, P2, P3, P5
 - input: resolved connection configs, `SSH_ASKPASS` socket/handoff files, `~/.ssh/config`, CLI arguments.
 - invariants:
-  - I6 `SSH_ASKPASS` never passes secrets in `argv` or persistent env; uses a `0700` dir, `0600` Unix socket, one-time token, and wipes/unlinks one-shot handoff files before spawning `ssh`. Enforced: `crates/pylora-launcher/src/askpass.rs` `AskpassServer`.
+  - I6 `SSH_ASKPASS` never passes secrets in `argv` or persistent env; uses a `0700` dir, `0600` Unix socket, one-time token, wipes/unlinks one-shot handoff files before spawning, and pins OpenSSH authentication methods (`KbdInteractiveAuthentication=no`, plus `PasswordAuthentication=no` or `PreferredAuthentications=password`) across `ssh`, `sftp`, and `scp` invocations (including `pylora exec`/`record` wrappers). Enforced: `crates/pylora-launcher/src/askpass.rs` `AskpassServer`, `crates/pylora-launcher/src/autologin.rs` `insert_ssh_auth_hardening`.
   - I7 External terminals, `ssh`, RDP, and VNC clients are spawned via `Command::arg` arrays with `--` option terminators and validated arguments. Enforced: `crates/pylora-launcher/src/lib.rs`, `rdp.rs`, `vnc.rs`, `terminals.rs`.
   - Note: Legacy SSH cipher/KEX/host-key algorithms in SSH overrides and cipher probing are an accepted risk under `N2` (required for VPN-reachable legacy devices); future reviewers should not re-flag that probing/override behaviour on its own.
 - sinks: process spawning, Unix socket IPC, temp credential files, PTY/terminal execution.
@@ -77,7 +77,7 @@ Pylora is a local-first, Git-driven remote connection manager and session launch
 - reached by: P1, P3, P5
 - input: remote URLs, branch/ref names, commit SHAs, file paths, `git` stdout/stderr.
 - invariants:
-  - I8 `git` is invoked via `Command::arg` arrays with `GIT_TERMINAL_PROMPT=0` and `--` separators; private directories use `0700` and `.gitignore` blocks local overlays/logs. Enforced: `crates/pylora-git/src/runner.rs` `GitRepo`, `VAULT_GITIGNORE_ENTRIES`.
+  - I8 `git` is invoked via `Command::arg` arrays with `GIT_TERMINAL_PROMPT=0` and `--` separators; `git clone` pre-creates private `0700` destinations before checkout, `.gitignore` reads are bounded to 1 MiB and block local overlays/logs, and URL validation rejects embedded credentials and option-shaped authorities across `http(s)://`, `ssh://`, `git://`, and `file://`. Enforced: `crates/pylora-git/src/lib.rs` `validate_url`, `crates/pylora-git/src/runner.rs` `GitRepo`, `VAULT_GITIGNORE_ENTRIES`.
 - sinks: `git` subprocess execution, repository config/clone/pull/push, diff rendering.
 
 ### S6 Session PTY Recording & Log Redaction

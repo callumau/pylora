@@ -52,8 +52,8 @@
         Open a local shell from <strong>Local → AI Terminal</strong> in the left sidebar (or Command Palette <span class="kbd">Ctrl</span>+<span class="kbd">K</span>), or right-click any SSH host or network switch — or click the dropdown chevron next to <strong>Launch</strong> — and choose <strong>AI-Assisted Terminal</strong>.
       </p>
       <ul>
-        <li><strong>Normal terminal + TUI co-pilot frame:</strong> Type directly in a full interactive PTY (<code>xterm.js</code>) while prompting the AI co-pilot sidebar to diagnose issues, inspect devices, or prepare commands.</li>
-        <li><strong><code>pi.dev</code> first-class + extensible AI CLIs:</strong> Configure your provider in <strong>Settings → AI Terminal</strong>. Pylora invokes <code>pi</code> with <code>--print --no-tools --no-extensions --no-skills --no-context-files --no-mcp</code> so the AI only proposes structured commands while Pylora owns every PTY write and guardrail check.</li>
+        <li><strong>Normal terminal + TUI co-pilot frame:</strong> Type directly in a full interactive PTY (<code>xterm.js</code>) while prompting the AI co-pilot sidebar to diagnose issues, inspect devices, or prepare commands. Live tabs stay mounted when you switch back to Connections or Settings, with toolbar actions for <strong>Copy</strong>, <strong>Clear</strong>, <strong>Font zoom</strong>, <strong>Reconnect</strong> on exited sessions, and <strong>Clear feed</strong>.</li>
+        <li><strong><code>pi.dev</code> first-class + extensible AI CLIs:</strong> Configure your provider in <strong>Settings → AI Terminal</strong>. Pylora invokes <code>pi</code> with <code>--print --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-mcp --no-approve</code> so the AI only proposes structured commands while Pylora owns every PTY write and guardrail check.</li>
         <li><strong>Read-only exploration by default, approval for changes:</strong> Under the default <strong>Auto Read-Only (Strict)</strong> policy, asking something like <em>"Update system packages safely"</em> or <em>"Diagnose down uplink on Gi0/2"</em> lets the AI run bounded read-only checks first (e.g., OS release or <code>show ip interface brief</code>), then pauses with editable command cards for anything outside the allowlist:
           <ul>
             <li><strong>Autofill:</strong> Inserts the command into the terminal prompt without pressing Enter so you can inspect or edit it live.</li>
@@ -148,7 +148,7 @@
   }
 }</code></pre>
       <p>
-        Notice that <code>--allow-write</code> is omitted (catalog mutations stay blocked), <code>--ssh-mode network-read-only</code> enforces strict read-only allowlisting, and <code>--allow-tag lab</code> restricts the AI strictly to hosts tagged <code>lab</code>.
+        Notice that <code>--allow-write</code> is omitted (catalogue mutations stay blocked), <code>--ssh-mode network-read-only</code> enforces strict read-only allowlisting, and <code>--allow-tag lab</code> restricts the AI strictly to hosts tagged <code>lab</code>.
       </p>
 
       <h2 id="best-practices">Best Practices to Avoid Issues with AI Agents</h2>
