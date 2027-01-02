@@ -11,10 +11,10 @@
 use std::io::ErrorKind;
 use std::process::{Command, Output};
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
-use secrecy::SecretString;
-use secrecy::zeroize::{Zeroize, Zeroizing};
 use serde::Deserialize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout,
@@ -351,7 +351,7 @@ fn json_string_field<'a>(json: &'a str, field: &str) -> Option<&'a str> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
     use crate::test_support::{TempDir, as_str, mock_cli};

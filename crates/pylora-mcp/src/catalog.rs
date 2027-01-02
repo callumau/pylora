@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
+use pylora_core::Uuid;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use pylora_core::{
     AuthMethod, ConnectionEntry, FolderEntry, ProtocolKind, RdpClientKind, SecretRef, SerialConfig,
@@ -978,6 +978,7 @@ fn parse_connection_input(
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     });
 

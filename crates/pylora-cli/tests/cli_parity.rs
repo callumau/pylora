@@ -11,15 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::Engine as _;
 use ml_kem::{KeyExport as _, Seed as MlKemSeed, ml_kem_1024::DecapsulationKey};
+use pylora_core::Uuid;
 use pylora_core::{
     ConnectionEntry, FolderEntry, ProtocolKind, SecretRef, SerialConfig, SerialFlowControl,
     SerialParity,
 };
 use pylora_git::GitRepo;
 use pylora_vault::VaultRepository;
-use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -156,12 +155,13 @@ fn connection(name: &str, host: &str) -> ConnectionEntry {
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     }
 }
 
 fn b64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    pylora_core::base64::encode_standard(bytes)
 }
 
 fn recipient_key_material() -> (String, String, String) {

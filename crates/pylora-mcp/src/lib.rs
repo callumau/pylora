@@ -21,9 +21,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
-use uuid::Uuid;
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
 
 use pylora_core::{ConnectionEntry, CoreError, FolderEntry, VariableLayers};
 use pylora_git::{GitError, GitRepo};
@@ -44,26 +43,83 @@ pub use settings::{
 };
 
 /// Failure from an MCP protocol or tool operation.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum McpError {
-    #[error("invalid params: {0}")]
     InvalidParams(String),
-    #[error("policy denied: {0}")]
     PolicyDenied(String),
-    #[error("{0}")]
     Tool(String),
-    #[error("vault error: {0}")]
-    Vault(#[from] VaultError),
-    #[error("core error: {0}")]
-    Core(#[from] CoreError),
-    #[error("git error: {0}")]
-    Git(#[from] GitError),
-    #[error("logging error: {0}")]
-    Logging(#[from] LoggingError),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
+    Vault(VaultError),
+    Core(CoreError),
+    Git(GitError),
+    Logging(LoggingError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidParams(message) => write!(formatter, "invalid params: {message}"),
+            Self::PolicyDenied(message) => write!(formatter, "policy denied: {message}"),
+            Self::Tool(message) => message.fmt(formatter),
+            Self::Vault(error) => write!(formatter, "vault error: {error}"),
+            Self::Core(error) => write!(formatter, "core error: {error}"),
+            Self::Git(error) => write!(formatter, "git error: {error}"),
+            Self::Logging(error) => write!(formatter, "logging error: {error}"),
+            Self::Io(error) => write!(formatter, "io error: {error}"),
+            Self::Json(error) => write!(formatter, "json error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for McpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Vault(error) => Some(error),
+            Self::Core(error) => Some(error),
+            Self::Git(error) => Some(error),
+            Self::Logging(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<VaultError> for McpError {
+    fn from(error: VaultError) -> Self {
+        Self::Vault(error)
+    }
+}
+
+impl From<CoreError> for McpError {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<GitError> for McpError {
+    fn from(error: GitError) -> Self {
+        Self::Git(error)
+    }
+}
+
+impl From<LoggingError> for McpError {
+    fn from(error: LoggingError) -> Self {
+        Self::Logging(error)
+    }
+}
+
+impl From<std::io::Error> for McpError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for McpError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
 }
 
 /// Configuration used to open one [`McpServer`].
@@ -326,6 +382,92 @@ impl McpServer {
             "ssh_exec" | "ssh_session_open" | "ssh_session_send" | "ssh_session_read"
             | "ssh_session_list" | "ssh_session_close" | "open_terminal" => {
                 self.dispatch_ssh(name, arguments)
+            }
+            "net_ping" | "net_traceroute" | "net_tcp_port_check" | "net_dns_lookup" => {
+                self.dispatch_net(name, arguments)
+            }
+            other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
+        }
+    }
+
+    fn dispatch_net(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        use pylora_launcher::netutil;
+        match name {
+            "net_ping" => {
+                let target = arg_str(arguments, "target")?;
+                let count = arg_opt_u64(arguments, "count")?.unwrap_or(4);
+                if !(1..=20).contains(&count) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'count' must be between 1 and 20".to_owned(),
+                    ));
+                }
+                let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
+                if !(1..=60_000).contains(&timeout_ms) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                    ));
+                }
+                let count = u32::try_from(count).map_err(|_| {
+                    McpError::InvalidParams("argument 'count' is out of range".to_owned())
+                })?;
+                Ok(serde_json::to_value(netutil::ping_batch(
+                    target, count, timeout_ms,
+                )?)?)
+            }
+            "net_traceroute" => {
+                let target = arg_str(arguments, "target")?;
+                let max_hops = arg_opt_u64(arguments, "max_hops")?.unwrap_or(15);
+                if !(1..=30).contains(&max_hops) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'max_hops' must be between 1 and 30".to_owned(),
+                    ));
+                }
+                let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(2_000);
+                if !(1..=60_000).contains(&timeout_ms) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                    ));
+                }
+                let max_hops = u8::try_from(max_hops).map_err(|_| {
+                    McpError::InvalidParams("argument 'max_hops' is out of range".to_owned())
+                })?;
+                Ok(serde_json::to_value(netutil::traceroute(
+                    target, max_hops, timeout_ms,
+                )?)?)
+            }
+            "net_tcp_port_check" => {
+                let host = arg_str(arguments, "host")?;
+                let port = arguments
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("missing integer argument 'port'".to_owned())
+                    })?;
+                if !(1..=65_535).contains(&port) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'port' must be between 1 and 65535".to_owned(),
+                    ));
+                }
+                let timeout_ms = arg_opt_u64(arguments, "timeout_ms")?.unwrap_or(1_000);
+                if !(1..=60_000).contains(&timeout_ms) {
+                    return Err(McpError::InvalidParams(
+                        "argument 'timeout_ms' must be between 1 and 60000".to_owned(),
+                    ));
+                }
+                let port = u16::try_from(port).map_err(|_| {
+                    McpError::InvalidParams("argument 'port' is out of range".to_owned())
+                })?;
+                Ok(serde_json::to_value(netutil::tcp_port_check(
+                    host, port, timeout_ms,
+                )?)?)
+            }
+            "net_dns_lookup" => {
+                let host = arg_str(arguments, "host")?;
+                Ok(serde_json::to_value(netutil::dns_lookup(host)?)?)
             }
             other => Err(McpError::InvalidParams(format!("unknown tool '{other}'"))),
         }
@@ -719,7 +861,7 @@ pub fn env_passphrase() -> Result<Option<SecretString>, McpError> {
 fn _read_trait_marker<R: Read>() {}
 
 // Expose `ExposeSecret` for downstream CLI config construction without
-// requiring the CLI to depend on secrecy directly for passphrase handling.
+// requiring the CLI to depend on pylora-core directly for passphrase handling.
 #[allow(dead_code)]
 pub(crate) fn expose_secret(secret: &SecretString) -> &str {
     secret.expose_secret()

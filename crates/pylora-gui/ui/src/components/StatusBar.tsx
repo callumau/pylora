@@ -2,7 +2,6 @@ import { CheckCircle2, Circle, GitBranch, Loader2, TriangleAlert, XCircle } from
 import type { NoticeDto } from '@/lib/types'
 import { cn, toneClass } from '@/lib/utils'
 import { useWorkspace } from '@/lib/workspace'
-import { Kbd } from '@/components/ui'
 
 function NoticeIcon({ tone }: { tone: NoticeDto['tone'] }) {
   if (tone === 'success') return <CheckCircle2 size={12} />
@@ -50,33 +49,20 @@ export default function StatusBar({
         <button
           type="button"
           onClick={openPalette}
-          className="flex items-center gap-1.5 rounded px-1 hover:text-[var(--text-primary)]"
+          className="rounded px-1 text-[11.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+          title="Open command palette (Ctrl/⌘ K)"
         >
-          <Kbd>Ctrl K</Kbd>
-          Search
+          ⌘K Palette <span className="opacity-50">·</span> ⏎ Launch
         </button>
         {onBack ? (
           <button
             type="button"
             onClick={onBack}
-            className="flex items-center gap-1.5 rounded px-1 hover:text-[var(--text-primary)]"
+            className="rounded px-1 text-[11.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
           >
-            <Kbd>Esc</Kbd>
-            Back
+            Esc Back
           </button>
-        ) : (
-          <>
-            <span className="flex items-center gap-1.5">
-              <Kbd>j</Kbd>
-              <Kbd>k</Kbd>
-              Navigate
-            </span>
-            <span className="flex items-center gap-1.5">
-              <Kbd>Enter</Kbd>
-              Launch
-            </span>
-          </>
-        )}
+        ) : null}
       </div>
     </footer>
   )

@@ -13,8 +13,8 @@
 
 use std::process::{Command, Stdio};
 
+use pylora_core::SecretString;
 use pylora_launcher::AskpassServer;
-use secrecy::SecretString;
 
 const PROMPT: &str = "alice@prod's password: ";
 

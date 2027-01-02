@@ -13,18 +13,23 @@ import type {
   ApplyBulkSshProbeItemInput,
   BuiltinFilterRuleDto,
   AppSnapshot,
+  DiscoveredDto,
   BulkSshProbePlanDto,
   BulkSshProbeResultDto,
+  DnsLookupResultDto,
   ExternalUpdateStatusDto,
   GitAuthMode,
   GitRemoteTestResult,
   InstallInfoDto,
   GitSyncModeId,
   LaunchSerialPortInput,
+  LogReadPageDto,
+  LogSearchMatchDto,
   ManifestSignatureStatusDto,
   McpSettingsDto,
   NotificationTone,
   PackageManagerUpgradeDto,
+  PingSampleDto,
   ProtocolFilterId,
   SaveConnectionInput,
   SaveIdentityInput,
@@ -32,6 +37,8 @@ import type {
   SecretCatalogItemDto,
   SerialPortDto,
   SettingsPatchInput,
+  TcpCheckResultDto,
+  TracerouteResultDto,
   UpdateCheckDto,
   VaultRecipientDto,
 } from './types'
@@ -118,6 +125,8 @@ export const api = {
 
   probeProviders: () => send('probe_providers'),
 
+  unlockSecretProvider: (scheme: string) => send<void>('unlock_secret_provider', { scheme }),
+
   setSearch: (query: string) => send('set_search', { query }),
 
   setProtocolFilter: (filter: ProtocolFilterId) => send('set_protocol_filter', { filter }),
@@ -194,6 +203,29 @@ export const api = {
     send<SerialPortDto[]>('list_serial_ports', {
       includeInactive: args.includeInactive ?? false,
     }),
+
+  netPingOnce: (target: string, seq: number, timeoutMs?: number | null) =>
+    send<PingSampleDto>('net_ping_once', {
+      target,
+      seq,
+      timeoutMs: timeoutMs ?? null,
+    }),
+
+  netTraceroute: (target: string, maxHops?: number | null, timeoutMs?: number | null) =>
+    send<TracerouteResultDto>('net_traceroute', {
+      target,
+      maxHops: maxHops ?? null,
+      timeoutMs: timeoutMs ?? null,
+    }),
+
+  netTcpPortCheck: (host: string, port: number, timeoutMs?: number | null) =>
+    send<TcpCheckResultDto>('net_tcp_port_check', {
+      host,
+      port,
+      timeoutMs: timeoutMs ?? null,
+    }),
+
+  netDnsLookup: (host: string) => send<DnsLookupResultDto>('net_dns_lookup', { host }),
 
   launchSerialPort: (input: LaunchSerialPortInput) =>
     send<AppSnapshot>('launch_serial_port', {
@@ -350,7 +382,30 @@ export const api = {
   openSessionLog: (sessionId: string, artifact: 'log' | 'raw' | 'cast') =>
     send('open_session_log', { sessionId, artifact }),
 
-  openLogsFolder: () => send('open_logs_folder'),
+  readSessionLog: (sessionId: string, offsetLines?: number, maxLines?: number) =>
+    send<LogReadPageDto>('read_session_log', {
+      sessionId,
+      offsetLines: offsetLines ?? null,
+      maxLines: maxLines ?? null,
+    }),
+
+  searchSessionLogs: (
+    query: string,
+    caseSensitive?: boolean,
+    maxMatches?: number,
+    connectionId?: string,
+  ) =>
+    send<LogSearchMatchDto[]>('search_session_logs', {
+      query,
+      caseSensitive: caseSensitive ?? null,
+      maxMatches: maxMatches ?? null,
+      connectionId: connectionId ?? null,
+    }),
+
+  listDiscoveredContainers: () => send<DiscoveredDto[]>('list_discovered_containers'),
+
+  openLogsFolder: (sessionId?: string) =>
+    send('open_logs_folder', { sessionId: sessionId ?? null }),
 
   refreshSessions: () => send('refresh_sessions'),
 

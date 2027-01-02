@@ -5,16 +5,103 @@
 //! comment (or any identifier contained in the listing line) and the provider
 //! hands back that public-key line, never key material to be decrypted here.
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef};
-use secrecy::SecretString;
 
 use crate::{COMMAND_TIMEOUT, ProviderStatus, STATUS_TIMEOUT, SecretCatalogItem, run_with_timeout};
 
 const DEFAULT_BINARY: &str = "ssh-add";
 const AGENT_SOCKET_ENV: &str = "SSH_AUTH_SOCK";
+
+/// Resolve the SSH agent socket from the environment or, on Unix, from
+/// `~/.ssh/config` and standard desktop-launcher socket locations.
+fn resolve_ssh_auth_sock() -> Option<PathBuf> {
+    let env_sock = std::env::var_os(AGENT_SOCKET_ENV);
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    resolve_ssh_auth_sock_in(env_sock.as_deref(), home.as_deref(), xdg_runtime.as_deref())
+}
+
+/// Testable core of [`resolve_ssh_auth_sock`].
+fn resolve_ssh_auth_sock_in(
+    env_sock: Option<&OsStr>,
+    home: Option<&Path>,
+    xdg_runtime: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(sock) = env_sock.filter(|sock| !sock.is_empty()) {
+        return Some(PathBuf::from(sock));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(home) = home
+            && let Some(sock) = identity_agent_socket(home)
+        {
+            return Some(sock);
+        }
+        let mut candidates = Vec::new();
+        if let Some(xdg) = xdg_runtime {
+            candidates.push(xdg.join("ssh-agent.socket"));
+            candidates.push(xdg.join("openssh_agent"));
+            candidates.push(xdg.join("gcr").join("ssh"));
+            candidates.push(xdg.join("keyring").join("ssh"));
+        }
+        if let Some(home) = home {
+            candidates.push(home.join(".1password").join("agent.sock"));
+        }
+        if let Some(sock) = candidates.into_iter().find(|path| path.exists()) {
+            return Some(sock);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (home, xdg_runtime);
+    None
+}
+
+/// First existing `IdentityAgent` path from `$HOME/.ssh/config`.
+#[cfg(unix)]
+fn identity_agent_socket(home: &Path) -> Option<PathBuf> {
+    let config = std::fs::read_to_string(home.join(".ssh").join("config")).ok()?;
+    for raw_line in config.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(key) = fields.next() else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("identityagent") {
+            continue;
+        }
+        let Some(value) = fields.next() else {
+            continue;
+        };
+        let value = value.trim_matches(|character| character == '"' || character == '\'');
+        if value.is_empty() || value.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let candidate = if let Some(rest) = value.strip_prefix("~/") {
+            home.join(rest)
+        } else if value == "~" {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(value)
+        };
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 /// SSH agent public-key provider.
 #[derive(Debug, Clone)]
@@ -54,12 +141,14 @@ impl SshAgentProvider {
     /// Probe the agent: socket reachable, binary present, keys listed.
     #[must_use]
     pub fn status(&self) -> ProviderStatus {
-        if std::env::var_os(AGENT_SOCKET_ENV).is_none() {
-            return ProviderStatus::Unavailable(format!("{AGENT_SOCKET_ENV} is not set"));
-        }
+        let Some(sock) = resolve_ssh_auth_sock() else {
+            return ProviderStatus::Unavailable(format!(
+                "{AGENT_SOCKET_ENV} is not set and no ssh-agent socket was found"
+            ));
+        };
 
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("-L");
+        cmd.arg("-L").env(AGENT_SOCKET_ENV, &sock);
         match run_with_timeout(&mut cmd, STATUS_TIMEOUT) {
             Ok(output) if output.status.success() => {
                 let keys = String::from_utf8_lossy(&output.stdout)
@@ -91,6 +180,9 @@ impl SshAgentProvider {
     fn list_public_keys(&self) -> Result<String, CoreError> {
         let mut cmd = Command::new(&self.binary);
         cmd.arg("-L");
+        if let Some(sock) = resolve_ssh_auth_sock() {
+            cmd.env(AGENT_SOCKET_ENV, &sock);
+        }
         let output =
             run_with_timeout(&mut cmd, COMMAND_TIMEOUT).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => {
@@ -291,14 +383,54 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn missing_agent_socket_is_reported_when_unset() {
-        // Cannot mutate the environment from safe code, so only assert the
-        // documented outcome for a genuinely unset socket.
-        if std::env::var_os(AGENT_SOCKET_ENV).is_some() {
-            return;
-        }
-        assert!(matches!(
-            SshAgentProvider::default().status(),
-            ProviderStatus::Unavailable(_)
-        ));
+        use crate::test_support::TempDir;
+
+        let temp = TempDir::new("agent-missing");
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("xdg");
+        std::fs::create_dir_all(&home).expect("home");
+        assert_eq!(
+            resolve_ssh_auth_sock_in(None, Some(&home), Some(&xdg)),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_socket_from_env_config_and_standard_paths() {
+        use crate::test_support::TempDir;
+
+        let temp = TempDir::new("agent-discovery");
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("xdg");
+        std::fs::create_dir_all(home.join(".ssh")).expect("ssh dir");
+        std::fs::create_dir_all(&xdg).expect("xdg dir");
+
+        assert_eq!(
+            resolve_ssh_auth_sock_in(Some(OsStr::new("/tmp/env.sock")), None, None),
+            Some(PathBuf::from("/tmp/env.sock"))
+        );
+
+        let configured = home.join("agent.sock");
+        std::fs::write(&configured, b"").expect("configured socket placeholder");
+        std::fs::write(
+            home.join(".ssh").join("config"),
+            "# IdentityAgent ~/.ssh/ignored\nIdentityAgent none\nIdentityAgent ~/agent.sock\n",
+        )
+        .expect("ssh config");
+        assert_eq!(
+            resolve_ssh_auth_sock_in(None, Some(&home), Some(&xdg)),
+            Some(configured)
+        );
+
+        let standard = xdg.join("gcr").join("ssh");
+        std::fs::create_dir_all(standard.parent().expect("parent")).expect("gcr dir");
+        std::fs::write(&standard, b"").expect("standard socket placeholder");
+        std::fs::write(home.join(".ssh").join("config"), "IdentityAgent none\n")
+            .expect("ssh config");
+        assert_eq!(
+            resolve_ssh_auth_sock_in(None, Some(&home), Some(&xdg)),
+            Some(standard)
+        );
     }
 }

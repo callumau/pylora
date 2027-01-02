@@ -32,9 +32,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pylora_core::SecretString;
 use pylora_core::{CoreError, SecretProvider, SecretRef, ValidationError};
-use secrecy::SecretString;
-use secrecy::zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 pub use bitwarden::BitwardenProvider;
 pub use composite::CompositeSecretProvider;
@@ -103,7 +103,7 @@ pub fn provider_display_name(scheme: &str) -> &'static str {
 pub fn provider_suggestion(scheme: &str) -> &'static str {
     match scheme {
         "op" => {
-            "Make sure you are signed in to 1Password (unlock the 1Password app with CLI integration enabled, or run 'op signin') and verify the vault and item path."
+            "Make sure the 1Password CLI is installed and signed in: enable Settings → Developer → Integrate with 1Password CLI in the 1Password app or run 'op signin', then verify the vault and item path."
         }
         "bw" => {
             "Make sure the Bitwarden CLI is installed and unlocked (run 'bw login' or 'bw unlock') and verify the vault and item path."
@@ -411,7 +411,7 @@ pub(crate) fn secret_from_stdout(stdout: Vec<u8>) -> Result<SecretString, CoreEr
 
 #[cfg(test)]
 mod tests {
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
 

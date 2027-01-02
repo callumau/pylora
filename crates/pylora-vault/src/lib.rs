@@ -14,87 +14,189 @@ pub mod repo;
 pub mod transfer;
 pub mod update_manifest;
 
+use std::fmt;
 use std::path::PathBuf;
 
-use thiserror::Error;
-
 /// Failure from vault serialization, path validation, or cryptography.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum VaultError {
-    #[error("vault entity serialization failed: {0}")]
-    Serialize(#[from] serde_json::Error),
-    #[error("vault path must not be empty")]
+    Serialize(serde_json::Error),
     EmptyPath,
-    #[error("vault path must be relative, without a leading '/'")]
     AbsolutePath,
-    #[error("vault path must use '/' separators only")]
     BackslashInPath,
-    #[error("vault path must not contain NUL bytes")]
     NullByteInPath,
-    #[error("vault path must not contain '..' traversal segments")]
     PathTraversal,
-    #[error("vault file authentication failed")]
     AuthenticationFailed,
-    #[error("invalid encrypted envelope: {0}")]
     InvalidEnvelope(&'static str),
-    #[error("invalid cryptographic key material: {0}")]
     InvalidKeyMaterial(&'static str),
-    #[error("insecure cryptographic parameters: {0}")]
     InsecureParameters(&'static str),
-    #[error("signature verification failed")]
     SignatureVerificationFailed,
-    #[error("key derivation failed")]
     KeyDerivation,
-    #[error("encryption failed")]
     EncryptionFailed,
-    #[error("signing failed")]
     SigningFailed,
-    #[error("base64 decoding failed: {0}")]
-    Base64(#[from] base64::DecodeError),
-    #[error("filesystem error: {0}")]
+    Base64(pylora_core::base64::Base64DecodeError),
     Io(String),
-    #[error("local overlay root is inside the vault working tree: {}", .0.display())]
     OverlayInsideVault(PathBuf),
-    #[error("system random number generator failed: {0}")]
-    Random(#[from] getrandom::Error),
-    #[error("vault is locked: unlock it before reading or writing encrypted entities")]
+    Random(getrandom::Error),
     VaultLocked,
-    #[error("vault is already encrypted")]
     AlreadyEncrypted,
-    #[error("vault is not encrypted")]
     NotEncrypted,
-    #[error("vault password must not be empty")]
     EmptyPassword,
-    #[error("vault keyring is missing or has no matching wrap block")]
     MissingKeyring,
-    #[error(
-        "encryption downgrade detected: encrypted vault artifacts exist while vault.json has encrypted=false"
-    )]
     EncryptionDowngrade,
-    #[error("plaintext entity file found in encrypted vault: {0}")]
     PlaintextInEncryptedVault(String),
-    #[error("vault entity validation failed: {0}")]
-    Validation(#[from] pylora_core::ValidationError),
-    #[error("vault transfer failed: {0}")]
+    Validation(pylora_core::ValidationError),
     Transfer(String),
-    #[error("symlinked vault path is not allowed: {}", .0.display())]
     SymlinkNotAllowed(PathBuf),
-    #[error("vault registry conflict: {0}")]
     VaultRegistryConflict(String),
-    #[error("unsupported vault schema version {found} (supported: 1..={supported})")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
-    #[error("invalid vault manifest signature: {0}")]
     InvalidManifestSignature(String),
-    #[error(
-        "vault manifest is signed; update it with save_manifest_and_resign so the signature stays valid"
-    )]
     ManifestSignedResignRequired,
-    #[error("vault recipient not found: {0}")]
     RecipientNotFound(String),
-    #[error("refusing to remove the last unlock mechanism from the vault")]
     LastUnlockMechanism,
-    #[error("rotating the VMK while a password wrap exists requires the vault password")]
     RotationRequiresPassword,
+}
+
+impl fmt::Display for VaultError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serialize(error) => {
+                write!(formatter, "vault entity serialization failed: {error}")
+            }
+            Self::EmptyPath => write!(formatter, "vault path must not be empty"),
+            Self::AbsolutePath => {
+                write!(
+                    formatter,
+                    "vault path must be relative, without a leading '/'"
+                )
+            }
+            Self::BackslashInPath => write!(formatter, "vault path must use '/' separators only"),
+            Self::NullByteInPath => write!(formatter, "vault path must not contain NUL bytes"),
+            Self::PathTraversal => {
+                write!(
+                    formatter,
+                    "vault path must not contain '..' traversal segments"
+                )
+            }
+            Self::AuthenticationFailed => write!(formatter, "vault file authentication failed"),
+            Self::InvalidEnvelope(reason) => {
+                write!(formatter, "invalid encrypted envelope: {reason}")
+            }
+            Self::InvalidKeyMaterial(reason) => {
+                write!(formatter, "invalid cryptographic key material: {reason}")
+            }
+            Self::InsecureParameters(reason) => {
+                write!(formatter, "insecure cryptographic parameters: {reason}")
+            }
+            Self::SignatureVerificationFailed => {
+                write!(formatter, "signature verification failed")
+            }
+            Self::KeyDerivation => write!(formatter, "key derivation failed"),
+            Self::EncryptionFailed => write!(formatter, "encryption failed"),
+            Self::SigningFailed => write!(formatter, "signing failed"),
+            Self::Base64(error) => write!(formatter, "base64 decoding failed: {error}"),
+            Self::Io(message) => write!(formatter, "filesystem error: {message}"),
+            Self::OverlayInsideVault(path) => write!(
+                formatter,
+                "local overlay root is inside the vault working tree: {}",
+                path.display()
+            ),
+            Self::Random(error) => {
+                write!(formatter, "system random number generator failed: {error}")
+            }
+            Self::VaultLocked => write!(
+                formatter,
+                "vault is locked: unlock it before reading or writing encrypted entities"
+            ),
+            Self::AlreadyEncrypted => write!(formatter, "vault is already encrypted"),
+            Self::NotEncrypted => write!(formatter, "vault is not encrypted"),
+            Self::EmptyPassword => write!(formatter, "vault password must not be empty"),
+            Self::MissingKeyring => {
+                write!(
+                    formatter,
+                    "vault keyring is missing or has no matching wrap block"
+                )
+            }
+            Self::EncryptionDowngrade => write!(
+                formatter,
+                "encryption downgrade detected: encrypted vault artifacts exist while vault.json has encrypted=false"
+            ),
+            Self::PlaintextInEncryptedVault(path) => write!(
+                formatter,
+                "plaintext entity file found in encrypted vault: {path}"
+            ),
+            Self::Validation(error) => {
+                write!(formatter, "vault entity validation failed: {error}")
+            }
+            Self::Transfer(message) => write!(formatter, "vault transfer failed: {message}"),
+            Self::SymlinkNotAllowed(path) => write!(
+                formatter,
+                "symlinked vault path is not allowed: {}",
+                path.display()
+            ),
+            Self::VaultRegistryConflict(message) => {
+                write!(formatter, "vault registry conflict: {message}")
+            }
+            Self::UnsupportedSchemaVersion { found, supported } => write!(
+                formatter,
+                "unsupported vault schema version {found} (supported: 1..={supported})"
+            ),
+            Self::InvalidManifestSignature(message) => {
+                write!(formatter, "invalid vault manifest signature: {message}")
+            }
+            Self::ManifestSignedResignRequired => write!(
+                formatter,
+                "vault manifest is signed; update it with save_manifest_and_resign so the signature stays valid"
+            ),
+            Self::RecipientNotFound(name) => write!(formatter, "vault recipient not found: {name}"),
+            Self::LastUnlockMechanism => {
+                write!(
+                    formatter,
+                    "refusing to remove the last unlock mechanism from the vault"
+                )
+            }
+            Self::RotationRequiresPassword => write!(
+                formatter,
+                "rotating the VMK while a password wrap exists requires the vault password"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialize(error) => Some(error),
+            Self::Base64(error) => Some(error),
+            Self::Random(error) => Some(error),
+            Self::Validation(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for VaultError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialize(error)
+    }
+}
+
+impl From<pylora_core::base64::Base64DecodeError> for VaultError {
+    fn from(error: pylora_core::base64::Base64DecodeError) -> Self {
+        Self::Base64(error)
+    }
+}
+
+impl From<getrandom::Error> for VaultError {
+    fn from(error: getrandom::Error) -> Self {
+        Self::Random(error)
+    }
+}
+
+impl From<pylora_core::ValidationError> for VaultError {
+    fn from(error: pylora_core::ValidationError) -> Self {
+        Self::Validation(error)
+    }
 }
 
 pub use aad::build_file_aad;

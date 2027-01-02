@@ -1,12 +1,16 @@
-import * as Tabs from '@radix-ui/react-tabs'
+import { Tabs } from '@/components/primitives'
 import {
+  Activity,
   ArrowDownToLine,
   ArrowUpFromLine,
+  Check,
   CircleDot,
   ClipboardCopy,
   ExternalLink,
+  Eye,
   FileTerminal,
   FileText,
+  FolderOpen,
   GitBranch,
   GitCommitHorizontal,
   History,
@@ -15,21 +19,24 @@ import {
   Lock,
   Monitor,
   MonitorPlay,
+  Network,
   Pencil,
   Play,
   Radar,
   RefreshCcw,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Undo2,
   Usb,
+  X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
-import type { ConnectionDto, SessionDto } from '@/lib/types'
+import type { ConnectionDto, LogSearchMatchDto, SessionDto } from '@/lib/types'
 import {
   basename,
   cn,
@@ -107,6 +114,15 @@ function rdpClientLabel(client: string | null | undefined): string | null {
   return client
 }
 
+function sanitizedEndpoint(connection: ConnectionDto): string {
+  const sanitize = (value: string) => value.trim().replace(/[\s\r\n\t]+/g, '')
+  const host = sanitize(connection.host)
+  if (!host) return ''
+  const rawUser = connection.resolvedUsername ?? connection.username ?? ''
+  const user = rawUser.includes('{{') ? '' : sanitize(rawUser)
+  return user ? `${user}@${host}:${connection.port}` : `${host}:${connection.port}`
+}
+
 const TAB_LABELS: { id: InspectorTabId; label: string }[] = [
   { id: 'details', label: 'Details' },
   { id: 'git', label: 'Git' },
@@ -117,12 +133,14 @@ export default function Inspector({ width }: { width: number }) {
   const {
     snapshot,
     run,
+    runCaptured,
     launchConnection,
     launchDiscovered,
     notify,
     openConnectionEditor,
     openInspectorTab,
     openVaultModal,
+    openUtilities,
     inspectorTab,
     confirm,
   } = useWorkspace()
@@ -375,7 +393,7 @@ export default function Inspector({ width }: { width: number }) {
                 {count !== null ? (
                   <span
                     className={cn(
-                      'mono rounded px-1 text-[10.5px]',
+                      'mono rounded px-1 text-[11.5px]',
                       active
                         ? 'bg-[var(--accent-tint)] text-[var(--accent)]'
                         : 'bg-[var(--bg-hover)] text-[var(--text-muted)]',
@@ -456,7 +474,16 @@ export default function Inspector({ width }: { width: number }) {
                 })
               }}
               onProbe={() => {
-                void run(api.probeSshCiphers(selected.id))
+                void (async () => {
+                  const outcome = await runCaptured(api.probeSshCiphers(selected.id))
+                  if (outcome.error) {
+                    notify(outcome.error, 'error')
+                    return
+                  }
+                  if (outcome.snapshot?.notice.message) {
+                    notify(outcome.snapshot.notice.message, outcome.snapshot.notice.tone)
+                  }
+                })()
               }}
               onCopy={() => {
                 if (navigator.clipboard) {
@@ -466,6 +493,20 @@ export default function Inspector({ width }: { width: number }) {
                     .catch(() => notify('Could not access the clipboard', 'error'))
                 }
               }}
+              onCopyEndpoint={() => {
+                const endpoint = sanitizedEndpoint(selected)
+                if (!endpoint) {
+                  notify('This connection has no host to copy', 'error')
+                  return
+                }
+                if (navigator.clipboard) {
+                  void navigator.clipboard
+                    .writeText(endpoint)
+                    .then(() => notify(`Copied ${endpoint}`, 'success'))
+                    .catch(() => notify('Could not access the clipboard', 'error'))
+                }
+              }}
+              onDiagnostics={() => openUtilities(selected.host)}
             />
           </Tabs.Content>
 
@@ -706,11 +747,14 @@ export default function Inspector({ width }: { width: number }) {
           <Tabs.Content value="logs" className="space-y-3 p-3">
             <LogsTab
               key={selected.id}
+              connectionId={selected.id}
               logDir={inspector.logDir}
               layout={inspector.logLayout}
               sessions={inspector.sessions}
-              onOpenFolder={() => {
-                void run(api.openLogsFolder())
+              allSessions={inspector.allVaultSessions}
+              locked={snapshot.activeVault.locked}
+              onOpenFolder={sessionId => {
+                void run(api.openLogsFolder(sessionId))
               }}
               onOpen={(sessionId, artifact) => {
                 void run(api.openSessionLog(sessionId, artifact))
@@ -746,6 +790,8 @@ function DetailsTab({
   onApproveSecret,
   onProbe,
   onCopy,
+  onCopyEndpoint,
+  onDiagnostics,
 }: {
   connection: ConnectionDto
   locked: boolean
@@ -759,6 +805,8 @@ function DetailsTab({
   onApproveSecret: () => void
   onProbe: () => void
   onCopy: () => void
+  onCopyEndpoint: () => void
+  onDiagnostics: () => void
 }) {
   const security = sshSecurityLabel(connection.sshCipherTier)
   const serial = serialSummary(connection)
@@ -830,20 +878,20 @@ function DetailsTab({
               ) : null}
               {resolvedCommands.map(([label, value]) => (
                 <div key={label}>
-                  <p className="text-[10.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                  <p className="text-[11.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
                     {label}
                   </p>
-                  <pre className="mono mt-0.5 whitespace-pre-wrap break-all text-[11px] text-[var(--text-primary)]">
+                  <pre className="mono mt-0.5 whitespace-pre-wrap break-all text-[11.5px] text-[var(--text-primary)]">
                     {value}
                   </pre>
                 </div>
               ))}
               {connection.commandApprovalDigest ? (
                 <div>
-                  <p className="text-[10.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                  <p className="text-[11.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
                     Approval digest
                   </p>
-                  <p className="mono mt-0.5 break-all text-[10.5px] text-[var(--text-secondary)]">
+                  <p className="mono mt-0.5 break-all text-[11.5px] text-[var(--text-secondary)]">
                     {connection.commandApprovalDigest}
                   </p>
                 </div>
@@ -941,6 +989,92 @@ function DetailsTab({
         </KeyValueRow>
       </div>
 
+      <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
+        <p className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Quick actions</p>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={onCopyEndpoint}
+            title="Copy sanitized host endpoint (never includes secrets)"
+          >
+            <ClipboardCopy size={12} />
+            Copy Endpoint
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={onDiagnostics}
+            title="Open Network Utilities pre-filled for this host"
+          >
+            <Activity size={12} />
+            Diagnostics
+          </Button>
+        </div>
+        <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
+          Copies the sanitized user@host:port endpoint and opens ping, traceroute, TCP and DNS
+          checks for this host.
+        </p>
+      </div>
+
+      {connection.sshTunnels && connection.sshTunnels.length > 0 ? (
+        <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2">
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
+              <Network size={12} />
+              Port forwards
+            </span>
+            <span className="mono text-[11.5px] text-[var(--text-muted)]">
+              {connection.sshTunnels.length}
+            </span>
+          </div>
+          {connection.sshTunnels.map((tunnel, index) => {
+            const kindLabel =
+              tunnel.kind === 'local'
+                ? 'LOCAL -L'
+                : tunnel.kind === 'remote'
+                  ? 'REMOTE -R'
+                  : 'SOCKS -D'
+            const tone =
+              tunnel.kind === 'local' ? 'accent' : tunnel.kind === 'remote' ? 'amber' : 'green'
+            const bind = `${tunnel.bindAddress ?? '127.0.0.1'}:${tunnel.bindPort}`
+            const hasTarget = Boolean(tunnel.targetHost || tunnel.targetPort)
+            const target = hasTarget
+              ? `${tunnel.targetHost ?? '—'}:${tunnel.targetPort ?? '—'}`
+              : null
+            return (
+              <div
+                key={`${tunnel.kind}-${index}`}
+                className="border-b border-[var(--border-color)]/60 px-3 py-2.5 last:border-b-0"
+              >
+                <div className="flex items-center gap-2">
+                  <Badge tone={tone} className="shrink-0 font-semibold">
+                    {kindLabel}
+                  </Badge>
+                  <span
+                    className="mono min-w-0 flex-1 truncate text-[12px] text-[var(--text-primary)]"
+                    title={target ? `${bind} → ${target}` : bind}
+                  >
+                    {bind}
+                    {target ? (
+                      <>
+                        <span className="mx-1.5 text-[var(--text-muted)]">→</span>
+                        {target}
+                      </>
+                    ) : null}
+                  </span>
+                </div>
+                {tunnel.label ? (
+                  <p className="mt-1 truncate text-[11.5px] text-[var(--text-muted)]" title={tunnel.label}>
+                    {tunnel.label}
+                  </p>
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
+      ) : null}
+
       {overrideVariables.length > 0 ? (
         <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2">
@@ -995,24 +1129,445 @@ function DetailsTab({
   )
 }
 
+function snippetAround(line: string, query: string): string {
+  const trimmed = query.trim()
+  if (!trimmed) return line.length > 180 ? `${line.slice(0, 180)}…` : line
+  const index = line.toLowerCase().indexOf(trimmed.toLowerCase())
+  if (index < 0) return line.length > 180 ? `${line.slice(0, 180)}…` : line
+  const start = Math.max(0, index - 60)
+  const end = Math.min(line.length, index + trimmed.length + 120)
+  return `${start > 0 ? '…' : ''}${line.slice(start, end)}${end < line.length ? '…' : ''}`
+}
+
+function HighlightedSnippet({ text, query }: { text: string; query: string }) {
+  const snippet = snippetAround(text, query)
+  const needle = query.trim().toLowerCase()
+  if (!needle) return <>{snippet}</>
+  const haystack = snippet.toLowerCase()
+  const parts: ReactNode[] = []
+  let cursor = 0
+  let index = haystack.indexOf(needle)
+  let key = 0
+  while (index >= 0) {
+    if (index > cursor) parts.push(snippet.slice(cursor, index))
+    parts.push(
+      <mark
+        key={key++}
+        className="rounded-sm bg-[var(--accent-tint)] px-0.5 text-[var(--text-primary)]"
+      >
+        {snippet.slice(index, index + needle.length)}
+      </mark>,
+    )
+    cursor = index + needle.length
+    index = haystack.indexOf(needle, cursor)
+  }
+  if (cursor < snippet.length) parts.push(snippet.slice(cursor))
+  return <>{parts}</>
+}
+
 function LogsTab({
+  connectionId,
   logDir,
   layout,
   sessions,
+  allSessions,
+  locked,
   onOpenFolder,
   onOpen,
 }: {
+  connectionId: string
   logDir: string
   layout: string
   sessions: SessionDto[]
-  onOpenFolder: () => void
+  allSessions: SessionDto[]
+  locked: boolean
+  onOpenFolder: (sessionId?: string) => void
   onOpen: (sessionId: string, artifact: 'log' | 'raw' | 'cast') => void
 }) {
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchScope, setSearchScope] = useState<'connection' | 'vault'>('connection')
+  const [searchResults, setSearchResults] = useState<LogSearchMatchDto[]>([])
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [viewer, setViewer] = useState<{
+    sessionId: string
+    connectionName: string
+    startLine: number
+    totalLinesScanned: number
+    lines: string[]
+    truncated: boolean
+    highlightLine: number | null
+  } | null>(null)
+  const [logLoading, setLogLoading] = useState(false)
+  const [logLoadingMore, setLogLoadingMore] = useState(false)
+  const [logError, setLogError] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+
+  const sessionLabel = (sessionId: string, explicit?: string | null): string => {
+    if (explicit) return explicit
+    const match = [...sessions, ...allSessions].find(row => row.id === sessionId)
+    return match?.connectionName ?? sessionId
+  }
+
+  useEffect(() => {
+    if (!locked) return
+    setSearchQuery('')
+    setSearchResults([])
+    setSearchError(null)
+    setViewer(null)
+    setLogError(null)
+  }, [locked])
+
+  useEffect(() => {
+    const query = searchQuery.trim()
+    if (locked || !query) {
+      setSearchResults([])
+      setSearching(false)
+      setSearchError(null)
+      return
+    }
+    let cancelled = false
+    setSearching(true)
+    const timer = window.setTimeout(() => {
+      void api
+        .searchSessionLogs(
+          query,
+          false,
+          100,
+          searchScope === 'connection' ? connectionId : undefined,
+        )
+        .then(results => {
+          if (cancelled) return
+          setSearchResults(results)
+          setSearchError(null)
+        })
+        .catch(error => {
+          if (cancelled) return
+          setSearchResults([])
+          setSearchError(error instanceof Error ? error.message : String(error))
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false)
+        })
+    }, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [searchQuery, locked, searchScope, connectionId])
+
+  const loadLog = async (
+    sessionId: string,
+    connectionName: string,
+    offset: number,
+    append: boolean,
+    highlightLine: number | null = null,
+  ) => {
+    if (locked) return
+    if (append) setLogLoadingMore(true)
+    else {
+      setLogLoading(true)
+      setLogError(null)
+      setCopied(false)
+    }
+    try {
+      const page = await api.readSessionLog(sessionId, offset, 300)
+      if (append) {
+        setViewer(current =>
+          current && current.sessionId === sessionId
+            ? {
+                ...current,
+                lines: [...current.lines, ...page.lines],
+                totalLinesScanned: page.totalLinesScanned,
+                truncated: page.truncated,
+              }
+            : current,
+        )
+      } else {
+        setViewer({
+          sessionId,
+          connectionName,
+          startLine: offset + 1,
+          totalLinesScanned: page.totalLinesScanned,
+          lines: page.lines,
+          truncated: page.truncated,
+          highlightLine,
+        })
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (append) setLogError(message)
+      else {
+        setViewer(null)
+        setLogError(message)
+      }
+    } finally {
+      setLogLoading(false)
+      setLogLoadingMore(false)
+    }
+  }
+
+  const copyViewer = () => {
+    if (!viewer || !navigator.clipboard) return
+    void navigator.clipboard
+      .writeText(viewer.lines.join('\n'))
+      .then(() => {
+        setCopied(true)
+        window.setTimeout(() => setCopied(false), 1500)
+      })
+      .catch(() => setLogError('Could not access the clipboard'))
+  }
+
   return (
     <>
       <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
+            <Search size={12} />
+            Search transcripts
+          </span>
+          {searching ? (
+            <Loader2 size={12} className="animate-spin text-[var(--accent)]" />
+          ) : searchQuery.trim() && !locked ? (
+            <span className="mono text-[11.5px] text-[var(--text-muted)]">
+              {searchResults.length} match{searchResults.length === 1 ? '' : 'es'}
+            </span>
+          ) : null}
+        </div>
+        <div className="mt-2 flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)] p-0.5">
+          {(
+            [
+              ['connection', 'This connection'],
+              ['vault', 'All vault logs'],
+            ] as const
+          ).map(([scope, label]) => (
+            <button
+              key={scope}
+              type="button"
+              onClick={() => setSearchScope(scope)}
+              aria-pressed={searchScope === scope}
+              className={cn(
+                'focus-ring h-7 flex-1 rounded px-2 text-[11.5px] font-medium transition-colors',
+                searchScope === scope
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="relative mt-2">
+          <Search
+            size={13}
+            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+          />
+          <input
+            value={searchQuery}
+            onChange={event => setSearchQuery(event.target.value)}
+            disabled={locked}
+            placeholder={
+              locked
+                ? 'Unlock the vault to search transcripts'
+                : searchScope === 'connection'
+                  ? 'Search this connection’s logs…'
+                  : 'Search all session logs…'
+            }
+            aria-label="Search session logs"
+            spellCheck={false}
+            className={cn(inputClass, 'h-8 pl-8 pr-8 text-[12px]')}
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              aria-label="Clear log search"
+              onClick={() => setSearchQuery('')}
+              className="focus-ring absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <X size={12} />
+            </button>
+          ) : null}
+        </div>
+        {searchError ? (
+          <p className="mt-2 text-[11.5px] leading-snug text-[var(--red)]">{searchError}</p>
+        ) : null}
+        {searchQuery.trim() && !locked && !searchError ? (
+          searching && searchResults.length === 0 ? (
+            <p className="mt-2 text-[11.5px] text-[var(--text-muted)]">Searching transcripts…</p>
+          ) : searchResults.length > 0 ? (
+            <div className="mt-2 max-h-[220px] divide-y divide-[var(--border-color)]/60 overflow-auto rounded-md border border-[var(--border-color)] bg-[var(--bg-canvas)]">
+              {searchResults.map((match, index) => {
+                const label = sessionLabel(match.sessionId, match.connectionName)
+                const viewMatch = () => {
+                  const offset = Math.max(0, match.lineNumber - 12)
+                  void loadLog(match.sessionId, label, offset, false, match.lineNumber)
+                }
+                return (
+                  <div
+                    key={`${match.sessionId}-${match.lineNumber}-${index}`}
+                    className="px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={viewMatch}
+                      className="focus-ring block w-full text-left"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span
+                          className="min-w-0 truncate text-[11.5px] font-semibold text-[var(--text-primary)]"
+                          title={label}
+                        >
+                          {label}
+                        </span>
+                        <span className="mono shrink-0 rounded border border-[var(--border-color)] bg-[var(--bg-panel)] px-1 text-[11.5px] text-[var(--text-muted)]">
+                          L{match.lineNumber}
+                        </span>
+                      </span>
+                      <span
+                        className="mono mt-0.5 block truncate text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
+                        title={match.line}
+                      >
+                        <HighlightedSnippet text={match.line} query={searchQuery} />
+                      </span>
+                    </button>
+                    <div className="mt-1 flex flex-wrap items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-1.5 text-[10.5px]"
+                        onClick={viewMatch}
+                        title="View inline"
+                      >
+                        <Eye size={11} />
+                        View
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-1.5 text-[10.5px]"
+                        onClick={() => onOpen(match.sessionId, 'log')}
+                        title="Open .log in the system handler"
+                      >
+                        <FileText size={11} />
+                        Open .log
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-1.5 text-[10.5px]"
+                        onClick={() => onOpenFolder(match.sessionId)}
+                        title="Reveal this log file"
+                      >
+                        <FolderOpen size={11} />
+                        Folder
+                      </Button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <p className="mt-2 text-[11.5px] text-[var(--text-muted)]">
+              No transcript lines match “{searchQuery.trim()}”.
+            </p>
+          )
+        ) : null}
+      </div>
+
+      {logError ? (
+        <div className="rounded-lg border border-[var(--red-border)] bg-[var(--red-tint)] px-3 py-2 text-[11.5px] text-[var(--tone-red-fg)]">
+          {logError}
+        </div>
+      ) : null}
+
+      {viewer ? (
+        <div className="overflow-hidden rounded-lg border border-[var(--accent-border)] bg-[var(--bg-panel)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-semibold text-[var(--text-primary)]" title={viewer.connectionName}>
+                {viewer.connectionName}
+              </p>
+              <p className="mono truncate text-[11px] text-[var(--text-muted)]" title={viewer.sessionId}>
+                {basename(viewer.sessionId)} · lines {viewer.startLine}–{viewer.startLine + Math.max(0, viewer.lines.length - 1)}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                variant="ghost"
+                size="xs"
+                className="h-6 px-2 text-[11.5px]"
+                onClick={copyViewer}
+                disabled={viewer.lines.length === 0}
+                title="Copy visible transcript"
+              >
+                {copied ? <Check size={12} /> : <ClipboardCopy size={12} />}
+                {copied ? 'Copied' : 'Copy'}
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                className="h-6 px-2 text-[11.5px]"
+                onClick={() => setViewer(null)}
+              >
+                <X size={12} />
+                Close
+              </Button>
+            </div>
+          </div>
+          <div className="max-h-[300px] overflow-auto bg-[var(--bg-canvas)] py-2">
+            {logLoading ? (
+              <div className="flex items-center gap-2 px-3 py-4 text-[11.5px] text-[var(--text-muted)]">
+                <Loader2 size={13} className="animate-spin text-[var(--accent)]" />
+                Loading transcript…
+              </div>
+            ) : viewer.lines.length > 0 ? (
+              viewer.lines.map((line, index) => {
+                const lineNumber = viewer.startLine + index
+                const highlighted = viewer.highlightLine === lineNumber
+                return (
+                  <div
+                    key={`${lineNumber}-${index}`}
+                    className={cn(
+                      'mono flex gap-3 px-3 text-[12px] leading-relaxed',
+                      highlighted && 'bg-[var(--accent-tint)]',
+                    )}
+                  >
+                    <span className="w-9 shrink-0 select-none text-right text-[11px] text-[var(--text-muted)] opacity-70">
+                      {lineNumber}
+                    </span>
+                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[var(--text-primary)]">
+                      {line || ' '}
+                    </span>
+                  </div>
+                )
+              })
+            ) : (
+              <p className="px-3 py-4 text-[11.5px] text-[var(--text-muted)]">Transcript is empty.</p>
+            )}
+          </div>
+          {viewer.truncated ? (
+            <div className="border-t border-[var(--border-color)] px-3 py-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                className="w-full"
+                disabled={logLoadingMore}
+                onClick={() => {
+                  const offset = Math.max(viewer.totalLinesScanned, viewer.startLine - 1 + viewer.lines.length)
+                  void loadLog(viewer.sessionId, viewer.connectionName, offset, true)
+                }}
+              >
+                {logLoadingMore ? <Loader2 size={12} className="animate-spin" /> : <ArrowDownToLine size={12} />}
+                Load more
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)] p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
             <FileTerminal size={12} />
             Log directory
           </span>
@@ -1032,7 +1587,7 @@ function LogsTab({
             variant="secondary"
             size="xs"
             className="shrink-0 whitespace-nowrap"
-            onClick={onOpenFolder}
+            onClick={() => onOpenFolder()}
           >
             <ExternalLink size={12} />
             Open folder
@@ -1042,8 +1597,8 @@ function LogsTab({
 
       <div className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-panel)]">
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2">
-          <span className="text-[11.5px] font-semibold text-[var(--text-secondary)]">Session recordings</span>
-          <span className="mono text-[11px] text-[var(--text-muted)]">{sessions.length}</span>
+          <span className="text-xs font-semibold text-[var(--text-secondary)]">Session recordings</span>
+          <span className="mono text-[11.5px] text-[var(--text-muted)]">{sessions.length}</span>
         </div>
         {sessions.length > 0 ? (
           sessions.map(session => (
@@ -1053,7 +1608,9 @@ function LogsTab({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="truncate text-[13px] font-medium">{session.connectionName}</p>
+                  <p className="truncate text-[13px] font-medium" title={session.connectionName}>
+                    {session.connectionName}
+                  </p>
                   <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
                     <span>{formatTimestamp(session.startedAt)}</span>
                     <span>·</span>
@@ -1066,7 +1623,26 @@ function LogsTab({
                   {session.exitCode === null ? 'n/a' : `exit ${session.exitCode}`}
                 </Badge>
               </div>
-              <div className="mt-1.5 flex items-center gap-1">
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  className="h-6 px-2 text-[11.5px]"
+                  disabled={locked || !session.logPath || logLoading}
+                  title={
+                    locked
+                      ? 'Unlock the vault to view transcripts'
+                      : session.logPath
+                        ? 'View clean transcript inline'
+                        : 'No clean .log transcript'
+                  }
+                  onClick={() => {
+                    void loadLog(session.id, session.connectionName, 0, false)
+                  }}
+                >
+                  <Eye size={12} />
+                  View
+                </Button>
                 {(
                   [
                     ['log', session.logPath, FileText],
@@ -1092,7 +1668,10 @@ function LogsTab({
                     <Icon size={10} />.{label}
                   </button>
                 ))}
-                <span className="mono ml-auto max-w-[130px] truncate text-[10.5px] text-[var(--text-muted)]">
+                <span
+                  className="mono ml-auto max-w-[130px] truncate text-[11px] text-[var(--text-muted)]"
+                  title={basename(session.logPath ?? session.rawPath ?? session.id)}
+                >
                   {basename(session.logPath ?? session.rawPath ?? session.id)}
                 </span>
               </div>
@@ -1109,8 +1688,8 @@ function LogsTab({
         )}
       </div>
 
-      <p className="px-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
-        <History size={10} className="mr-1 inline" />
+      <p className="px-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+        <History size={11} className="mr-1 inline" />
         Logs are written with owner-only permissions outside every vault, so a transcript can never
         be committed to a shared repository.
       </p>

@@ -1,6 +1,8 @@
-import * as ContextMenu from '@radix-ui/react-context-menu'
+import { ContextMenu } from '@/components/primitives'
 import {
+  Activity,
   Check,
+  Container,
   ChevronDown,
   ChevronRight,
   CornerDownRight,
@@ -144,6 +146,8 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
     confirm,
     mainPane,
     openSerialPorts,
+    openUtilities,
+    openContainers,
     showConnectionCatalog,
   } = useWorkspace()
   const { t } = useI18n()
@@ -927,6 +931,50 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
               }
             />
             <span className="min-w-0 flex-1 truncate">{t('nav.serialPorts')}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={t('nav.networkUtilities')}
+            aria-current={mainPane === 'utilities' ? 'page' : undefined}
+            onClick={() => openUtilities()}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors focus-ring',
+              mainPane === 'utilities'
+                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <Activity
+              size={14}
+              className={
+                mainPane === 'utilities'
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--text-muted)]'
+              }
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.networkUtilities')}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={t('nav.containers')}
+            aria-current={mainPane === 'containers' ? 'page' : undefined}
+            onClick={openContainers}
+            className={cn(
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors focus-ring',
+              mainPane === 'containers'
+                ? 'bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <Container
+              size={14}
+              className={
+                mainPane === 'containers'
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--text-muted)]'
+              }
+            />
+            <span className="min-w-0 flex-1 truncate">{t('nav.containers')}</span>
           </button>
         </div>
       </div>

@@ -31,7 +31,7 @@ Every PR and code change MUST uphold these rules:
 4. **No secrets in process arguments (`argv`):** Never pass passwords or tokens via CLI flags (which leak via `ps` / Process Explorer). Use:
    - `SSH_ASKPASS` (self-invoking helper mode over a short-lived local IPC/pipe or one-time token) for SSH.
    - Stdin piping, OS credential APIs, or restricted temp files (`0600` on Unix / user-only ACL on Windows) that are securely wiped and unlinked immediately after client handoff for RDP/VNC.
-5. **Zeroize secrets in memory:** Wrap all in-memory secret values and encryption keys in `secrecy::SecretString` / `zeroize::Zeroizing`. Never implement `Display`, `Debug` (plaintext), or `Serialize` on secret types; never log secrets.
+5. **Zeroize secrets in memory:** Wrap all in-memory secret values and encryption keys in `pylora_core::SecretString` / `zeroize::Zeroizing`. Never implement `Display`, `Debug` (plaintext), or `Serialize` on secret types; never log secrets.
 6. **Shared-vault injection defense:** Treat shared Git vaults as potentially untrusted input. Validate hostnames/ports/flags, never use shell-string interpolation when spawning processes (always use `Command::arg` arrays and `--` option terminators), and require explicit user trust/approval before executing any vault-defined custom command, `ProxyCommand`, or init script.
 7. **Strict local overlay & log isolation:** User-specific variable bindings, local overrides, cached metadata, and terminal session logs MUST live outside shared Git working trees (or strictly gitignored) with `0600` / user-only permissions so personal credentials or session transcripts can never be accidentally committed to a team repo.
 
@@ -43,7 +43,7 @@ Reducing external dependencies is a first-class security goal:
 
 1. **Prefer `std` and OS-native tools:** Do not add convenience crates for tasks easily written in safe `std` Rust.
 2. **System `git` over heavy C/Git libraries:** Invoke the system `git` binary via strict `Command::arg` arrays (`GIT_TERMINAL_PROMPT=0`, explicit `--` separators) rather than pulling in `libgit2`/`libssh2`/`openssl` or massive pure-Rust git dependency trees. This minimizes transitive crates and natively respects users' SSH configs, YubiKeys, GPG commit signing, and corporate proxies.
-3. **Justify every crate:** Every new dependency in `Cargo.toml` must be well-known, actively maintained, GPLv3-compatible, and have a small transitive footprint. Prefer audited pure-Rust RustCrypto crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `argon2`, `sha3`, `hkdf`, `zeroize`, `secrecy`, `serde` + `serde_json`) over C-FFI wrappers.
+3. **Justify every crate:** Every new dependency in `Cargo.toml` must be well-known, actively maintained, GPLv3-compatible, and have a small transitive footprint. Prefer audited pure-Rust RustCrypto crates (`ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `argon2`, `sha3`, `hkdf`, `zeroize`, `serde` + `serde_json`) over C-FFI wrappers.
 4. **Reproducible & audited builds:** Commit `Cargo.lock` to Git. Enforce `cargo audit` and `cargo deny` (`deny.toml`) to catch advisories, disallowed licenses, and duplicate/unmaintained crates.
 
 ---
@@ -105,7 +105,7 @@ All business logic MUST live in UI-agnostic Rust library crates. The Tauri v2 + 
 | **Git Engine** | System `git` CLI wrapper | Zero C/Git crate bloat; native SSH/YubiKey/GPG/proxy support |
 | **V1 Secrets** | 1Password (`op`) + OS Keychain + SSH Agent | Trait-based `SecretProvider`; no custom password DB |
 | **V1 Terminal** | Ghostty | Trait-based `TerminalAdapter` for easy expansion |
-| **Memory Safety** | `secrecy`, `zeroize` | Zeroize all sensitive buffers on drop |
+| **Memory Safety** | `zeroize` (+ first-party `pylora_core::SecretString`) | Zeroize all sensitive buffers on drop |
 | **License** | GPLv3 | Initial internal use, planned open source |
 
 ---

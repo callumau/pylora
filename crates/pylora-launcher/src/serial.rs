@@ -870,8 +870,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use pylora_core::Uuid;
     use pylora_core::{SerialConfig, ValidationError};
-    use uuid::Uuid;
 
     use super::*;
 
@@ -931,6 +931,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

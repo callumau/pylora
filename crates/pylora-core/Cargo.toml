@@ -5,12 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-secrecy.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha3.workspace = true
-thiserror.workspace = true
-uuid.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

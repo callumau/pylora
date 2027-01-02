@@ -4,9 +4,9 @@
 //! be interpreted as an option (e.g. `-oProxyCommand=...`), and shell
 //! metacharacters must never reach a client invocation.
 
-use thiserror::Error;
+use std::fmt;
 
-use crate::model::{FieldValue, SerialConfig};
+use crate::model::{FieldValue, SerialConfig, SshTunnel, TunnelKind};
 
 /// Maximum length of a DNS hostname, per RFC 1035.
 const MAX_HOSTNAME_LEN: usize = 253;
@@ -44,46 +44,138 @@ const SHORT_SECRET_FIELD_TOKENS: [&str; 8] =
     ["pwd", "pin", "auth", "pass", "otp", "totp", "cookie", "jwt"];
 
 /// Validation failure for a vault field.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
-    #[error("{field} must not be empty")]
-    Empty { field: &'static str },
-    #[error("{field} exceeds {max} characters")]
-    TooLong { field: &'static str, max: usize },
-    #[error("{field} must not start with '-' (option injection)")]
-    LeadingDash { field: &'static str },
-    #[error("{field} must not contain whitespace")]
-    Whitespace { field: &'static str },
-    #[error("{field} must not contain control characters")]
-    ControlCharacter { field: &'static str },
-    #[error("{field} must be a port between 1 and 65535")]
-    InvalidPort { field: &'static str },
-    #[error("jump host must be comma-separated '[user@]host[:port]' hops")]
+    Empty {
+        field: &'static str,
+    },
+    TooLong {
+        field: &'static str,
+        max: usize,
+    },
+    LeadingDash {
+        field: &'static str,
+    },
+    Whitespace {
+        field: &'static str,
+    },
+    ControlCharacter {
+        field: &'static str,
+    },
+    InvalidPort {
+        field: &'static str,
+    },
     InvalidJumpHost,
-    #[error("{field} must not contain shell metacharacter '{character}'")]
     ShellMetacharacter {
         field: &'static str,
         character: char,
     },
-    #[error("secret reference must be a non-empty 'scheme://path' URI")]
     InvalidSecretRef,
-    #[error("unsupported secret reference scheme '{0}'")]
     UnsupportedSecretScheme(String),
-    #[error("keychain service prefix '{prefix}' is reserved for internal vault key caching")]
-    ReservedKeychainService { prefix: &'static str },
-    #[error("identity field '{name}' looks secret; store a secret reference, not plaintext text")]
-    PlaintextSecret { name: String },
-    #[error("{field} must not contain path traversal '..'")]
-    PathTraversal { field: &'static str },
-    #[error("{field} must be a Unix '/dev/...' path or Windows COM1..COM256")]
-    InvalidSerialDevice { field: &'static str },
-    #[error("{field} must be between {min} and {max}")]
+    ReservedKeychainService {
+        prefix: &'static str,
+    },
+    PlaintextSecret {
+        name: String,
+    },
+    PathTraversal {
+        field: &'static str,
+    },
+    InvalidSerialDevice {
+        field: &'static str,
+    },
     OutOfRange {
         field: &'static str,
         min: u32,
         max: u32,
     },
+    InvalidValue {
+        field: &'static str,
+        value: String,
+    },
+    UnexpectedField {
+        field: &'static str,
+    },
 }
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { field } => write!(formatter, "{field} must not be empty"),
+            Self::TooLong { field, max } => {
+                write!(formatter, "{field} exceeds {max} characters")
+            }
+            Self::LeadingDash { field } => {
+                write!(
+                    formatter,
+                    "{field} must not start with '-' (option injection)"
+                )
+            }
+            Self::Whitespace { field } => {
+                write!(formatter, "{field} must not contain whitespace")
+            }
+            Self::ControlCharacter { field } => {
+                write!(formatter, "{field} must not contain control characters")
+            }
+            Self::InvalidPort { field } => {
+                write!(formatter, "{field} must be a port between 1 and 65535")
+            }
+            Self::InvalidJumpHost => {
+                write!(
+                    formatter,
+                    "jump host must be comma-separated '[user@]host[:port]' hops"
+                )
+            }
+            Self::ShellMetacharacter { field, character } => {
+                write!(
+                    formatter,
+                    "{field} must not contain shell metacharacter '{character}'"
+                )
+            }
+            Self::InvalidSecretRef => {
+                write!(
+                    formatter,
+                    "secret reference must be a non-empty 'scheme://path' URI"
+                )
+            }
+            Self::UnsupportedSecretScheme(scheme) => {
+                write!(formatter, "unsupported secret reference scheme '{scheme}'")
+            }
+            Self::ReservedKeychainService { prefix } => {
+                write!(
+                    formatter,
+                    "keychain service prefix '{prefix}' is reserved for internal vault key caching"
+                )
+            }
+            Self::PlaintextSecret { name } => {
+                write!(
+                    formatter,
+                    "identity field '{name}' looks secret; store a secret reference, not plaintext text"
+                )
+            }
+            Self::PathTraversal { field } => {
+                write!(formatter, "{field} must not contain path traversal '..'")
+            }
+            Self::InvalidSerialDevice { field } => {
+                write!(
+                    formatter,
+                    "{field} must be a Unix '/dev/...' path or Windows COM1..COM256"
+                )
+            }
+            Self::OutOfRange { field, min, max } => {
+                write!(formatter, "{field} must be between {min} and {max}")
+            }
+            Self::InvalidValue { field, value } => {
+                write!(formatter, "{field} has unsupported value '{value}'")
+            }
+            Self::UnexpectedField { field } => {
+                write!(formatter, "{field} must not be set")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
 
 /// Validate a hostname before it becomes an argument to a protocol client.
 ///
@@ -262,6 +354,59 @@ pub fn validate_serial_config(config: &SerialConfig) -> Result<(), ValidationErr
             min: 1,
             max: 2,
         });
+    }
+    Ok(())
+}
+
+/// Validate an SSH port-forwarding tunnel definition before building argv.
+///
+/// # Errors
+///
+/// Rejects local/remote tunnels without a valid target host or non-zero target
+/// port, dynamic tunnels that carry a target, zero bind ports, non-loopback
+/// bind addresses, and invalid target addresses.
+pub fn validate_ssh_tunnel(tunnel: &SshTunnel) -> Result<(), ValidationError> {
+    if tunnel.bind_port == 0 {
+        return Err(ValidationError::InvalidPort {
+            field: "tunnel_bind_port",
+        });
+    }
+    if let Some(bind_address) = tunnel.bind_address.as_deref() {
+        validate_token("tunnel_bind_address", bind_address, Some(MAX_HOSTNAME_LEN))?;
+        let loopback = matches!(bind_address, "127.0.0.1" | "::1")
+            || bind_address.eq_ignore_ascii_case("localhost");
+        if !loopback {
+            return Err(ValidationError::InvalidValue {
+                field: "tunnel_bind_address",
+                value: bind_address.to_owned(),
+            });
+        }
+    }
+    match tunnel.kind {
+        TunnelKind::Local | TunnelKind::Remote => {
+            let target_host = tunnel
+                .target_host
+                .as_deref()
+                .ok_or(ValidationError::Empty {
+                    field: "tunnel_target_host",
+                })?;
+            validate_hostname(target_host)?;
+            match tunnel.target_port {
+                Some(port) if port != 0 => {}
+                _ => {
+                    return Err(ValidationError::InvalidPort {
+                        field: "tunnel_target_port",
+                    });
+                }
+            }
+        }
+        TunnelKind::Dynamic => {
+            if tunnel.target_host.is_some() || tunnel.target_port.is_some() {
+                return Err(ValidationError::UnexpectedField {
+                    field: "tunnel_target",
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -833,6 +978,129 @@ mod tests {
                 field: "serial_device"
             })
         ));
+    }
+
+    #[test]
+    fn validates_ssh_tunnels() {
+        use crate::model::{SshTunnel, TunnelKind};
+
+        let local = SshTunnel {
+            kind: TunnelKind::Local,
+            bind_address: Some("127.0.0.1".to_owned()),
+            bind_port: 5432,
+            target_host: Some("db.internal".to_owned()),
+            target_port: Some(5432),
+            label: Some("postgres".to_owned()),
+        };
+        assert_eq!(validate_ssh_tunnel(&local), Ok(()));
+
+        let remote = SshTunnel {
+            kind: TunnelKind::Remote,
+            bind_address: None,
+            bind_port: 8080,
+            target_host: Some("fe80::1".to_owned()),
+            target_port: Some(80),
+            label: None,
+        };
+        assert_eq!(validate_ssh_tunnel(&remote), Ok(()));
+
+        let dynamic = SshTunnel {
+            kind: TunnelKind::Dynamic,
+            bind_address: Some("::1".to_owned()),
+            bind_port: 1080,
+            target_host: None,
+            target_port: None,
+            label: None,
+        };
+        assert_eq!(validate_ssh_tunnel(&dynamic), Ok(()));
+
+        // Zero bind port is rejected for every tunnel kind.
+        let mut zero_bind = local.clone();
+        zero_bind.bind_port = 0;
+        assert!(matches!(
+            validate_ssh_tunnel(&zero_bind),
+            Err(ValidationError::InvalidPort {
+                field: "tunnel_bind_port"
+            })
+        ));
+
+        // Bind addresses must be safe tokens.
+        for bind in [
+            String::new(),
+            "-oProxyCommand=sh".to_owned(),
+            "bad host".to_owned(),
+            "bad\nhost".to_owned(),
+        ] {
+            let tunnel = SshTunnel {
+                bind_address: Some(bind.clone()),
+                ..local.clone()
+            };
+            assert!(
+                validate_ssh_tunnel(&tunnel).is_err(),
+                "bind address {bind:?} must be rejected"
+            );
+        }
+
+        // Only loopback bind addresses are allowed; wildcard and LAN binds
+        // would expose forwarded ports from an untrusted shared vault.
+        for bind in ["localhost", "LOCALHOST"] {
+            let tunnel = SshTunnel {
+                bind_address: Some(bind.to_owned()),
+                ..local.clone()
+            };
+            assert_eq!(validate_ssh_tunnel(&tunnel), Ok(()));
+        }
+        for bind in [
+            "0.0.0.0",
+            "::",
+            "*",
+            "192.168.1.10",
+            "10.0.0.1",
+            "example.com",
+        ] {
+            let tunnel = SshTunnel {
+                bind_address: Some(bind.to_owned()),
+                ..local.clone()
+            };
+            assert_eq!(
+                validate_ssh_tunnel(&tunnel),
+                Err(ValidationError::InvalidValue {
+                    field: "tunnel_bind_address",
+                    value: bind.to_owned()
+                }),
+                "bind address {bind:?} must be rejected"
+            );
+        }
+
+        // Local and remote tunnels require a valid target host and non-zero port.
+        let mut missing_host = local.clone();
+        missing_host.target_host = None;
+        assert!(validate_ssh_tunnel(&missing_host).is_err());
+
+        let mut bad_host = local.clone();
+        bad_host.target_host = Some("-oProxyCommand=sh".to_owned());
+        assert!(validate_ssh_tunnel(&bad_host).is_err());
+
+        let mut missing_port = local.clone();
+        missing_port.target_port = None;
+        assert!(validate_ssh_tunnel(&missing_port).is_err());
+
+        let mut zero_target_port = local.clone();
+        zero_target_port.target_port = Some(0);
+        assert!(validate_ssh_tunnel(&zero_target_port).is_err());
+
+        let mut remote_missing_host = remote.clone();
+        remote_missing_host.target_host = None;
+        assert!(validate_ssh_tunnel(&remote_missing_host).is_err());
+
+        // Dynamic tunnels must not carry a target.
+        let mut dynamic_with_host = dynamic.clone();
+        dynamic_with_host.target_host = Some("example.com".to_owned());
+        assert!(validate_ssh_tunnel(&dynamic_with_host).is_err());
+
+        let mut dynamic_with_port = dynamic.clone();
+        dynamic_with_port.target_port = Some(80);
+        assert!(validate_ssh_tunnel(&dynamic_with_port).is_err());
     }
 
     #[test]

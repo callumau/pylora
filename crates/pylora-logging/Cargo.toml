@@ -5,11 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pylora-core.workspace = true
 portable-pty = "0.9"
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-uuid.workspace = true
 zeroize.workspace = true
 
 [lints]

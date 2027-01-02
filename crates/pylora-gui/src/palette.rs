@@ -5,7 +5,7 @@
 //! renders the palette and routes keystrokes into this state.
 
 use pylora_core::ConnectionEntry;
-use uuid::Uuid;
+use pylora_core::Uuid;
 
 use crate::state::protocol_label;
 
@@ -281,6 +281,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

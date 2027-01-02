@@ -8,7 +8,7 @@
 //! and schema version.
 //!
 //! Secret-bearing types never implement `Debug`, `Display`, or `Serialize`;
-//! keys and plaintexts live in [`zeroize::Zeroizing`] or [`secrecy::SecretString`].
+//! keys and plaintexts live in [`zeroize::Zeroizing`] or [`pylora_core::SecretString`].
 
 pub mod aead;
 pub mod kdf;
@@ -53,14 +53,10 @@ pub(crate) fn random_array<const N: usize>() -> Result<[u8; N], VaultError> {
 
 /// Encode bytes as canonical padded base64.
 pub(crate) fn b64_encode(bytes: &[u8]) -> String {
-    use base64::Engine as _;
-
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    pylora_core::base64::encode_standard(bytes)
 }
 
 /// Decode canonical padded base64.
 pub(crate) fn b64_decode(value: &str) -> Result<Vec<u8>, VaultError> {
-    use base64::Engine as _;
-
-    Ok(base64::engine::general_purpose::STANDARD.decode(value)?)
+    Ok(pylora_core::base64::decode_standard(value)?)
 }

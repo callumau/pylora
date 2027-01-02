@@ -15,8 +15,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use pylora_core::{CoreError, LaunchSpec};
-use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret, SecretString};
+use pylora_core::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 /// FreeRDP argv flag that reads the password from piped stdin.
 pub const RDP_FROM_STDIN_ARG: &str = "/from-stdin";
@@ -632,7 +632,7 @@ fn create_private_vnc_dir() -> Result<PathBuf, CoreError> {
     })?;
     for _ in 0..16 {
         // 12 hex chars = a random 48-bit suffix naming the private directory.
-        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let suffix = &pylora_core::Uuid::new_v4().simple().to_string()[..12];
         let dir = base.join(format!("{VNC_PASSWD_PREFIX}-{suffix}"));
         #[cfg(unix)]
         let result = {
@@ -665,7 +665,7 @@ fn write_private_secret_file(payload: &[u8]) -> Result<PathBuf, CoreError> {
     let path = dir.join(format!(
         "{VNC_PASSWD_PREFIX}{}-{}.passwd",
         std::process::id(),
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
+        &pylora_core::Uuid::new_v4().simple().to_string()[..12]
     ));
 
     let mut file = create_private_file(&path)?;

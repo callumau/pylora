@@ -7,9 +7,9 @@
 //! defence against GPU/ASIC offline guessing once a vault repo is cloned.
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use secrecy::{ExposeSecret, SecretString};
+use pylora_core::Uuid;
+use pylora_core::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::VaultError;

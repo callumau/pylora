@@ -17,22 +17,28 @@
 //!   snapshot of the state it just changed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use secrecy::SecretString;
+use pylora_core::SecretString;
+use pylora_core::Uuid;
 use serde::{Deserialize, Serialize};
-use tauri::State;
-use uuid::Uuid;
+use tauri::{Emitter, State};
 use zeroize::Zeroizing;
 
 use pylora_core::{
-    AuthMethod, ConnectionEntry, CoreError, FieldValue, FolderEntry, IdentityAuthMethod,
-    IdentityEntry, ProtocolKind, RdpClientKind, SecretRef, SerialConfig, SerialFlowControl,
-    SerialParity, validate_serial_config,
+    AuthMethod, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice, FieldValue,
+    FolderEntry, IdentityAuthMethod, IdentityEntry, ProtocolKind, RdpClientKind, SecretRef,
+    SerialConfig, SerialFlowControl, SerialParity, SshTunnel, TunnelKind, validate_serial_config,
 };
 use pylora_git::GitRepo;
-use pylora_logging::{LogFolderLayout, SessionLogSummary, utc_datetime};
+use pylora_launcher::{DockerDiscovery, KubernetesDiscovery, PodmanDiscovery, WslDiscovery};
+use pylora_logging::{
+    LogFolderLayout, LogReadOptions, LogReadPage, LogSearchMatch, SessionLogSummary, utc_datetime,
+};
 use pylora_secrets::SecretCatalogItem;
 use pylora_vault::{
     GitAuthConfig, NotificationEntry, NotificationTone, RecipientInfo, UpdateChannel,
@@ -206,6 +212,8 @@ pub struct ConnectionDto {
     pub local_override_identity_id: Option<String>,
     pub ssh_cipher_tier: Option<String>,
     pub launch_preview: String,
+    /// Configured SSH port-forwarding tunnels (host fields masked while locked).
+    pub ssh_tunnels: Vec<SshTunnelDto>,
     pub serial_config: Option<SerialConfigDto>,
     pub rdp_client: Option<String>,
     pub proxy_command: Option<String>,
@@ -225,6 +233,19 @@ pub struct ConnectionDto {
     /// Whether any command template expanded from shared folder defaults.
     #[serde(rename = "commandUsesSharedDefaults")]
     pub command_uses_shared_defaults: bool,
+}
+
+/// One SSH port-forwarding tunnel rendered by the inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnelDto {
+    /// `local`, `remote` or `dynamic`.
+    pub kind: String,
+    pub bind_address: Option<String>,
+    pub bind_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
+    pub label: Option<String>,
 }
 
 /// Serial/UART configuration sent to and rendered by the UI.
@@ -372,6 +393,25 @@ pub struct SessionDto {
     pub raw_path: Option<String>,
     pub cast_path: Option<String>,
     pub size_bytes: u64,
+}
+
+/// One bounded page of a clean session transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogReadPageDto {
+    pub lines: Vec<String>,
+    pub total_lines_scanned: usize,
+    pub truncated: bool,
+}
+
+/// One matching line from a clean session transcript search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSearchMatchDto {
+    pub session_id: String,
+    pub connection_name: Option<String>,
+    pub line_number: usize,
+    pub line: String,
 }
 
 /// Right-hand inspector payload: overlay bindings, Git, sessions.
@@ -984,18 +1024,7 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
             .discovered
             .iter()
             .enumerate()
-            .map(|(index, device)| {
-                let (username, host, port) = split_endpoint(&device.endpoint);
-                DiscoveredDto {
-                    index,
-                    name: device.label.clone(),
-                    host,
-                    port: port.unwrap_or(22),
-                    username,
-                    source: device.source.clone(),
-                    identity_file: None,
-                }
-            })
+            .map(|(index, device)| discovered_dto(index, device))
             .collect(),
         tags: state
             .tag_counts()
@@ -1113,6 +1142,11 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             .and_then(|value| value.as_str())
             .map(str::to_owned),
         launch_preview: state.launch_command_preview(connection),
+        ssh_tunnels: connection
+            .ssh_tunnels
+            .iter()
+            .map(|tunnel| ssh_tunnel_dto(locked, tunnel))
+            .collect(),
         serial_config: connection.serial.as_ref().map(serial_config_dto),
         rdp_client: connection.rdp_client.map(rdp_client_id).map(str::to_owned),
         proxy_command: mask_when_locked(locked, connection.proxy_command.as_deref()),
@@ -1132,6 +1166,19 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
         command_uses_shared_defaults: command_preview
             .as_ref()
             .is_some_and(|preview| preview.command_uses_shared_defaults),
+    }
+}
+
+fn discovered_dto(index: usize, device: &DiscoveredDevice) -> DiscoveredDto {
+    let (username, host, port) = split_endpoint(&device.endpoint);
+    DiscoveredDto {
+        index,
+        name: device.label.clone(),
+        host,
+        port: port.unwrap_or(22),
+        username,
+        source: device.source.clone(),
+        identity_file: None,
     }
 }
 
@@ -1435,6 +1482,67 @@ pub async fn list_serial_ports(
     .map_err(|error| format!("serial port scan failed: {error}"))
 }
 
+/// Send one ICMP echo probe off the UI thread.
+#[tauri::command]
+pub async fn net_ping_once(
+    target: String,
+    seq: u32,
+    timeout_ms: Option<u64>,
+) -> Result<pylora_launcher::PingSample, String> {
+    let timeout_ms = timeout_ms.unwrap_or(2_000);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::ping_once(&target, seq, timeout_ms)
+    })
+    .await
+    .map_err(|error| format!("ping probe failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Trace the network path to a target off the UI thread.
+#[tauri::command]
+pub async fn net_traceroute(
+    app: tauri::AppHandle,
+    target: String,
+    max_hops: Option<u8>,
+    timeout_ms: Option<u64>,
+) -> Result<pylora_launcher::TracerouteResult, String> {
+    let max_hops = max_hops.unwrap_or(15);
+    let timeout_ms = timeout_ms.unwrap_or(2_000);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::traceroute_streaming(&target, max_hops, timeout_ms, |hop| {
+            let _ = app.emit("net-traceroute-hop", hop.clone());
+        })
+    })
+    .await
+    .map_err(|error| format!("traceroute failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Check whether a TCP port accepts connections off the UI thread.
+#[tauri::command]
+pub async fn net_tcp_port_check(
+    host: String,
+    port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<pylora_launcher::TcpCheckResult, String> {
+    let timeout_ms = timeout_ms.unwrap_or(1_000);
+    tauri::async_runtime::spawn_blocking(move || {
+        pylora_launcher::tcp_port_check(&host, port, timeout_ms)
+    })
+    .await
+    .map_err(|error| format!("TCP port check failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Resolve a hostname with the platform resolver off the UI thread.
+#[tauri::command]
+pub async fn net_dns_lookup(host: String) -> Result<pylora_launcher::DnsLookupResult, String> {
+    tauri::async_runtime::spawn_blocking(move || pylora_launcher::dns_lookup(&host))
+        .await
+        .map_err(|error| format!("DNS lookup failed: {error}"))?
+        .map_err(|error| error.to_string())
+}
+
 /// Probe every secret backend off the UI thread.
 #[tauri::command]
 pub async fn probe_providers(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
@@ -1642,6 +1750,138 @@ pub fn launch_connection(
     let mut state = lock(&state)?;
     state.launch_with_options_and_overrides(id, force_new.unwrap_or(false), runtime_overrides);
     Ok(snapshot(&state))
+}
+
+/// Sign in to or unlock a secret provider without exposing secrets over IPC.
+///
+/// 1Password uses `op signin` in the background so the native desktop app
+/// approval/biometric prompt is triggered without touching user profile,
+/// vaults or items; Bitwarden still opens `bw unlock` in the configured
+/// terminal because its CLI has no desktop approval socket.
+#[tauri::command]
+pub async fn unlock_secret_provider(
+    state: State<'_, SharedState>,
+    scheme: String,
+) -> Result<(), String> {
+    match scheme.as_str() {
+        "op" => tauri::async_runtime::spawn_blocking(sign_in_to_one_password)
+            .await
+            .map_err(|error| format!("1Password sign-in failed to start: {error}"))?,
+        "bw" => {
+            let preferred = {
+                let state = lock(&state)?;
+                state.preferred_terminal()
+            };
+            crate::state::launch_provider_unlock_terminal(preferred, "bw")
+        }
+        other => Err(format!("unsupported secret provider scheme: {other}")),
+    }
+}
+
+/// Wait up to 60 seconds for a background `op signin` to trigger and pass
+/// 1Password desktop approval. Stdout is discarded; stderr is drained and its
+/// first non-empty line is surfaced on failure.
+fn sign_in_to_one_password() -> Result<(), String> {
+    let mut direct = Command::new("op");
+    direct
+        .arg("signin")
+        .env("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
+        .env_remove("PYLORA_VAULT_PASSPHRASE");
+    let direct_result = wait_for_op_signin(&mut direct, "op signin");
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &direct_result
+        && error.to_ascii_lowercase().contains("connection reset")
+    {
+        let mut fallback = Command::new("systemd-run");
+        fallback
+            .args([
+                "--user",
+                "--wait",
+                "--quiet",
+                "--collect",
+                "--setenv=OP_BIOMETRIC_UNLOCK_ENABLED=true",
+                "op",
+                "signin",
+            ])
+            .env_remove("PYLORA_VAULT_PASSPHRASE");
+        return wait_for_op_signin(&mut fallback, "systemd-run op signin");
+    }
+    direct_result
+}
+
+/// Run one `op signin` command with detached stdin, discarded stdout, drained
+/// stderr and the shared 60-second timeout.
+fn wait_for_op_signin(cmd: &mut Command, label: &str) -> Result<(), String> {
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    const STDERR_LIMIT: u64 = 8 * 1024;
+    const INTEGRATION_HINT: &str =
+        "Enable 1Password → Settings → Developer → Integrate with 1Password CLI, then try again.";
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound if label == "op signin" => {
+            format!("The 1Password CLI ('op') is not installed. Install it and {INTEGRATION_HINT}")
+        }
+        _ => format!("Could not run '{label}': {error}. {INTEGRATION_HINT}"),
+    })?;
+    let stderr_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut limited = pipe.by_ref().take(STDERR_LIMIT);
+            let mut buffer = Vec::new();
+            let _ = limited.read_to_end(&mut buffer);
+            let _ = tx.send(buffer);
+        });
+        rx
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let stderr = stderr_rx
+                    .as_ref()
+                    .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+                    .unwrap_or_default();
+                let detail = first_non_empty_stderr_line(&stderr);
+                let message = match detail {
+                    Some(detail) => {
+                        format!("1Password sign-in did not complete ({status}): {detail}")
+                    }
+                    None => format!("1Password sign-in did not complete ({status})"),
+                };
+                return Err(format!("{message}. {INTEGRATION_HINT}"));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Timed out waiting for 1Password desktop approval. {INTEGRATION_HINT}"
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Could not wait for '{label}': {error}. {INTEGRATION_HINT}"
+                ));
+            }
+        }
+    }
+}
+
+/// First non-empty trimmed stderr line, capped at 200 characters.
+fn first_non_empty_stderr_line(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= 200 {
+        return Some(line.to_owned());
+    }
+    let mut truncated: String = line.chars().take(199).collect();
+    truncated.push('…');
+    Some(truncated)
 }
 
 /// Launch one discovered host without importing it.
@@ -2733,16 +2973,162 @@ pub fn open_session_log(
     Ok(snapshot(&state))
 }
 
-/// Open this vault's log directory in the OS file manager.
+/// Read a bounded page of one session's clean `.log` transcript.
+///
+/// Refused while the active vault is locked, matching [`open_session_log`];
+/// the session id is validated by `SessionLogStore`.
 #[tauri::command]
-pub fn open_logs_folder(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+pub fn read_session_log(
+    state: State<'_, SharedState>,
+    session_id: String,
+    offset_lines: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<LogReadPageDto, String> {
+    // Snapshot the active vault and log store, then release the state mutex
+    // before touching the filesystem so log I/O never blocks other commands.
+    let (vault_id, store) = {
+        let state = lock(&state)?;
+        if state.locked {
+            return Err("Cannot read session log: vault is locked — unlock it first".to_owned());
+        }
+        (state.active_vault.id, state.log_store()?)
+    };
+    let options = LogReadOptions {
+        offset_lines: offset_lines.unwrap_or(0).min(100_000),
+        max_lines: max_lines.unwrap_or(300).clamp(1, 1000),
+        max_bytes: 512 * 1024,
+    };
+    let page = store
+        .read_clean_log(vault_id, &session_id, &options)
+        .map_err(|error| error.to_string())?;
+    Ok(log_read_page_dto(page))
+}
+
+/// Search clean `.log` transcripts across this vault's sessions.
+///
+/// When `connection_id` is supplied, only sessions belonging to that
+/// connection are returned. Refused while the active vault is locked.
+#[tauri::command]
+pub fn search_session_logs(
+    state: State<'_, SharedState>,
+    query: String,
+    case_sensitive: Option<bool>,
+    max_matches: Option<usize>,
+    connection_id: Option<String>,
+) -> Result<Vec<LogSearchMatchDto>, String> {
+    // Snapshot the active vault and log store, then release the state mutex
+    // before searching so log scans never block other commands.
+    let (vault_id, store, connection_name) = {
+        let state = lock(&state)?;
+        if state.locked {
+            return Err("Cannot search session logs: vault is locked — unlock it first".to_owned());
+        }
+        let connection_name = match connection_id.as_deref() {
+            Some(raw) => {
+                let id = parse_uuid(raw)?;
+                let connection = state
+                    .connections
+                    .iter()
+                    .find(|connection| connection.id == id)
+                    .ok_or_else(|| format!("unknown connection id: {raw}"))?;
+                Some(connection.name.clone())
+            }
+            None => None,
+        };
+        (state.active_vault.id, state.log_store()?, connection_name)
+    };
+    let query = clamp_search_query(&query);
+    let max_matches = max_matches.unwrap_or(100).clamp(1, 200);
+    let matches = store
+        .search_clean_logs(
+            vault_id,
+            query,
+            case_sensitive.unwrap_or(false),
+            max_matches,
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(matches
+        .into_iter()
+        .map(log_search_match_dto)
+        .filter(|matched| match connection_name.as_deref() {
+            None => true,
+            Some(name) => {
+                session_matches_connection(&matched.session_id, name)
+                    || matched.connection_name.as_deref() == Some(name)
+            }
+        })
+        .collect())
+}
+
+/// Cap a user-supplied log search query to at most 256 bytes on a UTF-8
+/// character boundary.
+fn clamp_search_query(query: &str) -> &str {
+    const MAX_QUERY_BYTES: usize = 256;
+    if query.len() <= MAX_QUERY_BYTES {
+        return query;
+    }
+    let mut end = MAX_QUERY_BYTES;
+    while end > 0 && !query.is_char_boundary(end) {
+        end -= 1;
+    }
+    &query[..end]
+}
+
+/// Discover local containers/pods/WSL distributions without failing the whole
+/// list when one external tool is missing or errors.
+#[tauri::command]
+pub fn list_discovered_containers() -> Result<Vec<DiscoveredDto>, String> {
+    let mut devices = Vec::new();
+    for mut found in [
+        DockerDiscovery::new().discover(),
+        PodmanDiscovery::new().discover(),
+        KubernetesDiscovery::new().discover(),
+        WslDiscovery::new().discover(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        devices.append(&mut found);
+    }
+    Ok(devices
+        .iter()
+        .enumerate()
+        .map(|(index, device)| discovered_dto(index, device))
+        .collect())
+}
+
+fn log_read_page_dto(page: LogReadPage) -> LogReadPageDto {
+    LogReadPageDto {
+        lines: page.lines,
+        total_lines_scanned: page.total_lines_scanned,
+        truncated: page.truncated,
+    }
+}
+
+fn log_search_match_dto(matched: LogSearchMatch) -> LogSearchMatchDto {
+    LogSearchMatchDto {
+        session_id: matched.session_id,
+        connection_name: matched.connection_name,
+        line_number: matched.line_number,
+        line: matched.line,
+    }
+}
+
+/// Open this vault's log directory in the OS file manager.
+///
+/// When `session_id` is supplied, reveal that session's exact `.log` file.
+#[tauri::command]
+pub fn open_logs_folder(
+    state: State<'_, SharedState>,
+    session_id: Option<String>,
+) -> Result<AppSnapshot, String> {
     let mut state = lock(&state)?;
     if state.locked {
         state.status =
             StatusMessage::error("Cannot open logs folder: vault is locked — unlock it first");
         return Ok(snapshot(&state));
     }
-    state.open_logs_folder();
+    state.open_logs_folder(session_id.as_deref());
     Ok(snapshot(&state))
 }
 
@@ -3379,6 +3765,22 @@ fn serial_config_from_dto(dto: &SerialConfigDto) -> Result<SerialConfig, String>
     validate_serial_config(&config)
         .map_err(|error| format!("Invalid serial configuration: {error}"))?;
     Ok(config)
+}
+
+fn ssh_tunnel_dto(locked: bool, tunnel: &SshTunnel) -> SshTunnelDto {
+    let kind = match tunnel.kind {
+        TunnelKind::Local => "local",
+        TunnelKind::Remote => "remote",
+        TunnelKind::Dynamic => "dynamic",
+    };
+    SshTunnelDto {
+        kind: kind.to_owned(),
+        bind_address: mask_when_locked(locked, tunnel.bind_address.as_deref()),
+        bind_port: tunnel.bind_port,
+        target_host: mask_when_locked(locked, tunnel.target_host.as_deref()),
+        target_port: tunnel.target_port,
+        label: tunnel.label.clone(),
+    }
 }
 
 fn serial_config_dto(config: &SerialConfig) -> SerialConfigDto {

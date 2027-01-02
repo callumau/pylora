@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 
+use pylora_core::Uuid;
 use pylora_core::{
     AuthMethod, CommandTrustPolicy, ConnectionEntry, CoreError, DeviceDiscovery, DiscoveredDevice,
     FieldValue, FolderEntry, GitSyncMode, IdentityAuthMethod, IdentityEntry, LaunchContext,
@@ -20,6 +21,7 @@ use pylora_core::{
     TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, VaultManifest,
     resolve_template, resolved_command_payload, validate_serial_config,
 };
+use pylora_core::{ExposeSecret, SecretString};
 use pylora_git::{CommitSummary, GitError, GitRepo, GitSshAuth, StatusEntry};
 #[cfg(not(unix))]
 use pylora_launcher::attach_ssh_askpass;
@@ -55,9 +57,7 @@ use pylora_vault::{
     VaultRepository, export_to_csv, export_to_json, import_into_vault, parse_import_csv,
     parse_import_json, resolve_identity, resolve_identity_with_personal, sha3_256_hex,
 };
-use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::dialogs::{
@@ -2241,7 +2241,7 @@ impl AppState {
     }
 
     /// Session-log store rooted at the configured directory, else the XDG default.
-    fn log_store(&self) -> Result<SessionLogStore, String> {
+    pub(crate) fn log_store(&self) -> Result<SessionLogStore, String> {
         match &self.settings.logging.custom_dir {
             Some(dir) => Ok(SessionLogStore::new(dir)),
             None => SessionLogStore::default_xdg().map_err(|error| error.to_string()),
@@ -3015,10 +3015,11 @@ impl AppState {
 
     /// Open this vault's log directory in the OS file manager (non-blocking).
     ///
-    /// The directory is created owner-only (`0700`) and, unless it already sits
-    /// outside the vault working tree, refused: logs are never written inside a
-    /// Git vault.
-    pub fn open_logs_folder(&mut self) {
+    /// When `session_id` is supplied, reveal that session's exact `.log` file
+    /// instead of the directory. The directory is created owner-only (`0700`)
+    /// and, unless it already sits outside the vault working tree, refused:
+    /// logs are never written inside a Git vault.
+    pub fn open_logs_folder(&mut self, session_id: Option<&str>) {
         if self.locked {
             self.status =
                 StatusMessage::error("Cannot open logs folder: vault is locked — unlock it first");
@@ -3036,6 +3037,26 @@ impl AppState {
             && let Err(error) = store.assert_outside_vault(&self.vault_root)
         {
             self.status = StatusMessage::error(format!("Refusing to open log directory: {error}"));
+            return;
+        }
+
+        if let Some(session_id) = session_id {
+            let path = match store.clean_log_path(self.active_vault.id, session_id) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.status =
+                        StatusMessage::error(format!("Cannot locate session log: {error}"));
+                    return;
+                }
+            };
+            match reveal_file_in_manager(&path) {
+                Ok(message) => {
+                    self.status = StatusMessage::success(message);
+                }
+                Err(error) => {
+                    self.status = StatusMessage::error(error);
+                }
+            }
             return;
         }
 
@@ -3288,6 +3309,7 @@ impl AppState {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
 
@@ -8996,6 +9018,7 @@ impl AppState {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
 
@@ -9922,6 +9945,7 @@ impl AppState {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         let message = format!("vault: add serial connection {name}");
@@ -10625,6 +10649,7 @@ fn serial_connection(config: &SerialConfig, name: &str, record_session: bool) ->
         init_script: None,
         custom_command: None,
         command_signature: None,
+        ssh_tunnels: Vec::new(),
         extra: BTreeMap::new(),
     }
 }
@@ -10745,6 +10770,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10768,6 +10794,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10793,6 +10820,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10816,6 +10844,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10839,6 +10868,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
         ConnectionEntry {
@@ -10862,6 +10892,7 @@ fn seed_vault() -> (Vec<FolderEntry>, Vec<ConnectionEntry>, LocalOverlay) {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         },
     ];
@@ -11083,6 +11114,94 @@ fn log_dir_display(custom_dir: Option<&Path>, vault_id: Uuid) -> String {
             .display()
             .to_string(),
         Err(error) => format!("unavailable: {error}"),
+    }
+}
+
+/// Launch Bitwarden's CLI unlock flow in the terminal.
+pub(crate) fn launch_provider_unlock_terminal(
+    preferred: Option<TerminalKind>,
+    scheme: &str,
+) -> Result<(), String> {
+    let (spec, title) = match scheme {
+        "bw" => (
+            pylora_core::LaunchSpec {
+                program: "bw".to_owned(),
+                args: vec!["unlock".to_owned()],
+                env: BTreeMap::new(),
+            },
+            "Bitwarden unlock",
+        ),
+        other => return Err(format!("unsupported secret provider scheme: {other}")),
+    };
+    pylora_launcher::launch_in_terminal(&spec, Some(title), preferred)
+        .map(|_| ())
+        .map_err(|error| format!("failed to launch {scheme} unlock: {error}"))
+}
+
+/// Spawn a detached file-manager helper without inheriting vault secrets.
+fn spawn_file_manager(command: &mut Command) -> std::io::Result<Child> {
+    command
+        .env_remove("PYLORA_VAULT_PASSPHRASE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+/// Reveal one log file in the platform's file manager.
+fn reveal_file_in_manager(path: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("open");
+        command.arg("-R").arg(path);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot reveal {}: {error}", path.display()))?;
+        Ok(format!("Revealed {}", path.display()))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let selector = format!("/select,{}", path.display());
+        let mut command = Command::new("explorer.exe");
+        command.arg(selector);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot reveal {}: {error}", path.display()))?;
+        Ok(format!("Revealed {}", path.display()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: [(&str, &[&str]); 3] = [
+            ("nautilus", &["--select"]),
+            ("dolphin", &["--select"]),
+            ("thunar", &[]),
+        ];
+        for (program, flags) in candidates {
+            let mut command = Command::new(program);
+            command.args(flags).arg(path);
+            if spawn_file_manager(&mut command).is_ok() {
+                return Ok(format!("Revealed {}", path.display()));
+            }
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Cannot determine the folder containing {}", path.display()))?;
+        let mut command = Command::new("xdg-open");
+        command.arg(parent);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot open {}: {error}", parent.display()))?;
+        Ok(format!("Opened {}", parent.display()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Cannot determine the folder containing {}", path.display()))?;
+        let mut command = Command::new(FILE_MANAGER);
+        command.arg(parent);
+        spawn_file_manager(&mut command)
+            .map_err(|error| format!("Cannot open {}: {error}", parent.display()))?;
+        Ok(format!("Opened {}", parent.display()))
     }
 }
 
@@ -11572,7 +11691,7 @@ fn provider_detail_for(scheme: &str, status: &ProviderStatus) -> String {
         ProviderStatus::Connected { detail } => format!("Connected — {detail}"),
         ProviderStatus::Locked => match scheme {
             "op://" => {
-                "Locked or signed out — unlock the 1Password app (with CLI integration enabled) or run 'op signin'"
+                "Locked or signed out — unlock the 1Password app (with CLI integration enabled) and approve the prompt"
                     .to_owned()
             }
             "bw://" => "Locked — run 'bw unlock' and export BW_SESSION".to_owned(),
@@ -11703,10 +11822,10 @@ fn display_arg(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_core::{ExposeSecret, SecretString};
     use pylora_launcher::ssh_probe::security_profiles;
     use pylora_launcher::{SshProbeResult, SshSecurityTier};
     use pylora_vault::crypto::Argon2Params;
-    use secrecy::{ExposeSecret, SecretString};
 
     fn state() -> AppState {
         let mut state = AppState::build(Vec::new(), None);
@@ -14116,6 +14235,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         repository
@@ -17019,6 +17139,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         };
         state.connections.push(conn.clone());
@@ -17903,7 +18024,7 @@ mod tests {
             state.status.text
         );
 
-        state.open_logs_folder();
+        state.open_logs_folder(None);
         assert!(
             state.status.text.contains("locked"),
             "{}",
@@ -18489,6 +18610,7 @@ mod tests {
                     init_script: None,
                     custom_command: None,
                     command_signature: None,
+                    ssh_tunnels: Vec::new(),
                     extra: BTreeMap::new(),
                 },
                 Some(&vmk),

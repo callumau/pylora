@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::Uuid;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha3::{Digest, Sha3_256};
-use uuid::Uuid;
 
 use crate::overlay::{OverlayError, VariableLayers, resolve_template};
 use crate::validation::ValidationError;
@@ -503,6 +503,30 @@ impl<'de> Deserialize<'de> for SecretRef {
     }
 }
 
+/// Direction of an SSH port-forwarding tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+/// One SSH port-forwarding tunnel definition attached to a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnel {
+    pub kind: TunnelKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_address: Option<String>,
+    pub bind_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// How a connection authenticates.
 ///
 /// `SharedIdentity` defers every credential binding to a vault
@@ -619,6 +643,9 @@ pub struct ConnectionEntry {
     /// Serial/UART parameters when `protocol` is serial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<SerialConfig>,
+    /// SSH port-forwarding tunnels established when the connection launches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_tunnels: Vec<SshTunnel>,
     /// Preferred native RDP client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_client: Option<RdpClientKind>,
@@ -978,6 +1005,7 @@ mod tests {
             tags: vec!["prod".to_owned()],
             logging_enabled: true,
             serial: None,
+            ssh_tunnels: Vec::new(),
             rdp_client: None,
             proxy_command: None,
             init_script: None,
@@ -1149,6 +1177,7 @@ mod tests {
             tags: Vec::new(),
             logging_enabled: false,
             serial: None,
+            ssh_tunnels: Vec::new(),
             rdp_client: None,
             proxy_command: None,
             init_script: None,
@@ -1168,6 +1197,101 @@ mod tests {
         connection.identity_id = None;
         let json = serde_json::to_string(&connection).expect("serialize connection");
         assert!(!json.contains("shared-identity"), "{json}");
+    }
+
+    #[test]
+    fn connection_json_omits_empty_ssh_tunnels() {
+        let connection = ConnectionEntry {
+            id: Uuid::nil(),
+            name: "prod".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: "example.com".to_owned(),
+            port: Some(22),
+            username: None,
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            auth_method: None,
+            identity_id: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            serial: None,
+            ssh_tunnels: Vec::new(),
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
+            extra: BTreeMap::new(),
+        };
+
+        let json = serde_json::to_string(&connection).expect("serialize connection");
+        assert!(!json.contains("ssh_tunnels"), "{json}");
+    }
+
+    #[test]
+    fn connection_with_ssh_tunnels_round_trips() {
+        let tunnels = vec![
+            SshTunnel {
+                kind: TunnelKind::Local,
+                bind_address: Some("127.0.0.1".to_owned()),
+                bind_port: 5432,
+                target_host: Some("db.internal".to_owned()),
+                target_port: Some(5432),
+                label: Some("postgres".to_owned()),
+            },
+            SshTunnel {
+                kind: TunnelKind::Remote,
+                bind_address: None,
+                bind_port: 8080,
+                target_host: Some("web.internal".to_owned()),
+                target_port: Some(80),
+                label: None,
+            },
+            SshTunnel {
+                kind: TunnelKind::Dynamic,
+                bind_address: Some("::1".to_owned()),
+                bind_port: 1080,
+                target_host: None,
+                target_port: None,
+                label: None,
+            },
+        ];
+        let connection = ConnectionEntry {
+            id: Uuid::nil(),
+            name: "prod".to_owned(),
+            folder_id: None,
+            protocol: ProtocolKind::Ssh,
+            host: "example.com".to_owned(),
+            port: Some(22),
+            username: Some("alice".to_owned()),
+            secret_ref: None,
+            jump_host: None,
+            identity_file: None,
+            auth_method: None,
+            identity_id: None,
+            tags: Vec::new(),
+            logging_enabled: false,
+            serial: None,
+            ssh_tunnels: tunnels,
+            rdp_client: None,
+            proxy_command: None,
+            init_script: None,
+            custom_command: None,
+            command_signature: None,
+            extra: BTreeMap::new(),
+        };
+
+        let json = serde_json::to_string(&connection).expect("serialize connection");
+        assert!(json.contains("\"ssh_tunnels\""), "{json}");
+        assert!(json.contains("\"kind\":\"local\""), "{json}");
+        assert!(json.contains("\"kind\":\"remote\""), "{json}");
+        assert!(json.contains("\"kind\":\"dynamic\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ConnectionEntry>(&json).expect("round trip"),
+            connection
+        );
     }
 
     #[test]

@@ -113,6 +113,45 @@ export interface SerialPortDto {
   detectedStopBits: number | null
 }
 
+export interface PingSampleDto {
+  seq: number
+  timestamp_ms: number
+  target: string
+  reachable: boolean
+  rtt_ms: number | null
+  ttl: number | null
+  error: string | null
+}
+
+export interface TracerouteHopDto {
+  hop: number
+  host: string | null
+  ip: string | null
+  rtt_ms: (number | null)[]
+  timed_out: boolean
+}
+
+export interface TracerouteResultDto {
+  target: string
+  max_hops: number
+  hops: TracerouteHopDto[]
+  elapsed_ms: number
+}
+
+export interface TcpCheckResultDto {
+  host: string
+  port: number
+  reachable: boolean
+  rtt_ms: number | null
+  error: string | null
+}
+
+export interface DnsLookupResultDto {
+  host: string
+  addresses: string[]
+  elapsed_ms: number
+}
+
 export interface VaultRecipientDto {
   recipientId: string
   publicKeyFingerprint: string
@@ -194,6 +233,15 @@ export interface VaultFolderTreeDto {
   folders: FolderDto[]
 }
 
+export interface SshTunnelDto {
+  kind: 'local' | 'remote' | 'dynamic'
+  bindAddress: string | null
+  bindPort: number
+  targetHost: string | null
+  targetPort: number | null
+  label: string | null
+}
+
 export interface ConnectionDto {
   id: string
   name: string
@@ -229,6 +277,8 @@ export interface ConnectionDto {
   localOverrideIdentityId: string | null
   sshCipherTier: string | null
   launchPreview: string
+  /** Configured SSH port-forwarding tunnels (host fields masked while locked). */
+  sshTunnels?: SshTunnelDto[]
   serialConfig?: SerialConfigDto | null
   rdpClient?: string | null
   proxyCommand?: string | null
@@ -294,6 +344,19 @@ export interface SessionDto {
   rawPath: string | null
   castPath: string | null
   sizeBytes: number
+}
+
+export interface LogReadPageDto {
+  lines: string[]
+  totalLinesScanned: number
+  truncated: boolean
+}
+
+export interface LogSearchMatchDto {
+  sessionId: string
+  connectionName: string | null
+  lineNumber: number
+  line: string
 }
 
 export interface InspectorDto {

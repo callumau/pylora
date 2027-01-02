@@ -7,7 +7,10 @@
 //! an option terminator, and passwords are never placed in `argv`.
 
 pub mod autologin;
+pub mod containers;
 mod discovery;
+pub mod known_hosts;
+pub mod netutil;
 mod rdp;
 pub mod serial;
 pub mod session;
@@ -25,8 +28,9 @@ use std::sync::OnceLock;
 
 use pylora_core::{
     ConnectionEntry, CoreError, LaunchContext, LaunchSpec, ProtocolAdapter, ProtocolKind,
-    TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, VariableLayers, resolve_template,
-    validate_hostname, validate_identity_file, validate_jump_host, validate_username,
+    SshTunnel, TerminalAdapter, TrustedCommandKind, TrustedCommandRequest, TunnelKind,
+    VariableLayers, resolve_template, validate_hostname, validate_identity_file,
+    validate_jump_host, validate_ssh_tunnel, validate_username,
 };
 
 #[cfg(unix)]
@@ -35,9 +39,22 @@ pub use autologin::{
     ASKPASS_HANDOFF_FLAG, AskpassHandle, RDP_FROM_STDIN_ARG, attach_ssh_askpass,
     enable_rdp_stdin_password, spawn_vnc_with_secret, spawn_with_stdin_secret,
 };
+pub use containers::{
+    DOCKER_SOURCE, DockerDiscovery, KUBERNETES_SOURCE, KubernetesDiscovery, PODMAN_SOURCE,
+    PodmanDiscovery, WSL_SOURCE, WslDiscovery, build_docker_exec_spec, build_kubectl_exec_spec,
+    build_podman_exec_spec, build_wsl_launch_spec, parse_container_ps, parse_kubectl_pods,
+    parse_wsl_list, validate_container_id, validate_k8s_name, validate_wsl_distro,
+};
 pub use discovery::{
-    SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery, discover_local_ssh_keys, discover_ssh_keys_in,
-    parse_ssh_config,
+    MAX_INCLUDE_DEPTH, MAX_INCLUDE_FILES, SOURCE as SSH_CONFIG_SOURCE, SshConfigDiscovery,
+    SshConfigHost, discover_local_ssh_keys, discover_ssh_keys_in, parse_ssh_config,
+    parse_ssh_config_hosts,
+};
+pub use known_hosts::{KnownHostEntry, lookup_known_host, parse_known_hosts};
+pub use netutil::{
+    DnsLookupResult, PingSample, PingSummary, TcpCheckResult, TracerouteHop, TracerouteResult,
+    dns_lookup, export_ping_csv, export_traceroute_csv, parse_ping_output, parse_traceroute_output,
+    ping_batch, ping_once, tcp_port_check, traceroute, traceroute_streaming,
 };
 pub use rdp::{
     DEFAULT_RDP_PORT, RdpProtocolAdapter, detect_rdp_clients, detect_rdp_clients_in,
@@ -171,6 +188,10 @@ impl SshProtocolAdapter {
             args.push("-o".to_owned());
             args.push(format!("PubkeyAcceptedAlgorithms={pubkey}"));
         }
+        if let Some(strict) = ssh_strict_host_key_checking(conn)? {
+            args.push("-o".to_owned());
+            args.push(format!("StrictHostKeyChecking={strict}"));
+        }
 
         if let Some(port) = conn.port {
             args.push("-p".to_owned());
@@ -219,6 +240,25 @@ impl SshProtocolAdapter {
             init_script = Some(script);
         }
 
+        if !conn.ssh_tunnels.is_empty() {
+            for tunnel in &conn.ssh_tunnels {
+                validate_ssh_tunnel(tunnel)?;
+            }
+            args.push("-o".to_owned());
+            args.push("ExitOnForwardFailure=yes".to_owned());
+            for tunnel in &conn.ssh_tunnels {
+                append_tunnel_args(&mut args, tunnel);
+            }
+            if conn
+                .extra
+                .get("ssh_tunnel_only")
+                .and_then(serde_json::Value::as_str)
+                == Some("true")
+            {
+                args.push("-N".to_owned());
+            }
+        }
+
         let username = conn
             .username
             .as_deref()
@@ -242,6 +282,42 @@ impl SshProtocolAdapter {
             args,
             env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
         })
+    }
+}
+
+fn bracket_ipv6(address: &str) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_owned()
+    }
+}
+
+fn append_tunnel_args(args: &mut Vec<String>, tunnel: &SshTunnel) {
+    let bind = match tunnel.bind_address.as_deref() {
+        Some(address) => format!("{}:{}", bracket_ipv6(address), tunnel.bind_port),
+        None => tunnel.bind_port.to_string(),
+    };
+    match tunnel.kind {
+        TunnelKind::Local | TunnelKind::Remote => {
+            let flag = match tunnel.kind {
+                TunnelKind::Local => "-L",
+                TunnelKind::Remote => "-R",
+                TunnelKind::Dynamic => unreachable!(),
+            };
+            let target_host = tunnel
+                .target_host
+                .as_deref()
+                .map(bracket_ipv6)
+                .unwrap_or_default();
+            let target_port = tunnel.target_port.unwrap_or_default();
+            args.push(flag.to_owned());
+            args.push(format!("{bind}:{target_host}:{target_port}"));
+        }
+        TunnelKind::Dynamic => {
+            args.push("-D".to_owned());
+            args.push(bind);
+        }
     }
 }
 
@@ -412,6 +488,34 @@ fn ssh_algorithm_override<'a>(
     Ok(Some(value))
 }
 
+/// Read and validate an explicit `StrictHostKeyChecking` override from
+/// `conn.extra`.
+///
+/// Only `yes` and `accept-new` are accepted (case-insensitive, normalised to
+/// lowercase). Anything else — notably `no` or `off` — is rejected so a shared
+/// vault can never silently disable SSH host-key verification.
+fn ssh_strict_host_key_checking(conn: &ConnectionEntry) -> Result<Option<&'static str>, CoreError> {
+    let Some(value) = conn.extra.get("ssh_strict_host_key_checking") else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(pylora_core::ValidationError::InvalidValue {
+            field: "ssh_strict_host_key_checking",
+            value: value.to_string(),
+        }
+        .into());
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "yes" => Ok(Some("yes")),
+        "accept-new" => Ok(Some("accept-new")),
+        other => Err(pylora_core::ValidationError::InvalidValue {
+            field: "ssh_strict_host_key_checking",
+            value: other.to_owned(),
+        }
+        .into()),
+    }
+}
+
 /// Ghostty terminal adapter (V1).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GhosttyAdapter;
@@ -564,8 +668,8 @@ pub fn spawn_launch_spec(spec: &LaunchSpec) -> Result<Child, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylora_core::Uuid;
     use std::collections::BTreeMap;
-    use uuid::Uuid;
 
     fn connection(host: &str, username: Option<&str>) -> ConnectionEntry {
         ConnectionEntry {
@@ -589,8 +693,136 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn builds_ssh_argv_with_local_remote_and_dynamic_tunnels() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.ssh_tunnels = vec![
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Local,
+                bind_address: Some("127.0.0.1".to_owned()),
+                bind_port: 5432,
+                target_host: Some("db.internal".to_owned()),
+                target_port: Some(5432),
+                label: None,
+            },
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Remote,
+                bind_address: None,
+                bind_port: 8080,
+                target_host: Some("web.internal".to_owned()),
+                target_port: Some(80),
+                label: None,
+            },
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Dynamic,
+                bind_address: Some("127.0.0.1".to_owned()),
+                bind_port: 1080,
+                target_host: None,
+                target_port: None,
+                label: None,
+            },
+        ];
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-o", "ExitOnForwardFailure=yes"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-L", "127.0.0.1:5432:db.internal:5432"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-R", "8080:web.internal:80"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-D", "127.0.0.1:1080"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(!spec.args.iter().any(|arg| arg == "-N"), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn brackets_ipv6_tunnel_addresses_and_supports_tunnel_only_mode() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.ssh_tunnels = vec![
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Local,
+                bind_address: Some("::1".to_owned()),
+                bind_port: 5432,
+                target_host: Some("fe80::1".to_owned()),
+                target_port: Some(5432),
+                label: None,
+            },
+            pylora_core::SshTunnel {
+                kind: TunnelKind::Dynamic,
+                bind_address: Some("::1".to_owned()),
+                bind_port: 1080,
+                target_host: None,
+                target_port: None,
+                label: None,
+            },
+        ];
+        conn.extra
+            .insert("ssh_tunnel_only".to_owned(), "true".into());
+
+        let spec = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect("launch spec");
+
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-L", "[::1]:5432:[fe80::1]:5432"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|pair| pair == ["-D", "[::1]:1080"]),
+            "{:?}",
+            spec.args
+        );
+        assert!(spec.args.iter().any(|arg| arg == "-N"), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn rejects_invalid_ssh_tunnel_before_launching() {
+        let mut conn = connection("example.com", Some("alice"));
+        conn.ssh_tunnels = vec![pylora_core::SshTunnel {
+            kind: TunnelKind::Local,
+            bind_address: None,
+            bind_port: 5432,
+            target_host: None,
+            target_port: Some(5432),
+            label: None,
+        }];
+        let error = SshProtocolAdapter
+            .build_launch_spec(&conn, &VariableLayers::default())
+            .expect_err("invalid tunnel must be rejected");
+        assert!(matches!(error, CoreError::Validation(_)));
     }
 
     #[test]
@@ -1244,6 +1476,44 @@ mod tests {
             ),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn strict_host_key_checking_accepts_safe_values_and_rejects_no() {
+        for (value, expected) in [
+            ("yes", "yes"),
+            ("YES", "yes"),
+            ("accept-new", "accept-new"),
+            ("Accept-New", "accept-new"),
+        ] {
+            let mut conn = connection("example.com", Some("alice"));
+            conn.extra
+                .insert("ssh_strict_host_key_checking".to_owned(), value.into());
+            let spec = SshProtocolAdapter
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .unwrap_or_else(|error| panic!("{value} must be accepted: {error}"));
+            let expected_arg = format!("StrictHostKeyChecking={expected}");
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == expected_arg),
+                "missing StrictHostKeyChecking={expected} in {:?}",
+                spec.args
+            );
+        }
+
+        for value in ["no", "NO", "off", "ask", "", "yes,no"] {
+            let mut conn = connection("example.com", Some("alice"));
+            conn.extra
+                .insert("ssh_strict_host_key_checking".to_owned(), value.into());
+            let error = SshProtocolAdapter
+                .build_launch_spec(&conn, &VariableLayers::default())
+                .expect_err("unsafe StrictHostKeyChecking must be rejected");
+            assert!(
+                matches!(error, CoreError::Validation(_)),
+                "{value:?} produced {error:?}"
+            );
+        }
     }
 
     #[test]

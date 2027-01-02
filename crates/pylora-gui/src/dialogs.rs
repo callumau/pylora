@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use secrecy::SecretString;
-use uuid::Uuid;
+use pylora_core::SecretString;
+use pylora_core::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use pylora_core::{
@@ -1706,6 +1706,8 @@ impl ConnectionFormState {
             init_script: existing.and_then(|connection| connection.init_script.clone()),
             custom_command: existing.and_then(|connection| connection.custom_command.clone()),
             command_signature: existing.and_then(|connection| connection.command_signature.clone()),
+            ssh_tunnels: existing
+                .map_or_else(Vec::new, |connection| connection.ssh_tunnels.clone()),
             extra: existing.map_or_else(BTreeMap::new, |connection| connection.extra.clone()),
         })
     }
@@ -3318,7 +3320,7 @@ fn optional(text: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use secrecy::ExposeSecret;
+    use pylora_core::ExposeSecret;
 
     use super::*;
 
@@ -3344,6 +3346,7 @@ mod tests {
             init_script: None,
             custom_command: None,
             command_signature: None,
+            ssh_tunnels: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
