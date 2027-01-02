@@ -931,8 +931,8 @@ struct InactiveVaultStamp {
     manifest: Option<(u64, u128)>,
     signature: Option<(u64, u128)>,
     keyring: Option<(u64, u128)>,
-    folders_dir: Option<u128>,
-    connections_dir: Option<u128>,
+    folders_entries: Vec<(String, u64, u128)>,
+    connections_entries: Vec<(String, u64, u128)>,
 }
 
 #[derive(Debug, Clone)]
@@ -945,12 +945,29 @@ struct InactiveVaultCachedMeta {
     recipient_count: usize,
 }
 
-fn path_mtime_nanos(path: &Path) -> Option<u128> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|dur| dur.as_nanos())
+fn dir_entries_stamp(dir: &Path) -> Vec<(String, u64, u128)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (len, mtime) = entry
+            .metadata()
+            .ok()
+            .map(|meta| {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (meta.len(), nanos)
+            })
+            .unwrap_or((0, 0));
+        out.push((name, len, mtime));
+    }
+    out.sort();
+    out
 }
 
 fn file_size_mtime(path: &Path) -> Option<(u64, u128)> {
@@ -970,8 +987,8 @@ fn inactive_vault_stamp(root: &Path, pinned_signer: Option<&str>) -> InactiveVau
         manifest: file_size_mtime(&root.join("vault.json")),
         signature: file_size_mtime(&root.join("vault.manifest.sig")),
         keyring: file_size_mtime(&root.join("vault.key.json")),
-        folders_dir: path_mtime_nanos(&root.join("folders")),
-        connections_dir: path_mtime_nanos(&root.join("connections")),
+        folders_entries: dir_entries_stamp(&root.join("folders")),
+        connections_entries: dir_entries_stamp(&root.join("connections")),
     }
 }
 

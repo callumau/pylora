@@ -2504,6 +2504,32 @@ fn verify_vault_registry(vault_root: &Path, catalog: &VaultCatalog) -> Result<()
     )
 }
 
+/// Load the vault registry fail-closed: only an explicit `NotFound` falls back
+/// to a fresh registry, while any corrupt, symlinked, or unreadable path
+/// (`EACCES`, `ENOTDIR`, etc.) fails closed.
+fn load_cli_vault_registry(
+    registry_path: &Path,
+    vault_root: &Path,
+) -> Result<VaultRegistry, String> {
+    match VaultRegistry::load(registry_path) {
+        Ok(registry) => Ok(registry),
+        Err(error) => {
+            if matches!(
+                registry_path.symlink_metadata(),
+                Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                Ok(VaultRegistry::new(registry_path))
+            } else {
+                Err(format!(
+                    "cannot load vault registry '{}' for '{}': {error}",
+                    registry_path.display(),
+                    vault_root.display()
+                ))
+            }
+        }
+    }
+}
+
 /// Verify an opened [`VaultRepository`] against the per-user vault registry
 /// before loading any catalog entities or unlocking secrets.
 fn verify_vault_registry_repository(
@@ -2514,17 +2540,7 @@ fn verify_vault_registry_repository(
     let Some(registry_path) = registry_path else {
         return Ok(());
     };
-    let mut registry = match VaultRegistry::load(registry_path) {
-        Ok(registry) => registry,
-        Err(error) if registry_path.symlink_metadata().is_ok() => {
-            return Err(format!(
-                "cannot load vault registry '{}' for '{}': {error}",
-                registry_path.display(),
-                vault_root.display()
-            ));
-        }
-        Err(_) => return Ok(()),
-    };
+    let mut registry = load_cli_vault_registry(registry_path, vault_root)?;
     let manifest = repository.manifest();
     registry
         .verify_or_register(vault_root, manifest.vault_id, manifest.encrypted)
@@ -2552,9 +2568,9 @@ fn verify_vault_registry_repository(
 
 /// [`verify_vault_registry`] against an explicit registry path.
 ///
-/// `None` (no config directory could be resolved) skips the check, as does
-/// a load failure for a registry file that does not exist. An existing file
-/// that fails to load is an error.
+/// `None` (no config directory could be resolved) skips the check. An explicit
+/// `NotFound` initializes a fresh registry; every other load or metadata error
+/// fails closed.
 fn verify_vault_registry_at(
     vault_root: &Path,
     catalog: &VaultCatalog,
@@ -2563,17 +2579,7 @@ fn verify_vault_registry_at(
     let Some(registry_path) = registry_path else {
         return Ok(());
     };
-    let mut registry = match VaultRegistry::load(registry_path) {
-        Ok(registry) => registry,
-        Err(error) if registry_path.symlink_metadata().is_ok() => {
-            return Err(format!(
-                "cannot load vault registry '{}' for '{}': {error}",
-                registry_path.display(),
-                vault_root.display()
-            ));
-        }
-        Err(_) => return Ok(()),
-    };
+    let mut registry = load_cli_vault_registry(registry_path, vault_root)?;
     registry
         .verify_or_register(
             vault_root,
@@ -2616,16 +2622,7 @@ fn registry_for_vault(
     let Some(path) = default_vault_registry_path() else {
         return Ok(None);
     };
-    let mut registry = match VaultRegistry::load(&path) {
-        Ok(registry) => registry,
-        Err(error) if path.symlink_metadata().is_ok() => {
-            return Err(format!(
-                "cannot load vault registry '{}': {error}",
-                path.display()
-            ));
-        }
-        Err(_) => VaultRegistry::new(&path),
-    };
+    let mut registry = load_cli_vault_registry(&path, root)?;
     registry
         .verify_or_register(root, manifest.vault_id, manifest.encrypted)
         .map_err(|error| {

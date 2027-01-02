@@ -327,6 +327,7 @@ pub struct SessionBroker {
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
     shutdown: Arc<AtomicBool>,
     pending_handshakes: Arc<AtomicUsize>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -387,7 +388,7 @@ impl SessionBroker {
             Arc::new(Mutex::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let pending_handshakes = Arc::new(AtomicUsize::new(0));
-        {
+        let accept_thread = {
             let sessions = Arc::clone(&sessions);
             let shutdown = Arc::clone(&shutdown);
             let pending_handshakes = Arc::clone(&pending_handshakes);
@@ -429,8 +430,8 @@ impl SessionBroker {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         Ok(Self {
             dir,
@@ -438,6 +439,7 @@ impl SessionBroker {
             sessions,
             shutdown,
             pending_handshakes,
+            accept_thread: Some(accept_thread),
         })
     }
 
@@ -656,8 +658,22 @@ impl SessionBroker {
 impl Drop for SessionBroker {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Wake the blocking `accept()` thread immediately so it exits cleanly.
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        // Wake the blocking `accept()` thread immediately (retrying on EINTR)
+        // and join it when woken so the listener fd and thread exit cleanly.
+        let mut woke = false;
+        for _ in 0..3 {
+            match std::os::unix::net::UnixStream::connect(&self.socket_path) {
+                Ok(_) => {
+                    woke = true;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if woke && let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
         // Wipe unconsumed handoff files (which carry capability tokens)
         // before removing the broker directory.
         let handoff_paths: Vec<PathBuf> = {

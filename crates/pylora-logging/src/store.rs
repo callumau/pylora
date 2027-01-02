@@ -1150,13 +1150,18 @@ impl SessionLogWriter {
         // output), still emit the per-chunk cast event for this chunk.
         self.write_redacted_sinks(rendered)?;
         self.unflushed_bytes = self.unflushed_bytes.saturating_add(bytes.len());
-        let should_flush = match self.last_flush {
-            None => true,
-            Some(last) => {
-                self.unflushed_bytes >= 16 * 1024
-                    || last.elapsed() >= std::time::Duration::from_millis(50)
-            }
-        };
+        // Flush immediately on the first chunk, on any short read (< 4 KiB,
+        // which covers interactive prompts, single lines, and the tail chunk of
+        // every burst so idle sessions never leave buffered output behind), or
+        // when sustained full-buffer bursts cross 16 KiB / 50 ms.
+        let should_flush = bytes.len() < 4096
+            || match self.last_flush {
+                None => true,
+                Some(last) => {
+                    self.unflushed_bytes >= 16 * 1024
+                        || last.elapsed() >= std::time::Duration::from_millis(50)
+                }
+            };
         if should_flush {
             self.flush()?;
         }
@@ -2062,6 +2067,9 @@ mod tests {
         writer
             .write_chunk(b"\x1b[32mhello\x1b[0m\n")
             .expect("write");
+        writer
+            .write_chunk(b"prompt$ ")
+            .expect("write second interactive chunk");
 
         let vault_dir = store.base_dir().join(vault_id().to_string());
         let raw_path = vault_dir.join("live.raw");
@@ -2070,7 +2078,7 @@ mod tests {
 
         assert_eq!(
             fs::read(&raw_path).expect("read raw mid-session"),
-            b"\x1b[32mhello\x1b[0m\n"
+            b"\x1b[32mhello\x1b[0m\nprompt$ "
         );
         assert_eq!(
             fs::read_to_string(&clean_path).expect("read clean mid-session"),

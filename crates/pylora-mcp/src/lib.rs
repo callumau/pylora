@@ -956,20 +956,41 @@ fn verify_mcp_vault_registry(
     )
 }
 
+/// Load the per-user vault registry fail-closed: a missing file yields an empty
+/// registry (or `Ok(None)` when no config directory exists), while any corrupt,
+/// symlinked, or inaccessible registry (`EACCES`, `ENOTDIR`, etc.) is a hard error.
+pub(crate) fn load_mcp_vault_registry_at(
+    registry_path: Option<&Path>,
+) -> Result<Option<VaultRegistry>, McpError> {
+    let Some(registry_path) = registry_path else {
+        return Ok(None);
+    };
+    match VaultRegistry::load(registry_path) {
+        Ok(registry) => Ok(Some(registry)),
+        Err(error) => {
+            if matches!(
+                registry_path.symlink_metadata(),
+                Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                Ok(Some(VaultRegistry::new(registry_path)))
+            } else {
+                Err(McpError::Vault(error))
+            }
+        }
+    }
+}
+
+pub(crate) fn load_mcp_vault_registry() -> Result<Option<VaultRegistry>, McpError> {
+    load_mcp_vault_registry_at(default_vault_registry_path().as_deref())
+}
+
 fn verify_mcp_vault_registry_at(
     vault_root: &Path,
     repository: &VaultRepository,
     registry_path: Option<&Path>,
 ) -> Result<(), McpError> {
-    let Some(registry_path) = registry_path else {
+    let Some(mut registry) = load_mcp_vault_registry_at(registry_path)? else {
         return Ok(());
-    };
-    let mut registry = match VaultRegistry::load(registry_path) {
-        Ok(registry) => registry,
-        Err(error) if registry_path.symlink_metadata().is_ok() => {
-            return Err(McpError::Vault(error));
-        }
-        Err(_) => return Ok(()),
     };
     let manifest = repository.manifest();
     registry.verify_or_register(vault_root, manifest.vault_id, manifest.encrypted)?;
@@ -1029,6 +1050,12 @@ mod registry_tests {
             matches!(err, McpError::Vault(VaultError::EncryptionDowngrade)),
             "expected EncryptionDowngrade, got {err:?}"
         );
+
+        // Corrupt registry file must fail closed on load (used by both open and vault_list).
+        std::fs::write(&registry_path, b"{not valid json").expect("corrupt registry");
+        let load_err = load_mcp_vault_registry_at(Some(&registry_path))
+            .expect_err("corrupt registry must fail closed");
+        assert!(matches!(load_err, McpError::Vault(_)));
 
         let _ = std::fs::remove_dir_all(&base);
     }

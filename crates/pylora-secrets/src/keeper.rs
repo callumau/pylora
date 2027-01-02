@@ -150,14 +150,61 @@ struct KeeperCatalogEntry {
 }
 
 /// Top-level shape of `keeper tree --records --format json`.
-#[derive(Deserialize)]
-#[serde(untagged)]
+///
+/// Deserialised with a streaming [`serde::de::Visitor`] rather than
+/// `#[serde(untagged)]` so any unexpected secret fields returned by `keeper`
+/// are skipped via [`serde::de::IgnoredAny`] instead of buffered into Serde's
+/// non-zeroized internal `Content` enum.
 enum KeeperTree {
     List(Vec<KeeperCatalogEntry>),
-    Wrapped {
-        #[serde(default)]
-        records: Vec<KeeperCatalogEntry>,
-    },
+    Wrapped { records: Vec<KeeperCatalogEntry> },
+}
+
+impl<'de> Deserialize<'de> for KeeperTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeeperTreeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeeperTreeVisitor {
+            type Value = KeeperTree;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Keeper tree array or object containing records")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some(entry) = seq.next_element::<KeeperCatalogEntry>()? {
+                    entries.push(entry);
+                }
+                Ok(KeeperTree::List(entries))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut records = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "records" {
+                        records = map
+                            .next_value::<Option<Vec<KeeperCatalogEntry>>>()?
+                            .unwrap_or_default();
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(KeeperTree::Wrapped { records })
+            }
+        }
+
+        deserializer.deserialize_any(KeeperTreeVisitor)
+    }
 }
 
 /// Keeper Commander (`keeper`) secret provider.

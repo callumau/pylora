@@ -1454,9 +1454,11 @@ impl VaultRepository {
 
     /// Tighten an existing vault on disk to owner-only permissions.
     ///
-    /// Migration is best-effort: a read-only mount or a root-squashed share
-    /// refuses the chmod, and that must never stop the vault from opening.
-    /// Writes stay strictly `0600` (see [`write_private_file`]).
+    /// On read-only or root-squashed mounts where `chmod` fails with `EROFS`
+    /// or `EPERM`, opening succeeds only when the existing permissions are
+    /// already owner-only (no group or other bits set); world- or
+    /// group-readable vaults fail closed. Writes stay strictly `0600` (see
+    /// [`write_private_file`]).
     fn restrict_permissions(&self) -> Result<(), VaultError> {
         reject_if_symlink(&self.root)?;
         migrate_permissions(&self.root, 0o700)?;

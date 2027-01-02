@@ -80,7 +80,7 @@ impl McpServer {
         }
         candidates.push(self.vault_root().to_path_buf());
 
-        let registry = pylora_vault::VaultRegistry::default_xdg().ok();
+        let registry = crate::load_mcp_vault_registry()?;
         let mut vaults = Vec::new();
         let mut seen = BTreeSet::new();
         for root in candidates {

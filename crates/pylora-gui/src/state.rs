@@ -11334,16 +11334,21 @@ fn sibling_pylora_binary() -> Option<PathBuf> {
 /// (seed vaults share one deterministic vault id across test roots).
 fn vault_registry_path(
     overlay_store: &OverlayStore,
-    vault_id: Uuid,
+    _vault_id: Uuid,
     settings_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    let overlay_path = overlay_store.overlay_path(vault_id);
-    if let Some(base) = overlay_path
-        .parent()
-        .and_then(Path::parent)
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        return Some(base.join("vault-registry.json"));
+    let base_dir = overlay_store.base_dir();
+    let config_dir = if base_dir.file_name().and_then(std::ffi::OsStr::to_str) == Some("overlays") {
+        base_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    } else if !base_dir.as_os_str().is_empty() {
+        Some(base_dir)
+    } else {
+        None
+    };
+    if let Some(dir) = config_dir {
+        return Some(dir.join("vault-registry.json"));
     }
     if let Some(parent) = settings_path
         .and_then(Path::parent)
@@ -19294,5 +19299,16 @@ mod tests {
             .expect("unlock");
         assert!(!state.locked);
         assert!(state.notifications.is_empty());
+    }
+
+    #[test]
+    fn vault_registry_path_matches_canonical_config_dir_beside_overlays() {
+        let temp = TempDir::new("registry-path-parity");
+        let config_dir = temp.path.join("pylora");
+        let overlays_dir = config_dir.join("overlays");
+        let store = OverlayStore::new(&overlays_dir);
+        let resolved =
+            vault_registry_path(&store, Uuid::new_v4(), None).expect("resolved registry path");
+        assert_eq!(resolved, config_dir.join("vault-registry.json"));
     }
 }

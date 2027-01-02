@@ -382,7 +382,12 @@ export default function App() {
 
   useEffect(() => {
     if (!snapshot) return
-    const key = JSON.stringify([snapshot.settings.activePalette, snapshot.settings.customText])
+    const key = JSON.stringify([
+      snapshot.settings.activePalette,
+      snapshot.settings.customText,
+      snapshot.settings.fontSize,
+      snapshot.settings.fontFamily,
+    ])
     if (lastPaletteKeyRef.current === key) return
     lastPaletteKeyRef.current = key
     applyThemePalette(snapshot.settings)

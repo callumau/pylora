@@ -191,13 +191,16 @@ impl GitRepo {
                 .map_err(|error| GitError::Io(format!("current directory: {error}")))?,
         };
         create_private_dir(&parent)?;
-        // Pre-create `dest` with `0700` before `git clone` runs so co-users on
-        // a shared host cannot traverse or read freshly checked-out files while
-        // the clone is in progress. Git explicitly permits cloning into an
-        // existing empty directory.
+        // Pre-create `dest` with `0700` (or tighten an existing empty `dest`
+        // directory to `0700`) before `git clone` runs so co-users on a shared
+        // host cannot traverse or read freshly checked-out files while the
+        // clone is in progress. Git explicitly permits cloning into an existing
+        // empty directory.
         let created_dest = !dest.exists();
         if created_dest {
             create_private_dir(dest)?;
+        } else if dest.is_dir() {
+            restrict_private_dir(dest)?;
         }
 
         if let Err(error) = run_git(&parent, &invocation) {
