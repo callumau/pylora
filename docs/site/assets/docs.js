@@ -71,10 +71,11 @@
     { title: 'Overview & Highlights', page: 'index.html', desc: 'What Pylora is, launcher-first architecture, encrypted Git vaults, and quick links.' },
     { title: 'Getting Started & Initial Setup', page: 'getting-started.html', desc: 'Install Pylora, pick your external terminal, create your first vault, import ~/.ssh/config, and launch.' },
     { title: 'Interface Layout & Key Features', page: 'interface.html', desc: '3-pane workspace, Command Palette (Ctrl+K), SSH Port Forwards (-L/-R/-D), Session Logs, Serial, Network Utilities, Containers & WSL.' },
-    { title: 'SSH Port Forwards (Tunnels)', page: 'interface.html#port-forwards', desc: 'Configure Local (-L), Remote (-R), and SOCKS5 (-D) tunnels in the Connection modal with loopback validation.' },
+    { title: 'SSH Port Forwards, SFTP & Agent Forwarding', page: 'interface.html#port-forwards', desc: 'Configure Local (-L), Remote (-R), SOCKS5 (-D) tunnels, opt-in ForwardAgent, SFTP launch, Duplicate, and Quick Connect.' },
     { title: 'Switch & SSH Keep-Alive (Idle Timeout Cap)', page: 'interface.html#keep-alive', desc: 'Keep Cisco/Huawei switch VTY and SSH sessions open while active, pausing keep-alive after a configurable idle period.' },
     { title: 'Session Logging & VT100 Transcripts', page: 'interface.html#session-logging', desc: 'Lossless .raw streams, VT100-cleaned .log transcripts, asciicast v2 .cast, and automatic secret redaction.' },
-    { title: 'Network Utilities, Serial & Containers', page: 'interface.html#local-tools', desc: 'Built-in Continuous Ping, Traceroute, TCP/DNS checks, USB Serial discovery, and Docker/Podman/K8s/WSL.' },
+    { title: 'Network Utilities, Serial, AI Terminal & Containers', page: 'interface.html#local-tools', desc: 'Built-in AI Terminal, Continuous Ping, Traceroute, TCP/DNS checks, USB Serial discovery, and Docker/Podman/K8s/WSL.' },
+    { title: 'Keyboard Shortcuts & Themes', page: 'interface.html#shortcuts-themes', desc: 'Ctrl+K Command Palette, Ctrl+Shift+A AI Co-Pilot toggle, j/k navigation, and 12 bundled desktop themes.' },
     { title: 'Multi-Team Setup & Secrets', page: 'teams-and-secrets.html', desc: 'Shared Git vaults, local overlays, {{ var.name }} precedence, Hybrid PQC multi-recipient keys, and 11 secret providers.' },
     { title: 'Secret Provider URI Reference', page: 'teams-and-secrets.html#secret-providers', desc: 'Exact URI formats for 1Password (op://), Bitwarden (bw://), KeePassXC, pass, OS Keychain, SSH Agent, and more.' },
     { title: 'Rotating Team Keys & Offboarding', page: 'teams-and-secrets.html#key-rotation', desc: 'Remove a recipient and re-encrypt the vault master key (--rotate) safely.' },
@@ -91,7 +92,7 @@
   searchModal.setAttribute('aria-label', 'Search documentation')
   searchModal.innerHTML = `
     <div class="search-box">
-      <input class="search-input" type="search" placeholder="Search Pylora docs (e.g. MCP, tunnels, 1Password, PQC)..." aria-label="Search documentation">
+      <input class="search-input" type="search" placeholder="Search Pylora docs (e.g. AI terminal, keep-alive, quick connect, tunnels, 1Password, PQC)..." aria-label="Search documentation">
       <div class="search-results"></div>
     </div>
   `

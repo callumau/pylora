@@ -95,7 +95,7 @@
         </table>
       </div>
 
-      <h2 id="port-forwards">SSH Port Forwards (Tunnels)</h2>
+      <h2 id="port-forwards">SSH Port Forwards, SFTP &amp; Agent Forwarding</h2>
       <p>
         Configure <strong>Local (<code>-L</code>)</strong>, <strong>Remote (<code>-R</code>)</strong>, and <strong>Dynamic SOCKS5 (<code>-D</code>)</strong> tunnels directly inside the <strong>Add / Edit Connection</strong> modal.
       </p>
@@ -109,6 +109,8 @@
       <ul>
         <li><strong>Loopback-enforced safety:</strong> Pylora validates tunnel bind addresses strictly to loopback (<code>127.0.0.1</code>, <code>::1</code>, or <code>localhost</code>) so a shared vault cannot silently expose forwarded services on <code>0.0.0.0</code>.</li>
         <li><strong>Visible in the Inspector:</strong> Configured tunnels appear in the Inspector's <em>Port forwards</em> card with colour-coded badges before you launch.</li>
+        <li><strong>Opt-in SSH Agent Forwarding:</strong> Enable <strong>Forward SSH Agent (<code>ForwardAgent=yes</code>)</strong> per SSH connection under <strong>Advanced</strong> only for trusted jump hosts; it is off by default.</li>
+        <li><strong>Quick Connect, SFTP &amp; Duplicate:</strong> Click <strong>Quick Connect</strong> in the header to launch an ad-hoc <code>ssh://</code>, <code>rdp://</code>, <code>vnc://</code>, or <code>user@host:2222</code> session (optionally saving it to your vault). Use the row launch dropdown to open an <strong>SFTP</strong> or <strong>AI-Assisted Terminal</strong> session, or use the right-click / connection actions menu to open SFTP or <strong>Duplicate</strong> an existing host template.</li>
       </ul>
 
       <h2 id="keep-alive">Switch &amp; SSH Keep-Alive (With Idle Timeout Cap)</h2>
@@ -133,7 +135,7 @@
       </ul>
 
       <h2 id="local-tools">Built-In Local Tools</h2>
-      <p>Access three local operator utilities directly from the bottom of the left Navigator:</p>
+      <p>Access four local operator utilities directly from the bottom of the left Navigator:</p>
 
       <h3>Network Utilities</h3>
       <figure class="figure">
@@ -145,10 +147,13 @@
       </figure>
 
       <ul>
+        <li><strong>AI Terminal:</strong> Built-in local shell and SSH <strong>AI-Assisted Terminal</strong> supporting <code>pi.dev</code> and other local AI CLIs with read-only exploration, live config-mode prompt blocking, and <strong>Autofill</strong> / <strong>Approve &amp; Run</strong> cards (<a href="mcp-ai.html#ai-terminal">full guide</a>).</li>
         <li><strong>Serial Ports:</strong> Auto-discovers local USB-to-serial / UART adapters (<code>/dev/ttyUSB*</code>, <code>/dev/ttyACM*</code>, <code>/dev/cu.*</code>, <code>COM*</code>), supports baud-rate/line-parameter probing, and launches via <code>tio</code>, <code>picocom</code>, <code>minicom</code>, <code>screen</code>, or <code>cu</code>.</li>
         <li><strong>Containers &amp; WSL:</strong> Discovers running <strong>Docker</strong>, <strong>Podman</strong>, <strong>Kubernetes</strong> pods, and <strong>WSL</strong> distributions so you can exec straight into a container shell in your preferred terminal.</li>
-        <li><strong>SSH Security Probing:</strong> Click <strong>Check</strong> on any SSH connection (or run a <strong>Bulk SSH Probe</strong> across a vault/folder) to inspect offered ciphers, key-exchange algorithms, and legacy compatibility.</li>
       </ul>
+      <p>
+        <strong>SSH Security Probing:</strong> From the right-hand Inspector (or connection actions menu), click <strong>Check</strong> on any SSH connection — or run a <strong>Bulk SSH Probe</strong> across a vault or folder — to inspect offered ciphers, key-exchange algorithms, and legacy compatibility.
+      </p>
 
       <h2 id="shortcuts-themes">Keyboard Shortcuts &amp; Themes</h2>
       <div class="table-wrap">
@@ -162,7 +167,9 @@
           <tbody>
             <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">K</span> / <span class="kbd">⌘</span>+<span class="kbd">K</span></td><td>Open the Command Palette (jump to any connection, folder, or action)</td></tr>
             <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">F</span></td><td>Focus the connection search box</td></tr>
-            <tr><td><span class="kbd">Enter</span></td><td>Launch the selected connection</td></tr>
+            <tr><td><span class="kbd">↑</span> / <span class="kbd">↓</span> or <span class="kbd">j</span> / <span class="kbd">k</span></td><td>Move selection through the connection catalogue</td></tr>
+            <tr><td><span class="kbd">Enter</span></td><td>Launch the selected connection (or <span class="kbd">Shift</span>+click <strong>Launch</strong> to force a new session)</td></tr>
+            <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">A</span></td><td>Toggle the AI Co-Pilot sidebar inside the AI-Assisted Terminal</td></tr>
             <tr><td><span class="kbd">Esc</span></td><td>Close active modal, palette, or return from Settings / Local views</td></tr>
           </tbody>
         </table>
