@@ -9,12 +9,16 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   CornerDownLeft,
+  Eraser,
   Loader2,
+  Minus,
   PanelRightClose,
   PanelRightOpen,
   Play,
   Plus,
+  RotateCw,
   Send,
   Server,
   Settings,
@@ -23,6 +27,7 @@ import {
   Sparkles,
   Square,
   Terminal as TerminalIcon,
+  Trash2,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -95,6 +100,25 @@ const EMPTY_AI_STATE: SessionAiState = {
   feed: [],
 }
 
+/** Cap per-session AI feed cards to keep memory and render cost O(1). */
+const MAX_FEED_ITEMS = 120
+/** Cap queued PTY output before an xterm pane registers its writer. */
+const MAX_PENDING_OUTPUT_BYTES = 256 * 1024
+
+function appendFeedItem(feed: FeedItem[], item: FeedItem): FeedItem[] {
+  if (feed.length >= MAX_FEED_ITEMS) {
+    return [...feed.slice(feed.length - MAX_FEED_ITEMS + 1), item]
+  }
+  return [...feed, item]
+}
+
+interface XtermPaneHandle {
+  focus: () => void
+  clear: () => void
+  getSelection: () => string
+  refit: () => void
+}
+
 function buildXtermTheme(palette: ThemePaletteDto) {
   return {
     background: palette.canvas,
@@ -147,7 +171,7 @@ function XtermPane({
   fontSize: number
   fontFamily: string | null
   registerWriter: (sessionId: string, writeFn: ((chunk: string) => void) | null) => void
-  registerFocus: (sessionId: string, focusFn: (() => void) | null) => void
+  registerFocus: (sessionId: string, handle: XtermPaneHandle | null) => void
 }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<XTerm | null>(null)
@@ -179,6 +203,7 @@ function XtermPane({
     })
 
     const syncFit = () => {
+      if (el.clientWidth === 0 || el.clientHeight === 0) return
       try {
         fit.fit()
         if (term.cols > 0 && term.rows > 0) {
@@ -190,21 +215,30 @@ function XtermPane({
     }
 
     syncFit()
+    let resizeRaf: number | null = null
     const observer = new ResizeObserver(() => {
-      syncFit()
+      if (resizeRaf !== null) return
+      resizeRaf = window.requestAnimationFrame(() => {
+        resizeRaf = null
+        syncFit()
+      })
     })
     observer.observe(el)
 
     registerWriter(sessionId, chunk => {
       term.write(chunk)
     })
-    registerFocus(sessionId, () => {
-      term.focus()
+    registerFocus(sessionId, {
+      focus: () => term.focus(),
+      clear: () => term.clear(),
+      getSelection: () => term.getSelection(),
+      refit: syncFit,
     })
 
     return () => {
       registerWriter(sessionId, null)
       registerFocus(sessionId, null)
+      if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf)
       observer.disconnect()
       dataDisposable.dispose()
       term.dispose()
@@ -218,16 +252,22 @@ function XtermPane({
     const term = termRef.current
     if (!term) return
     term.options.theme = buildXtermTheme(palette)
-    term.options.fontSize = Math.max(11, Math.min(18, fontSize))
+    term.options.fontSize = Math.max(10, Math.min(22, fontSize))
     if (fontFamily) {
       term.options.fontFamily = `"${fontFamily}", "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace`
     }
-    try {
-      fitRef.current?.fit()
-    } catch {
-      // Ignore while hidden.
+    const el = hostRef.current
+    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+      try {
+        fitRef.current?.fit()
+        if (term.cols > 0 && term.rows > 0) {
+          void api.terminalResize(sessionId, term.cols, term.rows)
+        }
+      } catch {
+        // Ignore while hidden.
+      }
     }
-  }, [palette, fontSize, fontFamily])
+  }, [palette, fontSize, fontFamily, sessionId])
 
   useEffect(() => {
     if (!active) return
@@ -300,11 +340,14 @@ function AutoStepCard({
 }
 
 export default function TerminalView({
+  visible = true,
   pendingOpenRequest,
   onClearPendingRequest,
   onClose,
 }: {
+  visible?: boolean
   pendingOpenRequest:
+    | { id: number; kind: 'focus-or-local' }
     | { id: number; kind: 'local' }
     | { id: number; kind: 'ssh'; connectionId: string }
     | null
@@ -322,20 +365,25 @@ export default function TerminalView({
   const [opening, setOpening] = useState(false)
   const [savingHostPolicy, setSavingHostPolicy] = useState(false)
   const [listenerReady, setListenerReady] = useState(false)
+  const [fontSizeDelta, setFontSizeDelta] = useState(0)
 
   const writersRef = useRef(new Map<string, (chunk: string) => void>())
-  const focusersRef = useRef(new Map<string, () => void>())
-  const pendingOutputRef = useRef(new Map<string, string[]>())
+  const handlesRef = useRef(new Map<string, XtermPaneHandle>())
+  const pendingOutputRef = useRef(new Map<string, { chunks: string[]; bytes: number }>())
   const handledRequestIdRef = useRef<number>(0)
+  const sessionsCountRef = useRef(0)
   const feedEndRef = useRef<HTMLDivElement>(null)
+  sessionsCountRef.current = sessions.length
+
+  const effectiveFontSize = Math.max(10, Math.min(22, snapshot.settings.fontSize + fontSizeDelta))
 
   const registerWriter = useCallback(
     (sessionId: string, writeFn: ((chunk: string) => void) | null) => {
       if (writeFn) {
         writersRef.current.set(sessionId, writeFn)
         const queued = pendingOutputRef.current.get(sessionId)
-        if (queued && queued.length > 0) {
-          for (const chunk of queued) writeFn(chunk)
+        if (queued && queued.chunks.length > 0) {
+          for (const chunk of queued.chunks) writeFn(chunk)
           pendingOutputRef.current.delete(sessionId)
         }
       } else {
@@ -345,9 +393,9 @@ export default function TerminalView({
     [],
   )
 
-  const registerFocus = useCallback((sessionId: string, focusFn: (() => void) | null) => {
-    if (focusFn) focusersRef.current.set(sessionId, focusFn)
-    else focusersRef.current.delete(sessionId)
+  const registerFocus = useCallback((sessionId: string, handle: XtermPaneHandle | null) => {
+    if (handle) handlesRef.current.set(sessionId, handle)
+    else handlesRef.current.delete(sessionId)
   }, [])
 
   const refreshSessions = useCallback(async () => {
@@ -388,9 +436,14 @@ export default function TerminalView({
         if (writer) {
           writer(payload.data)
         } else {
-          const queue = pendingOutputRef.current.get(payload.sessionId) ?? []
-          queue.push(payload.data)
-          pendingOutputRef.current.set(payload.sessionId, queue)
+          const entry = pendingOutputRef.current.get(payload.sessionId) ?? { chunks: [], bytes: 0 }
+          entry.chunks.push(payload.data)
+          entry.bytes += payload.data.length
+          while (entry.bytes > MAX_PENDING_OUTPUT_BYTES && entry.chunks.length > 1) {
+            const dropped = entry.chunks.shift()
+            if (dropped) entry.bytes -= dropped.length
+          }
+          pendingOutputRef.current.set(payload.sessionId, entry)
         }
         return
       }
@@ -429,17 +482,14 @@ export default function TerminalView({
               [payload.sessionId]: {
                 ...prev,
                 running: true,
-                feed: [
-                  ...prev.feed,
-                  {
-                    id: `${payload.runId}-step-${payload.stepNumber ?? prev.feed.length}`,
-                    kind: 'step-auto',
-                    stepNumber: payload.stepNumber ?? 1,
-                    summary: payload.summary,
-                    command: payload.command ?? '',
-                    output: payload.output ?? '',
-                  },
-                ],
+                feed: appendFeedItem(prev.feed, {
+                  id: `${payload.runId}-step-${payload.stepNumber ?? prev.feed.length}`,
+                  kind: 'step-auto',
+                  stepNumber: payload.stepNumber ?? 1,
+                  summary: payload.summary,
+                  command: payload.command ?? '',
+                  output: payload.output ?? '',
+                }),
               },
             }
           }
@@ -455,15 +505,12 @@ export default function TerminalView({
               [payload.sessionId]: {
                 running: false,
                 thinkingLabel: null,
-                feed: [
-                  ...prev.feed,
-                  {
-                    id: `${payload.runId}-suggestions`,
-                    kind: 'suggestions',
-                    summary: payload.summary ?? 'Review the suggested commands below.',
-                    cards,
-                  },
-                ],
+                feed: appendFeedItem(prev.feed, {
+                  id: `${payload.runId}-suggestions`,
+                  kind: 'suggestions',
+                  summary: payload.summary ?? 'Review the suggested commands below.',
+                  cards,
+                }),
               },
             }
           }
@@ -473,14 +520,11 @@ export default function TerminalView({
               [payload.sessionId]: {
                 running: false,
                 thinkingLabel: null,
-                feed: [
-                  ...prev.feed,
-                  {
-                    id: `${payload.runId}-done`,
-                    kind: 'done',
-                    summary: payload.summary ?? 'Done.',
-                  },
-                ],
+                feed: appendFeedItem(prev.feed, {
+                  id: `${payload.runId}-done`,
+                  kind: 'done',
+                  summary: payload.summary ?? 'Done.',
+                }),
               },
             }
           }
@@ -489,14 +533,11 @@ export default function TerminalView({
             [payload.sessionId]: {
               running: false,
               thinkingLabel: null,
-              feed: [
-                ...prev.feed,
-                {
-                  id: `${payload.runId}-err-${Date.now()}`,
-                  kind: 'error',
-                  error: payload.error ?? 'AI request failed',
-                },
-              ],
+              feed: appendFeedItem(prev.feed, {
+                id: `${payload.runId}-err-${Date.now()}`,
+                kind: 'error',
+                error: payload.error ?? 'AI request failed',
+              }),
             },
           }
         })
@@ -557,13 +598,18 @@ export default function TerminalView({
     onClearPendingRequest()
     if (pendingOpenRequest.kind === 'local') {
       void openLocalTab()
+    } else if (pendingOpenRequest.kind === 'focus-or-local') {
+      if (sessionsCountRef.current === 0) {
+        void openLocalTab()
+      }
     } else {
       void openSshTab(pendingOpenRequest.connectionId)
     }
   }, [pendingOpenRequest, listenerReady, onClearPendingRequest, openLocalTab, openSshTab])
 
-  // Keyboard shortcut: Ctrl+Shift+A toggles AI sidebar.
+  // Keyboard shortcut: Ctrl+Shift+A toggles AI sidebar while terminal pane is visible.
   useEffect(() => {
+    if (!visible) return
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'a') {
         event.preventDefault()
@@ -572,7 +618,18 @@ export default function TerminalView({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [visible])
+
+  // Refit and focus active terminal when returning to the AI Terminal pane.
+  useEffect(() => {
+    if (!visible || !activeId) return
+    const frame = window.requestAnimationFrame(() => {
+      const handle = handlesRef.current.get(activeId)
+      handle?.refit()
+      handle?.focus()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [visible, activeId])
 
   const activeSession = useMemo(
     () => sessions.find(session => session.sessionId === activeId) ?? null,
@@ -581,8 +638,53 @@ export default function TerminalView({
   const activeAi = activeSession ? (aiStates[activeSession.sessionId] ?? EMPTY_AI_STATE) : EMPTY_AI_STATE
 
   useEffect(() => {
+    if (!visible) return
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [activeAi.feed.length, activeAi.thinkingLabel])
+  }, [activeAi.feed.length, visible])
+
+  const reconnectActive = async () => {
+    if (!activeSession || opening) return
+    const oldId = activeSession.sessionId
+    const targetConnId = activeSession.connectionId
+    await closeTab(oldId)
+    if (targetConnId) {
+      await openSshTab(targetConnId)
+    } else {
+      await openLocalTab()
+    }
+  }
+
+  const copyActiveSelection = async () => {
+    if (!activeSession) return
+    const selected = handlesRef.current.get(activeSession.sessionId)?.getSelection() ?? ''
+    if (!selected) {
+      notify('Highlight text in the terminal to copy it to the clipboard', 'info')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(selected)
+      notify('Copied terminal selection to clipboard', 'success')
+    } catch {
+      notify('Clipboard write is not available in this window', 'warning')
+    }
+  }
+
+  const clearActiveScreen = () => {
+    if (!activeSession) return
+    handlesRef.current.get(activeSession.sessionId)?.clear()
+    handlesRef.current.get(activeSession.sessionId)?.focus()
+  }
+
+  const clearActiveFeed = () => {
+    if (!activeSession) return
+    setAiStates(current => ({
+      ...current,
+      [activeSession.sessionId]: {
+        ...(current[activeSession.sessionId] ?? EMPTY_AI_STATE),
+        feed: [],
+      },
+    }))
+  }
 
   const closeTab = async (sessionId: string) => {
     try {
@@ -641,10 +743,12 @@ export default function TerminalView({
           ...prev,
           running: true,
           thinkingLabel: 'Preparing prompt…',
-          feed: [
-            ...prev.feed,
-            { id: `user-${Date.now()}`, kind: 'user', text, timestamp: Date.now() },
-          ],
+          feed: appendFeedItem(prev.feed, {
+            id: `user-${Date.now()}`,
+            kind: 'user',
+            text,
+            timestamp: Date.now(),
+          }),
         },
       }
     })
@@ -660,7 +764,11 @@ export default function TerminalView({
             ...prev,
             running: false,
             thinkingLabel: null,
-            feed: [...prev.feed, { id: `err-${Date.now()}`, kind: 'error', error: message }],
+            feed: appendFeedItem(prev.feed, {
+              id: `err-${Date.now()}`,
+              kind: 'error',
+              error: message,
+            }),
           },
         }
       })
@@ -707,7 +815,7 @@ export default function TerminalView({
       // Autofill writes command WITHOUT Enter so the operator can inspect/edit in the terminal.
       await api.terminalWrite(activeSession.sessionId, cmd)
       updateCard(itemId, card.id, current => ({ ...current, status: 'autofilled' }))
-      focusersRef.current.get(activeSession.sessionId)?.()
+      handlesRef.current.get(activeSession.sessionId)?.focus()
       notify('Autofilled into terminal input — press Enter when ready', 'success')
     } catch (cause: unknown) {
       notify(cause instanceof Error ? cause.message : String(cause), 'error')
@@ -721,7 +829,7 @@ export default function TerminalView({
     try {
       await api.terminalWrite(activeSession.sessionId, `${cmd}\r`)
       updateCard(itemId, card.id, current => ({ ...current, status: 'executed' }))
-      focusersRef.current.get(activeSession.sessionId)?.()
+      handlesRef.current.get(activeSession.sessionId)?.focus()
     } catch (cause: unknown) {
       notify(cause instanceof Error ? cause.message : String(cause), 'error')
     }
@@ -851,9 +959,21 @@ export default function TerminalView({
                   {activeSession.hostLabel ?? 'Local shell'}
                 </span>
                 {activeSession.exited ? (
-                  <Badge tone="amber">
-                    Exited{activeSession.exitCode !== null ? ` (${activeSession.exitCode})` : ''}
-                  </Badge>
+                  <>
+                    <Badge tone="amber">
+                      Exited{activeSession.exitCode !== null ? ` (${activeSession.exitCode})` : ''}
+                    </Badge>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      disabled={opening}
+                      onClick={() => void reconnectActive()}
+                      title="Close this exited tab and open a fresh session"
+                    >
+                      <RotateCw size={11} />
+                      Reconnect
+                    </Button>
+                  </>
                 ) : (
                   <Badge tone="green">Live PTY</Badge>
                 )}
@@ -929,6 +1049,44 @@ export default function TerminalView({
                     Save for host
                   </Button>
                 ) : null}
+                <div className="flex items-center gap-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-panel)] px-0.5 py-0.5">
+                  <IconButton
+                    size="xs"
+                    label="Copy selected terminal text"
+                    onClick={() => void copyActiveSelection()}
+                  >
+                    <Copy size={12} />
+                  </IconButton>
+                  <IconButton
+                    size="xs"
+                    label="Clear terminal screen"
+                    onClick={clearActiveScreen}
+                  >
+                    <Eraser size={12} />
+                  </IconButton>
+                  <IconButton
+                    size="xs"
+                    label="Decrease terminal font size"
+                    onClick={() => setFontSizeDelta(delta => Math.max(-4, delta - 1))}
+                  >
+                    <Minus size={11} />
+                  </IconButton>
+                  <button
+                    type="button"
+                    onClick={() => setFontSizeDelta(0)}
+                    title="Reset terminal font size"
+                    className="mono px-1 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    {effectiveFontSize}
+                  </button>
+                  <IconButton
+                    size="xs"
+                    label="Increase terminal font size"
+                    onClick={() => setFontSizeDelta(delta => Math.min(8, delta + 1))}
+                  >
+                    <Plus size={11} />
+                  </IconButton>
+                </div>
               </div>
             </div>
 
@@ -938,9 +1096,9 @@ export default function TerminalView({
                 <XtermPane
                   key={session.sessionId}
                   sessionId={session.sessionId}
-                  active={session.sessionId === activeId}
+                  active={visible && session.sessionId === activeId}
                   palette={snapshot.settings.activePalette}
-                  fontSize={snapshot.settings.fontSize}
+                  fontSize={effectiveFontSize}
                   fontFamily={snapshot.settings.fontFamily}
                   registerWriter={registerWriter}
                   registerFocus={registerFocus}
@@ -974,14 +1132,25 @@ export default function TerminalView({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openSettings('mcp')}
-                  className="rounded px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--bg-hover)]"
-                  title="Edit shared read-only allowlists and custom deny list"
-                >
-                  Guardrails
-                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  {activeAi.feed.length > 0 ? (
+                    <IconButton
+                      size="xs"
+                      label="Clear AI assistant feed"
+                      onClick={clearActiveFeed}
+                    >
+                      <Trash2 size={12} />
+                    </IconButton>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => openSettings('mcp')}
+                    className="rounded px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                    title="Edit shared read-only allowlists and custom deny list"
+                  >
+                    Guardrails
+                  </button>
+                </div>
               </div>
 
               {/* Feed */}
@@ -1200,6 +1369,7 @@ export default function TerminalView({
                   value={promptDraft}
                   onChange={event => setPromptDraft(event.target.value)}
                   onKeyDown={event => {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return
                     if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault()
                       if (!activeAi.running) void submitPrompt()

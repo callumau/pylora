@@ -287,7 +287,9 @@ export default function App() {
   const [mainPane, setMainPane] = useState<
     'connections' | 'terminal' | 'serial-ports' | 'utilities' | 'containers'
   >('connections')
+  const [hasOpenedTerminal, setHasOpenedTerminal] = useState(false)
   const [pendingTerminalOpen, setPendingTerminalOpen] = useState<
+    | { id: number; kind: 'focus-or-local' }
     | { id: number; kind: 'local' }
     | { id: number; kind: 'ssh'; connectionId: string }
     | null
@@ -1133,56 +1135,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [launchConnection, launchDiscovered, mainPane, modalOpen, overlayOpen, run, settingsOpen])
 
-  const locale = snapshot?.settings.locale ?? 'en'
-
-  if (loadError) {
-    return (
-      <I18nProvider locale={locale}>
-      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-6 text-center">
-        <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--red-tint)] text-[var(--red)]">
-          <TriangleAlert size={20} />
-        </span>
-        <h1 className="text-[15px] font-semibold">Pylora could not start</h1>
-        <p className="max-w-md text-[12.5px] text-[var(--text-muted)]">{loadError}</p>
-        <Button variant="secondary" onClick={() => window.location.reload()}>
-          Reload window
-        </Button>
-      </div>
-      </I18nProvider>
-    )
-  }
-
-  if (!snapshot) {
-    return (
-      <I18nProvider locale={locale}>
-      <div className="flex h-full items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-muted)]">
-        <Loader2 size={18} className="animate-spin text-[var(--accent)]" />
-        <span className="text-[13px]">Loading vault catalog…</span>
-      </div>
-      </I18nProvider>
-    )
-  }
-
-  const notice: NoticeDto = localNotice ?? snapshot.notice
-  const effectiveNavWidth = Math.min(
-    navWidth,
-    Math.max(MIN_NAV_WIDTH, viewportWidth - MIN_INSPECTOR_WIDTH - 460),
-  )
-  const effectiveInspector = Math.min(
-    inspectorWidth,
-    Math.max(MIN_INSPECTOR_WIDTH, viewportWidth - effectiveNavWidth - 460),
-  )
   const openPalette = useCallback(() => setPaletteOpen(true), [])
   const openQuickConnect = useCallback(() => setQuickConnectOpen(true), [])
   const openIdentities = useCallback(() => setIdentitiesOpen(true), [])
   const openLocalTerminal = useCallback(() => {
     setSettingsOpen(false)
+    setHasOpenedTerminal(true)
     terminalOpenSeqRef.current += 1
-    setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'local' })
+    setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'focus-or-local' })
     setMainPane('terminal')
   }, [])
   const openAiSshTerminal = useCallback((connectionId: string) => {
     setSettingsOpen(false)
+    setHasOpenedTerminal(true)
     terminalOpenSeqRef.current += 1
     setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'ssh', connectionId })
     setMainPane('terminal')
@@ -1217,8 +1182,9 @@ export default function App() {
   }, [])
   const openUpdateModal = useCallback(() => setUpdateModalOpen(true), [])
 
-  const workspace = useMemo<WorkspaceValue>(
-    () => ({
+  const workspace = useMemo<WorkspaceValue | null>(() => {
+    if (!snapshot) return null
+    return {
       snapshot,
       busy: pending > 0,
       run,
@@ -1255,45 +1221,84 @@ export default function App() {
       packageManagerUpgradeResult,
       runPackageManagerUpgrade,
       restartApp,
-    }),
-    [
-      snapshot,
-      pending,
-      run,
-      runCaptured,
-      launchConnection,
-      launchDiscovered,
-      notify,
-      openPalette,
-      openQuickConnect,
-      openConnectionEditor,
-      openIdentities,
-      openSettings,
-      mainPane,
-      openLocalTerminal,
-      openAiSshTerminal,
-      openSerialPorts,
-      openUtilities,
-      openContainers,
-      showConnectionCatalog,
-      openVaultModal,
-      openBulkSshProbe,
-      openTour,
-      confirm,
-      inspectorTab,
-      openInspectorTab,
-      updateState,
-      checkingUpdates,
-      checkForUpdates,
-      openUpdateModal,
-      installInfo,
-      externalUpdate,
-      externalUpdateDismissed,
-      upgradingPackageManager,
-      packageManagerUpgradeResult,
-      runPackageManagerUpgrade,
-      restartApp,
-    ],
+    }
+  }, [
+    snapshot,
+    pending,
+    run,
+    runCaptured,
+    launchConnection,
+    launchDiscovered,
+    notify,
+    openPalette,
+    openQuickConnect,
+    openConnectionEditor,
+    openIdentities,
+    openSettings,
+    mainPane,
+    openLocalTerminal,
+    openAiSshTerminal,
+    openSerialPorts,
+    openUtilities,
+    openContainers,
+    showConnectionCatalog,
+    openVaultModal,
+    openBulkSshProbe,
+    openTour,
+    confirm,
+    inspectorTab,
+    openInspectorTab,
+    updateState,
+    checkingUpdates,
+    checkForUpdates,
+    openUpdateModal,
+    installInfo,
+    externalUpdate,
+    externalUpdateDismissed,
+    upgradingPackageManager,
+    packageManagerUpgradeResult,
+    runPackageManagerUpgrade,
+    restartApp,
+  ])
+
+  const locale = snapshot?.settings.locale ?? 'en'
+
+  if (loadError) {
+    return (
+      <I18nProvider locale={locale}>
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-6 text-center">
+        <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--red-tint)] text-[var(--red)]">
+          <TriangleAlert size={20} />
+        </span>
+        <h1 className="text-[15px] font-semibold">Pylora could not start</h1>
+        <p className="max-w-md text-[12.5px] text-[var(--text-muted)]">{loadError}</p>
+        <Button variant="secondary" onClick={() => window.location.reload()}>
+          Reload window
+        </Button>
+      </div>
+      </I18nProvider>
+    )
+  }
+
+  if (!snapshot || !workspace) {
+    return (
+      <I18nProvider locale={locale}>
+      <div className="flex h-full items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+        <Loader2 size={18} className="animate-spin text-[var(--accent)]" />
+        <span className="text-[13px]">Loading vault catalog…</span>
+      </div>
+      </I18nProvider>
+    )
+  }
+
+  const notice: NoticeDto = localNotice ?? snapshot.notice
+  const effectiveNavWidth = Math.min(
+    navWidth,
+    Math.max(MIN_NAV_WIDTH, viewportWidth - MIN_INSPECTOR_WIDTH - 460),
+  )
+  const effectiveInspector = Math.min(
+    inspectorWidth,
+    Math.max(MIN_INSPECTOR_WIDTH, viewportWidth - effectiveNavWidth - 460),
   )
 
   return (
@@ -1336,6 +1341,24 @@ export default function App() {
               }}
               onDoubleClick={() => setNavWidth(DEFAULT_NAV_WIDTH)}
             />
+            {hasOpenedTerminal ? (
+              <div
+                className={
+                  !settingsOpen && mainPane === 'terminal'
+                    ? 'flex min-h-0 min-w-0 flex-1'
+                    : 'hidden'
+                }
+              >
+                <Suspense fallback={<PaneLoadingFallback />}>
+                  <TerminalView
+                    visible={!settingsOpen && mainPane === 'terminal'}
+                    pendingOpenRequest={pendingTerminalOpen}
+                    onClearPendingRequest={() => setPendingTerminalOpen(null)}
+                    onClose={() => setMainPane('connections')}
+                  />
+                </Suspense>
+              </div>
+            ) : null}
             {settingsOpen ? (
               <Suspense fallback={<PaneLoadingFallback />}>
                 <SettingsView
@@ -1344,15 +1367,7 @@ export default function App() {
                   onClose={() => setSettingsOpen(false)}
                 />
               </Suspense>
-            ) : mainPane === 'terminal' ? (
-              <Suspense fallback={<PaneLoadingFallback />}>
-                <TerminalView
-                  pendingOpenRequest={pendingTerminalOpen}
-                  onClearPendingRequest={() => setPendingTerminalOpen(null)}
-                  onClose={() => setMainPane('connections')}
-                />
-              </Suspense>
-            ) : mainPane === 'serial-ports' ? (
+            ) : mainPane === 'terminal' ? null : mainPane === 'serial-ports' ? (
               <Suspense fallback={<PaneLoadingFallback />}>
                 <SerialPortsView />
               </Suspense>
