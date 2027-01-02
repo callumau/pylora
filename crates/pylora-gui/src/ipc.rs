@@ -3792,14 +3792,17 @@ fn ssh_tunnel_from_dto(dto: &SshTunnelDto) -> Result<SshTunnel, String> {
         other => return Err(format!("Unsupported SSH tunnel kind '{other}'")),
     };
     let bind_address = dto.bind_address.as_deref().and_then(non_empty);
-    let (target_host, target_port) = match kind {
-        TunnelKind::Dynamic => (None, None),
-        TunnelKind::Local | TunnelKind::Remote => (
-            dto.target_host.as_deref().and_then(non_empty),
-            dto.target_port,
-        ),
-    };
+    let target_host = dto.target_host.as_deref().and_then(non_empty);
+    let target_port = dto.target_port;
     let label = dto.label.as_deref().and_then(non_empty);
+    if let Some(ref text) = label {
+        if text.chars().count() > 128 {
+            return Err("Invalid SSH tunnel: label exceeds 128 characters".to_owned());
+        }
+        if text.chars().any(char::is_control) {
+            return Err("Invalid SSH tunnel: label contains control characters".to_owned());
+        }
+    }
     let tunnel = SshTunnel {
         kind,
         bind_address,
@@ -4972,6 +4975,45 @@ mod tests {
         )
         .expect("decode bad tunnel input");
         assert!(connection_from_input(&state, bad_tunnel_input).is_err());
+
+        let bad_dynamic_tunnel: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "bad-dynamic",
+                "protocol": "ssh",
+                "host": "bastion.example.com",
+                "loggingEnabled": true,
+                "sshTunnels": [
+                    {
+                        "kind": "dynamic",
+                        "bindAddress": "127.0.0.1",
+                        "bindPort": 1080,
+                        "targetHost": "example.com",
+                        "targetPort": 80
+                    }
+                ]
+            }"#,
+        )
+        .expect("decode bad dynamic tunnel input");
+        assert!(connection_from_input(&state, bad_dynamic_tunnel).is_err());
+
+        let bad_label_tunnel: SaveConnectionInput = serde_json::from_str(
+            r#"{
+                "name": "bad-label",
+                "protocol": "ssh",
+                "host": "bastion.example.com",
+                "loggingEnabled": true,
+                "sshTunnels": [
+                    {
+                        "kind": "dynamic",
+                        "bindAddress": "127.0.0.1",
+                        "bindPort": 1080,
+                        "label": "line1\nline2"
+                    }
+                ]
+            }"#,
+        )
+        .expect("decode bad label tunnel input");
+        assert!(connection_from_input(&state, bad_label_tunnel).is_err());
 
         apply_settings_patch(
             &mut state,

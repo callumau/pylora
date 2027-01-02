@@ -189,8 +189,13 @@ impl McpServer {
         {
             eprintln!("pylora mcp: warning: failed to write ssh_exec stderr log: {err}");
         }
-        let log_summary = log_writer.finish()?;
-        let log_path = log_summary.clean_path.or(log_summary.raw_path);
+        let log_path = match log_writer.finish() {
+            Ok(summary) => summary.clean_path.or(summary.raw_path),
+            Err(err) => {
+                eprintln!("pylora mcp: warning: failed to finalise ssh_exec log: {err}");
+                None
+            }
+        };
 
         let max_bytes = self.policy().max_output_bytes;
         let known_secret = prepared
