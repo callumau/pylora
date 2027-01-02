@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, RefreshCw, TriangleAlert, X } from 'lucide-react'
 import { api, hasGitRemote, isVaultMutation, subscribeUnlocking } from '@/lib/api'
 import type {
@@ -31,20 +31,27 @@ import Navigator from '@/components/Navigator'
 import ConnectionTable from '@/components/ConnectionTable'
 import Inspector from '@/components/Inspector'
 import StatusBar from '@/components/StatusBar'
-import CommandPalette from '@/components/CommandPalette'
-import ConnectionModal, { type ConnectionEditorState } from '@/components/ConnectionModal'
-import QuickConnectModal from '@/components/QuickConnectModal'
-import VaultModals, { ConfirmDialog } from '@/components/VaultModals'
-import IdentitiesModal from '@/components/IdentitiesModal'
-import BulkSshProbeModal from '@/components/BulkSshProbeModal'
-import SettingsView from '@/components/SettingsView'
-import SerialPortsView from '@/components/SerialPortsView'
-import ContainersView from '@/components/ContainersView'
-import UtilitiesView from '@/components/UtilitiesView'
-import TerminalView from '@/components/TerminalView'
-import TourModal from '@/components/TourModal'
-import UpdateModal from '@/components/UpdateModal'
+import type { ConnectionEditorState } from '@/components/ConnectionModal'
 import ToastStack, { type ToastItem, type ToastTone } from '@/components/ToastStack'
+
+// Lazy-load secondary panes, xterm-based AI Terminal, and modals so startup
+// only parses the core catalog shell and keeps xterm out of memory until opened.
+const CommandPalette = lazy(() => import('@/components/CommandPalette'))
+const ConnectionModal = lazy(() => import('@/components/ConnectionModal'))
+const QuickConnectModal = lazy(() => import('@/components/QuickConnectModal'))
+const VaultModals = lazy(() => import('@/components/VaultModals'))
+const ConfirmDialog = lazy(() =>
+  import('@/components/VaultModals').then(module => ({ default: module.ConfirmDialog })),
+)
+const IdentitiesModal = lazy(() => import('@/components/IdentitiesModal'))
+const BulkSshProbeModal = lazy(() => import('@/components/BulkSshProbeModal'))
+const SettingsView = lazy(() => import('@/components/SettingsView'))
+const SerialPortsView = lazy(() => import('@/components/SerialPortsView'))
+const ContainersView = lazy(() => import('@/components/ContainersView'))
+const UtilitiesView = lazy(() => import('@/components/UtilitiesView'))
+const TerminalView = lazy(() => import('@/components/TerminalView'))
+const TourModal = lazy(() => import('@/components/TourModal'))
+const UpdateModal = lazy(() => import('@/components/UpdateModal'))
 
 const DEFAULT_NAV_WIDTH = 260
 const MIN_NAV_WIDTH = 200
@@ -70,11 +77,13 @@ function loadPaneWidth(key: string, fallback: number, min: number, max: number):
   }
 }
 
-function formatAutoLockCountdown(remainingSecs: number): string {
-  const totalSecs = Math.max(0, Math.ceil(remainingSecs))
-  const minutes = Math.floor(totalSecs / 60)
-  const seconds = totalSecs % 60
-  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+function PaneLoadingFallback() {
+  return (
+    <div className="flex flex-1 items-center justify-center bg-[var(--bg-canvas)] text-[12px] text-[var(--text-muted)]">
+      <Loader2 size={15} className="mr-2 animate-spin text-[var(--accent)]" />
+      Loading…
+    </div>
+  )
 }
 
 /** Primary text floor for bundled presets (WCAG AAA body text is 7:1). */
@@ -251,7 +260,6 @@ export default function App() {
       MAX_INSPECTOR_WIDTH,
     ),
   )
-  const [autoLockRemainingSecs, setAutoLockRemainingSecs] = useState<number | null>(null)
   const [unlockingVault, setUnlockingVault] = useState(false)
 
   useEffect(() => subscribeUnlocking(setUnlockingVault), [])
@@ -299,6 +307,7 @@ export default function App() {
   const lockedByTimeoutVaultIdRef = useRef<string | null>(null)
   const autoUpdateCheckedRef = useRef(false)
   const lastExternalUpdateFocusCheckRef = useRef(0)
+  const lastPaletteKeyRef = useRef<string | null>(null)
   /** Bumped by every action so a late background sync cannot overwrite it. */
   const runSeq = useRef(0)
 
@@ -371,6 +380,9 @@ export default function App() {
 
   useEffect(() => {
     if (!snapshot) return
+    const key = JSON.stringify([snapshot.settings.activePalette, snapshot.settings.customText])
+    if (lastPaletteKeyRef.current === key) return
+    lastPaletteKeyRef.current = key
     applyThemePalette(snapshot.settings)
   }, [snapshot])
 
@@ -622,19 +634,22 @@ export default function App() {
     }
     void check()
     const timer = window.setInterval(() => {
-      void check()
+      if (!document.hidden) void check()
     }, 30_000)
     const onFocus = () => {
+      if (document.hidden) return
       const now = Date.now()
       if (now - lastExternalUpdateFocusCheckRef.current < 5_000) return
       lastExternalUpdateFocusCheckRef.current = now
       void check()
     }
     window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
     return () => {
       cancelled = true
       window.clearInterval(timer)
       window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
     }
   }, [hasSnapshot, externalUpdateOnDisk])
 
@@ -749,6 +764,7 @@ export default function App() {
   useEffect(() => {
     if (autoPullMins <= 0 || !canAutoPull) return
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       const sequence = runSeq.current
       void api
         .gitPull()
@@ -758,8 +774,9 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [applySnapshot, autoPullMins, canAutoPull])
 
-  // Auto-lock: while an encrypted vault is unlocked, count down idle time
-  // and lock it once the configured inactivity window elapses.
+  // Auto-lock: while an encrypted vault is unlocked, schedule a single
+  // deadline timer instead of a 1-second root state tick so the app stays
+  // completely idle between user interactions.
   const activeVaultId = snapshot?.activeVault.root ?? null
   const activeVaultName = snapshot?.activeVault.name ?? ''
   const activeVaultLocked = snapshot?.activeVault.locked ?? false
@@ -772,14 +789,45 @@ export default function App() {
     snapshot.settings.autoLockMins > 0
   useEffect(() => {
     if (!autoLockEnabled) {
-      setAutoLockRemainingSecs(null)
       return
     }
     lastActivityRef.current = Date.now()
     autoLockFiredRef.current = false
-    const markActivity = () => {
-      lastActivityRef.current = Date.now()
+    let deadlineTimer: number | null = null
+
+    const clearTimer = () => {
+      if (deadlineTimer !== null) {
+        window.clearTimeout(deadlineTimer)
+        deadlineTimer = null
+      }
     }
+
+    const checkDeadline = () => {
+      clearTimer()
+      const remainingMs = lastActivityRef.current + autoLockMins * 60_000 - Date.now()
+      if (remainingMs <= 0) {
+        if (!autoLockFiredRef.current) {
+          autoLockFiredRef.current = true
+          lockedByTimeoutVaultIdRef.current = activeVaultId
+          void run(api.lockVault())
+        }
+        return
+      }
+      // Cap individual setTimeout delay to 60s so system suspend/resume wakes
+      // still catch an elapsed deadline promptly.
+      deadlineTimer = window.setTimeout(checkDeadline, Math.min(remainingMs, 60_000))
+    }
+
+    const markActivity = () => {
+      const now = Date.now()
+      // Throttle timer rescheduling on high-frequency mousemove/wheel events.
+      const prev = lastActivityRef.current
+      lastActivityRef.current = now
+      if (now - prev >= 1000) {
+        checkDeadline()
+      }
+    }
+
     const activityEvents: Array<[string, AddEventListenerOptions?]> = [
       ['mousemove', { passive: true }],
       ['keydown', undefined],
@@ -790,20 +838,11 @@ export default function App() {
     for (const [eventName, options] of activityEvents) {
       window.addEventListener(eventName, markActivity, options)
     }
-    const tick = () => {
-      const deadline = lastActivityRef.current + autoLockMins * 60_000
-      const remainingSecs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
-      setAutoLockRemainingSecs(remainingSecs)
-      if (remainingSecs <= 0 && !autoLockFiredRef.current) {
-        autoLockFiredRef.current = true
-        lockedByTimeoutVaultIdRef.current = activeVaultId
-        void run(api.lockVault())
-      }
-    }
-    tick()
-    const timer = window.setInterval(tick, 1000)
+    document.addEventListener('visibilitychange', checkDeadline)
+    checkDeadline()
     return () => {
-      window.clearInterval(timer)
+      clearTimer()
+      document.removeEventListener('visibilitychange', checkDeadline)
       for (const [eventName, options] of activityEvents) {
         window.removeEventListener(eventName, markActivity, options)
       }
@@ -1133,88 +1172,136 @@ export default function App() {
     inspectorWidth,
     Math.max(MIN_INSPECTOR_WIDTH, viewportWidth - effectiveNavWidth - 460),
   )
-  const autoLockCountdown =
-    snapshot.activeVault.encrypted &&
-    !snapshot.activeVault.locked &&
-    snapshot.settings.autoLockMins > 0 &&
-    autoLockRemainingSecs !== null
-      ? formatAutoLockCountdown(autoLockRemainingSecs)
-      : undefined
+  const openPalette = useCallback(() => setPaletteOpen(true), [])
+  const openQuickConnect = useCallback(() => setQuickConnectOpen(true), [])
+  const openIdentities = useCallback(() => setIdentitiesOpen(true), [])
+  const openLocalTerminal = useCallback(() => {
+    setSettingsOpen(false)
+    terminalOpenSeqRef.current += 1
+    setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'local' })
+    setMainPane('terminal')
+  }, [])
+  const openAiSshTerminal = useCallback((connectionId: string) => {
+    setSettingsOpen(false)
+    terminalOpenSeqRef.current += 1
+    setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'ssh', connectionId })
+    setMainPane('terminal')
+  }, [])
+  const openSerialPorts = useCallback(() => {
+    setSettingsOpen(false)
+    setMainPane('serial-ports')
+  }, [])
+  const openUtilities = useCallback((target?: string) => {
+    setSettingsOpen(false)
+    setUtilitiesTarget(target)
+    setMainPane('utilities')
+  }, [])
+  const openContainers = useCallback(() => {
+    setSettingsOpen(false)
+    setMainPane('containers')
+  }, [])
+  const showConnectionCatalog = useCallback(() => {
+    setSettingsOpen(false)
+    setMainPane('connections')
+  }, [])
+  const openVaultModal = useCallback((kind: VaultModalKind) => setVaultModal(kind), [])
+  const openBulkSshProbe = useCallback((scope: BulkSshProbeScope) => setBulkSshProbeScope(scope), [])
+  const openTour = useCallback(() => {
+    void run(api.tourAction('open'))
+  }, [run])
+  const confirm = useCallback((options: ConfirmOptions) => setConfirmState(options), [])
+  const openInspectorTab = useCallback((tab: InspectorTabId) => {
+    setSettingsOpen(false)
+    setMainPane('connections')
+    setInspectorTab(tab)
+  }, [])
+  const openUpdateModal = useCallback(() => setUpdateModalOpen(true), [])
 
-  const workspace: WorkspaceValue = {
-    snapshot,
-    busy: pending > 0,
-    run,
-    runCaptured,
-    launchConnection,
-    launchDiscovered,
-    notify,
-    openPalette: () => setPaletteOpen(true),
-    openQuickConnect: () => setQuickConnectOpen(true),
-    openConnectionEditor,
-    openIdentities: () => setIdentitiesOpen(true),
-    openSettings,
-    mainPane,
-    openLocalTerminal: () => {
-      setSettingsOpen(false)
-      terminalOpenSeqRef.current += 1
-      setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'local' })
-      setMainPane('terminal')
-    },
-    openAiSshTerminal: connectionId => {
-      setSettingsOpen(false)
-      terminalOpenSeqRef.current += 1
-      setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'ssh', connectionId })
-      setMainPane('terminal')
-    },
-    openSerialPorts: () => {
-      setSettingsOpen(false)
-      setMainPane('serial-ports')
-    },
-    openUtilities: target => {
-      setSettingsOpen(false)
-      setUtilitiesTarget(target)
-      setMainPane('utilities')
-    },
-    openContainers: () => {
-      setSettingsOpen(false)
-      setMainPane('containers')
-    },
-    showConnectionCatalog: () => {
-      setSettingsOpen(false)
-      setMainPane('connections')
-    },
-    openVaultModal: kind => setVaultModal(kind),
-    openBulkSshProbe: scope => setBulkSshProbeScope(scope),
-    openTour: () => {
-      void run(api.tourAction('open'))
-    },
-    confirm: options => setConfirmState(options),
-    inspectorTab,
-    openInspectorTab: tab => {
-      setSettingsOpen(false)
-      setMainPane('connections')
-      setInspectorTab(tab)
-    },
-    updateState,
-    checkingUpdates,
-    checkForUpdates,
-    openUpdateModal: () => setUpdateModalOpen(true),
-    installInfo,
-    externalUpdate,
-    externalUpdateDismissed,
-    upgradingPackageManager,
-    packageManagerUpgradeResult,
-    runPackageManagerUpgrade,
-    restartApp,
-  }
+  const workspace = useMemo<WorkspaceValue>(
+    () => ({
+      snapshot,
+      busy: pending > 0,
+      run,
+      runCaptured,
+      launchConnection,
+      launchDiscovered,
+      notify,
+      openPalette,
+      openQuickConnect,
+      openConnectionEditor,
+      openIdentities,
+      openSettings,
+      mainPane,
+      openLocalTerminal,
+      openAiSshTerminal,
+      openSerialPorts,
+      openUtilities,
+      openContainers,
+      showConnectionCatalog,
+      openVaultModal,
+      openBulkSshProbe,
+      openTour,
+      confirm,
+      inspectorTab,
+      openInspectorTab,
+      updateState,
+      checkingUpdates,
+      checkForUpdates,
+      openUpdateModal,
+      installInfo,
+      externalUpdate,
+      externalUpdateDismissed,
+      upgradingPackageManager,
+      packageManagerUpgradeResult,
+      runPackageManagerUpgrade,
+      restartApp,
+    }),
+    [
+      snapshot,
+      pending,
+      run,
+      runCaptured,
+      launchConnection,
+      launchDiscovered,
+      notify,
+      openPalette,
+      openQuickConnect,
+      openConnectionEditor,
+      openIdentities,
+      openSettings,
+      mainPane,
+      openLocalTerminal,
+      openAiSshTerminal,
+      openSerialPorts,
+      openUtilities,
+      openContainers,
+      showConnectionCatalog,
+      openVaultModal,
+      openBulkSshProbe,
+      openTour,
+      confirm,
+      inspectorTab,
+      openInspectorTab,
+      updateState,
+      checkingUpdates,
+      checkForUpdates,
+      openUpdateModal,
+      installInfo,
+      externalUpdate,
+      externalUpdateDismissed,
+      upgradingPackageManager,
+      packageManagerUpgradeResult,
+      runPackageManagerUpgrade,
+      restartApp,
+    ],
+  )
 
   return (
     <I18nProvider locale={snapshot?.settings?.locale ?? 'en'}>
     <TooltipProvider>
       <WorkspaceContext.Provider value={workspace}>
         <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-          <Header autoLockCountdown={autoLockCountdown} />
+          <Header autoLockLastActivityRef={lastActivityRef} />
           {externalUpdate?.updatedOnDisk && !externalUpdateDismissed ? (
             <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--green-border)] bg-[var(--green-tint)] px-4 py-2 text-[12px]">
               <div className="flex min-w-0 items-center gap-2 text-[var(--tone-green-fg)]">
@@ -1250,31 +1337,39 @@ export default function App() {
               onDoubleClick={() => setNavWidth(DEFAULT_NAV_WIDTH)}
             />
             {settingsOpen ? (
-              <>
+              <Suspense fallback={<PaneLoadingFallback />}>
                 <SettingsView
                   section={settingsSection}
                   onSectionChange={setSettingsSection}
                   onClose={() => setSettingsOpen(false)}
                 />
-              </>
+              </Suspense>
             ) : mainPane === 'terminal' ? (
-              <TerminalView
-                pendingOpenRequest={pendingTerminalOpen}
-                onClearPendingRequest={() => setPendingTerminalOpen(null)}
-                onClose={() => setMainPane('connections')}
-              />
+              <Suspense fallback={<PaneLoadingFallback />}>
+                <TerminalView
+                  pendingOpenRequest={pendingTerminalOpen}
+                  onClearPendingRequest={() => setPendingTerminalOpen(null)}
+                  onClose={() => setMainPane('connections')}
+                />
+              </Suspense>
             ) : mainPane === 'serial-ports' ? (
-              <SerialPortsView />
+              <Suspense fallback={<PaneLoadingFallback />}>
+                <SerialPortsView />
+              </Suspense>
             ) : mainPane === 'utilities' ? (
-              <UtilitiesView
-                initialTarget={utilitiesTarget}
-                onClose={() => {
-                  setUtilitiesTarget(undefined)
-                  setMainPane('connections')
-                }}
-              />
+              <Suspense fallback={<PaneLoadingFallback />}>
+                <UtilitiesView
+                  initialTarget={utilitiesTarget}
+                  onClose={() => {
+                    setUtilitiesTarget(undefined)
+                    setMainPane('connections')
+                  }}
+                />
+              </Suspense>
             ) : mainPane === 'containers' ? (
-              <ContainersView />
+              <Suspense fallback={<PaneLoadingFallback />}>
+                <ContainersView />
+              </Suspense>
             ) : (
               <>
                 <ConnectionTable />
@@ -1302,20 +1397,38 @@ export default function App() {
                   : undefined
             }
           />
-          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
-          <QuickConnectModal open={quickConnectOpen} onClose={() => setQuickConnectOpen(false)} />
-          <ConnectionModal editor={connectionEditor} onClose={() => setConnectionEditor(null)} />
-          <VaultModals modal={vaultModal} onClose={() => setVaultModal(null)} />
-          <ConfirmDialog options={confirmState} onClose={() => setConfirmState(null)} />
-          <IdentitiesModal open={identitiesOpen} onOpenChange={setIdentitiesOpen} />
-          <BulkSshProbeModal scope={bulkSshProbeScope} onClose={() => setBulkSshProbeScope(null)} />
-          <TourModal />
-          <UpdateModal
-            open={updateModalOpen}
-            onOpenChange={setUpdateModalOpen}
-            updateState={updateState}
-            onSkip={handleSkipUpdate}
-          />
+          <Suspense fallback={null}>
+            {paletteOpen ? (
+              <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+            ) : null}
+            {quickConnectOpen ? (
+              <QuickConnectModal open={quickConnectOpen} onClose={() => setQuickConnectOpen(false)} />
+            ) : null}
+            {connectionEditor !== null ? (
+              <ConnectionModal editor={connectionEditor} onClose={() => setConnectionEditor(null)} />
+            ) : null}
+            {vaultModal !== null ? (
+              <VaultModals modal={vaultModal} onClose={() => setVaultModal(null)} />
+            ) : null}
+            {confirmState !== null ? (
+              <ConfirmDialog options={confirmState} onClose={() => setConfirmState(null)} />
+            ) : null}
+            {identitiesOpen ? (
+              <IdentitiesModal open={identitiesOpen} onOpenChange={setIdentitiesOpen} />
+            ) : null}
+            {bulkSshProbeScope !== null ? (
+              <BulkSshProbeModal scope={bulkSshProbeScope} onClose={() => setBulkSshProbeScope(null)} />
+            ) : null}
+            {snapshot.tour.open ? <TourModal /> : null}
+            {updateModalOpen ? (
+              <UpdateModal
+                open={updateModalOpen}
+                onOpenChange={setUpdateModalOpen}
+                updateState={updateState}
+                onSkip={handleSkipUpdate}
+              />
+            ) : null}
+          </Suspense>
           <ToastStack toasts={toasts} onDismiss={dismissToast} onToggleExpand={toggleToastExpand} />
           {unlockingVault ? (
             <div

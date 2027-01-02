@@ -1049,7 +1049,7 @@ function TraceroutePanel({
   useEffect(() => {
     if (!monitor) return
     const timer = window.setInterval(() => {
-      if (!inFlightRef.current) void runTraceroute()
+      if (!document.hidden && !inFlightRef.current) void runTraceroute()
     }, 5000)
     return () => window.clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps

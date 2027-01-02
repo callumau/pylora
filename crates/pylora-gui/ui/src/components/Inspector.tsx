@@ -192,14 +192,17 @@ export default function Inspector({ width }: { width: number }) {
   useEffect(() => {
     if (inspectorTab !== 'logs' || snapshot.activeVault.locked) return
     const refresh = () => {
+      if (document.hidden) return
       void run(api.refreshSessions())
     }
     refresh()
-    const timer = window.setInterval(refresh, 3000)
+    const timer = window.setInterval(refresh, 5000)
     window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
     return () => {
       window.clearInterval(timer)
       window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
     }
   }, [inspectorTab, snapshot.activeVault.locked, run])
 

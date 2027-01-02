@@ -24,7 +24,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { useState } from 'react'
+import { type RefObject, useEffect, useState } from 'react'
 import { api } from '@/lib/api'
 import {
   cn,
@@ -44,7 +44,61 @@ import {
   menuSeparatorClass,
 } from '@/components/ui'
 
-export default function Header({ autoLockCountdown }: { autoLockCountdown?: string }) {
+function formatAutoLockCountdown(remainingSecs: number): string {
+  const totalSecs = Math.max(0, Math.ceil(remainingSecs))
+  const minutes = Math.floor(totalSecs / 60)
+  const seconds = totalSecs % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
+
+/**
+ * Isolated leaf countdown so the 1-second auto-lock label never re-renders
+ * `App`, `Header`, or the workspace tree, and pauses ticks while hidden.
+ */
+function AutoLockCountdown({
+  autoLockMins,
+  lastActivityRef,
+}: {
+  autoLockMins: number
+  lastActivityRef: RefObject<number>
+}) {
+  const computeRemaining = () => {
+    const deadline = lastActivityRef.current + autoLockMins * 60_000
+    return Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+  }
+  const [remainingSecs, setRemainingSecs] = useState<number>(computeRemaining)
+
+  useEffect(() => {
+    const update = () => {
+      if (document.hidden) return
+      setRemainingSecs(computeRemaining())
+    }
+    update()
+    const timer = window.setInterval(update, 1000)
+    document.addEventListener('visibilitychange', update)
+    window.addEventListener('focus', update)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+      window.removeEventListener('focus', update)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLockMins, lastActivityRef])
+
+  const formatted = formatAutoLockCountdown(remainingSecs)
+  return (
+    <>
+      <span className="hidden xl:inline">Unlocked · {formatted}</span>
+      <span className="mono xl:hidden">{formatted}</span>
+    </>
+  )
+}
+
+export default function Header({
+  autoLockLastActivityRef,
+}: {
+  autoLockLastActivityRef?: RefObject<number>
+}) {
   const {
     snapshot,
     run,
@@ -409,11 +463,14 @@ export default function Header({ autoLockCountdown }: { autoLockCountdown?: stri
           <span className={lockTone === 'success' ? 'text-[var(--green)]' : 'text-[var(--amber)]'}>
             {lockIcon}
           </span>
-          {vault.encrypted && !vault.locked && autoLockCountdown ? (
-            <>
-              <span className="hidden xl:inline">Unlocked · {autoLockCountdown}</span>
-              <span className="mono xl:hidden">{autoLockCountdown}</span>
-            </>
+          {vault.encrypted &&
+          !vault.locked &&
+          snapshot.settings.autoLockMins > 0 &&
+          autoLockLastActivityRef ? (
+            <AutoLockCountdown
+              autoLockMins={snapshot.settings.autoLockMins}
+              lastActivityRef={autoLockLastActivityRef}
+            />
           ) : (
             <>
               <span className="hidden xl:inline">{lockLabel}</span>

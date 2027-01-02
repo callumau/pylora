@@ -160,6 +160,15 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
   const [draggedFolderId, setDraggedFolderId] = useState<string | null>(null)
   const [dropIntent, setDropIntent] = useState<DropIntent | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const searchDebounceRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (document.activeElement !== inputRef.current) {
@@ -176,7 +185,18 @@ export default function Navigator({ width, focusSignal }: { width: number; focus
 
   const updateSearch = (value: string) => {
     setQuery(value)
-    void run(api.setSearch(value))
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current)
+      searchDebounceRef.current = null
+    }
+    if (value === '') {
+      void run(api.setSearch(''))
+      return
+    }
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null
+      void run(api.setSearch(value))
+    }, 140)
   }
 
   const clearDrag = () => {
