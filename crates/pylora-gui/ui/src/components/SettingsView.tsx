@@ -2033,7 +2033,7 @@ export default function SettingsView({
                           Pylora’s guarded PTY.
                         </p>
                       </div>
-                      <Badge tone="accent">
+                      <Badge tone="accent" className="shrink-0 whitespace-nowrap">
                         {aiBundle.providers.filter(p => p.installed).length} detected
                       </Badge>
                     </div>
@@ -2153,7 +2153,12 @@ export default function SettingsView({
                           custom deny list.
                         </p>
                       </div>
-                      <Button variant="secondary" size="xs" onClick={() => onSectionChange('mcp')}>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        className="shrink-0 whitespace-nowrap"
+                        onClick={() => onSectionChange('mcp')}
+                      >
                         Edit Guardrails
                       </Button>
                     </div>

@@ -139,7 +139,8 @@ struct CleanContextBuffer {
 impl CleanContextBuffer {
     fn new(cols: u16, rows: u16) -> Self {
         Self {
-            cleaner: VtCleaner::with_size(usize::from(cols.max(80)), usize::from(rows.max(24))),
+            cleaner: VtCleaner::with_size(usize::from(cols.max(80)), usize::from(rows.max(24)))
+                .with_streaming(true),
             lines: VecDeque::new(),
             total_bytes: 0,
             last_prompt_line: String::new(),
@@ -158,6 +159,9 @@ impl CleanContextBuffer {
         self.cleaner.release_line_refs();
         for line in new_lines {
             let line_len = line.len() + 1;
+            if block_config_prompts {
+                self.update_sticky_config_mode(&line);
+            }
             if self.capture_active && self.capture_buf.len() < MAX_CAPTURE_BYTES {
                 if !self.capture_buf.is_empty() {
                     self.capture_buf.push('\n');
@@ -176,13 +180,30 @@ impl CleanContextBuffer {
         }
         let current = self.cleaner.current_line();
         if !current.trim().is_empty() {
-            self.last_prompt_line = current;
+            self.last_prompt_line = current.clone();
+            if block_config_prompts {
+                self.update_sticky_config_mode(&current);
+            }
         }
-        self.in_config_mode =
-            block_config_prompts && SshCommandGuard::is_config_mode_prompt(&self.last_prompt_line);
+        if !block_config_prompts {
+            self.in_config_mode = false;
+        }
         self.output_seq = self.output_seq.wrapping_add(1);
         self.last_output_at = Instant::now();
         self.in_config_mode != prev_config_mode
+    }
+
+    fn update_sticky_config_mode(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if SshCommandGuard::is_config_mode_prompt(trimmed) {
+            self.in_config_mode = true;
+        } else if self.in_config_mode && SshCommandGuard::is_operational_non_config_prompt(trimmed)
+        {
+            self.in_config_mode = false;
+        }
     }
 
     fn snapshot_context(&self) -> String {
@@ -486,13 +507,23 @@ impl InteractiveTerminalManager {
             .map_err(|error| format!("cannot spawn '{}': {error}", request.spec.program))?;
         drop(slave);
 
-        let killer = child.clone_killer();
-        let mut reader = master
-            .try_clone_reader()
-            .map_err(|error| format!("cannot clone PTY reader: {error}"))?;
-        let writer = master
-            .take_writer()
-            .map_err(|error| format!("cannot take PTY writer: {error}"))?;
+        let mut killer = child.clone_killer();
+        let mut reader = match master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = killer.kill();
+                let _ = child.wait();
+                return Err(format!("cannot clone PTY reader: {error}"));
+            }
+        };
+        let writer = match master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = killer.kill();
+                let _ = child.wait();
+                return Err(format!("cannot take PTY writer: {error}"));
+            }
+        };
 
         let session_id = Uuid::new_v4().to_string();
         let started_at = Instant::now();
@@ -1037,8 +1068,18 @@ mod tests {
         let flipped = buf.ingest(b"core-sw-01(config-if)# ", true);
         assert!(flipped);
         assert!(buf.in_config_mode);
+        // Pager output must NOT disarm config mode.
+        let pager_flipped = buf.ingest(b"\r\n--More-- ", true);
+        assert!(!pager_flipped);
+        assert!(buf.in_config_mode);
         let flipped_back = buf.ingest(b"\r\ncore-sw-01# ", true);
         assert!(flipped_back);
+        assert!(!buf.in_config_mode);
+
+        // Junos `[edit]\r\nuser@router# ` stays latched until `user@router> `.
+        assert!(buf.ingest(b"\r\n[edit]\r\nuser@router# ", true));
+        assert!(buf.in_config_mode);
+        assert!(buf.ingest(b"\r\nuser@router> ", true));
         assert!(!buf.in_config_mode);
     }
 

@@ -33,6 +33,7 @@ use crate::guard::{SshCommandGuard, SshMode};
 use crate::settings::{McpSettings, mcp_settings_path};
 
 const FILE_NAME: &str = "ai-terminal-settings.json";
+const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 const MAX_AI_STDOUT_BYTES: u64 = 512 * 1024;
 const MAX_AI_STDERR_BYTES: u64 = 32 * 1024;
 const MAX_CONTEXT_BYTES: usize = 16 * 1024;
@@ -324,11 +325,24 @@ impl AiTerminalSettings {
                 path.display()
             ));
         }
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
+        let mut buf = Vec::new();
+        Read::take(file, MAX_SETTINGS_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if buf.len() as u64 > MAX_SETTINGS_BYTES {
+            return Err(format!(
+                "{}: settings file exceeds {} bytes",
+                path.display(),
+                MAX_SETTINGS_BYTES
+            ));
+        }
+        let contents =
+            String::from_utf8(buf).map_err(|error| format!("{}: {error}", path.display()))?;
         let mut settings: Self = serde_json::from_str(&contents)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         settings.sanitize();
@@ -372,6 +386,10 @@ impl AiTerminalSettings {
                 .map_err(|error| format!("{}: {error}", temp_path.display()))?;
             drop(file);
             reject_symlink(path)?;
+            #[cfg(windows)]
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
             std::fs::rename(&temp_path, path)
                 .map_err(|error| format!("{}: {error}", path.display()))
         })();
@@ -486,10 +504,10 @@ pub fn classify_ai_command(
         };
     }
 
-    // Reject control characters / multi-line injection attempts from auto-running.
+    // Reject control characters (including DEL 0x7f) / multi-line injection attempts.
     if trimmed
         .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0x00 || (b < 0x20 && b != b'\t'))
+        .any(|b| b == b'\r' || b == b'\n' || b == 0x00 || b == 0x7f || (b < 0x20 && b != b'\t'))
     {
         return CommandClassification {
             verdict: CommandGuardVerdict::NeedsApproval,
@@ -723,8 +741,11 @@ pub fn build_provider_invocation(
                 "--no-tools".to_owned(),
                 "--no-extensions".to_owned(),
                 "--no-skills".to_owned(),
+                "--no-prompt-templates".to_owned(),
+                "--no-themes".to_owned(),
                 "--no-context-files".to_owned(),
                 "--no-mcp".to_owned(),
+                "--no-approve".to_owned(),
                 "--system-prompt".to_owned(),
                 system_prompt.to_owned(),
             ];
@@ -758,12 +779,11 @@ pub fn build_provider_invocation(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            args.push("--".to_owned());
-            args.push(user_prompt.to_owned());
+            // Pass the redacted user prompt over stdin instead of argv.
             Ok(ProviderInvocation {
                 program,
                 args,
-                stdin_payload: None,
+                stdin_payload: Some(user_prompt.to_owned()),
             })
         }
         AiProviderKind::Codex => {
@@ -778,11 +798,11 @@ pub fn build_provider_invocation(
                 args.push(model);
             }
             args.push("--".to_owned());
-            args.push(combined_prompt);
+            args.push("-".to_owned());
             Ok(ProviderInvocation {
                 program,
                 args,
-                stdin_payload: None,
+                stdin_payload: Some(combined_prompt),
             })
         }
         AiProviderKind::Gemini => {
@@ -871,7 +891,8 @@ pub fn build_redacted_user_prompt(
 ) -> String {
     let mut redactor = SecretRedactor::new();
     let mut sections = Vec::new();
-    sections.push(format!("Operator request:\n{}", user_prompt.trim()));
+    let redacted_request = redactor.redact_str(user_prompt.trim());
+    sections.push(format!("Operator request:\n{redacted_request}"));
 
     if let Some(context) = clean_terminal_context {
         let trimmed = truncate_tail_lines(context, MAX_CONTEXT_LINES, MAX_CONTEXT_BYTES);
@@ -1085,11 +1106,15 @@ pub fn run_provider_invocation(
         }
     })?;
 
-    if let Some(payload) = &invocation.stdin_payload
+    if let Some(payload) = invocation.stdin_payload.clone()
         && let Some(mut stdin) = child.stdin.take()
     {
-        let _ = stdin.write_all(payload.as_bytes());
-        let _ = stdin.flush();
+        // Write stdin on a background thread so a full pipe buffer cannot
+        // deadlock before the cancel/timeout loop starts.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.flush();
+        });
     }
 
     let stdout_rx = child.stdout.take().map(|mut pipe| {

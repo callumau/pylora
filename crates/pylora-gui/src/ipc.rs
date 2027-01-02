@@ -3434,24 +3434,30 @@ pub fn terminal_update_session_policy(
     device_profile: pylora_mcp::DeviceProfile,
     persist_for_host: Option<bool>,
 ) -> Result<pylora_mcp::TerminalSessionInfo, String> {
-    let info = terminals
-        .0
-        .update_session_policy(&session_id, policy, device_profile)?;
-    if persist_for_host.unwrap_or(false)
-        && let Some(conn_id_str) = &info.connection_id
-        && let Ok(conn_id) = Uuid::parse_str(conn_id_str)
-    {
-        let mut settings = pylora_mcp::load_ai_terminal_settings().unwrap_or_default();
-        settings.per_host_overrides.insert(
-            conn_id,
-            pylora_mcp::HostAiTerminalOverride {
-                policy: Some(policy),
-                device_profile,
-            },
-        );
-        pylora_mcp::save_ai_terminal_settings(&settings)?;
+    if persist_for_host.unwrap_or(false) {
+        let current = terminals
+            .0
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            .ok_or_else(|| format!("terminal session '{session_id}' not found"))?;
+        if let Some(conn_id_str) = &current.connection_id
+            && let Ok(conn_id) = Uuid::parse_str(conn_id_str)
+        {
+            let mut settings = pylora_mcp::load_ai_terminal_settings().unwrap_or_default();
+            settings.per_host_overrides.insert(
+                conn_id,
+                pylora_mcp::HostAiTerminalOverride {
+                    policy: Some(policy),
+                    device_profile,
+                },
+            );
+            pylora_mcp::save_ai_terminal_settings(&settings)?;
+        }
     }
-    Ok(info)
+    terminals
+        .0
+        .update_session_policy(&session_id, policy, device_profile)
 }
 
 /// Submit a prompt to the AI terminal assistant for a live session.

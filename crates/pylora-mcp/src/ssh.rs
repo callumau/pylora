@@ -1073,7 +1073,26 @@ fn update_last_prompt_line(state: &Arc<(Mutex<SessionStateBuffer>, Condvar)>, li
     }
     let (lock, _) = &**state;
     if let Ok(mut guard) = lock.lock() {
-        guard.last_prompt_line = trimmed.to_owned();
+        apply_sticky_prompt_line(&mut guard.last_prompt_line, trimmed);
+    }
+}
+
+fn apply_sticky_prompt_line(current: &mut String, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    // Once a config-mode prompt has been observed, keep it latched until a
+    // clearly operational non-config prompt arrives (prevents `--More--`
+    // pagers or Junos `[edit]\nuser@router#` lines from disarming the guard).
+    if SshCommandGuard::is_config_mode_prompt(current) {
+        if SshCommandGuard::is_config_mode_prompt(trimmed)
+            || SshCommandGuard::is_operational_non_config_prompt(trimmed)
+        {
+            *current = trimmed.to_owned();
+        }
+    } else {
+        *current = trimmed.to_owned();
     }
 }
 
@@ -1083,8 +1102,11 @@ fn push_output(state: &Arc<(Mutex<SessionStateBuffer>, Condvar)>, text: &str) {
     }
     let (lock, condvar) = &**state;
     if let Ok(mut guard) = lock.lock() {
-        if let Some(last_line) = text.lines().rev().find(|line| !line.trim().is_empty()) {
-            guard.last_prompt_line = last_line.trim().to_owned();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                apply_sticky_prompt_line(&mut guard.last_prompt_line, trimmed);
+            }
         }
         guard.pending.push_str(text);
         if guard.pending.len() > guard.cap {
@@ -1294,5 +1316,25 @@ mod tests {
             "expected PolicyDenied, got {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sticky_config_mode_prompt_survives_pagers_and_junos_edit_prompt() {
+        let mut prompt = String::new();
+        apply_sticky_prompt_line(&mut prompt, "Switch(config)#");
+        assert!(SshCommandGuard::is_config_mode_prompt(&prompt));
+        // Pager or command output must NOT disarm config mode.
+        apply_sticky_prompt_line(&mut prompt, "--More--");
+        assert!(SshCommandGuard::is_config_mode_prompt(&prompt));
+        // Operational prompt disarms config mode.
+        apply_sticky_prompt_line(&mut prompt, "Switch#");
+        assert!(!SshCommandGuard::is_config_mode_prompt(&prompt));
+
+        // Junos `[edit]` followed by `user@router#` stays latched until `user@router>`.
+        apply_sticky_prompt_line(&mut prompt, "[edit]");
+        apply_sticky_prompt_line(&mut prompt, "user@router#");
+        assert!(SshCommandGuard::is_config_mode_prompt(&prompt));
+        apply_sticky_prompt_line(&mut prompt, "user@router>");
+        assert!(!SshCommandGuard::is_config_mode_prompt(&prompt));
     }
 }

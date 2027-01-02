@@ -274,7 +274,7 @@ export default function Inspector({ width }: { width: number }) {
                       type="button"
                       aria-label="Launch options"
                       title="Launch options (AI-Assisted Terminal, New Session, SFTP)"
-                      className="focus-ring inline-flex h-[26px] items-center justify-center rounded-r border border-[var(--accent-border)] bg-[var(--accent)] px-1.5 text-[var(--accent-fg)] transition-opacity hover:opacity-90"
+                      className="focus-ring inline-flex h-7 items-center justify-center rounded-r border border-[var(--accent-border)] bg-[var(--accent)] px-1.5 text-[var(--accent-fg)] transition-opacity hover:opacity-90"
                     >
                       <ChevronDown size={12} />
                     </button>

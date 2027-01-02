@@ -1164,6 +1164,10 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<(), V
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
     if let Err(error) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
         return Err(io_error(path, error));

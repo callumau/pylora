@@ -243,7 +243,9 @@ impl McpServer {
         let catalog = self.load_catalog()?;
         let mut folders = Vec::with_capacity(catalog.folders.len());
         for folder in &catalog.folders {
-            if self.policy().has_scope_allowlist() && !self.folder_in_scope(folder) {
+            let folder_directly_in_scope =
+                !self.policy().has_scope_allowlist() || self.folder_in_scope(folder);
+            if !folder_directly_in_scope {
                 let has_scoped_connection = catalog.connections.iter().any(|connection| {
                     connection.folder_id == Some(folder.id)
                         && self
@@ -258,10 +260,20 @@ impl McpServer {
             let connection_count = catalog
                 .connections
                 .iter()
-                .filter(|connection| connection.folder_id == Some(folder.id))
+                .filter(|connection| {
+                    connection.folder_id == Some(folder.id)
+                        && (!self.policy().has_scope_allowlist()
+                            || self
+                                .policy()
+                                .check_connection_scope(connection, Some(folder.name.as_str()))
+                                .is_ok())
+                })
                 .count();
             let mut value = serde_json::to_value(folder)?;
             if let Some(object) = value.as_object_mut() {
+                if !folder_directly_in_scope {
+                    object.remove("defaults");
+                }
                 object.insert(
                     "path".to_owned(),
                     json!(folder_path(&catalog.folders, folder.id)),

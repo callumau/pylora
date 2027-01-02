@@ -516,10 +516,29 @@ fn match_authorization(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Network device config secrets: `enable secret ...`, `password 7 ...`, and
-/// `pre-shared-key ...` consume the rest of the line.
+/// Network device config secrets (Cisco IOS/NX-OS, Arista EOS, Huawei VRP,
+/// SNMP communities, and IPSec pre-shared keys) consume the rest of the line.
 fn match_network_secret(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    for keyword in ["enable secret ", "password 7 ", "pre-shared-key "] {
+    for keyword in [
+        "enable secret ",
+        "enable password ",
+        "password 0 ",
+        "password 5 ",
+        "password 7 ",
+        "password 8 ",
+        "password 9 ",
+        "password cipher ",
+        "password irreversible-cipher ",
+        "password simple ",
+        "secret 0 ",
+        "secret 5 ",
+        "secret 8 ",
+        "secret 9 ",
+        "snmp-server community ",
+        "snmp-agent community read ",
+        "snmp-agent community write ",
+        "pre-shared-key ",
+    ] {
         if starts_with_ignore_case(bytes, start, keyword) {
             return rest_of_line(bytes, start + keyword.len());
         }
@@ -1170,5 +1189,19 @@ mod tests {
                 assert!(!text.contains(middle), "JWT body leaked: {text}");
             }
         }
+    }
+
+    #[test]
+    fn redacts_cisco_and_huawei_device_config_secrets() {
+        let mut redactor = SecretRedactor::new();
+        let sample = concat!(
+            "username admin privilege 15 password 0 SuperSecret123\n",
+            "snmp-server community CorpPrivateRW RW\n",
+            "local-user ops password irreversible-cipher $1c$abcdef123456\n",
+        );
+        let cleaned = redactor.redact_str(sample);
+        assert!(!cleaned.contains("SuperSecret123"), "{cleaned}");
+        assert!(!cleaned.contains("CorpPrivateRW"), "{cleaned}");
+        assert!(!cleaned.contains("$1c$abcdef123456"), "{cleaned}");
     }
 }

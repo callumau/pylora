@@ -779,8 +779,8 @@ export default function ConnectionTable() {
                   />
                 </th>
                 <th className="col-name w-[20%] pl-2 pr-3 font-semibold">Name</th>
-                <th className="col-protocol w-[68px] px-3 font-semibold">Protocol</th>
-                <th className="col-host w-[27%] px-3 font-semibold">Host</th>
+                <th className="col-protocol w-[82px] px-3 font-semibold">Protocol</th>
+                <th className="col-host w-[25%] px-3 font-semibold">Host</th>
                 <th className="col-user w-[12%] px-3 font-semibold">User / Override</th>
                 <th className="col-tags w-[14%] px-3 font-semibold">Tags</th>
                 <th className="w-[152px] pr-4 text-right font-semibold">Actions</th>
@@ -943,7 +943,7 @@ export default function ConnectionTable() {
                                       aria-label={`Launch options for ${connection.name}`}
                                       title="Launch options (AI-Assisted Terminal, New Session, SFTP)"
                                       onClick={event => event.stopPropagation()}
-                                      className="focus-ring inline-flex h-[26px] items-center justify-center rounded-r border border-[var(--border-color)] bg-[var(--bg-surface)] px-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                      className="focus-ring inline-flex h-7 items-center justify-center rounded-r border border-[var(--border-color)] bg-[var(--bg-surface)] px-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                                     >
                                       <ChevronDown size={12} />
                                     </button>

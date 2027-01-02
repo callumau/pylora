@@ -280,8 +280,11 @@ export default function App() {
     'connections' | 'terminal' | 'serial-ports' | 'utilities' | 'containers'
   >('connections')
   const [pendingTerminalOpen, setPendingTerminalOpen] = useState<
-    { kind: 'local' } | { kind: 'ssh'; connectionId: string } | null
+    | { id: number; kind: 'local' }
+    | { id: number; kind: 'ssh'; connectionId: string }
+    | null
   >(null)
+  const terminalOpenSeqRef = useRef(0)
   const [utilitiesTarget, setUtilitiesTarget] = useState<string | undefined>(undefined)
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('details')
   const [focusSearchSignal, setFocusSearchSignal] = useState(0)
@@ -1154,12 +1157,14 @@ export default function App() {
     mainPane,
     openLocalTerminal: () => {
       setSettingsOpen(false)
-      setPendingTerminalOpen({ kind: 'local' })
+      terminalOpenSeqRef.current += 1
+      setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'local' })
       setMainPane('terminal')
     },
     openAiSshTerminal: connectionId => {
       setSettingsOpen(false)
-      setPendingTerminalOpen({ kind: 'ssh', connectionId })
+      terminalOpenSeqRef.current += 1
+      setPendingTerminalOpen({ id: terminalOpenSeqRef.current, kind: 'ssh', connectionId })
       setMainPane('terminal')
     },
     openSerialPorts: () => {

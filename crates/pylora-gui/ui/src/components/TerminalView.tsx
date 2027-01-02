@@ -304,7 +304,10 @@ export default function TerminalView({
   onClearPendingRequest,
   onClose,
 }: {
-  pendingOpenRequest: { kind: 'local' } | { kind: 'ssh'; connectionId: string } | null
+  pendingOpenRequest:
+    | { id: number; kind: 'local' }
+    | { id: number; kind: 'ssh'; connectionId: string }
+    | null
   onClearPendingRequest: () => void
   onClose: () => void
 }) {
@@ -318,10 +321,12 @@ export default function TerminalView({
   const [includeContext, setIncludeContext] = useState(true)
   const [opening, setOpening] = useState(false)
   const [savingHostPolicy, setSavingHostPolicy] = useState(false)
+  const [listenerReady, setListenerReady] = useState(false)
 
   const writersRef = useRef(new Map<string, (chunk: string) => void>())
   const focusersRef = useRef(new Map<string, () => void>())
   const pendingOutputRef = useRef(new Map<string, string[]>())
+  const handledRequestIdRef = useRef<number>(0)
   const feedEndRef = useRef<HTMLDivElement>(null)
 
   const registerWriter = useCallback(
@@ -499,11 +504,16 @@ export default function TerminalView({
     }
 
     void subscribeTerminalEvents(handleEvent).then(dispose => {
-      if (cancelled) dispose()
-      else unlisten = dispose
+      if (cancelled) {
+        dispose()
+      } else {
+        unlisten = dispose
+        setListenerReady(true)
+      }
     })
     return () => {
       cancelled = true
+      setListenerReady(false)
       unlisten?.()
     }
   }, [])
@@ -538,15 +548,19 @@ export default function TerminalView({
   )
 
   // Handle pending open requests coming from Navigator, ConnectionTable, or Inspector.
+  // Waits for the event subscription (`listenerReady`) and deduplicates by monotonic
+  // request `id` so the initial PTY banner is never dropped and React StrictMode never opens two tabs.
   useEffect(() => {
-    if (!pendingOpenRequest) return
+    if (!pendingOpenRequest || !listenerReady) return
+    if (handledRequestIdRef.current === pendingOpenRequest.id) return
+    handledRequestIdRef.current = pendingOpenRequest.id
     onClearPendingRequest()
     if (pendingOpenRequest.kind === 'local') {
       void openLocalTab()
     } else {
       void openSshTab(pendingOpenRequest.connectionId)
     }
-  }, [pendingOpenRequest, onClearPendingRequest, openLocalTab, openSshTab])
+  }, [pendingOpenRequest, listenerReady, onClearPendingRequest, openLocalTab, openSshTab])
 
   // Keyboard shortcut: Ctrl+Shift+A toggles AI sidebar.
   useEffect(() => {
@@ -739,7 +753,7 @@ export default function TerminalView({
       <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-[var(--border-color)] bg-[var(--bg-panel)] px-2">
         <Button variant="ghost" size="xs" onClick={onClose} title="Back to connections">
           <ArrowLeft size={13} />
-          Catalog
+          Catalogue
         </Button>
 
         <div className="h-4 w-px bg-[var(--border-color)]" />
@@ -887,7 +901,7 @@ export default function TerminalView({
                     options={DEVICE_PROFILE_OPTIONS}
                   />
                 </div>
-                <div className="w-[186px]">
+                <div className="w-[214px] shrink-0">
                   <Select
                     ariaLabel="AI command execution policy"
                     value={activeSession.policy}
@@ -1052,18 +1066,21 @@ export default function TerminalView({
                         {item.summary}
                       </p>
                       {item.cards.map(card => {
+                        const edited = card.draftCommand.trim() !== card.command.trim()
                         const verdictTone =
-                          card.verdict === 'read-only'
-                            ? 'green'
-                            : card.verdict === 'blocked-by-deny-list'
-                              ? 'red'
-                              : 'amber'
+                          card.verdict === 'blocked-by-deny-list'
+                            ? 'red'
+                            : edited || card.verdict === 'needs-approval'
+                              ? 'amber'
+                              : 'green'
                         const verdictLabel =
-                          card.verdict === 'read-only'
-                            ? 'Read-Only'
-                            : card.verdict === 'blocked-by-deny-list'
-                              ? 'Blocked by Deny List'
-                              : 'Approval Required'
+                          card.verdict === 'blocked-by-deny-list'
+                            ? 'Blocked by Deny List'
+                            : edited
+                              ? 'Edited by Operator'
+                              : card.verdict === 'read-only'
+                                ? 'Read-Only'
+                                : 'Approval Required'
                         const done = card.status === 'executed' || card.status === 'skipped'
                         return (
                           <div
