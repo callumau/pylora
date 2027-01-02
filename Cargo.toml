@@ -42,3 +42,8 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 sha3 = { version = "0.12", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "3", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["alloc", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

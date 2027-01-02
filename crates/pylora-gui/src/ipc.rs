@@ -922,12 +922,173 @@ fn full_folder_tree_dtos(folders: &[FolderEntry]) -> Vec<FolderDto> {
     nodes
 }
 
+/// Cheap mtime/size fingerprint of an inactive vault's metadata and entity
+/// directories so cached folder trees, counts, and ML-DSA signature status
+/// invalidate automatically whenever files change on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InactiveVaultStamp {
+    pinned_signer: Option<String>,
+    manifest: Option<(u64, u128)>,
+    signature: Option<(u64, u128)>,
+    keyring: Option<(u64, u128)>,
+    folders_dir: Option<u128>,
+    connections_dir: Option<u128>,
+}
+
+#[derive(Debug, Clone)]
+struct InactiveVaultCachedMeta {
+    stamp: InactiveVaultStamp,
+    folders: Vec<FolderDto>,
+    structure_counts: (usize, usize),
+    signature_status: String,
+    signer_id: Option<String>,
+    recipient_count: usize,
+}
+
+fn path_mtime_nanos(path: &Path) -> Option<u128> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|dur| dur.as_nanos())
+}
+
+fn file_size_mtime(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|dur| dur.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn inactive_vault_stamp(root: &Path, pinned_signer: Option<&str>) -> InactiveVaultStamp {
+    InactiveVaultStamp {
+        pinned_signer: pinned_signer.map(str::to_owned),
+        manifest: file_size_mtime(&root.join("vault.json")),
+        signature: file_size_mtime(&root.join("vault.manifest.sig")),
+        keyring: file_size_mtime(&root.join("vault.key.json")),
+        folders_dir: path_mtime_nanos(&root.join("folders")),
+        connections_dir: path_mtime_nanos(&root.join("connections")),
+    }
+}
+
+/// Load (or retrieve from mtime-stamped cache) an inactive vault's folder tree,
+/// entity counts, and verified signature metadata with at most ONE
+/// `VaultRepository::open` per on-disk change instead of three per snapshot.
+fn inactive_vault_cached_meta(
+    root: &Path,
+    encrypted: bool,
+    pinned: Option<&str>,
+) -> InactiveVaultCachedMeta {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CACHED_VAULTS: usize = 64;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, InactiveVaultCachedMeta>>> = OnceLock::new();
+
+    let stamp = inactive_vault_stamp(root, pinned);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(root)
+        && entry.stamp == stamp
+    {
+        return entry.clone();
+    }
+
+    let computed = match VaultRepository::open(root) {
+        Ok(repository) => {
+            let folders = if encrypted || repository.manifest().encrypted {
+                Vec::new()
+            } else {
+                repository
+                    .load_all(None)
+                    .map(|catalog| full_folder_tree_dtos(&catalog.folders))
+                    .unwrap_or_default()
+            };
+            let structure_counts = if encrypted || repository.manifest().encrypted {
+                repository
+                    .list_entity_ids()
+                    .map_or((0, 0), |(f, c)| (f.len(), c.len()))
+            } else {
+                (0, 0)
+            };
+            let (signature_status, signer_id, recipient_count) = match repository
+                .verify_manifest_signature_with_pin(pinned)
+            {
+                Ok(pylora_vault::ManifestSignatureStatus::Unsigned) => {
+                    let recipients = repository_recipient_count(&repository);
+                    ("unsigned".to_owned(), None, recipients)
+                }
+                Ok(pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }) => {
+                    let recipients = repository_recipient_count(&repository);
+                    ("verified".to_owned(), Some(signer_id), recipients)
+                }
+                Ok(pylora_vault::ManifestSignatureStatus::VerifiedUnpinned {
+                    signer_id, ..
+                }) => {
+                    let recipients = repository_recipient_count(&repository);
+                    ("unpinned".to_owned(), Some(signer_id), recipients)
+                }
+                Err(_) => ("invalid".to_owned(), None, 0),
+            };
+            InactiveVaultCachedMeta {
+                stamp,
+                folders,
+                structure_counts,
+                signature_status,
+                signer_id,
+                recipient_count,
+            }
+        }
+        Err(pylora_vault::VaultError::InvalidManifestSignature(_)) => InactiveVaultCachedMeta {
+            stamp,
+            folders: Vec::new(),
+            structure_counts: (0, 0),
+            signature_status: "invalid".to_owned(),
+            signer_id: None,
+            recipient_count: 0,
+        },
+        Err(_) => InactiveVaultCachedMeta {
+            stamp,
+            folders: Vec::new(),
+            structure_counts: (0, 0),
+            signature_status: "unsigned".to_owned(),
+            signer_id: None,
+            recipient_count: 0,
+        },
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_VAULTS {
+            guard.clear();
+        }
+        guard.insert(root.to_path_buf(), computed.clone());
+    }
+    computed
+}
+
+fn repository_recipient_count(repository: &VaultRepository) -> usize {
+    repository
+        .keyring()
+        .map(|keyring| {
+            keyring
+                .recipient_wraps
+                .iter()
+                .map(|wrapped| wrapped.recipient_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        })
+        .unwrap_or(0)
+}
+
 /// Full folder tree for every known vault, for the folder picker.
 ///
 /// The active vault reuses the in-memory folders; inactive plaintext vaults
-/// are opened read-only (`load_all(None)` — there is no `list_folders`) with
-/// any failure falling back to an empty tree, and inactive encrypted vaults
-/// are reported locked with no folders.
+/// read from the mtime-stamped cache so every UI snapshot does not re-parse
+/// inactive vaults from disk, and inactive encrypted vaults report locked.
 fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
     state
         .vaults
@@ -943,11 +1104,13 @@ fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
             } else if vault.encrypted {
                 (true, true, Vec::new())
             } else {
-                let folders = VaultRepository::open(&vault.root)
-                    .and_then(|repository| repository.load_all(None))
-                    .map(|catalog| full_folder_tree_dtos(&catalog.folders))
-                    .unwrap_or_default();
-                (false, false, folders)
+                let pinned = state
+                    .vault_registry
+                    .as_ref()
+                    .and_then(|registry| registry.pin_for(&vault.root))
+                    .and_then(|pin| pin.pinned_manifest_signer.as_deref());
+                let cached = inactive_vault_cached_meta(&vault.root, false, pinned);
+                (false, false, cached.folders)
             };
             VaultFolderTreeDto {
                 vault_name: vault.name.clone(),
@@ -969,12 +1132,19 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
             .iter()
             .map(|vault| {
                 let row_active = vault.root == state.vault_root;
-                let (manifest_signature_status, manifest_signer_id, recipient_count) = if row_active
-                {
+                let (
+                    manifest_signature_status,
+                    manifest_signer_id,
+                    recipient_count,
+                    inactive_folders,
+                    inactive_connections,
+                ) = if row_active {
                     (
                         state.manifest_signature_status.clone(),
                         state.manifest_signer_id.clone(),
                         state.recipient_count,
+                        0,
+                        0,
                     )
                 } else {
                     let pinned = state
@@ -982,12 +1152,14 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
                         .as_ref()
                         .and_then(|registry| registry.pin_for(&vault.root))
                         .and_then(|pin| pin.pinned_manifest_signer.as_deref());
-                    vault_signature_metadata(&vault.root, pinned)
-                };
-                let (inactive_folders, inactive_connections) = if !row_active && vault.encrypted {
-                    vault_structure_counts(&vault.root)
-                } else {
-                    (0, 0)
+                    let cached = inactive_vault_cached_meta(&vault.root, vault.encrypted, pinned);
+                    (
+                        cached.signature_status,
+                        cached.signer_id,
+                        cached.recipient_count,
+                        cached.structure_counts.0,
+                        cached.structure_counts.1,
+                    )
                 };
                 VaultDto {
                     id: vault.id.to_string(),
@@ -4102,51 +4274,6 @@ fn persist_settings_patch(state: &mut AppState, message: String) {
 }
 
 /// Structure-only folder/connection counts from a locked or inactive encrypted vault.
-fn vault_structure_counts(root: &Path) -> (usize, usize) {
-    VaultRepository::open(root)
-        .ok()
-        .and_then(|repository| repository.list_entity_ids().ok())
-        .map_or((0, 0), |(folders, connections)| {
-            (folders.len(), connections.len())
-        })
-}
-
-/// Signature/recipient metadata for one vault row in the navigator.
-fn vault_signature_metadata(root: &Path, pinned: Option<&str>) -> (String, Option<String>, usize) {
-    match VaultRepository::open(root) {
-        Ok(repository) => {
-            let (status, signer) = match repository.verify_manifest_signature_with_pin(pinned) {
-                Ok(pylora_vault::ManifestSignatureStatus::Unsigned) => {
-                    ("unsigned".to_owned(), None)
-                }
-                Ok(pylora_vault::ManifestSignatureStatus::Verified { signer_id, .. }) => {
-                    ("verified".to_owned(), Some(signer_id))
-                }
-                Ok(pylora_vault::ManifestSignatureStatus::VerifiedUnpinned {
-                    signer_id, ..
-                }) => ("unpinned".to_owned(), Some(signer_id)),
-                Err(_) => return ("invalid".to_owned(), None, 0),
-            };
-            let recipients = repository
-                .keyring()
-                .map(|keyring| {
-                    keyring
-                        .recipient_wraps
-                        .iter()
-                        .map(|wrapped| wrapped.recipient_id.as_str())
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                })
-                .unwrap_or(0);
-            (status, signer, recipients)
-        }
-        Err(pylora_vault::VaultError::InvalidManifestSignature(_)) => {
-            ("invalid".to_owned(), None, 0)
-        }
-        Err(_) => ("unsigned".to_owned(), None, 0),
-    }
-}
-
 fn parse_serial_parity(raw: &str) -> Result<SerialParity, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "none" => Ok(SerialParity::None),

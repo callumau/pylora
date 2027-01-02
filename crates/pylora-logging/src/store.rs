@@ -751,6 +751,8 @@ impl SessionLogStore {
             truncated: false,
             started_at_unix,
             started: Instant::now(),
+            last_flush: None,
+            unflushed_bytes: 0,
         })
     }
 
@@ -1014,6 +1016,11 @@ pub struct SessionLogWriter {
     /// Wall-clock start time, recorded in `meta.json`.
     started_at_unix: u64,
     started: Instant,
+    /// Last sink flush time; `None` ensures the first chunk flushes immediately
+    /// for live tailing while sustained bursts coalesce syscalls.
+    last_flush: Option<Instant>,
+    /// Bytes written since the last flush.
+    unflushed_bytes: usize,
 }
 
 impl SessionLogWriter {
@@ -1142,7 +1149,18 @@ impl SessionLogWriter {
         // Even when the streaming redactor buffered a partial line (empty
         // output), still emit the per-chunk cast event for this chunk.
         self.write_redacted_sinks(rendered)?;
-        self.flush()
+        self.unflushed_bytes = self.unflushed_bytes.saturating_add(bytes.len());
+        let should_flush = match self.last_flush {
+            None => true,
+            Some(last) => {
+                self.unflushed_bytes >= 16 * 1024
+                    || last.elapsed() >= std::time::Duration::from_millis(50)
+            }
+        };
+        if should_flush {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), LoggingError> {
@@ -1208,6 +1226,8 @@ impl SessionLogWriter {
         {
             sink.flush()?;
         }
+        self.last_flush = Some(Instant::now());
+        self.unflushed_bytes = 0;
         Ok(())
     }
 

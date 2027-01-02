@@ -578,6 +578,7 @@ impl InteractiveTerminalManager {
         let block_config_prompts = mcp_settings.network_filters.block_config_prompts;
         std::thread::spawn(move || {
             let mut buf = [0_u8; 4096];
+            let mut utf8_pending: Vec<u8> = Vec::with_capacity(8);
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -586,12 +587,14 @@ impl InteractiveTerminalManager {
                         let config_changed = reader_clean
                             .lock()
                             .is_ok_and(|mut clean| clean.ingest(chunk, block_config_prompts));
-                        let text = String::from_utf8_lossy(chunk).into_owned();
+                        let text = decode_streaming_utf8(&mut utf8_pending, chunk, false);
                         if let Some(sink) = &sink {
-                            sink(TerminalEvent::Output {
-                                session_id: reader_session_id.clone(),
-                                data: text,
-                            });
+                            if !text.is_empty() {
+                                sink(TerminalEvent::Output {
+                                    session_id: reader_session_id.clone(),
+                                    data: text,
+                                });
+                            }
                             if config_changed {
                                 let in_config_mode =
                                     reader_clean.lock().is_ok_and(|clean| clean.in_config_mode);
@@ -611,6 +614,17 @@ impl InteractiveTerminalManager {
                             }
                         }
                     }
+                }
+            }
+            if !utf8_pending.is_empty()
+                && let Some(sink) = &sink
+            {
+                let tail = decode_streaming_utf8(&mut utf8_pending, &[], true);
+                if !tail.is_empty() {
+                    sink(TerminalEvent::Output {
+                        session_id: reader_session_id.clone(),
+                        data: tail,
+                    });
                 }
             }
             let code = child
@@ -1057,9 +1071,80 @@ impl InteractiveTerminalManager {
     }
 }
 
+/// Incrementally decode PTY output chunks into UTF-8 without corrupting
+/// multibyte characters (e.g. box-drawing glyphs or emoji) split across read
+/// boundaries. Incomplete trailing bytes are retained in `pending` until the
+/// next chunk arrives or `flush_incomplete` is true at EOF.
+fn decode_streaming_utf8(pending: &mut Vec<u8>, chunk: &[u8], flush_incomplete: bool) -> String {
+    if pending.is_empty() && !flush_incomplete {
+        match std::str::from_utf8(chunk) {
+            Ok(valid) => return valid.to_owned(),
+            Err(err) if err.error_len().is_none() => {
+                let valid = &chunk[..err.valid_up_to()];
+                pending.extend_from_slice(&chunk[err.valid_up_to()..]);
+                return String::from_utf8_lossy(valid).into_owned();
+            }
+            Err(_) => {}
+        }
+    }
+
+    pending.extend_from_slice(chunk);
+    let mut out = String::with_capacity(pending.len());
+    let mut offset = 0;
+    while offset < pending.len() {
+        match std::str::from_utf8(&pending[offset..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                offset = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&pending[offset..offset + valid_len]) {
+                        out.push_str(valid);
+                    }
+                    offset += valid_len;
+                }
+                if let Some(bad_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    offset += bad_len;
+                } else {
+                    // Incomplete multibyte sequence at the end of the buffer.
+                    if flush_incomplete {
+                        out.push('\u{FFFD}');
+                        offset = pending.len();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if offset > 0 {
+        pending.drain(..offset);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_utf8_decoder_preserves_multibyte_chars_across_chunks() {
+        let mut pending = Vec::new();
+        // '─' (U+2500) is [0xE2, 0x94, 0x80]; split across two chunks.
+        let part1 = decode_streaming_utf8(&mut pending, b"ok \xE2\x94", false);
+        assert_eq!(part1, "ok ");
+        assert_eq!(pending, b"\xE2\x94");
+        let part2 = decode_streaming_utf8(&mut pending, b"\x80 done", false);
+        assert_eq!(part2, "─ done");
+        assert!(pending.is_empty());
+        // Invalid byte still produces replacement char without stalling.
+        let bad = decode_streaming_utf8(&mut pending, b"a\xFFb", false);
+        assert_eq!(bad, "a\u{FFFD}b");
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn clean_context_buffer_tracks_live_config_mode_prompts() {

@@ -259,8 +259,12 @@ fn run_pty_internal(
     let status = child.wait()?;
     // Stop the resize monitor and restore the user's terminal first.
     #[cfg(unix)]
-    if let Some((stop, handle)) = resize_monitor {
-        stop.store(true, Ordering::Relaxed);
+    if let Some((stop_signal, handle)) = resize_monitor {
+        let (lock, condvar) = &*stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            condvar.notify_all();
+        }
         let _ = handle.join();
     }
     #[cfg(unix)]
@@ -284,22 +288,31 @@ fn run_pty_internal(
     Ok((status.exit_code(), paths))
 }
 
-/// Spawn a background monitor that polls the outer terminal size and
+#[cfg(unix)]
+type ResizeStopSignal = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+/// Spawn a background monitor that checks the outer terminal size and
 /// propagates changes to the recorded PTY via `MasterPty::resize`.
 ///
-/// Uses the safe `stty size` query (no `unsafe` / `TIOCGWINSZ` FFI) and stops
-/// promptly when the returned flag is set.
+/// Uses the safe `stty size` query (no `unsafe` / `TIOCGWINSZ` FFI) with a
+/// `Condvar` wait so the thread stays asleep at low frequency (400 ms) and
+/// wakes instantaneously when the session finishes.
 #[cfg(unix)]
 fn spawn_resize_monitor(
     master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     initial_cols: u16,
     initial_rows: u16,
-) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let monitor_stop = Arc::clone(&stop);
+) -> Option<(ResizeStopSignal, std::thread::JoinHandle<()>)> {
+    let stop_signal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let monitor_stop = Arc::clone(&stop_signal);
     let handle = std::thread::spawn(move || {
         let mut last = (initial_cols, initial_rows);
-        while !monitor_stop.load(Ordering::Relaxed) {
+        let (lock, condvar) = &*monitor_stop;
+        let Ok(mut stopped) = lock.lock() else {
+            return;
+        };
+        while !*stopped {
+            drop(stopped);
             if let Some((cols, rows)) = query_terminal_size()
                 && (cols, rows) != last
             {
@@ -318,15 +331,21 @@ fn spawn_resize_monitor(
                     break;
                 }
             }
-            for _ in 0..10 {
-                if monitor_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            let Ok(guard) = lock.lock() else {
+                break;
+            };
+            if *guard {
+                break;
             }
+            let Ok((next_guard, _)) =
+                condvar.wait_timeout(guard, std::time::Duration::from_millis(400))
+            else {
+                break;
+            };
+            stopped = next_guard;
         }
     });
-    Some((stop, handle))
+    Some((stop_signal, handle))
 }
 
 /// Wait for a single key after a session ended and map it onto an action.

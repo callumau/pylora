@@ -2365,6 +2365,34 @@ fn builtin_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
     command == pattern_lower
 }
 
+/// Bounded cache of compiled user `/regex/` allow-list patterns so repeated
+/// command classifications do not recompile regex automata on every call.
+fn cached_custom_regex(body: &str) -> Option<regex::Regex> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CACHED_REGEXES: usize = 256;
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<regex::Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(body)
+    {
+        return entry.clone();
+    }
+    let compiled = regex::RegexBuilder::new(body)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+        .ok();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_REGEXES {
+            guard.clear();
+        }
+        guard.insert(body.to_owned(), compiled.clone());
+    }
+    compiled
+}
+
 fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
     let trimmed = raw_pattern.trim();
     if trimmed.is_empty() {
@@ -2385,11 +2413,7 @@ fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
             None
         };
         if let Some(body) = body {
-            let Ok(regex) = regex::RegexBuilder::new(body)
-                .case_insensitive(true)
-                .size_limit(1 << 20)
-                .build()
-            else {
+            let Some(regex) = cached_custom_regex(body) else {
                 return false;
             };
             return regex.is_match(command.trim());
@@ -2407,7 +2431,7 @@ fn extra_command_pattern_matches(command: &str, raw_pattern: &str) -> bool {
     if is_exact_network_command(pattern) {
         return command == pattern;
     }
-    command == pattern || command.starts_with(&format!("{pattern} "))
+    matches_command_prefix(command, pattern)
 }
 
 fn pipe_pattern_matches(stage: &str, raw_pattern: &str) -> bool {
@@ -2415,7 +2439,7 @@ fn pipe_pattern_matches(stage: &str, raw_pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
-    stage == pattern || stage.starts_with(&format!("{pattern} "))
+    matches_command_prefix(stage, &pattern)
 }
 
 /// Split on `;`, `&&`, `||`, `|`, `\n`, and `\r` into command segments.
