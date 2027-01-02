@@ -17,7 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", default-features = false, features = ["wry", "common-controls-v6", "dynamic-acl", "x11", "dbus"] }
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 zeroize.workspace = true
 
@@ -28,7 +28,7 @@ zeroize.workspace = true
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "zip"] }
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", default-features = false, features = ["config-json"] }
 
 [lints]
 workspace = true

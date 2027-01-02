@@ -118,6 +118,43 @@ jobs:
           echo "Resolved tag: ${TAG_NAME}"
           echo "Prerelease: ${IS_PRERELEASE}"
 
+      # v2.91.15 — gate every release on RustSec / licence / ban policy
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b
+        with:
+          tool: cargo-deny@0.22.3
+
+      # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+
+      # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/pylora-gui/ui/package-lock.json
+
+      - name: Supply-chain gate (cargo-deny & npm audit)
+        run: |
+          cargo deny --locked check
+          npm --prefix crates/pylora-gui/ui audit --audit-level=high
+
+      - name: Generate release CycloneDX 1.5 SBOM
+        env:
+          TAG_NAME: ${{ steps.resolve.outputs.tag }}
+        run: |
+          mkdir -p dist
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            python3 scripts/generate-sbom.py \
+            --version "${TAG_NAME#v}" \
+            --output "dist/pylora-${TAG_NAME}-sbom.cdx.json"
+
+      # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-sbom
+          path: dist/*-sbom.cdx.json
+          if-no-files-found: error
+
   build:
     name: Build Release (${{ matrix.target_label }})
     needs: prepare
@@ -399,7 +436,8 @@ jobs:
           files=()
           for file in artifacts/*; do
             [[ -f "${file}" ]] || continue
-            [[ "$(basename "${file}")" == "SHA256SUMS.txt" ]] && continue
+            base="$(basename "${file}")"
+            [[ "${base}" == "SHA256SUMS.txt" || "${base}" == *.cdx.json ]] && continue
             files+=("${file}")
           done
 
