@@ -1463,19 +1463,29 @@ function active(): VaultState {
   return db.vaults[db.activeIndex] ?? db.vaults[0]
 }
 
+let mockIdCounter = 0
+
 function newId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
   }
-  return `mock-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  mockIdCounter += 1
+  return `mock-${Date.now()}-${mockIdCounter}`
 }
 
 function randomHash(): string {
-  let hash = ''
-  while (hash.length < 40) {
-    hash += Math.floor(Math.random() * 16).toString(16)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(20)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
   }
-  return hash
+  mockIdCounter += 1
+  return `${Date.now().toString(16)}${mockIdCounter.toString(16)}`.padEnd(40, '0').slice(0, 40)
 }
 
 function shortHash(hash: string): string {
