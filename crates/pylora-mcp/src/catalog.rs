@@ -80,6 +80,7 @@ impl McpServer {
         }
         candidates.push(self.vault_root().to_path_buf());
 
+        let registry = pylora_vault::VaultRegistry::default_xdg().ok();
         let mut vaults = Vec::new();
         let mut seen = BTreeSet::new();
         for root in candidates {
@@ -87,6 +88,18 @@ impl McpServer {
                 continue;
             };
             let manifest = repository.manifest();
+            if let Some(pin) = registry.as_ref().and_then(|reg| reg.pin_for(&root)) {
+                if pin.vault_id != manifest.vault_id || (pin.encrypted && !manifest.encrypted) {
+                    continue;
+                }
+                if let Some(expected_signer) = pin.pinned_manifest_signer.as_deref()
+                    && repository
+                        .verify_manifest_signature_with_pin(Some(expected_signer))
+                        .is_err()
+                {
+                    continue;
+                }
+            }
             if !self.policy().allowed_vaults.is_empty()
                 && !self.policy().allowed_vaults.contains(&manifest.vault_id)
             {

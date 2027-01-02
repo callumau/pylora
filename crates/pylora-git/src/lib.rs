@@ -833,6 +833,21 @@ fn validate_url(url: &str) -> Result<(), GitError> {
                     ));
                 }
             }
+            "git" | "file" => {
+                // Reject embedded credentials (plaintext argv leakage) and
+                // option-shaped authorities across git:// and file:// URLs.
+                if authority.contains('@') {
+                    return Err(GitError::InvalidArgument(
+                        "Git URLs must not contain embedded credentials — use SSH or a Git credential helper instead"
+                            .to_owned(),
+                    ));
+                }
+                if url_hostname(authority).starts_with('-') {
+                    return Err(GitError::InvalidArgument(
+                        "Git URLs must not contain an option-shaped host".to_owned(),
+                    ));
+                }
+            }
             _ => {}
         }
         return Ok(());
@@ -2004,5 +2019,40 @@ mod tests {
                 "key {key:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_credentials_and_option_hosts_in_git_and_file_urls() {
+        for bad in [
+            "git://user:token@example.com/team/vault.git",
+            "git://-oProxyCommand=evil/team/vault.git",
+            "file://user:pass@localhost/tmp/vault.git",
+            "file://-evil/tmp/vault.git",
+        ] {
+            assert!(
+                matches!(
+                    GitInvocation::new().clone_repo(bad, Path::new("/tmp/vault")),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "expected rejection for {bad}"
+            );
+            assert!(
+                matches!(
+                    GitInvocation::new().remote_add("origin", bad),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(
+            GitInvocation::new()
+                .clone_repo("git://example.com/team/vault.git", Path::new("/tmp/vault"))
+                .is_ok()
+        );
+        assert!(
+            GitInvocation::new()
+                .clone_repo("file:///tmp/source.git", Path::new("/tmp/vault"))
+                .is_ok()
+        );
     }
 }

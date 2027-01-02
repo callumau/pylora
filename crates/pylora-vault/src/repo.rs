@@ -1943,7 +1943,19 @@ fn is_immutable_mount(error: &std::io::Error) -> bool {
     )
 }
 
+/// Whether an existing Unix mode is already restricted to the owner (no group
+/// or other permission bits set).
+#[cfg(unix)]
+fn is_owner_only_mode(mode: u32) -> bool {
+    (mode & 0o077) == 0
+}
+
 /// Tighten one existing path during the open-time permission migration.
+///
+/// On read-only or root-squashed mounts where `chmod` fails with `EROFS` or
+/// `EPERM`, succeed only when the existing permissions are already owner-only
+/// (no group/other bits); fail closed if the vault would remain readable by
+/// other local users.
 #[cfg(unix)]
 fn migrate_permissions(path: &Path, mode: u32) -> Result<(), VaultError> {
     use std::os::unix::fs::PermissionsExt;
@@ -1951,7 +1963,17 @@ fn migrate_permissions(path: &Path, mode: u32) -> Result<(), VaultError> {
     reject_if_symlink(path)?;
     match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
         Ok(()) => Ok(()),
-        Err(error) if is_immutable_mount(&error) => Ok(()),
+        Err(error) if is_immutable_mount(&error) => {
+            let current = fs::symlink_metadata(path)
+                .map_err(|meta_err| io_error(path, meta_err))?
+                .permissions()
+                .mode();
+            if is_owner_only_mode(current) {
+                Ok(())
+            } else {
+                Err(io_error(path, error))
+            }
+        }
         Err(error) => Err(io_error(path, error)),
     }
 }
@@ -3107,5 +3129,18 @@ mod tests {
             Err(VaultError::EmptyPassword)
         ));
         assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_mode_check_rejects_group_and_other_bits() {
+        assert!(is_owner_only_mode(0o600));
+        assert!(is_owner_only_mode(0o400));
+        assert!(is_owner_only_mode(0o700));
+        assert!(is_owner_only_mode(0o500));
+        assert!(!is_owner_only_mode(0o640));
+        assert!(!is_owner_only_mode(0o644));
+        assert!(!is_owner_only_mode(0o755));
+        assert!(!is_owner_only_mode(0o701));
     }
 }

@@ -31,7 +31,7 @@ use pylora_git::{GitError, GitRepo};
 use pylora_logging::{LogFolderLayout, LoggingError, SessionLogStore};
 use pylora_vault::crypto::{HybridKemKeypair, VaultMasterKey};
 use pylora_vault::{
-    ManifestSignatureStatus, OverlayStore, VaultCatalog, VaultError, VaultRepository,
+    ManifestSignatureStatus, OverlayStore, VaultCatalog, VaultError, VaultRegistry, VaultRepository,
 };
 
 pub use ai_terminal::{
@@ -209,6 +209,7 @@ impl McpServer {
             )));
         }
         let mut repository = VaultRepository::open(&root)?;
+        verify_mcp_vault_registry(&root, &repository)?;
         let vault_id = repository.manifest().vault_id;
         config.policy.check_vault_scope(vault_id)?;
         let vmk = if repository.manifest().encrypted {
@@ -913,4 +914,122 @@ fn _read_trait_marker<R: Read>() {}
 #[allow(dead_code)]
 pub(crate) fn expose_secret(secret: &SecretString) -> &str {
     secret.expose_secret()
+}
+
+/// Platform default location of `vault-registry.json`, mirroring
+/// `VaultRegistry::default_xdg()`.
+fn default_vault_registry_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        Some(config_dir.join("pylora").join("vault-registry.json"))
+    }
+    #[cfg(windows)]
+    {
+        let app_data = std::env::var_os("APPDATA")?;
+        Some(
+            PathBuf::from(app_data)
+                .join("pylora")
+                .join("vault-registry.json"),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Verify an opened [`VaultRepository`] against the per-user [`VaultRegistry`]
+/// so MCP never silently opens an encrypted vault downgraded to plaintext or
+/// a vault whose pinned manifest signer was tampered with or stripped.
+fn verify_mcp_vault_registry(
+    vault_root: &Path,
+    repository: &VaultRepository,
+) -> Result<(), McpError> {
+    verify_mcp_vault_registry_at(
+        vault_root,
+        repository,
+        default_vault_registry_path().as_deref(),
+    )
+}
+
+fn verify_mcp_vault_registry_at(
+    vault_root: &Path,
+    repository: &VaultRepository,
+    registry_path: Option<&Path>,
+) -> Result<(), McpError> {
+    let Some(registry_path) = registry_path else {
+        return Ok(());
+    };
+    let mut registry = match VaultRegistry::load(registry_path) {
+        Ok(registry) => registry,
+        Err(error) if registry_path.symlink_metadata().is_ok() => {
+            return Err(McpError::Vault(error));
+        }
+        Err(_) => return Ok(()),
+    };
+    let manifest = repository.manifest();
+    registry.verify_or_register(vault_root, manifest.vault_id, manifest.encrypted)?;
+    if let Some(expected_signer) = registry
+        .pin_for(vault_root)
+        .and_then(|pin| pin.pinned_manifest_signer.as_deref())
+    {
+        repository.verify_manifest_signature_with_pin(Some(expected_signer))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use pylora_vault::crypto::Argon2Params;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mcp_registry_rejects_stripped_encrypted_to_plaintext_downgrade() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "pylora-mcp-downgrade-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault_root = base.join("vault");
+        let registry_path = base.join("vault-registry.json");
+
+        let pass = SecretString::from("strong-passphrase".to_owned());
+        let (repo, _vmk) = VaultRepository::init_encrypted_password(
+            &vault_root,
+            "Prod Team",
+            &pass,
+            Argon2Params::default(),
+        )
+        .expect("init encrypted vault");
+        verify_mcp_vault_registry_at(&vault_root, &repo, Some(&registry_path))
+            .expect("initial registration succeeds");
+
+        // Attacker strips vault.key.json and rewrites vault.json with encrypted: false.
+        let _ = std::fs::remove_file(vault_root.join("vault.key.json"));
+        let mut downgraded = repo.manifest().clone();
+        downgraded.encrypted = false;
+        std::fs::write(
+            vault_root.join("vault.json"),
+            serde_json::to_vec_pretty(&downgraded).expect("serialize downgraded manifest"),
+        )
+        .expect("write downgraded manifest");
+
+        let reopened = VaultRepository::open(&vault_root).expect("disk open passes without .enc");
+        let err = verify_mcp_vault_registry_at(&vault_root, &reopened, Some(&registry_path))
+            .expect_err("registry pin must block encrypted-to-plaintext downgrade");
+        assert!(
+            matches!(err, McpError::Vault(VaultError::EncryptionDowngrade)),
+            "expected EncryptionDowngrade, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

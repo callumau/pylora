@@ -275,12 +275,26 @@ fn has_ssh_option(args: &[String], option: &str) -> bool {
         || args.iter().any(|arg| arg == &attached)
 }
 
-/// Insert [`ssh_auth_hardening_options`] into the `ssh` invocation inside
-/// `spec`, before its `--` terminator or (without one) before the
-/// destination argument, which is the last argv entry.
+/// Whether `arg` names an OpenSSH client whose `-o` authentication options
+/// should be pinned before attaching `SSH_ASKPASS`.
+#[cfg(unix)]
+fn is_ssh_transport_binary(arg: &str) -> bool {
+    Path::new(arg)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("ssh")
+                || stem.eq_ignore_ascii_case("sftp")
+                || stem.eq_ignore_ascii_case("scp")
+        })
+}
+
+/// Insert [`ssh_auth_hardening_options`] into the `ssh`/`sftp`/`scp`
+/// invocation inside `spec`, before its `--` terminator or (without one)
+/// before the destination argument, which is the last argv entry.
 ///
 /// For a `pylora record`/`exec` wrapper the options land after the inner
-/// `ssh` program token; for a raw spec they land in `spec.args` directly.
+/// OpenSSH transport token; for a raw spec they land in `spec.args` directly.
 /// Idempotent: a spec already carrying `KbdInteractiveAuthentication=no`
 /// is left unchanged.
 #[cfg(unix)]
@@ -288,60 +302,38 @@ fn insert_ssh_auth_hardening(
     spec: &mut LaunchSpec,
     expectation: &crate::askpass::AskpassExpectation,
 ) {
-    let ssh_args_end = if is_pylora_wrapper(spec) {
+    let ssh_args_start = if is_pylora_wrapper(spec) {
         let Some(terminator) = spec.args.iter().position(|arg| arg == "--") else {
             return;
         };
         let ssh_pos = terminator + 1;
-        let is_ssh = spec.args.get(ssh_pos).is_some_and(|arg| {
-            Path::new(arg).file_stem().and_then(|stem| stem.to_str()) == Some("ssh")
-        });
+        let is_ssh = spec
+            .args
+            .get(ssh_pos)
+            .is_some_and(|arg| is_ssh_transport_binary(arg));
         if !is_ssh {
             return;
         }
-        let ssh_args_start = ssh_pos + 1;
-        spec.args[ssh_args_start..]
-            .iter()
-            .position(|arg| arg == "--")
-            .map_or(spec.args.len(), |relative| ssh_args_start + relative)
+        ssh_pos + 1
     } else {
-        spec.args
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(spec.args.len())
+        0
     };
+
+    let terminator_pos = spec.args[ssh_args_start..]
+        .iter()
+        .position(|arg| arg == "--")
+        .map(|relative| ssh_args_start + relative);
+    let ssh_args_end = terminator_pos.unwrap_or(spec.args.len());
     if has_ssh_option(
-        &spec.args[..ssh_args_end],
+        &spec.args[ssh_args_start..ssh_args_end],
         "KbdInteractiveAuthentication=no",
     ) {
         return;
     }
+
     let options = ssh_auth_hardening_options(expectation);
-    let insert_at = if is_pylora_wrapper(spec) {
-        let Some(terminator) = spec.args.iter().position(|arg| arg == "--") else {
-            return;
-        };
-        let ssh_pos = terminator + 1;
-        let is_ssh = spec.args.get(ssh_pos).is_some_and(|arg| {
-            Path::new(arg).file_stem().and_then(|stem| stem.to_str()) == Some("ssh")
-        });
-        if !is_ssh {
-            return;
-        }
-        let ssh_args_start = ssh_pos + 1;
-        match spec.args[ssh_args_start..]
-            .iter()
-            .position(|arg| arg == "--")
-        {
-            Some(relative) => ssh_args_start + relative,
-            None => insertion_before_destination(&spec.args, ssh_args_start),
-        }
-    } else {
-        match spec.args.iter().position(|arg| arg == "--") {
-            Some(terminator) => terminator,
-            None => insertion_before_destination(&spec.args, 0),
-        }
-    };
+    let insert_at =
+        terminator_pos.unwrap_or_else(|| insertion_before_destination(&spec.args, ssh_args_start));
     for (offset, option) in options.into_iter().enumerate() {
         spec.args.insert(insert_at + offset, option);
     }
@@ -1306,5 +1298,81 @@ mod tests {
             }
         }
         files
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sftp_wrapper_and_direct_specs_receive_ssh_auth_hardening() {
+        use crate::askpass::AskpassExpectation;
+
+        let mut wrapped_key = spec(
+            "pylora",
+            &[
+                "exec",
+                "--hold-on-error",
+                "--",
+                "sftp",
+                "-P",
+                "2222",
+                "--",
+                "alice@files.example.net",
+            ],
+        );
+        insert_ssh_auth_hardening(
+            &mut wrapped_key,
+            &AskpassExpectation::KeyPassphrase {
+                key_path: Some("~/.ssh/id_ed25519".to_owned()),
+            },
+        );
+        let dest_pos = wrapped_key
+            .args
+            .iter()
+            .position(|arg| arg == "alice@files.example.net")
+            .expect("destination present");
+        let kbd_pos = wrapped_key
+            .args
+            .iter()
+            .position(|arg| arg == "KbdInteractiveAuthentication=no")
+            .expect("KbdInteractiveAuthentication=no inserted for sftp wrapper");
+        let pw_pos = wrapped_key
+            .args
+            .iter()
+            .position(|arg| arg == "PasswordAuthentication=no")
+            .expect("PasswordAuthentication=no inserted for sftp key passphrase");
+        assert!(kbd_pos < dest_pos);
+        assert!(pw_pos < dest_pos);
+
+        let mut wrapped_pw = spec(
+            "/usr/local/bin/pylora",
+            &[
+                "exec",
+                "--hold-on-error",
+                "--",
+                "/usr/bin/sftp",
+                "alice@files.example.net",
+            ],
+        );
+        insert_ssh_auth_hardening(
+            &mut wrapped_pw,
+            &AskpassExpectation::TargetPassword {
+                username: Some("alice".to_owned()),
+                host: "files.example.net".to_owned(),
+            },
+        );
+        let dest_pos = wrapped_pw
+            .args
+            .iter()
+            .position(|arg| arg == "alice@files.example.net")
+            .expect("destination present");
+        let pref_pos = wrapped_pw
+            .args
+            .iter()
+            .position(|arg| arg == "PreferredAuthentications=password")
+            .expect("PreferredAuthentications=password inserted for sftp password");
+        assert!(pref_pos < dest_pos);
+        assert!(has_ssh_option(
+            &wrapped_pw.args,
+            "KbdInteractiveAuthentication=no"
+        ));
     }
 }

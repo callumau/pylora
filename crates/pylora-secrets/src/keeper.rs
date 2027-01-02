@@ -54,11 +54,78 @@ struct KeeperField {
 
 /// `keeper get --format=json` may answer with one record object or with a
 /// bare list of fields; both collapse to the same extraction below.
-#[derive(Deserialize)]
-#[serde(untagged)]
+///
+/// Deserialised with a streaming [`serde::de::Visitor`] rather than
+/// `#[serde(untagged)]` so Serde never buffers the full unmasked record into
+/// its non-zeroized internal `Content` enum: unknown secret keys are skipped
+/// directly via [`serde::de::IgnoredAny`].
 enum KeeperPayload {
     Record(KeeperRecord),
     Fields(Vec<KeeperField>),
+}
+
+impl<'de> Deserialize<'de> for KeeperPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeeperPayloadVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeeperPayloadVisitor {
+            type Value = KeeperPayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Keeper record object or an array of Keeper fields")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut record = KeeperRecord {
+                    username: None,
+                    login: None,
+                    notes: None,
+                    fields: Vec::new(),
+                    custom_fields: Vec::new(),
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "username" => record.username = map.next_value()?,
+                        "login" => record.login = map.next_value()?,
+                        "notes" => record.notes = map.next_value()?,
+                        "fields" => {
+                            record.fields = map
+                                .next_value::<Option<Vec<KeeperField>>>()?
+                                .unwrap_or_default();
+                        }
+                        "custom_fields" | "customFields" => {
+                            record.custom_fields = map
+                                .next_value::<Option<Vec<KeeperField>>>()?
+                                .unwrap_or_default();
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(KeeperPayload::Record(record))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                while let Some(field) = seq.next_element::<KeeperField>()? {
+                    fields.push(field);
+                }
+                Ok(KeeperPayload::Fields(fields))
+            }
+        }
+
+        deserializer.deserialize_any(KeeperPayloadVisitor)
+    }
 }
 
 /// One `keeper tree --records` node, reduced to catalog metadata.
@@ -573,5 +640,29 @@ mod tests {
         let error = provider.resolve(&reference).expect_err("must fail");
         assert!(matches!(error, CoreError::SecretNotFound { .. }));
         assert!(!error.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn streaming_payload_parser_handles_record_and_field_array_while_ignoring_unknown_secrets() {
+        use pylora_core::ExposeSecret;
+
+        let record_json = br#"{
+            "password": "unrelated-master-password",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "login": "ops-user",
+            "customFields": [
+                {"label": "api_token", "field_value": "tok-12345"}
+            ]
+        }"#;
+        let token = keeper_field_value(record_json.to_vec(), "api_token", "keeper://uid/api_token")
+            .expect("extract custom field");
+        assert_eq!(token.expose_secret(), "tok-12345");
+
+        let fields_json = br#"[
+            {"name": "token", "value": "bare-array-secret"}
+        ]"#;
+        let bare = keeper_field_value(fields_json.to_vec(), "token", "keeper://uid/token")
+            .expect("extract bare field list");
+        assert_eq!(bare.expose_secret(), "bare-array-secret");
     }
 }

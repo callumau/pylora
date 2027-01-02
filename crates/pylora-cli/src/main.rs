@@ -1049,6 +1049,7 @@ fn prepare_launch(args: &ConnectArgs) -> Result<PreparedLaunch, String> {
     ensure_vault_exists(&root)?;
 
     let mut repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    verify_vault_registry_repository(&root, &repository, default_vault_registry_path().as_deref())?;
     let unlocked = unlock_repository(&mut repository, &args.unlock)?;
     let catalog = repository
         .load_all(unlocked.vmk.as_ref())
@@ -1826,6 +1827,7 @@ fn open_transfer_vault(
     };
     ensure_vault_exists(&root)?;
     let mut repository = VaultRepository::open(&root).map_err(|error| error.to_string())?;
+    verify_vault_registry_repository(&root, &repository, default_vault_registry_path().as_deref())?;
     let unlocked = unlock_repository(&mut repository, unlock)?;
     Ok((repository, unlocked.vmk))
 }
@@ -2502,6 +2504,52 @@ fn verify_vault_registry(vault_root: &Path, catalog: &VaultCatalog) -> Result<()
     )
 }
 
+/// Verify an opened [`VaultRepository`] against the per-user vault registry
+/// before loading any catalog entities or unlocking secrets.
+fn verify_vault_registry_repository(
+    vault_root: &Path,
+    repository: &VaultRepository,
+    registry_path: Option<&Path>,
+) -> Result<(), String> {
+    let Some(registry_path) = registry_path else {
+        return Ok(());
+    };
+    let mut registry = match VaultRegistry::load(registry_path) {
+        Ok(registry) => registry,
+        Err(error) if registry_path.symlink_metadata().is_ok() => {
+            return Err(format!(
+                "cannot load vault registry '{}' for '{}': {error}",
+                registry_path.display(),
+                vault_root.display()
+            ));
+        }
+        Err(_) => return Ok(()),
+    };
+    let manifest = repository.manifest();
+    registry
+        .verify_or_register(vault_root, manifest.vault_id, manifest.encrypted)
+        .map_err(|error| {
+            format!(
+                "vault registry verification failed for '{}': {error}",
+                vault_root.display()
+            )
+        })?;
+    if let Some(expected) = registry
+        .pin_for(vault_root)
+        .and_then(|pin| pin.pinned_manifest_signer.as_deref())
+    {
+        repository
+            .verify_manifest_signature_with_pin(Some(expected))
+            .map_err(|error| {
+                format!(
+                    "manifest signature verification failed for '{}': {error}",
+                    vault_root.display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// [`verify_vault_registry`] against an explicit registry path.
 ///
 /// `None` (no config directory could be resolved) skips the check, as does
@@ -2733,6 +2781,11 @@ fn record_session(args: &RecordArgs) -> Result<ExitCode, String> {
     if args.vault_root.join("vault.json").is_file() {
         let repository =
             VaultRepository::open(&args.vault_root).map_err(|error| error.to_string())?;
+        verify_vault_registry_repository(
+            &args.vault_root,
+            &repository,
+            default_vault_registry_path().as_deref(),
+        )?;
         if repository.manifest().vault_id != args.vault_id {
             return Err(format!(
                 "--vault-id {} does not match the vault at '{}' (vault_id {})",

@@ -33,6 +33,10 @@ const VAULT_GITIGNORE_ENTRIES: [&str; 6] = [
 /// Upper bound on captured `git` output, per stream (16 MiB).
 pub const MAX_GIT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Upper bound on `.gitignore` / `.git/info/exclude` reads (1 MiB) so an
+/// attacker-committed multi-gigabyte ignore file cannot OOM vault open/sync.
+const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Uniquifies atomic-write temp files created by `ensure_ignore_entries`.
 static IGNORE_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -187,8 +191,21 @@ impl GitRepo {
                 .map_err(|error| GitError::Io(format!("current directory: {error}")))?,
         };
         create_private_dir(&parent)?;
+        // Pre-create `dest` with `0700` before `git clone` runs so co-users on
+        // a shared host cannot traverse or read freshly checked-out files while
+        // the clone is in progress. Git explicitly permits cloning into an
+        // existing empty directory.
+        let created_dest = !dest.exists();
+        if created_dest {
+            create_private_dir(dest)?;
+        }
 
-        run_git(&parent, &invocation)?;
+        if let Err(error) = run_git(&parent, &invocation) {
+            if created_dest {
+                let _ = fs::remove_dir(dest);
+            }
+            return Err(error);
+        }
 
         let repo = Self::open(dest)?;
         // Vault JSON is canonical LF; never let Git rewrite it to CRLF.
@@ -710,6 +727,26 @@ fn refusing_symlink(path: &Path) -> GitError {
     ))
 }
 
+/// Read an ignore file with an explicit byte cap so oversized tracked files
+/// cannot exhaust memory.
+fn read_ignore_file_bounded(path: &Path) -> Result<String, GitError> {
+    let file = fs::File::open(path)
+        .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?;
+    if bytes.len() as u64 > MAX_IGNORE_FILE_BYTES {
+        return Err(GitError::Io(format!(
+            "{}: ignore file exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_IGNORE_FILE_BYTES
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| GitError::Io(format!("{}: invalid UTF-8: {error}", path.display())))
+}
+
 /// Idempotently append the vault defence entries to the ignore file at
 /// `path`, refusing to read or write through a symlink.
 fn ensure_ignore_entries(path: &Path) -> Result<(), GitError> {
@@ -717,37 +754,46 @@ fn ensure_ignore_entries(path: &Path) -> Result<(), GitError> {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(refusing_symlink(path));
         }
-        Ok(_) => Some(
-            fs::read_to_string(path)
-                .map_err(|error| GitError::Io(format!("{}: {error}", path.display())))?,
-        ),
+        Ok(_) => Some(read_ignore_file_bounded(path)?),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(GitError::Io(format!("{}: {error}", path.display()))),
     };
 
-    let mut contents = existing.clone().unwrap_or_default();
-    if !contents.is_empty() && !contents.ends_with('\n') {
-        contents.push('\n');
-    }
+    let had_file = existing.is_some();
+    let mut contents = existing.unwrap_or_default();
+    let original_len = contents.len();
+    let needs_leading_newline = !contents.is_empty() && !contents.ends_with('\n');
     // A defence entry already present can still lose to a later `!`
     // negation line (the last matching pattern wins in gitignore), so
     // re-append it at the end in that case. Checking the last occurrence
     // keeps this idempotent: a re-appended entry now follows the negation.
-    let existing_lines: Vec<String> = contents.lines().map(str::to_owned).collect();
-    for entry in VAULT_GITIGNORE_ENTRIES {
-        let needs_append = match existing_lines.iter().rposition(|line| line.trim() == entry) {
-            None => true,
-            Some(position) => existing_lines[position + 1..]
-                .iter()
-                .any(|line| line.trim().starts_with('!')),
-        };
-        if needs_append {
+    let mut to_append: Vec<&str> = Vec::new();
+    {
+        let existing_lines: Vec<&str> = contents.lines().collect();
+        for entry in VAULT_GITIGNORE_ENTRIES {
+            let needs_append = match existing_lines.iter().rposition(|line| line.trim() == entry) {
+                None => true,
+                Some(position) => existing_lines[position + 1..]
+                    .iter()
+                    .any(|line| line.trim().starts_with('!')),
+            };
+            if needs_append {
+                to_append.push(entry);
+            }
+        }
+    }
+
+    if !to_append.is_empty() {
+        if needs_leading_newline {
+            contents.push('\n');
+        }
+        for entry in to_append {
             contents.push_str(entry);
             contents.push('\n');
         }
     }
 
-    if existing.as_deref() != Some(contents.as_str()) {
+    if !had_file || contents.len() != original_len {
         write_file_atomically(path, &contents)?;
     }
     Ok(())
@@ -2348,5 +2394,49 @@ mod tests {
                 "remote {remote:?}"
             );
         }
+    }
+
+    #[test]
+    fn ensure_ignore_entries_rejects_oversized_gitignore() {
+        let temp = TempDir::new("oversized-gitignore");
+        let path = temp.path().join(".gitignore");
+        let oversized = vec![b'a'; (MAX_IGNORE_FILE_BYTES as usize) + 1];
+        fs::write(&path, oversized).expect("write oversized .gitignore");
+
+        let error = ensure_ignore_entries(&path).expect_err("must reject oversized .gitignore");
+        assert!(
+            matches!(error, GitError::Io(ref msg) if msg.contains("maximum allowed size")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_repo_cleans_up_empty_dest_on_failure_and_keeps_success_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("clone-private-dest");
+        let failed_dest = temp.path().join("failed-clone");
+        let missing_src = temp.path().join("does-not-exist.git");
+        assert!(GitRepo::clone_repo(missing_src.to_str().unwrap(), &failed_dest).is_err());
+        assert!(
+            !failed_dest.exists(),
+            "failed clone must not leave empty destination dir behind"
+        );
+
+        let src_dir = temp.path().join("src");
+        let src = init_repo(&src_dir);
+        fs::write(src_dir.join("vault.json"), "{}\n").expect("write file");
+        src.add(&["vault.json".to_owned()]).expect("stage");
+        src.commit("init").expect("commit");
+
+        let ok_dest = temp.path().join("ok-clone");
+        let _cloned = GitRepo::clone_repo(src_dir.to_str().unwrap(), &ok_dest).expect("clone");
+        let mode = fs::symlink_metadata(&ok_dest)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }
