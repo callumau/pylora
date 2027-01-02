@@ -641,6 +641,7 @@ export interface SaveConnectionInput {
   rdpClient?: string | null
   proxyCommand?: string | null
   initScript?: string | null
+  sshTunnels?: SshTunnelDto[] | null
 }
 
 export interface SaveIdentityInput {

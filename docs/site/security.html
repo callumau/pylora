@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security &amp; Hardening — Pylora Documentation</title>
+  <meta name="description" content="How Pylora protects your vaults, credentials, and workstation with Hybrid PQC encryption, zero argv secret leaks, and strict input validation — plus how to keep yourself secure.">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button id="menu-toggle" class="btn-ghost menu-toggle" type="button" aria-label="Toggle navigation">Menu</button>
+      <a class="brand" href="index.html"><span class="brand-mark">&gt;_</span><span>Pylora Docs</span></a>
+      <span class="version-pill">v0.1.x Alpha</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="search-trigger" class="btn-ghost" type="button">Search <span class="kbd">Ctrl K</span></button>
+      <button id="theme-toggle" class="btn-ghost" type="button">Light</button>
+      <a class="btn-ghost" href="https://github.com/callumau/pylora" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a class="nav-link" href="index.html">Overview</a>
+        <a class="nav-link" href="getting-started.html">Getting Started</a>
+        <a class="nav-link" href="interface.html">Interface &amp; Features</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Teams &amp; Security</div>
+        <a class="nav-link" href="teams-and-secrets.html">Multi-Team &amp; Secrets</a>
+        <a class="nav-link active" href="security.html">Security &amp; Hardening</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Automation &amp; AI</div>
+        <a class="nav-link" href="mcp-ai.html">MCP &amp; AI Best Practices</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <p class="eyebrow">Security Architecture</p>
+      <h1>Security &amp; Keeping Yourself Secure</h1>
+      <p class="lead">
+        Pylora is engineered from the ground up with a formal threat model, post-quantum hybrid cryptography, zero plaintext secrets in Git, and strict process-isolation invariants. Good security is a partnership: below is what Pylora enforces automatically and what <strong>you</strong> should do as an operator.
+      </p>
+
+      <h2 id="how-pylora-protects-you">Part 1 — How Pylora Keeps the App Secure</h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Security Layer</th>
+              <th>What Pylora Enforces</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Zero Plaintext Secrets in Git</strong></td>
+              <td>Passwords, passphrases, and private keys are never serialised into any Git-tracked vault file. Secret-bearing fields reject raw text and require an opaque <code>SecretRef</code> URI.</td>
+            </tr>
+            <tr>
+              <td><strong>Hybrid Post-Quantum Encryption at Rest</strong></td>
+              <td>Each vault file is encrypted individually with <code>XChaCha20-Poly1305</code> using a 256-bit per-file subkey derived via <code>HKDF-SHA3-256</code> and AAD binding the vault ID, canonical relative path, and schema version (preventing file-swap or downgrade tampering). The Vault Master Key is wrapped with <code>Argon2id</code> (≥64 MiB) and/or <strong>Hybrid <code>ML-KEM-1024</code> (FIPS 203) + <code>X25519</code></strong> for team recipients.</td>
+            </tr>
+            <tr>
+              <td><strong>Hybrid PQC Integrity Signatures</strong></td>
+              <td>Vault manifests and release update manifests are dual-signed with <strong><code>ML-DSA-87</code> (FIPS 204) + <code>Ed25519</code></strong>. Signers are pinned on first use (TOFU) and mismatches fail closed.</td>
+            </tr>
+            <tr>
+              <td><strong>Zero Secrets in <code>argv</code> or Memory</strong></td>
+              <td>Credentials are never passed via CLI flags (preventing leaks via <code>ps</code> / Process Explorer). SSH uses a self-invoking <code>SSH_ASKPASS</code> helper over a <code>0700</code>/<code>0600</code> Unix socket with a one-time token; all in-memory secrets and keys live in <code>Zeroizing</code> / <code>SecretString</code> buffers scrubbed on drop.</td>
+            </tr>
+            <tr>
+              <td><strong>Shared-Vault Injection Defence</strong></td>
+              <td>Shared Git vaults are treated as untrusted input. Hostnames, usernames, jump hosts, ports, identity paths, and SSH tunnels (loopback-only) are strictly validated. External tools (<code>ssh</code>, <code>git</code>, password CLIs, terminals) are spawned via <code>Command::arg</code> arrays with <code>--</code> terminators — never shell interpolation. Custom <code>ProxyCommand</code>, <code>InitScript</code>, and <code>(secret_ref, host)</code> pairs require explicit local approval.</td>
+            </tr>
+            <tr>
+              <td><strong>Thin Untrusted Desktop Webview</strong></td>
+              <td>The Tauri v2 frontend enforces a strict CSP (<code>object-src 'none'; base-uri 'none'; frame-ancestors 'none'</code>), <code>freezePrototype: true</code>, empty default plugin capabilities, and zero plaintext secrets returned over IPC. Auto-update verification runs entirely in Rust.</td>
+            </tr>
+            <tr>
+              <td><strong>Minimal-Dependency Supply Chain</strong></td>
+              <td><code>#![deny(unsafe_code)]</code> across the Rust workspace, pure-Rust audited RustCrypto crates, zero C-FFI TLS/Git/SSH libraries (<code>openssl</code>, <code>libgit2</code>, <code>libssh2</code> banned in <code>deny.toml</code>), system <code>git</code>, <code>.npmrc ignore-scripts</code>, and CI <code>cargo-audit</code> + <code>cargo-deny</code> checks.</td>
+            </tr>
+            <tr>
+              <td><strong>SSH Transport PQC Hygiene</strong></td>
+              <td>Prefers OpenSSH hybrid post-quantum key exchange (<code>mlkem768x25519-sha256</code>, <code>sntrup761x25519-sha512@openssh.com</code>) where supported and never silently disables <code>StrictHostKeyChecking</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>For the complete principal-by-principal analysis, see <a href="https://github.com/callumau/pylora/blob/main/THREAT-MODEL.md" target="_blank" rel="noopener">THREAT-MODEL.md</a>.</p>
+
+      <h2 id="keep-yourself-secure">Part 2 — How to Keep Yourself Secure (Operator Checklist)</h2>
+      <p>
+        Even the strongest cryptography and process isolation can be undermined by risky operational habits. Follow these practices to protect your workstation and infrastructure:
+      </p>
+
+      <h3>1. Verify Releases &amp; Keep Pylora Updated</h3>
+      <ul>
+        <li>Download releases only from the official <a href="https://github.com/callumau/pylora/releases" target="_blank" rel="noopener">GitHub Releases</a> page or build from a verified Git tag.</li>
+        <li>Pylora's built-in updater verifies Hybrid <code>ML-DSA-87 + Ed25519</code> signatures, anti-rollback SemVer, expiry timestamps, and <code>SHA3-256</code> digests in Rust before installing — keep automatic update checks enabled in <strong>Settings → Updates</strong>.</li>
+      </ul>
+
+      <h3>2. Treat Shared Git Vault Pull Requests Like Code</h3>
+      <ul>
+        <li>Protect <code>main</code> on every shared team vault repository with branch protection and mandatory PR reviews.</li>
+        <li>Before approving a PR — or clicking <strong>Approve</strong> in Pylora — carefully inspect changes to:
+          <ul>
+            <li><code>host</code> / <code>jump_host</code> combined with a <code>secret_ref</code> (could redirect credentials to an unexpected server).</li>
+            <li><code>proxy_command</code> or <code>init_script</code> (executes locally or on connection).</li>
+            <li><code>vault.key.json</code> recipients (verify out-of-band that a new recipient public key fingerprint genuinely belongs to your teammate).</li>
+          </ul>
+        </li>
+      </ul>
+
+      <h3>3. Protect Your Keys, Passphrases &amp; Auto-Lock</h3>
+      <ul>
+        <li>Use a long, unique passphrase (4+ random words or ≥20 characters) for password-wrapped vaults and back up your Hybrid PQC recipient private key offline (e.g., encrypted hardware backup or password manager).</li>
+        <li>Keep <strong>Auto-Lock After Inactivity</strong> enabled (5–15 minutes) in <strong>Settings → Secrets &amp; Providers</strong>, and lock vaults manually from the header pill whenever stepping away.</li>
+        <li>Prefer hardware-backed SSH keys (YubiKey / FIDO2 <code>sk-ed25519</code> via <code>ssh-agent://</code>) over static password auth wherever your hosts support it.</li>
+      </ul>
+
+      <h3>4. Respect Host Keys &amp; Legacy Cipher Warnings</h3>
+      <ul>
+        <li>Never disable <code>StrictHostKeyChecking</code> on untrusted networks. If a host key changes unexpectedly, verify it out-of-band before updating <code>~/.ssh/known_hosts</code>.</li>
+        <li>Pylora supports legacy SSH cipher overrides for older VPN-only network hardware — keep those overrides scoped strictly to individual legacy devices, never as a global default.</li>
+      </ul>
+
+      <h3>5. Safeguard Local Overlays &amp; Session Logs</h3>
+      <ul>
+        <li>Enable full-disk encryption (LUKS, FileVault, or BitLocker) on every workstation running Pylora.</li>
+        <li>Pylora stores session logs outside Git with <code>0600</code> permissions and redacts known credentials from <code>.log</code> / <code>.cast</code>, but terminal output can still contain sensitive operational data (configs, tokens printed by remote commands). Periodically prune old logs and avoid sharing <code>.raw</code> files without inspecting them first.</li>
+      </ul>
+
+      <div class="callout danger">
+        <div class="callout-title">Reporting a Vulnerability</div>
+        <p>
+          If you discover a security vulnerability in Pylora, please follow <a href="https://github.com/callumau/pylora/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a> and report it privately rather than opening a public GitHub issue.
+        </p>
+      </div>
+
+      <nav class="page-nav" aria-label="Page navigation">
+        <a href="teams-and-secrets.html">
+          <span class="dir">← Previous</span>
+          <span class="title">Multi-Team Setup &amp; Secrets</span>
+        </a>
+        <a class="next" href="mcp-ai.html">
+          <span class="dir">Next →</span>
+          <span class="title">MCP &amp; AI Best Practices</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <a href="#how-pylora-protects-you">How Pylora Keeps You Secure</a>
+      <a href="#keep-yourself-secure">How to Keep Yourself Secure</a>
+    </aside>
+  </div>
+  <script src="assets/docs.js"></script>
+</body>
+</html>

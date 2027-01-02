@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pylora Documentation — Git-Driven Remote Connection Manager</title>
+  <meta name="description" content="Official knowledge base and operator guide for Pylora: local-first, post-quantum encrypted, Git-driven remote connection manager and launcher.">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button id="menu-toggle" class="btn-ghost menu-toggle" type="button" aria-label="Toggle navigation">Menu</button>
+      <a class="brand" href="index.html">
+        <span class="brand-mark">&gt;_</span>
+        <span>Pylora Docs</span>
+      </a>
+      <span class="version-pill">v0.1.x Alpha</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="search-trigger" class="btn-ghost" type="button">Search <span class="kbd">Ctrl K</span></button>
+      <button id="theme-toggle" class="btn-ghost" type="button">Light</button>
+      <a class="btn-ghost" href="https://github.com/callumau/pylora" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a class="nav-link active" href="index.html">Overview</a>
+        <a class="nav-link" href="getting-started.html">Getting Started</a>
+        <a class="nav-link" href="interface.html">Interface &amp; Features</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Teams &amp; Security</div>
+        <a class="nav-link" href="teams-and-secrets.html">Multi-Team &amp; Secrets</a>
+        <a class="nav-link" href="security.html">Security &amp; Hardening</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Automation &amp; AI</div>
+        <a class="nav-link" href="mcp-ai.html">MCP &amp; AI Best Practices</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Project</div>
+        <a class="nav-link" href="https://github.com/callumau/pylora/blob/main/THREAT-MODEL.md" target="_blank" rel="noopener">Threat Model ↗</a>
+        <a class="nav-link" href="https://github.com/callumau/pylora/blob/main/SECURITY.md" target="_blank" rel="noopener">Security Policy ↗</a>
+        <a class="nav-link" href="https://github.com/callumau/pylora/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <p class="eyebrow">Knowledge Base</p>
+      <h1>Pylora Operator Guide</h1>
+      <p class="lead">
+        A local-first, post-quantum encrypted, Git-driven remote connection manager and session launcher for
+        <strong>Linux, macOS, and Windows</strong> — built for engineers and teams who want their own external terminal,
+        zero plaintext secrets in Git, and clean audit trails.
+      </p>
+
+      <div class="callout warn">
+        <div class="callout-title">Early Alpha Notice</div>
+        <p>
+          Pylora (<code>v0.1.x</code>) is under active development and has not yet undergone an independent third-party
+          cryptographic audit. Always verify release signatures and maintain offline backups of your Git vaults and PQC
+          recipient keys.
+        </p>
+      </div>
+
+      <figure class="figure">
+        <img src="assets/screenshots/workspace-overview.png" alt="Pylora desktop workspace showing the Vaults and Folders sidebar, connection catalogue, and connection Inspector">
+        <figcaption class="figure-caption">
+          <span>Pylora's 3-pane workspace: Vaults &amp; Local Tools (left), Connection Catalogue (centre), and Inspector with shared-vault approvals, Git history, and session logs (right).</span>
+          <span>Click image to zoom</span>
+        </figcaption>
+      </figure>
+
+      <h2 id="explore">Explore the Guides</h2>
+      <div class="card-grid">
+        <a class="card" href="getting-started.html">
+          <div class="card-title">Getting Started <span class="badge">Start</span></div>
+          <p>Install Pylora, pick your external terminal, initialise an encrypted Git vault, import <code>~/.ssh/config</code>, and launch your first session.</p>
+        </a>
+        <a class="card" href="interface.html">
+          <div class="card-title">Interface &amp; Features <span class="badge">Visuals</span></div>
+          <p>Annotated tour of the layout, Command Palette, SSH Port Forwards (<code>-L</code>/<code>-R</code>/<code>-D</code>), VT100 session logs, Network Utilities, Serial, and Containers.</p>
+        </a>
+        <a class="card" href="teams-and-secrets.html">
+          <div class="card-title">Multi-Team &amp; Secrets <span class="badge green">Teams</span></div>
+          <p>Share encrypted Git vaults with Hybrid PQC recipients, layer personal local overlays (<code>{{ user }}</code>), and connect 11 secret providers without storing passwords in Git.</p>
+        </a>
+        <a class="card" href="security.html">
+          <div class="card-title">Security &amp; Hardening <span class="badge amber">Defence</span></div>
+          <p>How Pylora protects credentials, vaults, and processes — plus a practical checklist to keep yourself and your team secure.</p>
+        </a>
+        <a class="card" href="mcp-ai.html">
+          <div class="card-title">MCP &amp; AI Agents <span class="badge">AI Safe</span></div>
+          <p>Connect Claude Desktop, Cursor, Antigravity, or Paseo safely using read-only allowlists, PTY config-mode guards, scope allowlists, and redacted audit logs.</p>
+        </a>
+      </div>
+
+      <h2 id="why-pylora">Core Design Principles</h2>
+      <ul>
+        <li><strong>Launcher-first, not a terminal emulator:</strong> Keep using <strong>Ghostty</strong>, Alacritty, Kitty, WezTerm, Foot, Windows Terminal, iTerm2, GNOME Terminal, or Konsole, plus native RDP, VNC, and Serial clients.</li>
+        <li><strong>Encrypted Git vaults everywhere:</strong> One canonical JSON file per connection, folder, or identity — optionally encrypted per-file with <code>XChaCha20-Poly1305</code>, wrapped with <code>Argon2id</code> or Hybrid PQC <code>ML-KEM-1024 + X25519</code>, and signed with <code>ML-DSA-87 + Ed25519</code>.</li>
+        <li><strong>Zero custom password database:</strong> Vaults store opaque secret references (<code>op://</code>, <code>bw://</code>, <code>keepassxc://</code>, <code>pass://</code>, <code>keychain://</code>, <code>ssh-agent://</code>, and more) resolved strictly at launch time.</li>
+        <li><strong>Zero-trust team collaboration:</strong> Shared connection definitions live in Git while personal usernames, private keys, approvals, and session logs live strictly in local <code>0600</code> storage outside Git.</li>
+        <li><strong>Headless-first Rust architecture:</strong> Every workflow works identically in the <code>pylora</code> CLI, the <code>pylora mcp</code> server, and the thin Tauri v2 desktop GUI.</li>
+      </ul>
+
+      <nav class="page-nav" aria-label="Page navigation">
+        <div></div>
+        <a class="next" href="getting-started.html">
+          <span class="dir">Next →</span>
+          <span class="title">Getting Started &amp; Initial Setup</span>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <a href="#explore">Explore the Guides</a>
+      <a href="#why-pylora">Core Design Principles</a>
+    </aside>
+  </div>
+  <script src="assets/docs.js"></script>
+</body>
+</html>

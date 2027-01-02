@@ -3002,6 +3002,11 @@ export async function mockInvoke(
       connection.rdpClient = trimmed(input.rdpClient)
       connection.proxyCommand = trimmed(input.proxyCommand)
       connection.initScript = trimmed(input.initScript)
+      if (input.protocol === 'ssh' && input.sshTunnels !== undefined) {
+        connection.sshTunnels = input.sshTunnels ?? []
+      } else if (input.protocol !== 'ssh') {
+        connection.sshTunnels = []
+      }
       if (!existing) vault.connections.push(connection)
       db.selectedConnectionId = connection.id
       db.showDiscovered = false
