@@ -2456,137 +2456,134 @@ fn is_shell_interpreter(token: &str) -> bool {
 /// Strip wrapper commands, assignments, quoting/backslash tricks, and paths
 /// to obtain the actual command tokens for general read-only mode.
 fn normalize_command_tokens(segment: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = segment.split_whitespace().map(str::to_owned).collect();
+    let mut tokens: std::collections::VecDeque<&str> = segment.split_whitespace().collect();
     loop {
-        while tokens.first().is_some_and(|token| is_assignment(token)) {
-            tokens.remove(0);
+        while tokens.front().is_some_and(|token| is_assignment(token)) {
+            tokens.pop_front();
         }
-        let Some(first) = tokens.first() else {
+        let Some(&first) = tokens.front() else {
             return Vec::new();
         };
         let command = normalize_command_token(first);
         match command.as_str() {
             "sudo" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &SUDO_VALUE_OPTIONS);
             }
             "doas" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-u", "-C"]);
             }
             "env" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-u", "--unset", "-C", "--chdir", "-S"]);
             }
             "command" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-p"]);
             }
             "builtin" => {
-                tokens.remove(0);
+                tokens.pop_front();
             }
             "nohup" => {
-                tokens.remove(0);
+                tokens.pop_front();
             }
             "time" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-f", "-o", "--format", "--output"]);
             }
             "nice" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-n", "--adjustment"]);
             }
             "timeout" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-k", "--kill-after", "-s", "--signal"]);
                 // Drop the positional duration argument.
-                if !tokens.is_empty() {
-                    tokens.remove(0);
-                }
+                tokens.pop_front();
             }
             "stdbuf" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(
                     &mut tokens,
                     &["-i", "--input", "-o", "--output", "-e", "--error"],
                 );
             }
             "setsid" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &[]);
             }
             "strace" | "ltrace" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-e", "-o", "-p", "-s", "-u", "-E"]);
             }
             "ionice" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-c", "--class", "-n", "--classdata", "-p"]);
             }
             "chrt" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &[]);
                 // Drop the positional priority argument when numeric.
                 if tokens
-                    .first()
+                    .front()
                     .is_some_and(|tok| tok.chars().all(|c| c.is_ascii_digit()))
                 {
-                    tokens.remove(0);
+                    tokens.pop_front();
                 }
             }
             "taskset" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["-c", "--cpu-list"]);
-                if !tokens.is_empty() {
-                    tokens.remove(0);
-                }
+                tokens.pop_front();
             }
             "pkexec" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(&mut tokens, &["--user"]);
             }
             "runuser" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 strip_wrapper_options(
                     &mut tokens,
                     &["-u", "--user", "-g", "--group", "-s", "--shell"],
                 );
             }
             "do" => {
-                tokens.remove(0);
+                tokens.pop_front();
             }
             _ => break,
         }
     }
-    if tokens.is_empty() {
-        return tokens;
+    let Some(first) = tokens.pop_front() else {
+        return Vec::new();
+    };
+    let mut normalized = Vec::with_capacity(tokens.len() + 1);
+    normalized.push(normalize_command_token(first));
+    for token in tokens {
+        normalized.push(strip_quotes_and_backslashes(token).to_ascii_lowercase());
     }
-    tokens[0] = normalize_command_token(&tokens[0]);
-    for token in tokens.iter_mut().skip(1) {
-        *token = strip_quotes_and_backslashes(token).to_ascii_lowercase();
-    }
-    tokens
+    normalized
 }
 
-fn strip_wrapper_options(tokens: &mut Vec<String>, value_options: &[&str]) {
-    while let Some(first) = tokens.first() {
+fn strip_wrapper_options(tokens: &mut std::collections::VecDeque<&str>, value_options: &[&str]) {
+    while let Some(&first) = tokens.front() {
         // Match short flags case-sensitively so uppercase value options like
         // `sudo -C 3`, `doas -C /path`, `env -C /dir`, `strace -E K=V` consume
         // their argument properly instead of mistaking the argument for the command.
         let option = strip_quotes_and_backslashes(first);
         if option == "--" {
-            tokens.remove(0);
+            tokens.pop_front();
             break;
         }
         if !option.starts_with('-') || option == "-" {
             break;
         }
-        tokens.remove(0);
+        tokens.pop_front();
         let option_lower = option.to_ascii_lowercase();
         let takes_value = value_options.contains(&option.as_str())
             || (option.starts_with("--") && value_options.contains(&option_lower.as_str()));
-        if takes_value && !tokens.is_empty() {
-            tokens.remove(0);
+        if takes_value {
+            tokens.pop_front();
         }
     }
 }
@@ -2606,7 +2603,7 @@ fn contains_shell_variable_expansion(input: &str) -> bool {
 }
 
 fn check_disallowed_wrapper_or_assignment(segment: &str) -> Option<String> {
-    let tokens: Vec<String> = segment.split_whitespace().map(str::to_owned).collect();
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
     }
@@ -2618,10 +2615,10 @@ fn check_disallowed_wrapper_or_assignment(segment: &str) -> Option<String> {
     // Inspect privilege/exec wrappers for interactive shell or split-string flags
     // (`sudo -s`, `sudo -i`, `doas -s`, `env -S`, `runuser` without a command).
     let mut idx = 0;
-    while idx < tokens.len() && is_assignment(&tokens[idx]) {
+    while idx < tokens.len() && is_assignment(tokens[idx]) {
         idx += 1;
     }
-    let first = tokens.get(idx)?;
+    let first = *tokens.get(idx)?;
     let cmd = normalize_command_token(first);
     let rest = &tokens[idx + 1..];
     match cmd.as_str() {

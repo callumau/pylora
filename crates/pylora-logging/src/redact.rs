@@ -88,6 +88,9 @@ const INTERESTING: [bool; 256] = {
 pub struct SecretRedactor {
     /// Literal secrets to scrub, sorted longest first.
     known_secrets: Vec<Zeroizing<String>>,
+    /// 256-bit bitset of the first byte of every registered `known_secrets`
+    /// entry so scanning plain bytes skips the `known_secrets` loop in O(1).
+    known_first_bytes: [u64; 4],
     /// Whether a multiline PEM private key block is currently open.
     in_pem_block: bool,
     /// Bytes suppressed since the current PEM block opened.
@@ -112,9 +115,17 @@ impl SecretRedactor {
         if secret.is_empty() || self.known_secrets.contains(&secret) {
             return;
         }
+        if let Some(&first) = secret.as_bytes().first() {
+            self.known_first_bytes[usize::from(first >> 6)] |= 1_u64 << (first & 63);
+        }
         self.known_secrets.push(secret);
         self.known_secrets
             .sort_by_key(|known| std::cmp::Reverse(known.len()));
+    }
+
+    #[inline]
+    fn has_known_first_byte(&self, byte: u8) -> bool {
+        (self.known_first_bytes[usize::from(byte >> 6)] & (1_u64 << (byte & 63))) != 0
     }
 
     /// Redact one raw PTY chunk (single-shot; no cross-chunk buffering).
@@ -148,6 +159,7 @@ impl SecretRedactor {
             .map(|argument| {
                 let mut fresh = Self {
                     known_secrets: self.known_secrets.clone(),
+                    known_first_bytes: self.known_first_bytes,
                     in_pem_block: false,
                     pem_suppressed_bytes: 0,
                     pending: Vec::new(),
@@ -164,31 +176,68 @@ impl SecretRedactor {
     /// read chunks is reassembled and redacted before it reaches disk.
     /// Call [`Self::flush_stream`] at end of stream for the remainder.
     pub fn redact_stream_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
-        self.pending.extend_from_slice(chunk);
-        let mut output = Vec::new();
-        while let Some(position) = self.pending.iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=position).collect();
-            self.redact_line_bytes(&line[..line.len() - 1], true, &mut output);
+        // Fast path: when no partial line is buffered, scan `chunk` directly
+        // with a single linear cursor pass and buffer only any trailing
+        // unterminated fragment.
+        if self.pending.is_empty() {
+            let mut output = Vec::with_capacity(chunk.len());
+            let mut cursor = 0usize;
+            while let Some(rel) = chunk[cursor..].iter().position(|&byte| byte == b'\n') {
+                let line_end = cursor + rel;
+                self.redact_line_bytes(&chunk[cursor..line_end], true, &mut output);
+                cursor = line_end + 1;
+            }
+            if cursor < chunk.len() {
+                self.pending.extend_from_slice(&chunk[cursor..]);
+                self.flush_oversized_pending(&mut output);
+            }
+            return output;
         }
-        if self.pending.len() > MAX_STREAM_PENDING_BYTES {
-            // Flush all but a tail overlap window. Detection runs over the
-            // whole pending line first, so a secret straddling the split
-            // boundary is replaced as one span (advancing past its end)
-            // instead of leaking in either half.
-            let max_known_secret_len = self
-                .known_secrets
-                .iter()
-                .map(|secret| secret.len())
-                .max()
-                .unwrap_or(0);
-            let retain =
-                std::cmp::max(256, max_known_secret_len).min(self.pending.len().saturating_sub(1));
-            let cut = self.pending.len() - retain;
-            let line = std::mem::take(&mut self.pending);
-            let consumed = self.redact_partial_line(&line, cut, &mut output);
-            self.pending.extend_from_slice(&line[consumed..]);
+
+        // General path: append to `pending` and process all complete lines in
+        // one O(n) pass without per-line `Vec` allocations or `drain` shifts.
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(chunk);
+        let mut output = Vec::with_capacity(buf.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = buf[cursor..].iter().position(|&byte| byte == b'\n') {
+            let line_end = cursor + rel;
+            self.redact_line_bytes(&buf[cursor..line_end], true, &mut output);
+            cursor = line_end + 1;
+        }
+        if cursor < buf.len() {
+            if cursor > 0 {
+                buf.drain(..cursor);
+            }
+            self.pending = buf;
+            self.flush_oversized_pending(&mut output);
+        } else {
+            buf.clear();
+            self.pending = buf;
         }
         output
+    }
+
+    fn flush_oversized_pending(&mut self, output: &mut Vec<u8>) {
+        if self.pending.len() <= MAX_STREAM_PENDING_BYTES {
+            return;
+        }
+        // Flush all but a tail overlap window. Detection runs over the
+        // whole pending line first, so a secret straddling the split
+        // boundary is replaced as one span (advancing past its end)
+        // instead of leaking in either half.
+        let max_known_secret_len = self
+            .known_secrets
+            .iter()
+            .map(|secret| secret.len())
+            .max()
+            .unwrap_or(0);
+        let retain =
+            std::cmp::max(256, max_known_secret_len).min(self.pending.len().saturating_sub(1));
+        let cut = self.pending.len() - retain;
+        let line = std::mem::take(&mut self.pending);
+        let consumed = self.redact_partial_line(&line, cut, output);
+        self.pending.extend_from_slice(&line[consumed..]);
     }
 
     /// Redact and clear any buffered stream fragment.
@@ -223,6 +272,59 @@ impl SecretRedactor {
 
     /// Redact one line (without its newline), tracking PEM blocks across calls.
     fn redact_line_bytes(&mut self, line: &[u8], newline: bool, output: &mut Vec<u8>) {
+        // Fast path: when every byte is printable ASCII or `\r`/`\t`,
+        // `strip_escape_view` is an exact identity transform (no ESC sequences,
+        // no control/DEL bytes, no UTF-8 zero-width/bidi/format characters), so
+        // skip allocating `stripped` and the 16-byte-per-char coordinate map.
+        if line
+            .iter()
+            .all(|&byte| matches!(byte, 0x20..=0x7e | b'\r' | b'\t'))
+        {
+            if self.in_pem_block {
+                if is_pem_end(line) {
+                    self.in_pem_block = false;
+                    self.pem_suppressed_bytes = 0;
+                    return;
+                }
+                self.pem_suppressed_bytes = self
+                    .pem_suppressed_bytes
+                    .saturating_add(line.len())
+                    .saturating_add(usize::from(newline));
+                if self.pem_suppressed_bytes > MAX_PEM_BLOCK_BYTES {
+                    self.in_pem_block = false;
+                    self.pem_suppressed_bytes = 0;
+                    output.extend_from_slice(REDACTED_PRIVATE_KEY.as_bytes());
+                    output.push(b'\n');
+                }
+                return;
+            }
+            if is_pem_begin(line) {
+                self.in_pem_block = true;
+                self.pem_suppressed_bytes = 0;
+                output.extend_from_slice(REDACTED_PRIVATE_KEY.as_bytes());
+                if newline {
+                    output.push(b'\n');
+                }
+                return;
+            }
+            let spans = self.redacted_spans(line);
+            if spans.is_empty() {
+                output.extend_from_slice(line);
+            } else {
+                let mut copy_from = 0;
+                for (start, end) in spans {
+                    output.extend_from_slice(&line[copy_from..start]);
+                    output.extend_from_slice(REDACTED.as_bytes());
+                    copy_from = end;
+                }
+                output.extend_from_slice(&line[copy_from..]);
+            }
+            if newline {
+                output.push(b'\n');
+            }
+            return;
+        }
+
         let (stripped, map) = strip_escape_view(line);
         if self.in_pem_block {
             if is_pem_end(&stripped) {
@@ -325,21 +427,24 @@ impl SecretRedactor {
     fn redacted_spans(&self, stripped: &[u8]) -> Vec<(usize, usize)> {
         let mut spans = Vec::new();
         let mut index = 0;
+        let has_known = !self.known_secrets.is_empty();
         while index < stripped.len() {
-            if let Some(secret) = self
-                .known_secrets
-                .iter()
-                .find(|secret| stripped[index..].starts_with(secret.as_bytes()))
+            let byte = stripped[index];
+            if has_known
+                && self.has_known_first_byte(byte)
+                && let Some(secret) = self
+                    .known_secrets
+                    .iter()
+                    .find(|secret| stripped[index..].starts_with(secret.as_bytes()))
             {
                 let end = index + secret.len();
                 spans.push((index, end));
                 index = end;
                 continue;
             }
-            let matched = if stripped[index] == b':' {
+            let matched = if byte == b':' {
                 url_credential_range(stripped, index)
-            } else if INTERESTING[usize::from(stripped[index])] && left_boundary_ok(stripped, index)
-            {
+            } else if INTERESTING[usize::from(byte)] && left_boundary_ok(stripped, index) {
                 match_redaction(stripped, index)
             } else {
                 None

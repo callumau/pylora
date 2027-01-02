@@ -809,7 +809,7 @@ export default function ConnectionTable() {
                           void launchConnection(connection.id, event.shiftKey)
                         }}
                         className={cn(
-                          'group h-11 cursor-default select-none border-b border-[var(--border-color)]/60 transition-colors',
+                          'group h-11 cursor-default select-none border-b border-[var(--border-color)]/60 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_44px]',
                           selected ? 'bg-[var(--accent-tint)]' : 'hover:bg-[var(--bg-hover)]',
                         )}
                       >

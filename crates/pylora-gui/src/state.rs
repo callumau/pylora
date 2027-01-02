@@ -2155,16 +2155,40 @@ impl AppState {
     #[must_use]
     pub fn visible_connections(&self) -> Vec<&ConnectionEntry> {
         let folder_scope = self.folder_filter.map(|root| self.folder_subtree(root));
+        let trimmed = self.search_query.trim();
+        let needle_lower = if trimmed.is_empty() {
+            None
+        } else {
+            let lower = trimmed.to_lowercase();
+            let stripped = lower.strip_prefix('#').unwrap_or(&lower);
+            (!stripped.is_empty()).then(|| stripped.to_owned())
+        };
+        let folder_names: Option<std::collections::HashMap<Uuid, &str>> =
+            needle_lower.as_ref().map(|_| {
+                self.folders
+                    .iter()
+                    .map(|folder| (folder.id, folder.name.as_str()))
+                    .collect()
+            });
         self.connections
             .iter()
-            .filter(|conn| self.matches_filters(conn, folder_scope.as_ref()))
+            .filter(|conn| {
+                self.matches_filters_prepared(
+                    conn,
+                    folder_scope.as_ref(),
+                    needle_lower.as_deref(),
+                    folder_names.as_ref(),
+                )
+            })
             .collect()
     }
 
-    fn matches_filters(
+    fn matches_filters_prepared(
         &self,
         conn: &ConnectionEntry,
         folder_scope: Option<&BTreeSet<Uuid>>,
+        needle_lower: Option<&str>,
+        folder_names: Option<&std::collections::HashMap<Uuid, &str>>,
     ) -> bool {
         let folder_matches = folder_scope.is_none_or(|scope| {
             conn.folder_id
@@ -2174,36 +2198,27 @@ impl AppState {
             .tag_filters
             .iter()
             .all(|tag| conn.tags.iter().any(|candidate| candidate == tag));
-        self.protocol_filter.matches(&conn.protocol)
-            && folder_matches
-            && tag_matches
-            && self.matches_search(conn)
-    }
-
-    /// Case-insensitive live search over name, host, username, folder and tag.
-    fn matches_search(&self, conn: &ConnectionEntry) -> bool {
-        let query = self.search_query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
+        if !(self.protocol_filter.matches(&conn.protocol) && folder_matches && tag_matches) {
+            return false;
         }
-        // `#prod` and `prod` both match the `prod` tag (and any text field).
-        let needle = query.strip_prefix('#').unwrap_or(&query);
+        let Some(needle) = needle_lower else {
+            return true;
+        };
         let folder_name = conn
             .folder_id
-            .and_then(|id| self.folder_name(id))
-            .unwrap_or_default()
-            .to_lowercase();
-        conn.name.to_lowercase().contains(needle)
-            || conn.host.to_lowercase().contains(needle)
+            .and_then(|id| folder_names.and_then(|map| map.get(&id).copied()))
+            .unwrap_or_default();
+        contains_case_insensitive(&conn.name, needle)
+            || contains_case_insensitive(&conn.host, needle)
             || conn
                 .username
                 .as_deref()
-                .is_some_and(|username| username.to_lowercase().contains(needle))
-            || folder_name.contains(needle)
+                .is_some_and(|username| contains_case_insensitive(username, needle))
+            || contains_case_insensitive(folder_name, needle)
             || conn
                 .tags
                 .iter()
-                .any(|tag| tag.to_lowercase().contains(needle))
+                .any(|tag| contains_case_insensitive(tag, needle))
     }
 
     /// `root` plus every folder nested beneath it, guarding against cycles.
@@ -2256,21 +2271,39 @@ impl AppState {
             by_display_order(ids);
         }
 
+        let mut direct_counts: std::collections::HashMap<Uuid, usize> =
+            std::collections::HashMap::with_capacity(self.folders.len());
+        for conn in &self.connections {
+            if let Some(folder_id) = conn.folder_id {
+                *direct_counts.entry(folder_id).or_insert(0) += 1;
+            }
+        }
+
         let mut nodes = Vec::new();
         let mut visited = BTreeSet::new();
         for root in roots {
-            self.push_folder_branch(root, 0, &children, &index, &mut visited, &mut nodes);
+            self.push_folder_branch(
+                root,
+                0,
+                &children,
+                &index,
+                &direct_counts,
+                &mut visited,
+                &mut nodes,
+            );
         }
         nodes
     }
 
     /// Depth-first walk of one folder branch; returns its recursive count.
+    #[allow(clippy::too_many_arguments)]
     fn push_folder_branch(
         &self,
         id: Uuid,
         depth: usize,
         children: &BTreeMap<Uuid, Vec<Uuid>>,
         index: &BTreeMap<Uuid, &FolderEntry>,
+        direct_counts: &std::collections::HashMap<Uuid, usize>,
         visited: &mut BTreeSet<Uuid>,
         nodes: &mut Vec<FolderTreeNode>,
     ) -> usize {
@@ -2282,11 +2315,7 @@ impl AppState {
         }
 
         let child_ids = children.get(&id).map(Vec::as_slice).unwrap_or_default();
-        let direct = self
-            .connections
-            .iter()
-            .filter(|conn| conn.folder_id == Some(id))
-            .count();
+        let direct = direct_counts.get(&id).copied().unwrap_or(0);
         let expanded = !self.collapsed_folders.contains(&id);
         let position = nodes.len();
         nodes.push(FolderTreeNode {
@@ -2300,8 +2329,15 @@ impl AppState {
         let mut total = direct;
         if expanded {
             for child in child_ids {
-                total +=
-                    self.push_folder_branch(*child, depth + 1, children, index, visited, nodes);
+                total += self.push_folder_branch(
+                    *child,
+                    depth + 1,
+                    children,
+                    index,
+                    direct_counts,
+                    visited,
+                    nodes,
+                );
             }
         }
         if let Some(node) = nodes.get_mut(position) {
@@ -7858,7 +7894,47 @@ impl AppState {
         counts
     }
 
+    /// Resolve both display host and display username in a single pass,
+    /// skipping `variable_layers` construction entirely when neither field
+    /// contains a `{{` template placeholder.
+    #[must_use]
+    pub(crate) fn display_host_and_username(
+        &self,
+        conn: &ConnectionEntry,
+    ) -> (String, Option<String>) {
+        if self.locked {
+            return (
+                "[locked]".to_owned(),
+                conn.username.as_ref().map(|_| "[locked]".to_owned()),
+            );
+        }
+        let host_needs = conn.host.contains("{{");
+        let user_needs = conn
+            .username
+            .as_deref()
+            .is_some_and(|template| template.contains("{{"));
+        if !host_needs && !user_needs {
+            return (conn.host.clone(), conn.username.clone());
+        }
+        let layers = self.variable_layers(conn);
+        let host = if host_needs {
+            resolve_template(&conn.host, &layers).unwrap_or_else(|_| conn.host.clone())
+        } else {
+            conn.host.clone()
+        };
+        let username = conn.username.as_deref().map(|template| {
+            if user_needs {
+                resolve_template(template, &layers)
+                    .unwrap_or_else(|_| format!("unresolved: {template}"))
+            } else {
+                template.to_owned()
+            }
+        });
+        (host, username)
+    }
+
     /// Host shown in the table and inspector (`[locked]` when locked).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn display_host(&self, conn: &ConnectionEntry) -> String {
         if self.locked {
@@ -7869,6 +7945,7 @@ impl AppState {
     }
 
     /// Username shown in the table and inspector (`[locked]` when locked).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn display_username(&self, conn: &ConnectionEntry) -> Option<String> {
         if self.locked {
@@ -7878,6 +7955,7 @@ impl AppState {
     }
 
     /// Resolve `username` through the four variable layers.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn resolved_username(&self, conn: &ConnectionEntry) -> Option<String> {
         let template = conn.username.as_deref()?;
@@ -9497,6 +9575,12 @@ impl AppState {
         &self,
         connection: &ConnectionEntry,
     ) -> Result<CommandApprovalPreview, String> {
+        if connection.proxy_command.is_none()
+            && connection.init_script.is_none()
+            && connection.custom_command.is_none()
+        {
+            return Ok(CommandApprovalPreview::default());
+        }
         let layers = self.variable_layers(connection);
         let local_layers = self.local_variable_layers(connection);
         let mut preview = CommandApprovalPreview::default();
@@ -11359,6 +11443,29 @@ fn vault_registry_path(
     VaultRegistry::default_xdg()
         .ok()
         .map(|registry| registry.path().to_path_buf())
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must
+/// already be lowercase), falling back to full Unicode lowercasing when either
+/// string contains non-ASCII bytes.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|window| {
+            window
+                .iter()
+                .zip(n.iter())
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        });
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 /// Wire identifier of a manifest signature status.

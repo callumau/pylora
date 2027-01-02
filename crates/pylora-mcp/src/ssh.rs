@@ -1010,6 +1010,8 @@ fn run_session_reader(
 ) {
     let mut cleaner = VtCleaner::with_size(cols as usize, rows as usize).with_streaming(true);
     let mut buffer = [0_u8; 8192];
+    let mut lines = Vec::new();
+    let mut rendered = String::new();
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -1018,12 +1020,12 @@ fn run_session_reader(
                 if let Err(err) = log_writer.write_chunk(chunk) {
                     eprintln!("pylora mcp: warning: failed to write PTY session log chunk: {err}");
                 }
-                let mut lines = Vec::new();
+                lines.clear();
                 cleaner.process(chunk, &mut lines);
                 cleaner.release_line_refs();
                 if !lines.is_empty() {
-                    let mut rendered = String::new();
-                    for line in lines {
+                    rendered.clear();
+                    for line in lines.drain(..) {
                         let redacted = redactor.redact_str(&line);
                         rendered.push_str(&redacted);
                         rendered.push('\n');
@@ -1089,10 +1091,12 @@ fn apply_sticky_prompt_line(current: &mut String, candidate: &str) {
         if SshCommandGuard::is_config_mode_prompt(trimmed)
             || SshCommandGuard::is_operational_non_config_prompt(trimmed)
         {
-            *current = trimmed.to_owned();
+            current.clear();
+            current.push_str(trimmed);
         }
     } else {
-        *current = trimmed.to_owned();
+        current.clear();
+        current.push_str(trimmed);
     }
 }
 

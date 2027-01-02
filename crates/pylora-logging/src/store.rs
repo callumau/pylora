@@ -764,7 +764,8 @@ impl SessionLogStore {
     pub fn list_sessions(&self, vault_id: Uuid) -> Result<Vec<SessionLogSummary>, LoggingError> {
         let vault_dir = self.base_dir.join(vault_id.to_string());
         let mut sessions = Vec::new();
-        collect_sessions(&vault_dir, 0, &mut sessions)?;
+        let mut seen = std::collections::HashSet::new();
+        collect_sessions(&vault_dir, 0, &mut seen, &mut sessions)?;
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
     }
@@ -787,7 +788,8 @@ impl SessionLogStore {
             self.assert_outside_vault(vault_root)?;
         }
         let mut sessions = Vec::new();
-        collect_sessions(&self.base_dir, 0, &mut sessions)?;
+        let mut seen = std::collections::HashSet::new();
+        collect_sessions(&self.base_dir, 0, &mut seen, &mut sessions)?;
         sessions.sort_by(|left, right| right.session_id.cmp(&left.session_id));
         Ok(sessions)
     }
@@ -1479,6 +1481,7 @@ fn validate_session_id(session_id: &str) -> Result<(), LoggingError> {
 fn collect_sessions(
     dir: &Path,
     depth: usize,
+    seen: &mut std::collections::HashSet<String>,
     sessions: &mut Vec<SessionLogSummary>,
 ) -> Result<(), LoggingError> {
     let dir_metadata = match fs::symlink_metadata(dir) {
@@ -1509,7 +1512,7 @@ fn collect_sessions(
         }
         if metadata.is_dir() {
             if depth < 3 {
-                collect_sessions(&path, depth + 1, sessions)?;
+                collect_sessions(&path, depth + 1, seen, sessions)?;
             }
             continue;
         }
@@ -1526,10 +1529,7 @@ fn collect_sessions(
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if sessions
-            .iter()
-            .any(|session| session.session_id == session_id)
-        {
+        if !seen.insert(session_id.to_owned()) {
             continue;
         }
 

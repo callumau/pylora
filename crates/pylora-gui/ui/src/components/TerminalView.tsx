@@ -225,12 +225,41 @@ function XtermPane({
     })
     observer.observe(el)
 
+    // Coalesce rapid PTY output bursts into a single `term.write` per
+    // animation frame (or immediately above 32 KiB) so high-throughput dumps
+    // stay smooth without flooding xterm's main-thread layout pass.
+    let writeQueue: string[] = []
+    let writeQueuedBytes = 0
+    let writeRaf: number | null = null
+    const flushWrites = () => {
+      if (writeRaf !== null) {
+        window.cancelAnimationFrame(writeRaf)
+        writeRaf = null
+      }
+      if (writeQueue.length === 0) return
+      const payload = writeQueue.length === 1 ? writeQueue[0] : writeQueue.join('')
+      writeQueue = []
+      writeQueuedBytes = 0
+      term.write(payload)
+    }
+
     registerWriter(sessionId, chunk => {
-      term.write(chunk)
+      writeQueue.push(chunk)
+      writeQueuedBytes += chunk.length
+      if (writeQueuedBytes >= 32 * 1024) {
+        flushWrites()
+      } else if (writeRaf === null) {
+        writeRaf = window.requestAnimationFrame(flushWrites)
+      }
     })
     registerFocus(sessionId, {
       focus: () => term.focus(),
-      clear: () => term.clear(),
+      clear: () => {
+        // Flush any rAF-batched output first and sequence `clear()` behind
+        // xterm's async write queue so pre-clear output never reappears.
+        flushWrites()
+        term.write('', () => term.clear())
+      },
       getSelection: () => term.getSelection(),
       refit: syncFit,
     })
@@ -238,6 +267,9 @@ function XtermPane({
     return () => {
       registerWriter(sessionId, null)
       registerFocus(sessionId, null)
+      if (writeRaf !== null) window.cancelAnimationFrame(writeRaf)
+      writeQueue = []
+      writeQueuedBytes = 0
       if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf)
       observer.disconnect()
       dataDisposable.dispose()

@@ -24,7 +24,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { type RefObject, useEffect, useState } from 'react'
+import { type RefObject, useEffect, useMemo, useState } from 'react'
 import { api } from '@/lib/api'
 import {
   cn,
@@ -121,7 +121,10 @@ export default function Header({
   const vault = snapshot.activeVault
   const providers = snapshot.providers
   const notifications = snapshot.notifications
-  const unreadCount = notifications.filter(item => !item.read).length
+  const unreadCount = useMemo(
+    () => notifications.reduce((count, item) => count + (item.read ? 0 : 1), 0),
+    [notifications],
+  )
   const notificationsSubtitle =
     vault.encrypted && !vault.locked
       ? 'Encrypted locally with your vault key'
@@ -140,56 +143,63 @@ export default function Header({
       return next
     })
   }
-  const referencedSchemes = new Set<string>()
-  const addSecretScheme = (secretRef: string | null | undefined) => {
-    if (!secretRef || !secretRef.includes('://')) return
-    referencedSchemes.add(`${secretRef.split('://')[0].toLowerCase()}://`)
-  }
-  for (const connection of snapshot.connections) {
-    addSecretScheme(connection.secretRef)
-    addSecretScheme(connection.pendingSecretRef)
-  }
-  for (const identity of snapshot.identities.vaultIdentities) {
-    addSecretScheme(identity.secretRef)
-    addSecretScheme(identity.resolvedSecretRef)
-  }
-  for (const identity of snapshot.identities.personalIdentities) {
-    addSecretScheme(identity.secretRef)
-    addSecretScheme(identity.resolvedSecretRef)
-  }
-  const passwordManager = snapshot.settings.passwordManager
-  if (passwordManager !== 'auto') {
-    const passwordManagerSchemes: Record<string, string> = {
-      keychain: 'keychain://',
-      'one-password': 'op://',
-      bitwarden: 'bw://',
-      keepassxc: 'keepassxc://',
-      pass: 'pass://',
-      keeper: 'keeper://',
-      'proton-pass': 'protonpass://',
-      dashlane: 'dashlane://',
-      doppler: 'doppler://',
-      infisical: 'infisical://',
+  const { activeProviders, unconfiguredProviders, providersButtonTone } = useMemo(() => {
+    const referencedSchemes = new Set<string>()
+    const addSecretScheme = (secretRef: string | null | undefined) => {
+      if (!secretRef || !secretRef.includes('://')) return
+      referencedSchemes.add(`${secretRef.split('://')[0].toLowerCase()}://`)
     }
-    const scheme =
-      passwordManagerSchemes[passwordManager] ??
-      providers.items.find(provider => provider.id === passwordManager)?.scheme
-    if (scheme) referencedSchemes.add(scheme.toLowerCase())
-  }
-  const isActiveProvider = (provider: (typeof providers.items)[number]) =>
-    provider.tone === 'success' ||
-    provider.tone === 'warning' ||
-    referencedSchemes.has(provider.scheme.toLowerCase())
-  const activeProviders = providers.items.filter(isActiveProvider)
-  const unconfiguredProviders = providers.items.filter(provider => !isActiveProvider(provider))
-  const referencedProviders = providers.items.filter(provider =>
-    referencedSchemes.has(provider.scheme.toLowerCase()),
-  )
-  const providersButtonTone = referencedProviders.some(provider => provider.tone === 'error')
-    ? 'error'
-    : referencedProviders.some(provider => provider.tone === 'warning')
-      ? 'warning'
-      : providers.passwordManagerTone
+    for (const connection of snapshot.connections) {
+      addSecretScheme(connection.secretRef)
+      addSecretScheme(connection.pendingSecretRef)
+    }
+    for (const identity of snapshot.identities.vaultIdentities) {
+      addSecretScheme(identity.secretRef)
+      addSecretScheme(identity.resolvedSecretRef)
+    }
+    for (const identity of snapshot.identities.personalIdentities) {
+      addSecretScheme(identity.secretRef)
+      addSecretScheme(identity.resolvedSecretRef)
+    }
+    const passwordManager = snapshot.settings.passwordManager
+    if (passwordManager !== 'auto') {
+      const passwordManagerSchemes: Record<string, string> = {
+        keychain: 'keychain://',
+        'one-password': 'op://',
+        bitwarden: 'bw://',
+        keepassxc: 'keepassxc://',
+        pass: 'pass://',
+        keeper: 'keeper://',
+        'proton-pass': 'protonpass://',
+        dashlane: 'dashlane://',
+        doppler: 'doppler://',
+        infisical: 'infisical://',
+      }
+      const scheme =
+        passwordManagerSchemes[passwordManager] ??
+        providers.items.find(provider => provider.id === passwordManager)?.scheme
+      if (scheme) referencedSchemes.add(scheme.toLowerCase())
+    }
+    const isActiveProvider = (provider: (typeof providers.items)[number]) =>
+      provider.tone === 'success' ||
+      provider.tone === 'warning' ||
+      referencedSchemes.has(provider.scheme.toLowerCase())
+    const active = providers.items.filter(isActiveProvider)
+    const unconfigured = providers.items.filter(provider => !isActiveProvider(provider))
+    const referenced = providers.items.filter(provider =>
+      referencedSchemes.has(provider.scheme.toLowerCase()),
+    )
+    const tone = referenced.some(provider => provider.tone === 'error')
+      ? 'error'
+      : referenced.some(provider => provider.tone === 'warning')
+        ? 'warning'
+        : providers.passwordManagerTone
+    return {
+      activeProviders: active,
+      unconfiguredProviders: unconfigured,
+      providersButtonTone: tone,
+    }
+  }, [snapshot.connections, snapshot.identities, snapshot.settings.passwordManager, providers])
   // Collapsed by default when anything is active; expanded when the popover
   // would otherwise be blank. An explicit toggle wins until reopened.
   const [inactiveOverride, setInactiveOverride] = useState<boolean | null>(null)

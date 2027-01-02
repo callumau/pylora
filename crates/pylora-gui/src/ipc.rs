@@ -1143,6 +1143,20 @@ fn vault_folder_trees(state: &AppState) -> Vec<VaultFolderTreeDto> {
 }
 
 pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
+    // Precompute folder paths and identity display names once per snapshot so
+    // building N connection DTOs is O(N + F + I) instead of O(N * (F + I)).
+    let folder_paths: std::collections::HashMap<Uuid, String> = state
+        .folders
+        .iter()
+        .map(|folder| (folder.id, state.folder_path(folder.id)))
+        .collect();
+    let identity_names: std::collections::HashMap<Uuid, String> = state
+        .identities
+        .iter()
+        .filter_map(|identity| {
+            identity_display_name(state, identity.id).map(|name| (identity.id, name))
+        })
+        .collect();
     AppSnapshot {
         vaults: state
             .vaults
@@ -1252,7 +1266,7 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
         connections: state
             .visible_connections()
             .iter()
-            .map(|connection| connection_dto(state, connection))
+            .map(|connection| connection_dto(state, connection, &folder_paths, &identity_names))
             .collect(),
         total_connections: state.connections.len(),
         discovered: state
@@ -1311,8 +1325,14 @@ pub(crate) fn snapshot(state: &AppState) -> AppSnapshot {
     }
 }
 
-fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionDto {
+fn connection_dto(
+    state: &AppState,
+    connection: &ConnectionEntry,
+    folder_paths: &std::collections::HashMap<Uuid, String>,
+    identity_names: &std::collections::HashMap<Uuid, String>,
+) -> ConnectionDto {
     let locked = state.locked;
+    let is_selected = state.selected == Some(connection.id);
     let pending_secret = state.pending_secret_approval(connection);
     let command_preview = if locked {
         None
@@ -1325,18 +1345,25 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
         let (username, identity_id) = state.local_override_for(connection.id);
         (username, identity_id.map(|id| id.to_string()))
     };
+    let (host, resolved_username) = state.display_host_and_username(connection);
     ConnectionDto {
         id: connection.id.to_string(),
         name: connection.name.clone(),
         protocol: protocol_label(&connection.protocol).to_owned(),
-        host: state.display_host(connection),
+        host,
         port: state.effective_port(connection),
         username: mask_when_locked(locked, connection.username.as_deref()),
-        resolved_username: state.display_username(connection),
+        resolved_username,
         folder_id: connection.folder_id.map(|id| id.to_string()),
-        folder_path: connection
-            .folder_id
-            .map_or_else(|| "Root".to_owned(), |id| state.folder_path(id)),
+        folder_path: connection.folder_id.map_or_else(
+            || "Root".to_owned(),
+            |id| {
+                folder_paths
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| state.folder_path(id))
+            },
+        ),
         tags: connection.tags.clone(),
         auth_method: connection
             .auth_method
@@ -1347,9 +1374,12 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             |method| auth_method_label(method).to_owned(),
         ),
         identity_id: connection.identity_id.map(|id| id.to_string()),
-        identity_name: connection
-            .identity_id
-            .and_then(|id| identity_display_name(state, id)),
+        identity_name: connection.identity_id.and_then(|id| {
+            identity_names
+                .get(&id)
+                .cloned()
+                .or_else(|| identity_display_name(state, id))
+        }),
         secret_ref: mask_when_locked(
             locked,
             connection
@@ -1402,7 +1432,11 @@ fn connection_dto(state: &AppState, connection: &ConnectionEntry) -> ConnectionD
             .get("ssh_security_tier")
             .and_then(|value| value.as_str())
             .map(str::to_owned),
-        launch_preview: state.launch_command_preview(connection),
+        launch_preview: if is_selected {
+            state.launch_command_preview(connection)
+        } else {
+            String::new()
+        },
         ssh_tunnels: connection
             .ssh_tunnels
             .iter()
@@ -4995,7 +5029,9 @@ mod tests {
             .find(|connection| connection.name == name)
             .expect("named connection")
             .clone();
-        connection_dto(state, &connection)
+        let empty_folders = std::collections::HashMap::new();
+        let empty_identities = std::collections::HashMap::new();
+        connection_dto(state, &connection, &empty_folders, &empty_identities)
     }
 
     fn set_secret_ref(state: &mut AppState, name: &str, uri: &str) {
@@ -5965,5 +6001,126 @@ mod tests {
         };
         let json = serde_json::to_string(&signature).expect("serialize signature");
         assert!(json.contains("\"signerId\":null"), "{json}");
+    }
+
+    #[test]
+    #[ignore = "performance benchmark — run explicitly with --release -- --ignored --nocapture"]
+    fn bench_snapshot_500_connections() {
+        use std::time::Instant;
+
+        let temp =
+            std::env::temp_dir().join(format!("pylora-gui-snapshot-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let vault_root = temp.join("vault");
+        let overlays_root = temp.join("overlays");
+        let store = pylora_vault::OverlayStore::new(&overlays_root);
+        let mut state = AppState::load_from_paths(vault_root, store);
+
+        let mut folders: Vec<pylora_core::FolderEntry> = Vec::with_capacity(25);
+        for f in 0..25 {
+            let parent = if f >= 5 {
+                Some(folders[f % 5].id)
+            } else {
+                None
+            };
+            let mut defaults = BTreeMap::new();
+            defaults.insert("env".to_owned(), format!("tier-{}", f % 3));
+            folders.push(pylora_core::FolderEntry {
+                id: Uuid::new_v4(),
+                name: format!("Region-{f}"),
+                parent_id: parent,
+                sort_order: f as i32,
+                defaults,
+            });
+        }
+
+        let mut connections = Vec::with_capacity(500);
+        for i in 0..500 {
+            let protocol = match i % 10 {
+                0 => ProtocolKind::Rdp,
+                1 => ProtocolKind::Vnc,
+                _ => ProtocolKind::Ssh,
+            };
+            connections.push(ConnectionEntry {
+                id: Uuid::new_v4(),
+                name: format!("host-{i:04}"),
+                folder_id: Some(folders[i % folders.len()].id),
+                protocol,
+                host: format!("srv-{i:04}.prod.example.internal"),
+                port: None,
+                username: Some("{{ user }}".to_owned()),
+                secret_ref: None,
+                jump_host: None,
+                identity_file: None,
+                auth_method: None,
+                identity_id: None,
+                tags: vec![
+                    if i % 2 == 0 {
+                        "prod".to_owned()
+                    } else {
+                        "staging".to_owned()
+                    },
+                    format!("rack-{}", i % 12),
+                ],
+                logging_enabled: false,
+                serial: None,
+                ssh_tunnels: Vec::new(),
+                rdp_client: None,
+                proxy_command: None,
+                init_script: None,
+                custom_command: None,
+                command_signature: None,
+                extra: BTreeMap::new(),
+            });
+        }
+
+        state.folders = folders;
+        state.connections = connections;
+        state.folder_filter = None;
+        state.tag_filters.clear();
+        state.search_query.clear();
+        state
+            .overlay
+            .vault_vars
+            .insert("user".to_owned(), "ops".to_owned());
+        state.selected = state.connections.first().map(|c| c.id);
+        assert_eq!(state.connections.len(), 500);
+
+        // Warmup
+        let warm = snapshot(&state);
+        let warm_bytes = serde_json::to_vec(&warm).expect("json").len();
+
+        let iters = 30usize;
+        let start = Instant::now();
+        let mut total_conns = 0usize;
+        for _ in 0..iters {
+            let snap = snapshot(&state);
+            total_conns += snap.connections.len();
+        }
+        let snap_elapsed = start.elapsed();
+
+        state.search_query = "prod".to_owned();
+        let search_start = Instant::now();
+        let mut matched = 0usize;
+        for _ in 0..100 {
+            matched += state.visible_connections().len();
+        }
+        let search_elapsed = search_start.elapsed();
+
+        println!(
+            "BENCH gui_snapshot_500: {} snaps in {:.2} ms ({:.2} ms/snap, json_bytes={}, total_conns={})",
+            iters,
+            snap_elapsed.as_secs_f64() * 1000.0,
+            (snap_elapsed.as_secs_f64() * 1000.0) / iters as f64,
+            warm_bytes,
+            total_conns
+        );
+        println!(
+            "BENCH gui_search_500: 100 searches in {:.2} ms ({:.3} ms/search, matched={})",
+            search_elapsed.as_secs_f64() * 1000.0,
+            (search_elapsed.as_secs_f64() * 1000.0) / 100.0,
+            matched / 100
+        );
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
